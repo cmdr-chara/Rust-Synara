@@ -1856,6 +1856,9 @@ pub struct Native {
     settings_data: Value,
     /// Inline external ACP agent registration form in Settings → Accounts.
     acp_agent_form_open: bool,
+    mcp_edit_id: Option<String>,
+    mcp_capacity_input: Entity<InputState>,
+    mcp_rate_input: Entity<InputState>,
     mind_search_input: Entity<InputState>,
     mind_edit_input: Entity<InputState>,
     mind_profile_input: Entity<InputState>,
@@ -3700,6 +3703,8 @@ impl Native {
             let acp_agent_cwd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Working directory (optional)"));
             let acp_agent_auth_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auth method id (optional), e.g. claude-api-key"));
             let acp_agent_models_input = cx.new(|cx| InputState::new(window, cx).placeholder("Model slugs, comma-separated (optional)"));
+            let mcp_capacity_input = cx.new(|cx| InputState::new(window, cx).placeholder("Task capacity 1-100, empty = unlimited"));
+            let mcp_rate_input = cx.new(|cx| InputState::new(window, cx).placeholder("Rate limit per minute 1-10000"));
             let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
             let bot_role_input = cx.new(|cx| InputState::new(window, cx).placeholder("Role, e.g. Frontend specialist"));
             let bot_instructions_input = cx.new(|cx| InputState::new(window, cx).placeholder("Instructions (optional)"));
@@ -4102,6 +4107,9 @@ impl Native {
                 dock_tabs_scroll: ScrollHandle::new(),
                 settings_data: Value::Null,
                 acp_agent_form_open: false,
+                mcp_edit_id: None,
+                mcp_capacity_input,
+                mcp_rate_input,
                 mind_search_input,
                 mind_edit_input,
                 mind_profile_input,

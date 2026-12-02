@@ -3200,6 +3200,68 @@ fn m152(conn: &Connection) -> Result<(), WsErr> {
     Ok(())
 }
 
+// 153 ExternalMcpOptionalConcurrency
+//
+// Upstream 133_ExternalMcpOptionalConcurrency: per-pairing capacity becomes
+// optional — a NULL concurrency_limit means the integration is unlimited.
+// SQLite cannot alter a column constraint, so the table is rebuilt without
+// the NOT NULL on concurrency_limit. Idempotent: skips when the column is
+// already nullable.
+fn m153(conn: &Connection) -> Result<(), WsErr> {
+    if !table_exists(conn, "external_mcp_integrations") {
+        return Ok(());
+    }
+    let notnull = conn
+        .query_row(
+            "SELECT \"notnull\" FROM pragma_table_info('external_mcp_integrations') WHERE name = 'concurrency_limit'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    if notnull == 0 {
+        return Ok(());
+    }
+    execute(
+        conn,
+        "CREATE TABLE external_mcp_integrations_next (
+      integration_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+      audience TEXT NOT NULL CHECK (audience = 'synara.external-mcp'),
+      client_kind TEXT NOT NULL CHECK (
+        client_kind IN ('codex', 'claudeCode', 'claudeDesktop', 'other')
+      ),
+      credential_hash TEXT UNIQUE,
+      capabilities_json TEXT NOT NULL,
+      project_scope TEXT NOT NULL DEFAULT 'selected' CHECK (project_scope IN ('all', 'selected')),
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_used_at TEXT,
+      paired_at TEXT,
+      revoked_at TEXT,
+      rate_limit_per_minute INTEGER NOT NULL CHECK (rate_limit_per_minute BETWEEN 1 AND 10000),
+      concurrency_limit INTEGER CHECK (concurrency_limit BETWEEN 1 AND 100)
+    )",
+    )?;
+    execute(
+        conn,
+        "INSERT INTO external_mcp_integrations_next (
+      integration_id, name, audience, client_kind, credential_hash,
+      capabilities_json, project_scope, created_at, expires_at, last_used_at, paired_at,
+      revoked_at, rate_limit_per_minute, concurrency_limit
+    ) SELECT
+      integration_id, name, audience, client_kind, credential_hash,
+      capabilities_json, project_scope, created_at, expires_at, last_used_at, paired_at,
+      revoked_at, rate_limit_per_minute, concurrency_limit
+    FROM external_mcp_integrations",
+    )?;
+    execute(conn, "DROP TABLE external_mcp_integrations")?;
+    execute(
+        conn,
+        "ALTER TABLE external_mcp_integrations_next RENAME TO external_mcp_integrations",
+    )?;
+    Ok(())
+}
+
 
 pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
     vec![
@@ -3355,5 +3417,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (150, "MindSearchAndReceipts", m150),
         (151, "MindProvenanceAndRevisions", m151),
         (152, "SynBotDelegationContracts", m152),
+        (153, "ExternalMcpOptionalConcurrency", m153),
     ]
 }

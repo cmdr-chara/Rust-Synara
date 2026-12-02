@@ -4074,12 +4074,12 @@ impl Native {
                         .child(crate::i18n::t_text(label))
                         .into_any_element()
                 };
-                let exts = arr(get(sdata, "external"), "integrations").to_vec();
-                let exts = if exts.is_empty() {
-                    arr(get(sdata, "external"), "items").to_vec()
-                } else {
-                    exts
-                };
+                // settings_data.external IS the integrations array itself
+                // (snapshot.rs tail merge) — not an object wrapping it.
+                let exts: Vec<Value> = get(sdata, "external")
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 settings_pane = settings_pane
                     .child(lgroup("Connect a coding agent", card(
                         v_flex()
@@ -4190,21 +4190,115 @@ impl Native {
                 }
                 for e in &exts {
                     let nm = str_at(e, "name").to_string();
-                    let st = str_at(e, "status").to_string();
-                    settings_pane = settings_pane.child(card(
-                        v_flex()
-                            .px_3()
-                            .py(px(8.))
-                            .gap(px(1.))
+                    let integ_id = str_at(e, "integrationId").to_string();
+                    let revoked = !str_at(e, "revokedAt").is_empty();
+                    let capacity = match e.get("concurrencyLimit") {
+                        Some(Value::Null) | None => "Unlimited capacity".to_string(),
+                        Some(v) => format!(
+                            "Capacity {}",
+                            v.as_i64().map(|n| n.to_string()).unwrap_or_default()
+                        ),
+                    };
+                    let rate = e
+                        .get("rateLimitPerMinute")
+                        .and_then(Value::as_i64)
+                        .map(|n| format!("{n}/min"))
+                        .unwrap_or_default();
+                    let caps = e
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let st = if revoked {
+                        "Revoked".to_string()
+                    } else {
+                        format!("{capacity} \u{b7} {rate} \u{b7} {caps} capabilities")
+                    };
+                    let row_id = integ_id.clone();
+                    let editing_this = self.mcp_edit_id.as_deref() == Some(integ_id.as_str());
+                    let mut row = v_flex()
+                        .w_full()
+                        .px_3()
+                        .py(px(8.))
+                        .gap(px(1.))
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(format!("mcp-edit-{row_id}").into()))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener({
+                                            let row = e.clone();
+                                            move |this, _ev, window, cx| {
+                                                this.edit_mcp_integration(&row, window, cx);
+                                            }
+                                        }))
+                                        .child(
+                                            v_flex()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(nm),
+                                                )
+                                                .child(div().text_xs().text_color(theme.muted_foreground).child(st)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Edit"),
+                                ),
+                        );
+                    if editing_this {
+                        row = row
+                            .child(Input::new(&self.mcp_capacity_input).appearance(false))
+                            .child(Input::new(&self.mcp_rate_input).appearance(false))
                             .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(nm),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(st))
-                            .into_any_element(),
-                    ));
+                                crate::rtl::h_flex_dir()
+                                    .w_full()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name("cancel-mcp-edit".into()))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.clear_mcp_form(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name("save-mcp-edit".into()))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_foreground)
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .child("Save")
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.save_mcp_integration(cx);
+                                            })),
+                                    ),
+                            );
+                    }
+                    settings_pane = settings_pane.child(card(row.into_any_element()));
                 }
             }
 

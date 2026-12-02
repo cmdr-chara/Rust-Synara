@@ -819,6 +819,28 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
             "Report this project's memory usage: how many memories are stored, the project cap, how many are pinned, the rendered digest size, and the oldest idle memory in days. Use it to self-manage the project cap.",
             schema(json!({}), &[]),
         ),
+        def(
+            "synara_get_usage",
+            "Read cached quota for every configured provider account, or filter by provider and instanceId. This does not refresh providers: missing, stale, disabled, and unsupported accounts remain explicit. Only fresh authoritative quota windows have actionable remaining percentages; token and spend lines are informational.",
+            schema(
+                json!({
+                    "provider": {"type": "string", "description": "Optional provider driver filter (e.g. codex, claudeAgent)."},
+                    "instanceId": {"type": "string", "description": "Optional provider instance id filter."},
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "synara_list_provider_usage",
+            "Alias for synara_get_usage: list cached quota for every configured account, optionally filtered by provider and instanceId. Each account retains its identity, freshness, and explicit unavailable state.",
+            schema(
+                json!({
+                    "provider": {"type": "string"},
+                    "instanceId": {"type": "string"},
+                }),
+                &[],
+            ),
+        ),
     ];
     tools.extend(crate::agent_canvas_tools::canvas_tool_definitions());
     tools
@@ -4081,6 +4103,74 @@ fn synara_context_tool(caller_thread: Option<&str>) -> Result<Value, String> {
     }))
 }
 
+/// `synara_get_usage` / `synara_list_provider_usage` — upstream #1767
+/// agentReader: cached quota per configured account. Passive only, like
+/// upstream: no provider is ever refreshed from this path, so missing or
+/// stale evidence is reported explicitly instead of triggering live capture.
+fn account_usage(args: &Value) -> Result<Value, String> {
+    let settings = crate::server_settings::get_settings(&Value::Null).map_err(|e| e.0)?;
+    let instances = crate::provider_instances::derive_instances(&settings);
+    let provider_filter = args.get("provider").and_then(Value::as_str);
+    let instance_filter = args.get("instanceId").and_then(Value::as_str);
+    let selected: Vec<_> = instances
+        .iter()
+        .filter(|i| provider_filter.is_none_or(|p| i.driver == p))
+        .filter(|i| instance_filter.is_none_or(|id| i.instance_id == id))
+        .collect();
+    if instance_filter.is_some() && selected.is_empty() {
+        return Err(
+            "Provider account was not found or does not match the requested provider.".into(),
+        );
+    }
+    let snapshots = crate::provider_usage::handle("server.listProviderUsage", &json!({}))
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let checked_at = crate::todo::iso_now_ms();
+    let usage: Vec<Value> = selected
+        .iter()
+        .map(|inst| {
+            let snapshot = snapshots.iter().find(|s| {
+                s.get("provider").and_then(Value::as_str) == Some(inst.driver.as_str())
+            });
+            let mut entry = json!({
+                "provider": inst.driver,
+                "instanceId": inst.instance_id,
+                "displayName": inst.config.get("label").and_then(Value::as_str).unwrap_or(inst.instance_id.as_str()),
+                "isDefault": inst.is_default,
+                "enabled": inst.enabled,
+                "checkedAt": checked_at,
+            });
+            match snapshot {
+                Some(snap) => {
+                    entry["status"] = json!("available");
+                    if let Some(l) = snap.get("limits") {
+                        entry["limits"] = l.clone();
+                    }
+                    if let Some(u) = snap.get("usageLines") {
+                        entry["usageLines"] = u.clone();
+                    }
+                    if let Some(u) = snap.get("updatedAt") {
+                        entry["updatedAt"] = u.clone();
+                    }
+                }
+                None => {
+                    entry["status"] = json!("unavailable");
+                    entry["unavailableReason"] = json!(if inst.enabled {
+                        "noEvidence"
+                    } else {
+                        "disabled"
+                    });
+                    entry["limits"] = json!([]);
+                    entry["usageLines"] = json!([]);
+                }
+            }
+            entry
+        })
+        .collect();
+    Ok(json!({"usage": usage}))
+}
+
 fn capabilities() -> Result<Value, String> {
     let settings = crate::server_settings::get_settings(&Value::Null).map_err(|e| e.0)?;
     let instances = crate::provider_instances::derive_instances(&settings);
@@ -4557,6 +4647,7 @@ pub(crate) fn call_synara_tool(
         "synara_read_thread_events" => read_thread_events(args),
         "synara_read_kanban_board" => read_kanban_board(args),
         "synara_capabilities" => capabilities(),
+        "synara_get_usage" | "synara_list_provider_usage" => account_usage(args),
         "synara_project_list_tasks" => project_list_tasks(args),
         "synara_project_list_threads" => project_list_threads(args),
         "synara_project_read_document" => project_read_document(args),

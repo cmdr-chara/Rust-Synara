@@ -985,6 +985,83 @@ impl Native {
         .detach();
     }
 
+    /// Opens the external MCP integration editor pre-filled with the row's
+    /// current capacity and rate limit (upstream #1767: both editable after
+    /// creation; an empty capacity input means unlimited).
+    pub(super) fn edit_mcp_integration(&mut self, integration: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let id = str_at(integration, "integrationId").to_string();
+        if id.is_empty() {
+            return;
+        }
+        let capacity = match integration.get("concurrencyLimit") {
+            Some(Value::Null) | None => String::new(),
+            Some(v) => v.as_i64().map(|n| n.to_string()).unwrap_or_default(),
+        };
+        let rate = integration
+            .get("rateLimitPerMinute")
+            .and_then(Value::as_i64)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        self.mcp_capacity_input.update(cx, |state, cx| state.set_value(capacity, window, cx));
+        self.mcp_rate_input.update(cx, |state, cx| state.set_value(rate, window, cx));
+        self.mcp_edit_id = Some(id);
+        cx.notify();
+    }
+
+    /// Saves capacity/rate-limit edits through server.updateExternalMcpIntegration.
+    /// Write-through like every other settings mutation: local rows update
+    /// immediately, the RPC is authoritative in the background.
+    pub(super) fn save_mcp_integration(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.mcp_edit_id.clone() else {
+            return;
+        };
+        let capacity_text = self.mcp_capacity_input.read(cx).value().trim().to_string();
+        let rate_text = self.mcp_rate_input.read(cx).value().trim().to_string();
+        let concurrency = if capacity_text.is_empty() {
+            Value::Null
+        } else {
+            match capacity_text.parse::<i64>() {
+                Ok(n) if (1..=100).contains(&n) => json!(n),
+                _ => return,
+            }
+        };
+        let mut patch = json!({"integrationId": id, "concurrencyLimit": concurrency});
+        if !rate_text.is_empty() {
+            if let Ok(n) = rate_text.parse::<i64>() {
+                if (1..=10000).contains(&n) {
+                    patch["rateLimitPerMinute"] = json!(n);
+                }
+            }
+        }
+        // Write-through: update the row inside settings_data.external in place.
+        if let Some(arr) = get_mut(&mut self.settings_data, "external").and_then(Value::as_array_mut) {
+            for row in arr.iter_mut() {
+                if str_at(row, "integrationId") == patch["integrationId"].as_str().unwrap_or("") {
+                    row["concurrencyLimit"] = concurrency.clone();
+                    if let Some(r) = patch.get("rateLimitPerMinute") {
+                        row["rateLimitPerMinute"] = r.clone();
+                    }
+                }
+            }
+        }
+        self.mcp_edit_id = None;
+        cx.notify();
+        let cell = self.client.clone();
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = ensure_client(&cell).and_then(|c| c.call("server.updateExternalMcpIntegration", patch));
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn clear_mcp_form(&mut self, cx: &mut Context<Self>) {
+        self.mcp_edit_id = None;
+        cx.notify();
+    }
+
     fn clear_acp_agent_form(&mut self, cx: &mut Context<Self>) {
         self.acp_agent_form_open = false;
         self.acp_agent_editing = None;

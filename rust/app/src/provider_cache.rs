@@ -78,6 +78,7 @@ pub fn handles(tag: &str) -> bool {
             tag,
             "server.createExternalMcpIntegration"
                 | "server.revokeExternalMcpIntegration"
+                | "server.updateExternalMcpIntegration"
                 | "server.refreshExternalMcpPairing"
         ))
 }
@@ -94,6 +95,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "server.listExternalMcpIntegrations" => list_external_mcp_integrations(),
         "server.createExternalMcpIntegration" => create_external_mcp_integration(payload),
         "server.revokeExternalMcpIntegration" => revoke_external_mcp_integration(payload),
+        "server.updateExternalMcpIntegration" => update_external_mcp_integration(payload),
         "server.refreshExternalMcpPairing" => refresh_external_mcp_pairing(payload),
         "server.refreshProviders" => refresh_providers(),
         "server.updateProvider" => update_provider(payload),
@@ -2247,7 +2249,7 @@ struct McpIntegrationRow {
     paired_at: Option<String>,
     revoked_at: Option<String>,
     rate_limit_per_minute: i64,
-    concurrency_limit: i64,
+    concurrency_limit: Option<i64>,
 }
 
 fn read_integration_row(row: &rusqlite::Row) -> McpIntegrationRow {
@@ -2268,7 +2270,7 @@ fn read_integration_row(row: &rusqlite::Row) -> McpIntegrationRow {
         paired_at: row.get(9).unwrap_or(None),
         revoked_at: row.get(10).unwrap_or(None),
         rate_limit_per_minute: row.get(11).unwrap_or(0),
-        concurrency_limit: row.get(12).unwrap_or(0),
+        concurrency_limit: row.get::<_, Option<i64>>(12).ok().flatten(),
     }
 }
 
@@ -2473,6 +2475,19 @@ fn create_external_mcp_integration(payload: &Value) -> Result<Value, WsErr> {
     let pairing_code = random_opaque(PAIRING_PREFIX);
     let pairing_hash = hash_external_mcp_secret(&pairing_code);
     let caps_json = serde_json::to_string(&capabilities).unwrap_or_else(|_| "[]".into());
+    // Per-pairing capacity is optional (upstream 133): an explicit null in the
+    // payload means unlimited; a number must land in 1..=100; absent keeps the default.
+    let concurrency_limit: Option<i64> = match payload.get("concurrencyLimit") {
+        Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_i64().unwrap_or(-1);
+            if !(1..=100).contains(&n) {
+                return Err(err("concurrencyLimit must be between 1 and 100."));
+            }
+            Some(n)
+        }
+        None => Some(DEFAULT_ACTIVE_TASK_LIMIT),
+    };
 
     conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| {
         err(format!(
@@ -2497,7 +2512,7 @@ fn create_external_mcp_integration(payload: &Value) -> Result<Value, WsErr> {
                 created_at,
                 expires_at,
                 DEFAULT_RATE_LIMIT_PER_MINUTE,
-                DEFAULT_ACTIVE_TASK_LIMIT,
+                concurrency_limit,
             ],
         )
         .map_err(|e| {
@@ -2566,6 +2581,162 @@ fn revoke_external_mcp_integration(payload: &Value) -> Result<Value, WsErr> {
             ))
         })?;
     Ok(json!({"revoked": n > 0}))
+}
+
+/// `server.updateExternalMcpIntegration` — upstream #1767: per-pairing
+/// capacity (and the other owner-editable fields) can change after creation.
+/// `concurrencyLimit` accepts a number in 1..=100 or null for unlimited;
+/// absent keys leave the stored value untouched.
+fn update_external_mcp_integration(payload: &Value) -> Result<Value, WsErr> {
+    let integration_id = payload
+        .get("integrationId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("missing integrationId"))?;
+    let conn = crate::orchestration_engine::open_state_rw()?;
+    let Some(rec) = integration_by_id(&conn, integration_id)? else {
+        return Err(err("The integration was not found."));
+    };
+    if rec.revoked_at.is_some() {
+        return Err(err("A revoked integration cannot be edited."));
+    }
+
+    let mut name = rec.name.clone();
+    if let Some(n) = payload.get("name").and_then(Value::as_str) {
+        let trimmed = n.trim();
+        if trimmed.is_empty() || trimmed.len() > 120 {
+            return Err(err("name must be between 1 and 120 characters."));
+        }
+        name = trimmed.to_string();
+    }
+
+    let mut rate_limit = rec.rate_limit_per_minute;
+    if let Some(v) = payload.get("rateLimitPerMinute") {
+        let n = v.as_i64().unwrap_or(-1);
+        if !(1..=10000).contains(&n) {
+            return Err(err("rateLimitPerMinute must be between 1 and 10000."));
+        }
+        rate_limit = n;
+    }
+
+    let mut concurrency = rec.concurrency_limit;
+    if let Some(v) = payload.get("concurrencyLimit") {
+        if v.is_null() {
+            concurrency = None;
+        } else {
+            let n = v.as_i64().unwrap_or(-1);
+            if !(1..=100).contains(&n) {
+                return Err(err("concurrencyLimit must be between 1 and 100."));
+            }
+            concurrency = Some(n);
+        }
+    }
+
+    let mut capabilities: Vec<String> = rec
+        .capabilities
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if let Some(arr) = payload.get("capabilities").and_then(Value::as_array) {
+        capabilities = Vec::new();
+        for c in arr {
+            if let Some(s) = c.as_str() {
+                if !capabilities.iter().any(|x| x == s) {
+                    capabilities.push(s.to_string());
+                }
+            }
+        }
+    }
+    if capabilities.iter().any(|c| c == "tasks:create")
+        && !capabilities.iter().any(|c| c == "projects:read")
+    {
+        return Err(err(
+            "The \"tasks:create\" capability requires \"projects:read\".",
+        ));
+    }
+    let caps_json = serde_json::to_string(&capabilities).unwrap_or_else(|_| "[]".into());
+
+    // One transaction around the whole update: a project-scope validation
+    // failure must not leave the integration with half-applied fields.
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| err(format!("Could not update the external MCP integration. {e}")))?;
+    let applied = (|| -> Result<(), WsErr> {
+        conn.execute(
+            "UPDATE external_mcp_integrations \
+             SET name = ?2, rate_limit_per_minute = ?3, concurrency_limit = ?4, capabilities_json = ?5 \
+             WHERE integration_id = ?1",
+            params![integration_id, name, rate_limit, concurrency, caps_json],
+        )
+        .map_err(|e| err(format!("Could not update the external MCP integration. {e}")))?;
+
+    if payload.get("projectScope").is_some() || payload.get("projectIds").is_some() {
+        let active = load_active_projects(&conn);
+        let scope = payload
+            .get("projectScope")
+            .and_then(Value::as_str)
+            .unwrap_or(&rec.project_scope)
+            .to_string();
+        conn.execute(
+            "UPDATE external_mcp_integrations SET project_scope = ?2 WHERE integration_id = ?1",
+            params![integration_id, scope],
+        )
+        .map_err(|e| err(format!("Could not update the external MCP integration. {e}")))?;
+        conn.execute(
+            "DELETE FROM external_mcp_integration_projects WHERE integration_id = ?1",
+            params![integration_id],
+        )
+        .map_err(|e| err(format!("Could not update the external MCP integration. {e}")))?;
+        if scope != "all" {
+            let mut ids: Vec<String> = Vec::new();
+            for p in payload
+                .get("projectIds")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                if let Some(id) = p.as_str() {
+                    if !ids.iter().any(|x| x == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return Err(err(
+                    "Select at least one project or grant access to all projects.",
+                ));
+            }
+            if let Some(missing) = ids.iter().find(|id| !active.iter().any(|(pid, _)| pid == *id))
+            {
+                return Err(err(format!("Project \"{missing}\" was not found.")));
+            }
+            for pid in &ids {
+                conn.execute(
+                    "INSERT INTO external_mcp_integration_projects (integration_id, project_id) \
+                     VALUES (?1, ?2)",
+                    params![integration_id, pid],
+                )
+                .map_err(|e| {
+                    err(format!("Could not update the external MCP integration. {e}"))
+                })?;
+            }
+        }
+    }
+        Ok(())
+    })();
+    match applied {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").ok();
+        }
+        Err(e) => {
+            conn.execute_batch("ROLLBACK").ok();
+            return Err(e);
+        }
+    }
+
+    let Some(updated) = integration_by_id(&conn, integration_id)? else {
+        return Err(err("The integration was not found."));
+    };
+    let projects = load_active_projects(&conn);
+    Ok(json!({"integration": integration_view(&conn, &updated, &projects)}))
 }
 
 /// `server.refreshExternalMcpPairing`.
