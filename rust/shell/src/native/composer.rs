@@ -744,7 +744,33 @@ impl Native {
                 ),
             );
         }
+        // SynBot hand-off/report cards are timeline rows of their own in the
+        // upstream bot thread, interleaved at their createdAt — not a tail
+        // section after every message. Tool-run activities keep the grouped
+        // tail; these drain into the message flow below.
+        let mut synbot_sorted: Vec<Value> = arr(thread_v, "activities")
+            .into_iter()
+            .filter(|a| str_at(a, "kind").starts_with("synbot."))
+            .cloned()
+            .collect();
+        synbot_sorted.sort_by(|x, y| str_at(x, "createdAt").cmp(str_at(y, "createdAt")));
+        let mut synbot_inline: std::collections::VecDeque<Value> = synbot_sorted.into();
         for (i, m) in messages.iter().enumerate() {
+            let m_created = str_at(m, "createdAt");
+            while let Some(a) = synbot_inline.front() {
+                if str_at(a, "createdAt") > m_created {
+                    break;
+                }
+                let a = synbot_inline.pop_front().unwrap();
+                if let Some(el) = self.synbot_activity_card(&a, cx) {
+                    col = col.child(
+                        crate::rtl::h_flex_dir()
+                            .w_full()
+                            .justify_center()
+                            .child(div().w_full().max_w(chat_mw).child(el)),
+                    );
+                }
+            }
             // Internal SynBot prompts (delegation briefs and reports) wake the
             // bot; upstream never renders them — the baton/report cards carry
             // the user-visible shape of the same hand-off.
@@ -1649,6 +1675,17 @@ impl Native {
             }
         }
 
+        while let Some(a) = synbot_inline.pop_front() {
+            if let Some(el) = self.synbot_activity_card(&a, cx) {
+                col = col.child(
+                    crate::rtl::h_flex_dir()
+                        .w_full()
+                        .justify_center()
+                        .child(div().w_full().max_w(chat_mw).child(el)),
+                );
+            }
+        }
+
         /// Verb-summary aggregation for a run of tool activities, in the grammar the
         /// web client's ToolCallGroupSummaryRow uses: verb phrases in the order the
         /// work happened ("searched 1 issue, read 2 files") with failed and running
@@ -1798,6 +1835,7 @@ impl Native {
             .iter()
             .filter(|a| !str_at(a, "kind").is_empty() || !str_at(a, "summary").is_empty())
             .filter(|a| str_at(a, "kind") != "turn.started" && str_at(a, "kind") != "turn.completed")
+            .filter(|a| !str_at(a, "kind").starts_with("synbot."))
             .filter(|a| transcript_detail != "messages" || actionable_activity(a))
             .cloned()
             .collect();
@@ -2007,10 +2045,7 @@ impl Native {
         let mut run: Vec<Value> = Vec::new();
         for a in activities {
             let reasoning_boundary = str_at(get(&a, "payload"), "itemType") == "reasoning";
-            // SynBot hand-off/report cards are the transcript's own beats, never
-            // folded into the collapsed tool group (upstream BatonCard parity).
-            let synbot_boundary = str_at(&a, "kind").starts_with("synbot.");
-            if ui_exchanges.contains_key(str_at(&a, "id")) || reasoning_boundary || synbot_boundary {
+            if ui_exchanges.contains_key(str_at(&a, "id")) || reasoning_boundary {
                 if !run.is_empty() {
                     segments.push(std::mem::take(&mut run));
                 }
@@ -2118,7 +2153,7 @@ impl Native {
                                 }
                                 cx.notify();
                             }))
-                            .child(match self.synbot_activity_card(&seg[0], cx) { Some(el) => el, None => activity_row(&seg[0]) })
+                            .child(activity_row(&seg[0]))
                     }),
                 ));
             } else {
@@ -2194,7 +2229,7 @@ impl Native {
                                     }
                                     cx.notify();
                                 }))
-                                .child(match self.synbot_activity_card(a, cx) { Some(el) => el, None => activity_row(a) })
+                                .child(activity_row(a))
                         };
                         let row_with_live = crate::rtl::h_flex_dir().gap_1().child(base_row);
                         let stagger = (row_idx as f32 * 0.09).min(0.6);

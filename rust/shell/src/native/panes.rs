@@ -385,18 +385,21 @@ impl Native {
                 .mx_1().my(px(2.)).px_2().py_2().gap(px(4.))
                 .rounded(px(8.)).border_1().border_color(border)
                 .child(head);
-            if !brief.is_empty() {
+            // Upstream folds the baton once settled: the result replaces the
+            // brief instead of stacking under it.
+            let settled_result = if active {
+                None
+            } else {
+                live.as_ref()
+                    .and_then(|d| d.get("resultSummary"))
+                    .and_then(Value::as_str)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| r.chars().take(300).collect::<String>())
+            };
+            if let Some(result) = settled_result {
+                card = card.child(div().text_size(px(11.)).text_color(muted).child(result));
+            } else if !brief.is_empty() {
                 card = card.child(div().text_size(px(11.)).text_color(muted).child(brief));
-            }
-            if !active {
-                if let Some(result) = live.as_ref().and_then(|d| d.get("resultSummary")).and_then(Value::as_str) {
-                    if !result.is_empty() {
-                        card = card.child(
-                            div().text_size(px(11.)).text_color(muted)
-                                .child(result.chars().take(300).collect::<String>()),
-                        );
-                    }
-                }
             }
             card = card.child(actions);
             return Some(card.into_any_element());
