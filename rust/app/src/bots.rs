@@ -421,6 +421,19 @@ fn valid_task_model_selection(value: &Value) -> Result<Option<Value>, WsErr> {
     Ok(Some(value.clone()))
 }
 
+
+/// Bot mutations write project rows outside the event projection, so the
+/// shell-snapshot sequence (MAX projection_state.last_applied_sequence) never
+/// moves and stream subscribers keep a stale project list. Stamp a dedicated
+/// cursor so the next stream tick rebuilds and pushes the snapshot.
+fn bump_shell_sequence(conn: &Connection) {
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO projection_state (projector, last_applied_sequence, updated_at) \
+         VALUES ('synbot_meta', (SELECT COALESCE(MAX(last_applied_sequence),0)+1 FROM projection_state), ?1)",
+        params![now()],
+    );
+}
+
 fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
     let name = payload
         .get("name")
@@ -533,6 +546,7 @@ fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
     )
     .map_err(|e| err(format!("save bot profile: {e}")))?;
     sync_scope_links(&conn, &project_id, &scope)?;
+    bump_shell_sequence(&conn);
     load_bot(&conn, &project_id)
 }
 
@@ -597,6 +611,7 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
     configure.as_object_mut().map(|o| o.remove("expectedRevision"));
     let _ = crate::project_agent::handle("projectAgent.configure", &configure);
     sync_scope_links(&conn, id, &scope)?;
+    bump_shell_sequence(&conn);
     load_bot(&conn, id)
 }
 
@@ -2232,6 +2247,7 @@ fn remove_bot(payload: &Value) -> Result<Value, WsErr> {
     }
     conn.execute("DELETE FROM bot_profiles WHERE project_id=?1 AND kind<>'main'", [id])
         .map_err(|e| err(e.to_string()))?;
+    bump_shell_sequence(&conn);
     Ok(json!({"removed":true,"id":id}))
 }
 
