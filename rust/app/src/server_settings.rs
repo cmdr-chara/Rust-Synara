@@ -201,6 +201,13 @@ fn apply_patch(settings: &mut Value, patch: &Value) {
                     continue;
                 };
                 for (name, provider_patch) in providers_patch {
+                    // A null instance patch deletes the entry: the merge
+                    // otherwise has no way to remove a configured provider
+                    // instance (e.g. a user-registered ACP agent).
+                    if provider_patch.is_null() {
+                        dst.remove(name);
+                        continue;
+                    }
                     let entry = dst.entry(name.clone()).or_insert_with(|| json!({}));
                     if let (Some(e_obj), Some(p_obj)) =
                         (entry.as_object_mut(), provider_patch.as_object())

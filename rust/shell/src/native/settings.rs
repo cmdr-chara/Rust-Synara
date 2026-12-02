@@ -837,45 +837,79 @@ impl Native {
             .value()
             .trim()
             .to_string();
-        let args = self
-            .acp_agent_args_input
-            .read(cx)
-            .value()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
+        // Upstream acpArgsFromText: quotes group words, so paths with spaces
+        // survive; a plain whitespace split would corrupt them.
+        let args = acp_args_from_text(&self.acp_agent_args_input.read(cx).value());
+        let cwd = self.acp_agent_cwd_input.read(cx).value().trim().to_string();
+        let auth = self.acp_agent_auth_input.read(cx).value().trim().to_string();
+        let models = acp_model_slugs_from_text(&self.acp_agent_models_input.read(cx).value());
         if name.is_empty() || command.is_empty() {
             return;
         }
-        let mut slug = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .split('-')
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-");
-        if slug.is_empty() {
-            slug = "agent".to_string();
-        }
-        if slug == "acp" || crate::native::provider_instances_reserved_id(&slug) {
-            slug = format!("{slug}-agent");
-        }
+        let editing = self.acp_agent_editing.clone();
+        let slug = if let Some(editing) = editing.clone() {
+            editing
+        } else {
+            let mut slug = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                .collect::<String>()
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            if slug.is_empty() {
+                slug = "agent".to_string();
+            }
+            if slug == "acp" || crate::native::provider_instances_reserved_id(&slug) {
+                slug = format!("{slug}-agent");
+            }
+            let settings = get(&self.settings_data, "settings").clone();
+            let instances = get(&settings, "providerInstances");
+            if !get(instances, &slug).is_null() {
+                slug = format!("{slug}-{}", uuid::Uuid::new_v4().simple().to_string()[..6].to_string());
+            }
+            slug
+        };
         let settings = get(&self.settings_data, "settings").clone();
-        let instances = get(&settings, "providerInstances");
-        if !get(instances, &slug).is_null() {
-            slug = format!("{slug}-{}", uuid::Uuid::new_v4().simple().to_string()[..6].to_string());
+        let prior = get(get(&settings, "providerInstances"), &slug).clone();
+        let mut config = json!({
+            "command": command,
+            "args": args,
+            "modelConfigId": "model",
+            "effortConfigId": "thinking",
+        });
+        // Editing preserves config keys the form does not surface; the
+        // advanced fields overwrite their own keys, empty meaning cleared.
+        if let Some(obj) = config.as_object_mut() {
+            if let Some(prior_config) = prior.get("config").and_then(Value::as_object) {
+                for (k, v) in prior_config {
+                    if !obj.contains_key(k) {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if cwd.is_empty() {
+                obj.remove("cwd");
+            } else {
+                obj.insert("cwd".to_string(), json!(cwd));
+            }
+            if auth.is_empty() {
+                obj.remove("authMethodId");
+            } else {
+                obj.insert("authMethodId".to_string(), json!(auth));
+            }
+            if models.is_empty() {
+                obj.remove("models");
+            } else {
+                obj.insert("models".to_string(), json!(models));
+            }
         }
         let entry = json!({
             "driver": "acp",
-            "enabled": true,
+            "enabled": prior.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             "displayName": name,
-            "config": {
-                "command": command,
-                "args": args,
-                "modelConfigId": "model",
-                "effortConfigId": "thinking",
-            }
+            "config": config,
         });
         let patch = json!({"providerInstances": {slug.clone(): entry.clone()}});
         if let Some(obj) = get_mut(&mut self.settings_data, "settings").and_then(Value::as_object_mut) {
@@ -884,7 +918,7 @@ impl Native {
                 map.insert(slug.clone(), entry);
             }
         }
-        self.acp_agent_form_open = false;
+        self.clear_acp_agent_form(cx);
         cx.notify();
         let cell = self.client.clone();
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -897,7 +931,66 @@ impl Native {
         .detach();
     }
 
-    /// Settings key read with the upstream default (ChatsSettingsView rows).
+    /// Opens the ACP agent form pre-filled with an existing instance
+    /// (upstream's inline per-row editing).
+    pub(super) fn edit_acp_agent(&mut self, instance_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = get(&self.settings_data, "settings").clone();
+        let entry = get(get(&settings, "providerInstances"), instance_id).clone();
+        if entry.is_null() {
+            return;
+        }
+        let config = get(&entry, "config");
+        let name = str_at(&entry, "displayName").to_string();
+        let command = str_at(config, "command").to_string();
+        let args_text = acp_args_to_text(config.get("args").and_then(Value::as_array).cloned().unwrap_or_default().as_slice());
+        let cwd = str_at(config, "cwd").to_string();
+        let auth = str_at(config, "authMethodId").to_string();
+        let models_text = acp_model_slugs_to_text(config.get("models").and_then(Value::as_array).cloned().unwrap_or_default().as_slice());
+        for (input, value) in [
+            (&self.acp_agent_name_input, name),
+            (&self.acp_agent_command_input, command),
+            (&self.acp_agent_args_input, args_text),
+            (&self.acp_agent_cwd_input, cwd),
+            (&self.acp_agent_auth_input, auth),
+            (&self.acp_agent_models_input, models_text),
+        ] {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        self.acp_agent_editing = Some(instance_id.to_string());
+        self.acp_agent_form_open = true;
+        cx.notify();
+    }
+
+    /// Deletes a user-registered ACP agent instance: a null patch entry is the
+    /// merge protocol's deletion signal.
+    pub(super) fn delete_acp_agent(&mut self, instance_id: &str, cx: &mut Context<Self>) {
+        if let Some(obj) = get_mut(&mut self.settings_data, "settings").and_then(Value::as_object_mut) {
+            if let Some(map) = obj.get_mut("providerInstances").and_then(Value::as_object_mut) {
+                map.remove(instance_id);
+            }
+        }
+        if self.acp_agent_editing.as_deref() == Some(instance_id) {
+            self.clear_acp_agent_form(cx);
+        }
+        cx.notify();
+        let cell = self.client.clone();
+        let patch = json!({"providerInstances": {instance_id: Value::Null}});
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = ensure_client(&cell).and_then(|c| c.call("server.updateSettings", patch));
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn clear_acp_agent_form(&mut self, cx: &mut Context<Self>) {
+        self.acp_agent_form_open = false;
+        self.acp_agent_editing = None;
+        cx.notify();
+    }
+
     pub(super) fn setting_bool(&self, key: &str, default: bool) -> bool {
         if is_client_setting_key(key) {
             return self

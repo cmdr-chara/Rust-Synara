@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,

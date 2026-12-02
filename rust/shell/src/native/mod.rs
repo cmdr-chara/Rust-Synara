@@ -37,6 +37,8 @@ mod composer;
 mod dialogs;
 mod explorer;
 #[cfg(test)]
+mod acp_args_tests;
+#[cfg(test)]
 mod effort_tests;
 mod git;
 #[cfg(test)]
@@ -1860,6 +1862,11 @@ pub struct Native {
     acp_agent_name_input: Entity<InputState>,
     acp_agent_command_input: Entity<InputState>,
     acp_agent_args_input: Entity<InputState>,
+    acp_agent_cwd_input: Entity<InputState>,
+    acp_agent_auth_input: Entity<InputState>,
+    acp_agent_models_input: Entity<InputState>,
+    /// Instance id being edited in the ACP agent form; `None` is creation.
+    acp_agent_editing: Option<String>,
     /// Shell-local equivalents of upstream web `localStorage` app settings.
     /// Server-owned settings stay in `settings_data`; client-only keys live here.
     client_settings: Value,
@@ -3689,7 +3696,10 @@ impl Native {
                 cx.new(|cx| InputState::new(window, cx).placeholder("Project profile for recall"));
             let acp_agent_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Display name"));
             let acp_agent_command_input = cx.new(|cx| InputState::new(window, cx).placeholder("Executable, e.g. agent-cli"));
-            let acp_agent_args_input = cx.new(|cx| InputState::new(window, cx).placeholder("Arguments (space-separated), e.g. acp --verbose"));
+            let acp_agent_args_input = cx.new(|cx| InputState::new(window, cx).placeholder("Arguments, quotes supported, e.g. acp --verbose"));
+            let acp_agent_cwd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Working directory (optional)"));
+            let acp_agent_auth_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auth method id (optional), e.g. claude-api-key"));
+            let acp_agent_models_input = cx.new(|cx| InputState::new(window, cx).placeholder("Model slugs, comma-separated (optional)"));
             let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
             let bot_role_input = cx.new(|cx| InputState::new(window, cx).placeholder("Role, e.g. Frontend specialist"));
             let bot_instructions_input = cx.new(|cx| InputState::new(window, cx).placeholder("Instructions (optional)"));
@@ -4098,6 +4108,10 @@ impl Native {
                 acp_agent_name_input,
                 acp_agent_command_input,
                 acp_agent_args_input,
+                acp_agent_cwd_input,
+                acp_agent_auth_input,
+                acp_agent_models_input,
+                acp_agent_editing: None,
                 client_settings: settings::load_client_settings(),
                 settings_loading: false,
                 vault_snapshot: None,
@@ -6914,3 +6928,83 @@ pub fn native_hydrate_settings(this: &mut Native, cx: &mut Context<Native>) {
     this.eval_whats_new(cx);
     this.show_next_coachmark(cx);
 }
+
+/// Upstream `acpArgsFromText`: splits an argv line honoring single and
+/// double quotes. Quotes only group words; escape sequences are left to
+/// the spawned process's own rules.
+fn acp_args_from_text(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_word = false;
+    for ch in text.trim().chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            has_word = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if has_word || !current.is_empty() {
+                args.push(std::mem::take(&mut current));
+            }
+            has_word = false;
+            continue;
+        }
+        current.push(ch);
+        has_word = true;
+    }
+    if has_word || !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+/// Inverse of [`acp_args_from_text`] for showing an instance argv as one line.
+fn acp_args_to_text(args: &[Value]) -> String {
+    args.iter()
+        .filter_map(Value::as_str)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| {
+            if arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Comma/space-separated picker slugs → the `models` entries an ACP instance
+/// config carries (upstream `acpModelSlugsFromText`).
+fn acp_model_slugs_from_text(text: &str) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for part in text.split(|c: char| c.is_whitespace() || c == ',') {
+        let slug = part.trim();
+        if slug.is_empty() || !seen.insert(slug.to_string()) {
+            continue;
+        }
+        models.push(json!({"slug": slug}));
+    }
+    models
+}
+
+/// `models` entries → comma-separated slugs for editing.
+fn acp_model_slugs_to_text(models: &[Value]) -> String {
+    models
+        .iter()
+        .filter_map(|entry| entry.get("slug").and_then(Value::as_str))
+        .filter(|slug| !slug.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+

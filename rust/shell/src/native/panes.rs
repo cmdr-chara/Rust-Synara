@@ -2717,7 +2717,9 @@ impl Native {
                             .child("No ACP agents configured."),
                     );
                 }
-                for (_id, name, command) in &acp_rows {
+                for (id, name, command) in &acp_rows {
+                    let edit_id = id.clone();
+                    let del_id = id.clone();
                     agent_list = agent_list.child(
                         crate::rtl::h_flex_dir()
                             .w_full()
@@ -2731,20 +2733,41 @@ impl Native {
                                     .text_color(theme.foreground),
                             )
                             .child(
-                                v_flex()
+                                div()
+                                    .id(ElementId::Name(format!("acp-edit-{id}").into()))
                                     .flex_1()
                                     .min_w_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, w, cx| {
+                                        this.edit_acp_agent(&edit_id, w, cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(name.clone()),
-                                    )
+                                        v_flex()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(command.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("acp-del-{id}").into()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.delete_acp_agent(&del_id, cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(command.clone()),
+                                        svg_icon(icons::TRASH)
+                                            .size(px(14.))
+                                            .text_color(theme.muted_foreground),
                                     ),
                             ),
                     );
@@ -2762,8 +2785,21 @@ impl Native {
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .child("+ Add agent")
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                    .on_click(cx.listener(|this, _ev, w, cx| {
                         this.acp_agent_form_open = !this.acp_agent_form_open;
+                        if this.acp_agent_form_open {
+                            this.acp_agent_editing = None;
+                            for input in [
+                                &this.acp_agent_name_input,
+                                &this.acp_agent_command_input,
+                                &this.acp_agent_args_input,
+                                &this.acp_agent_cwd_input,
+                                &this.acp_agent_auth_input,
+                                &this.acp_agent_models_input,
+                            ] {
+                                input.update(cx, |state, cx| state.set_value("", w, cx));
+                            }
+                        }
                         cx.notify();
                     }));
                 settings_pane = settings_pane.child(
@@ -2788,11 +2824,14 @@ impl Native {
                             .px_3()
                             .py_3()
                             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                "Register one Agent Client Protocol binary. Arguments are split on whitespace; shell expansion is not applied.",
+                                "Register one Agent Client Protocol binary. Arguments split on whitespace; use quotes for arguments with spaces. Shell expansion is not applied.",
                             ))
                             .child(Input::new(&self.acp_agent_name_input).appearance(false))
                             .child(Input::new(&self.acp_agent_command_input).appearance(false))
                             .child(Input::new(&self.acp_agent_args_input).appearance(false))
+                            .child(Input::new(&self.acp_agent_cwd_input).appearance(false))
+                            .child(Input::new(&self.acp_agent_auth_input).appearance(false))
+                            .child(Input::new(&self.acp_agent_models_input).appearance(false))
                             .child(
                                 crate::rtl::h_flex_dir()
                                     .justify_end()
@@ -2808,6 +2847,7 @@ impl Native {
                                             .child("Cancel")
                                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                                 this.acp_agent_form_open = false;
+                                                this.acp_agent_editing = None;
                                                 cx.notify();
                                             })),
                                     )
