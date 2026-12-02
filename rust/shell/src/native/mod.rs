@@ -5338,7 +5338,17 @@ impl Render for Native {
                         this.focused_pane = 0;
                         this.open_thread(drag.0.clone(), cx);
                     }))
-                    .child(div().flex_1().min_h_0().child(pane))
+                    .child(crate::rtl::h_flex_dir()
+                        .flex_1()
+                        .min_h_0()
+                        .justify_center()
+                        .child(
+                            div()
+                                .h_full()
+                                .w_full()
+                                .max_w(self.chat_max_w())
+                                .child(pane),
+                        ))
                     .child(composer_bar);
                 // 9px hit strip drawn as a centered 1px line over the
                 // boundary (Zed divider affordance).
@@ -5397,7 +5407,19 @@ impl Render for Native {
                 if let Some(tb) = thread_error_banner {
                     main = main.child(tb);
                 }
-                main = main.child(div().flex_1().min_h_0().child(pane));
+                main = main.child(
+                    crate::rtl::h_flex_dir()
+                        .flex_1()
+                        .min_h_0()
+                        .justify_center()
+                        .child(
+                            div()
+                                .h_full()
+                                .w_full()
+                                .max_w(self.chat_max_w())
+                                .child(pane),
+                        ),
+                );
                 main = main.child(composer_bar);
                 // Floating scroll-to-bottom (upstream ChatTranscriptPane):
                 // appears once the transcript is scrolled up, sits above the

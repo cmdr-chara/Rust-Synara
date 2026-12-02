@@ -1463,7 +1463,7 @@ impl Native {
                 // diagram elements after it (upstream has no such feature —
                 // community invention, no visual reference).
                 let md_segments = crate::mermaid::split_mermaid_blocks(&text);
-                let mut wrap = div().text_size(px(13.)).line_height(relative(1.625));
+                let mut wrap = div().w_full().text_size(px(13.)).line_height(relative(1.625));
                 if is_match {
                     wrap = wrap.border_l_2().border_color(theme.warning).pl_2();
                 }
@@ -1566,8 +1566,9 @@ impl Native {
                     crate::rtl::h_flex_dir().w_full().justify_center().child(
                         div().w_full().max_w(chat_mw).child(
                             v_flex()
+                                .w_full()
                                 .child(wrap.child({
-                                    let mut seg_col = v_flex();
+                                    let mut seg_col = v_flex().w_full();
                                     let mut md_seg = 0usize;
                                     for (is_mmd, seg) in &md_segments {
                                         if *is_mmd {
