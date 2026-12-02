@@ -752,6 +752,10 @@ fn delegate(payload: &Value, caller_thread: Option<&str>, caller_turn: Option<&s
         return Ok(existing);
     }
     let target = load_bot(&conn, target_id)?;
+    if target.get("status").and_then(Value::as_str) == Some("paused") {
+        let target_name = target.get("name").and_then(Value::as_str).unwrap_or("That bot");
+        return Err(err(format!("{target_name} is paused.")));
+    }
     let target_thread = target.get("threadId").and_then(Value::as_str).unwrap_or("");
     if target_thread.is_empty() {
         return Err(err("Target bot has no coordinator thread."));
@@ -813,6 +817,16 @@ fn delegate(payload: &Value, caller_thread: Option<&str>, caller_turn: Option<&s
             json!(source_messages).to_string(),
         ],
     ).map_err(|e| err(format!("save delegation: {e}")))?;
+    let target_name = target.get("name").and_then(Value::as_str).unwrap_or("The bot");
+    let notice = json!({
+        "delegationId": id,
+        "fromBotId": caller_id,
+        "toBotId": target_id,
+        "brief": brief,
+        "createdAt": stamp,
+    });
+    append_synbot_activity(&conn, caller_thread, &format!("synbot:delegation:{id}:from"), "synbot.delegation", &format!("{target_name} is on it"), &notice);
+    append_synbot_activity(&conn, target_thread, &format!("synbot:delegation:{id}:to"), "synbot.delegation", &format!("Message from {caller_name}"), &notice);
     conn.query_row(
         &format!("SELECT {DELEGATION_COLUMNS} FROM bot_delegations WHERE delegation_id=?1"),
         [&id], delegation_json,
@@ -1125,17 +1139,23 @@ fn deliver_reports(conn: &Connection) {
         let key = if mode == "task" {
             record.get("id").and_then(Value::as_str).unwrap_or("").to_string()
         } else {
-            record.get("requestId").and_then(Value::as_str).unwrap_or("").to_string()
+            // Upstream groups recaps by the requester thread and turn, not by the
+            // tool-supplied request id: everything one turn delegates recaps once.
+            format!("{}:{}",
+                record.get("fromThreadId").and_then(Value::as_str).unwrap_or(""),
+                record.get("fromTurnId").and_then(Value::as_str).unwrap_or("none"))
         };
         groups.entry(key).or_default().push(record);
     }
     for (key, records) in groups {
         let mut deliver = records;
         if mode != "task" {
+            let thread_part = key.rsplit_once(':').map(|(thread, _)| thread).unwrap_or("");
+            let turn_part = key.rsplit_once(':').map(|(_, turn)| turn).unwrap_or("none");
             let siblings: Vec<Value> = conn.prepare(&format!(
-                "SELECT {DELEGATION_COLUMNS} FROM bot_delegations WHERE request_id=?1 ORDER BY created_at ASC"
+                "SELECT {DELEGATION_COLUMNS} FROM bot_delegations WHERE from_thread_id=?1 AND COALESCE(from_turn_id,'none')=?2 ORDER BY created_at ASC"
             )).ok().and_then(|mut stmt| {
-                stmt.query_map([key.as_str()], delegation_json).ok().map(|rows| rows.filter_map(|r| r.ok()).collect())
+                stmt.query_map(params![thread_part, turn_part], delegation_json).ok().map(|rows| rows.filter_map(|r| r.ok()).collect())
             }).unwrap_or_default();
             let all_settled = siblings.iter().all(|record| record.get("settledAt").and_then(Value::as_str).is_some_and(|v| !v.is_empty()));
             if !all_settled {
@@ -1183,6 +1203,39 @@ fn deliver_reports(conn: &Connection) {
         report_lines.push("Give the user one short recap of the outcome (at most 3 lines, with PR links), then anything that needs their decision. Do not repeat this report verbatim.".to_string());
         let first_id = first.get("id").and_then(Value::as_str).unwrap_or("delegation");
         let report_id = format!("synbot:report:{first_id}");
+        // A paused requester keeps the report notice but is not woken, as upstream.
+        let from_bot_paused: bool = {
+            let from_bot_id = first.get("fromBotId").and_then(Value::as_str).unwrap_or("");
+            conn.query_row(
+                "SELECT COALESCE(paused_at,'')<>'' OR enabled=0 FROM project_agent_configs WHERE project_id=?1",
+                [from_bot_id], |r| r.get::<_, bool>(0),
+            ).unwrap_or(false)
+        };
+        let notice = json!({
+            "messageId": report_id,
+            "delegationIds": deliver.iter().filter_map(|r| r.get("id").and_then(Value::as_str)).collect::<Vec<_>>(),
+            "entries": deliver.iter().map(|r| json!({
+                "delegationId": r.get("id"),
+                "toBotId": r.get("toBotId"),
+                "state": r.get("state"),
+                "resultSummary": r.get("resultSummary"),
+            })).collect::<Vec<_>>(),
+            "createdAt": now(),
+        });
+        let notice_summary = if deliver.len() == 1 { "Delegated work finished".to_string() } else { format!("{} delegations finished", deliver.len()) };
+        append_synbot_activity(&conn, from_thread, &format!("{report_id}:card"), "synbot.report", &notice_summary, &notice);
+        if from_bot_paused {
+            let stamp = now();
+            for record in &deliver {
+                if let Some(id) = record.get("id").and_then(Value::as_str) {
+                    let _ = conn.execute(
+                        "UPDATE bot_delegations SET reported_at=?2,report_message_id=?3,updated_at=?2 WHERE delegation_id=?1",
+                        params![id,stamp,report_id],
+                    );
+                }
+            }
+            continue;
+        }
         if send_turn(from_thread, &report_lines.join("\n"), "synbot", &report_id).is_err() {
             continue;
         }
@@ -1636,6 +1689,8 @@ fn card_action(payload: &Value) -> Result<Value, WsErr> {
             "UPDATE bot_delegations SET state='sent',started_at=?2,updated_at=?2 WHERE delegation_id=?1 AND state='awaiting-start'",
             params![delegation_id, now()],
         ).map_err(|e| err(e.to_string()))?;
+        let card_id = payload.get("cardId").and_then(Value::as_str).unwrap_or("");
+        append_synbot_activity(&conn, &target_thread, &format!("{card_id}:resolved"), "synbot.card.resolved", "Started", &json!({"cardId":card_id,"optionId":option_id,"delegationId":delegation_id,"createdAt":now()}));
         return Ok(json!({"cardId":payload.get("cardId").cloned().unwrap_or(Value::Null),"optionId":option_id,"started":true,"delegationId":delegation_id}));
     }
     if matches!(option_id, "not-now" | "dismiss") {
@@ -1643,6 +1698,8 @@ fn card_action(payload: &Value) -> Result<Value, WsErr> {
             "UPDATE bot_delegations SET state='cancelled',settled_at=?2,updated_at=?2 WHERE delegation_id=?1 AND state='awaiting-start'",
             params![delegation_id, now()],
         ).map_err(|e| err(e.to_string()))?;
+        let card_id = payload.get("cardId").and_then(Value::as_str).unwrap_or("");
+        append_synbot_activity(&conn, &target_thread, &format!("{card_id}:resolved"), "synbot.card.resolved", "Not now", &json!({"cardId":card_id,"optionId":option_id,"delegationId":delegation_id,"createdAt":now()}));
         return Ok(json!({"cardId":payload.get("cardId").cloned().unwrap_or(Value::Null),"optionId":option_id,"cancelled":true,"delegationId":delegation_id}));
     }
     Err(err("Unknown SynBot card option."))
@@ -1924,6 +1981,20 @@ fn suggest(payload: &Value) -> Result<Value, WsErr> {
     let taken = list_bots()?.iter().filter_map(|bot| bot.get("name").and_then(Value::as_str).map(str::to_string)).collect::<Vec<_>>();
     let (drafts, found, message) = scan_suggestions(project_id, &title, &top, &apps, has_workflows, &taken);
     Ok(json!({"drafts":drafts,"found":found,"message":message}))
+}
+
+
+fn append_synbot_activity(conn: &Connection, thread_id: &str, activity_id: &str, kind: &str, summary: &str, payload: &Value) {
+    if thread_id.is_empty() { return }
+    let stamp = now();
+    let next_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sequence),0)+1 FROM projection_thread_activities WHERE thread_id=?1",
+        [thread_id], |r| r.get(0),
+    ).unwrap_or(1);
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO projection_thread_activities (activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at,sequence) VALUES (?1,?2,NULL,'info',?3,?4,?5,?6,?7)",
+        params![activity_id, thread_id, kind, summary, payload.to_string(), stamp, next_seq],
+    );
 }
 
 pub(crate) fn note_control(caller_thread: &str, target_thread: &str, action: &str) {
