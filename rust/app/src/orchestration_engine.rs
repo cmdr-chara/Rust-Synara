@@ -1304,6 +1304,41 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                     &rid,
                     s(command, "decision").unwrap_or_default().as_str(),
                 );
+                // A cancel decision only resolves the single reverse
+                // permission request; the agent may continue the turn
+                // afterwards, while the UI promises the action stops it.
+                // Interrupt the exact persisted approval turn — never a
+                // replacement turn that started after the approval's turn
+                // already ended.
+                if s(command, "decision").as_deref() == Some("cancel") {
+                    let approval_turn: Option<String> = conn
+                        .query_row(
+                            "SELECT turn_id FROM projection_pending_interactions                              WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='approval'",
+                            params![tid, rid],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .ok()
+                        .flatten();
+                    let active_turn: Option<String> = conn
+                        .query_row(
+                            "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1",
+                            params![tid],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .ok()
+                        .flatten();
+                    let exact = match (&approval_turn, &active_turn) {
+                        (Some(a), Some(l)) => a == l,
+                        // No live-turn information: the approval's turn is
+                        // the only candidate, so cancelling cannot hit a
+                        // replacement.
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if exact {
+                        cancel_any_provider_turn(&tid);
+                    }
+                }
             }
             thread_simple(command, "thread.approval-response-requested")
         }

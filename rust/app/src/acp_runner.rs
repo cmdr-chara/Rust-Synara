@@ -3963,15 +3963,31 @@ impl Rpc {
             ) {
                 eprintln!("acp_runner: pending approval insert: {e}");
             }
-            let payload = json!({
+            // Devin ACP can omit title/rawInput on reverse permission requests
+            // and carry only its stable permission rule in `_meta`. MCP rules
+            // are exact tool identities; Exec rules are only the executable
+            // (`Exec(python3)`), too broad to act as a cache key or card label.
+            let permission_rule = tool_call
+                .get("_meta")
+                .or_else(|| tool_call.get("meta"))
+                .and_then(|m| m.get("cognition.ai/permissionRule"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|rule| rule.starts_with("mcp__") && rule.len() > 5)
+                .map(str::to_string);
+            let card_label = permission_rule.clone().unwrap_or_else(|| title.clone());
+            let mut payload = json!({
                 "requestId": request_id,
                 "requestKind": approval_request_kind(
                     tool_call.get("kind").and_then(Value::as_str).unwrap_or(""),
                 ),
-                "toolName": title,
-                "detail": title,
+                "toolName": card_label,
+                "detail": card_label,
                 "sessionApprovalAvailable": true,
             });
+            if let Some(rule) = permission_rule {
+                payload["permissionRule"] = json!(rule);
+            }
             if let Err(e) = append_activity(
                 &c,
                 &ctx.thread_id,
