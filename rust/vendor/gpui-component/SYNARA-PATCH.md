@@ -9,6 +9,15 @@ Only these files differ from the published crate:
 - `src/theme/registry.rs`
 - `src/theme/theme_color.rs`
 - `src/highlighter/registry.rs`
+- `src/text/style.rs`
+- `src/text/compat.rs`
+
+The text patch adds `TextViewStyle::heading_color` (upstream Synara's
+chatHeadingColor): the component-to-base conversion composes it into the
+heading closure's refinement at every level, independently of heading size
+pinning. Strong/bold ink customization (chatBoldColor) is not portable:
+gpui-base renders `TextMark::bold()` without a configurable color, and
+gpui-base is not vendored.
 
 The font patch replaces startup font validation by full system-font enumeration with targeted font-resolution probes. The selected font families and fallback order are unchanged; on macOS this avoids charging CoreText font enumeration to `gpui_component::init` during the first window path.
 

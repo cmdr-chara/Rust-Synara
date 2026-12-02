@@ -54,6 +54,9 @@ pub struct TextViewStyle {
     /// Default is [`HighlightStyle::default()`], the `background_color` will
     /// fallback to `cx.theme().accent`, if it is `None`.
     pub inline_code: HighlightStyle,
+    /// Synara patch: heading ink override (upstream chatHeadingColor). `None`
+    /// keeps the body foreground.
+    pub heading_color: Option<gpui::Hsla>,
     /// Whether content-specific rendering should use dark-mode assets.
     pub is_dark: bool,
 }
@@ -70,6 +73,7 @@ impl Default for TextViewStyle {
             table_head: StyleRefinement::default(),
             table_cell: StyleRefinement::default(),
             inline_code: HighlightStyle::default(),
+            heading_color: None,
             is_dark: false,
         }
     }
@@ -93,6 +97,7 @@ impl PartialEq for TextViewStyle {
             && self.table_head == other.table_head
             && self.table_cell == other.table_cell
             && self.inline_code == other.inline_code
+            && self.heading_color == other.heading_color
             && self.is_dark == other.is_dark
     }
 }

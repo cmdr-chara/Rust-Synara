@@ -213,8 +213,38 @@ mod icons {
 /// code surface radius 16px, padding 8px 9.6px — the gpui-component theme
 /// already derives radius/padding/background; only the top inset for the
 /// actions row and the highlight theme need setting here.
+/// Parses a `#RRGGBB` theme-pack hex swatch into Hsla.
+fn pack_hex_color(value: Option<&Value>) -> Option<gpui::Hsla> {
+    let hex = value?.as_str()?.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let raw = u32::from_str_radix(hex, 16).ok()?;
+    Some(gpui::rgb(raw).into())
+}
+
+/// The active variant's custom Markdown heading color, when the user set
+/// one in the theme pack editor (upstream chatHeadingColor).
+fn chat_heading_color(theme_packs: &Value, dark: bool) -> Option<gpui::Hsla> {
+    pack_hex_color(
+        theme_packs
+            .get(if dark { "dark" } else { "light" })
+            .and_then(|p| p.get("chatHeadingColor")),
+    )
+}
+
 fn markdown_style(dark: bool) -> gpui_kit::component::text::TextViewStyle {
+    markdown_style_with_heading(dark, None)
+}
+
+fn markdown_style_with_heading(
+    dark: bool,
+    heading_color: Option<gpui::Hsla>,
+) -> gpui_kit::component::text::TextViewStyle {
     let mut s = gpui_kit::component::text::TextViewStyle::default();
+    // Only the ink is overridden: per-level size/line-height metrics come
+    // from the renderer's own heading metrics.
+    s.heading_color = heading_color;
     s.code_block.padding.top = Some(px(28.).into());
     // Upstream: code surface follows the user-message token (3% ink in light),
     // radius 0.65rem = 10.4px.

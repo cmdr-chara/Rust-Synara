@@ -1618,7 +1618,13 @@ impl Native {
                                             .style({
                                                 // Code starts below upstream's 27px header row
                                                 // plus the 8px pre padding (35px).
-                                                let mut s = markdown_style(theme.is_dark());
+                                                let mut s = markdown_style_with_heading(
+                                                    theme.is_dark(),
+                                                    chat_heading_color(
+                                                        &self.theme_packs,
+                                                        theme.is_dark(),
+                                                    ),
+                                                );
                                                 s.code_block.padding.top = Some(px(35.).into());
                                                 s
                                             })

@@ -5466,6 +5466,16 @@ impl Native {
                             fl = v.to_string();
                         }
                     }
+                    // Upstream chatHeadingColor: unset headings follow the
+                    // variant ink, so the pill previews the foreground.
+                    let mut chc = fgc;
+                    let mut chl = fl.clone();
+                    if let Some(v) = pk.get("chatHeadingColor").and_then(Value::as_str) {
+                        if let Some(c) = parse_hex(v) {
+                            chc = c;
+                            chl = v.to_string();
+                        }
+                    }
                     // Controls that need the entity before the card chain
                     // builds: weak handle for menu callbacks, current code
                     // theme id, and the slider row builder. Runs before the
@@ -5872,6 +5882,15 @@ impl Native {
                                     dark,
                                     "foreground",
                                     swatch_pill(SharedString::from(fl.clone()), fgc),
+                                ),
+                            ))
+                            .child(divider())
+                            .child(prow(
+                                "Chat headings color",
+                                swatch_click(
+                                    dark,
+                                    "chatHeadingColor",
+                                    swatch_pill(SharedString::from(chl.clone()), chc),
                                 ),
                             ))
                             .child(divider())

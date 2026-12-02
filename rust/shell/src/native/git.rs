@@ -2059,7 +2059,10 @@ impl Native {
                     .into_any_element()
             } else {
                 TextView::markdown(ElementId::Name("pr-desc-md".into()), body_text)
-                    .style(markdown_style(theme.is_dark()))
+                    .style(markdown_style_with_heading(
+                        theme.is_dark(),
+                        chat_heading_color(&self.theme_packs, theme.is_dark()),
+                    ))
                     .into_any_element()
             })
             .into_any_element();

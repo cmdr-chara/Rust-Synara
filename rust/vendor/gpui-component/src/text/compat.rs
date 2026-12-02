@@ -397,11 +397,18 @@ pub(super) fn resolve_component_style(
     // resolver pins them to pixels.
     let pins_heading_size = heading_font_size.is_some()
         || heading_base_font_size != TextViewStyle::default().heading_base_font_size;
+    let heading_color = legacy.heading_color;
     let style = themed
         .with_paragraph_gap(legacy.paragraph_gap)
         .with_heading(move |level| {
+            let mut refinement = StyleRefinement::default();
+            // Synara patch: the heading ink override applies at every level,
+            // independent of the size pinning.
+            if let Some(color) = heading_color {
+                refinement.text.color = Some(color);
+            }
             if !pins_heading_size {
-                return StyleRefinement::default();
+                return refinement;
             }
             let default_size = match level {
                 1 => gpui::rems(2.),
@@ -414,7 +421,8 @@ pub(super) fn resolve_component_style(
             let text_size = heading_font_size.as_ref().map_or(default_size, |resolve| {
                 resolve(level, heading_base_font_size)
             });
-            StyleRefinement::default().text_size(text_size)
+            refinement.text.font_size = Some(text_size.into());
+            refinement
         })
         .with_code_block(code_block)
         .with_table(table)
