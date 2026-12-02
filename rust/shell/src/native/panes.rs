@@ -57,6 +57,60 @@ pub(super) fn bot_shape_glyph(shape: &str) -> &'static str {
     }
 }
 
+/// Upstream synbot/kit/Mascot.tsx: the artwork (creature, eyes, outfit) has
+/// fixed colors, so it is baked to per-shape PNGs at build-prep time from
+/// assets/mascots/combo-*.svg; the bot's own color only tints the tile
+/// background (base #6d6375, color at 55% opacity over it), clipped to the
+/// 22% tile radius. Static — upstream's `still` rendering; the blink/glance
+/// motion is CSS-only there.
+fn mascot_png(shape: &str) -> std::path::PathBuf {
+    let file = match shape {
+        "synara" | "circle" | "square" | "pill" | "triangle" | "hexagon" | "gem" | "clover"
+        | "star" | "drop" => format!("mascots/combo-{shape}.png"),
+        _ => "mascots/combo-circle.png".to_string(),
+    };
+    crate::native::asset_dir().join(file)
+}
+
+pub(super) fn bot_mascot(shape: &str, color: Hsla, size: Pixels) -> gpui::Div {
+    div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .rounded(size * 0.22)
+        .overflow_hidden()
+        .bg(rgb(0x6d6375))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(color.opacity(0.55)),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                gpui::img(mascot_png(shape))
+                    .w(size)
+                    .h(size),
+            ),
+        )
+}
+
+/// A removed bot shows as the neutral pebble, upstream PebbleMascot.
+#[allow(dead_code)]
+pub(super) fn pebble_mascot(size: Pixels) -> gpui::Div {
+    div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .rounded(size * 0.22)
+        .overflow_hidden()
+        .child(div().absolute().inset_0().child(
+            gpui::img(crate::native::asset_dir().join("mascots/combo-pebble.png"))
+                .w(size)
+                .h(size),
+        ))
+}
+
 /// Review model menu entries as (label, value): the local CLI agents are
 /// static, the Devin Cloud section mirrors the live ACP `devin_version`
 /// catalog fetched into settings_data.catalog — models Devin ships later
@@ -416,11 +470,7 @@ impl Native {
                 let shape_raw = str_at(get(bot, "mascot"), "shape").to_string();
                 let shape = if shape_raw.is_empty() { "circle".to_string() } else { shape_raw };
                 let color = str_at(get(bot, "mascot"), "color");
-                head = head.child(
-                    div().w(px(16.)).text_center().text_size(px(13.))
-                        .text_color(parse_bot_color(color, accent))
-                        .child(bot_shape_glyph(&shape)),
-                );
+                head = head.child(bot_mascot(&shape, parse_bot_color(color, accent), px(16.)));
                 if idx == 0 {
                     head = head.child(div().text_size(px(11.)).text_color(muted).child("\u{2192}"));
                 }
@@ -7964,15 +8014,11 @@ impl Native {
                                 this.open_thread(thread_id.clone(), cx);
                             }
                         }))
-                        .child(
-                            div()
-                                .w(px(17.))
-                                .text_center()
-                                .text_size(px(14.))
-                                .line_height(px(17.))
-                                .text_color(parse_bot_color(&mascot_color, theme.accent))
-                                .child(bot_shape_glyph(&mascot_shape)),
-                        )
+                        .child(bot_mascot(
+                            if kind == "main" { "synara" } else { mascot_shape.as_str() },
+                            parse_bot_color(&mascot_color, theme.accent),
+                            px(20.),
+                        ))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -8223,23 +8269,22 @@ impl Native {
             );
         }
         let mut shape_picker = crate::rtl::h_flex_dir().items_center().gap_1().flex_wrap();
+        let picker_color = parse_bot_color(&self.bot_mascot_color.clone(), theme.accent);
         for (index, shape) in ["synara", "circle", "square", "pill", "triangle", "hexagon", "gem", "clover", "star", "drop"].iter().enumerate() {
             let selected = self.bot_mascot_shape == *shape;
             shape_picker = shape_picker.child(
                 div()
                     .id(SharedString::from(format!("bot-shape-{index}")))
-                    .w(px(22.))
-                    .h(px(20.))
+                    .w(px(26.))
+                    .h(px(24.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(if selected { theme.accent } else { theme.muted_foreground })
                     .when(selected, |d| d.bg(subtle))
                     .hover(|d| d.bg(subtle))
-                    .child(bot_shape_glyph(shape))
+                    .child(bot_mascot(shape, picker_color, px(20.)))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.bot_mascot_shape = (*shape).to_string();
                         cx.notify();

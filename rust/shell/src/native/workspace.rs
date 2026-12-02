@@ -308,6 +308,18 @@ impl Native {
             // (session.providerName), not a uniform marker.
             let thread_provider = str_at(get(thread, "session"), "providerName").to_string();
             let provider_icon = provider_icon(&thread_provider);
+            // Upstream SynbotSidebar: bot rows wear the bot's mascot face
+            // (main bots always the synara captain), not the provider glyph.
+            let bot_face = arr(&self.bots_snapshot, "bots")
+                .iter()
+                .find(|b| str_at(b, "threadId") == tid)
+                .map(|b| {
+                    (
+                        str_at(get(b, "mascot"), "shape").to_string(),
+                        str_at(get(b, "mascot"), "color").to_string(),
+                        str_at(b, "kind").to_string(),
+                    )
+                });
             let mut el = crate::rtl::h_flex_dir()
                 .id(ElementId::Name(format!("thread-{tid}").into()))
                 .role(gpui::Role::Button)
@@ -353,9 +365,19 @@ impl Native {
                     )
                 })
                 .child(
-                    svg_icon(provider_icon)
-                        .size(px(14.))
-                        .text_color(theme.foreground.opacity(0.95)),
+                    if let Some((shape, color, kind)) = &bot_face {
+                        crate::native::panes::bot_mascot(
+                            if kind == "main" { "synara" } else { shape.as_str() },
+                            crate::native::panes::parse_bot_color(color, theme.accent),
+                            px(16.),
+                        )
+                        .into_any_element()
+                    } else {
+                        svg_icon(provider_icon)
+                            .size(px(14.))
+                            .text_color(theme.foreground.opacity(0.95))
+                            .into_any_element()
+                    },
                 )
                 .when(thread_provider == "devinCloud", |row| {
                     row.child(

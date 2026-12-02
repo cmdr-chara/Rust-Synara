@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g stroke="#151926" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><!-- The more distant ear and horn sit behind the outline of the head. -->
+      <path fill="#f8e7ca" d="M61 47Q67 39 76.5 38.5Q76 47.5 66.5 52Z"/>
+      <path fill="#cfb696" stroke="none" d="M64 47Q69 42.5 73 42Q72 46.5 67 49.5Z"/>
+      <path fill="#222632" d="M52 42L55.5 26.5L77.5 8.5L73 25L62 45Z"/>
+      <path fill="#3a465d" stroke="none" d="M56.5 27L75.5 11.5L68.5 25.5L55.5 31.5Z"/>
+      <path fill="#fae8cb" d="M16 108Q18 91 34.5 83.5L37.5 69.1Q32.5 66.3 30.6 61.6L32.4 54.7Q19.3 52 15.5 37Q29 36.5 39.9 47.5Q43.9 41 48.7 40.4Q61.7 38.7 67.1 55.2L63.1 55.2Q63.1 56.5 66.1 57.3L71.9 59.4Q76.7 61.2 75.3 66.5Q73.4 73.9 57.2 74.3L58.3 80.2Q73.3 85.8 79.5 108Z"/>
+      <path fill="#ceb494" stroke="none" d="M22.8 41.2Q32 43 38.1 51Q28 51.5 22.8 41.2Z"/>
+      <path fill="#cdb497" stroke="none" d="M43.5 68.7Q59 74.7 73.6 66.3Q70.8 72.8 56.7 73Q56 74.7 57.3 79Q49.5 76 43.5 68.7Z"/>
+      <path fill="#222632" d="M39.8 47.5L34.1 38.6L26.6 31.1L19.8 8.5L44 26.9L48.4 42.2Z"/>
+      <path fill="#3a465d" stroke="none" d="M22.1 11.4L42.8 27.2L44.7 33L32.4 27.2Z"/>
+      <circle cx="71.5" cy="62.8" r="1.55" fill="#151926" stroke="none"/></g><g fill="#151926"><rect x="45.8" y="54.4" width="11" height="2.2" rx="1.1"/>
+      <path d="M48.4 56H55.9C55.9 58 54.2 59.8 52.2 59.8C50.1 59.8 48.4 58.2 48.4 56Z"/></g><g stroke="#151926" stroke-width="2.65" stroke-linecap="round" stroke-linejoin="round"><path fill="#27384b" d="M13 108Q17 93 34 84L45 91L67 83Q83 90 87 108Z"/>
+      <path fill="#fae8cb" d="M40 86L53 90L67 83L60 108H55Z"/>
+      <path fill="#dba951" d="M18 98L27 90L35 88L37 92L30 95L23 101ZM72 87Q80 92 83 97L78 99L68 91Z"/>
+      <path fill="#45607a" d="M34 84L49 91L49 99L55 108H48L35 96ZM67 83L74 91L63 100L60 108H56L60 94Z"/>
+      <path fill="#fae8cb" d="M31 40Q33 31 43 26Q53 20 63 22Q74 24 74 36L67 42Z"/>
+      <path fill="#29394e" d="M33 39Q53 31 73 33L78 38L84 41Q75 48 58 44L37 44Z"/>
+      <path fill="none" stroke="#eac16e" stroke-width="2.8" d="M38 39Q54 33 70 35"/>
+      <path fill="#bd8940" stroke="none" d="M55 25L60 28L55 33L50 29Z"/></g></svg>

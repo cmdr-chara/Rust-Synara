@@ -4950,15 +4950,11 @@ impl Render for Native {
                             .gap_2()
                             .border_b_1()
                             .border_color(theme.border)
-                            .child(
-                                div()
-                                    .w(px(17.))
-                                    .text_center()
-                                    .text_size(px(13.))
-                                    .line_height(px(17.))
-                                    .text_color(panes::parse_bot_color(&mascot_color, theme.accent))
-                                    .child(panes::bot_shape_glyph(&mascot_shape)),
-                            )
+                            .child(panes::bot_mascot(
+                                &mascot_shape,
+                                panes::parse_bot_color(&mascot_color, theme.accent),
+                                px(17.),
+                            ))
                             .child(
                                 div()
                                     .text_size(px(11.))
