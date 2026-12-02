@@ -2418,6 +2418,7 @@ impl Native {
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
                 this.bots_snapshot = snapshot;
+                this.bots_fetched_at = std::time::Instant::now();
                 this.bots_loading = false;
                 cx.notify();
             });

@@ -60,7 +60,13 @@ impl Native {
                 })
             })
             .unwrap_or(false);
-        if needs_bots && self.bots_snapshot.is_null() {
+        // The baton cards track live delegation state, so a stale snapshot
+        // refetches — throttled, since detail refetches ride every stream
+        // chunk. Upstream gets the same liveness from bots.subscribe.
+        if needs_bots
+            && (self.bots_snapshot.is_null()
+                || self.bots_fetched_at.elapsed() > std::time::Duration::from_secs(3))
+        {
             self.fetch_bots(cx);
         }
         self.detail = detail;
