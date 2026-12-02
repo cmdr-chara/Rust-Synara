@@ -268,7 +268,7 @@ fn default_model_selection() -> Value {
     for (provider, model) in [
         ("codex", "gpt-6.2-sol"),
         ("claudeAgent", "claude-opus-5-5"),
-        ("commandcode", "gpt-5.3-codex"),
+        ("commandcode", "deepseek/deepseek-v4.1-flash"),
         ("opencode", "opencode"),
         ("pi", "pi"),
         ("devin", "auto"),
