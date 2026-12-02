@@ -283,6 +283,95 @@ impl Native {
 
     /// SynBot activity cards: baton hand-offs, reports, resolutions — the native
     /// counterpart of upstream BatonCard/report cards, fed by synbot.* activities.
+    /// Upstream TaskCard: a Hub task in the bot's own thread — head with
+    /// title and state chip, its plan as a checklist (at most six lines, the
+    /// finished ones folded), else the live progress line, with Stop and Open
+    /// capsules.
+    pub(super) fn synbot_task_card(&self, entry: &Value, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let task = get(entry, "task");
+        let task_id = str_at(task, "id").to_string();
+        let title = str_at(task, "title").to_string();
+        let state = str_at(task, "state").to_string();
+        let active = matches!(state.as_str(), "queued" | "starting" | "working" | "waiting");
+        let record = get(task, "record");
+        let progress = get(record, "progress");
+        let steps = arr(progress, "steps");
+        let mut card = v_flex()
+            .mx_1().my(px(2.)).px_2().py_2().gap(px(3.))
+            .rounded(px(8.)).border_1().border_color(border)
+            .child(
+                crate::rtl::h_flex_dir().gap_2().items_center()
+                    .child(
+                        div().text_size(px(12.)).font_weight(FontWeight::MEDIUM)
+                            .child(if title.is_empty() { "Hub task".to_string() } else { title }),
+                    )
+                    .child(
+                        div().px_1().rounded(px(4.)).text_size(px(10.)).text_color(muted).border_1().border_color(border)
+                            .child(state.clone()),
+                    ),
+            );
+        if !steps.is_empty() {
+            // At most six checklist lines; the finished ones fold into a count.
+            let done = steps.iter().filter(|s| str_at(s, "status") == "completed").count();
+            let mut shown = 0usize;
+            let mut rows: Vec<gpui::AnyElement> = Vec::new();
+            for step in steps.iter().rev().take(6).rev() {
+                shown += 1;
+                let status = str_at(step, "status");
+                let text_raw = str_at(step, "content");
+                let text = if text_raw.is_empty() { str_at(step, "title") } else { text_raw };
+                let glyph = if status == "completed" { "\u{2713}" } else if status == "inProgress" { "\u{25b8}" } else { "\u{25cb}" };
+                rows.push(
+                    div().text_size(px(11.)).text_color(muted)
+                        .child(format!("{glyph} {}", text.chars().take(160).collect::<String>()))
+                        .into_any_element(),
+                );
+            }
+            if steps.len() > shown && done > 0 {
+                rows.insert(0, div().text_size(px(10.)).text_color(muted).child(format!("{done} earlier steps done")).into_any_element());
+            }
+            for row in rows {
+                card = card.child(row);
+            }
+        } else {
+            let live = str_at(progress, "summary").to_string();
+            let fallback = str_at(record, "resultSummary").to_string();
+            let line = if !live.is_empty() { live } else { fallback };
+            if !line.is_empty() {
+                card = card.child(div().text_size(px(11.)).text_color(muted).child(line.chars().take(200).collect::<String>()));
+            }
+        }
+        let mut actions = crate::rtl::h_flex_dir().gap_2().justify_end();
+        let worker = str_at(task, "workerThreadId").to_string();
+        if !worker.is_empty() {
+            let open_el = format!("task-open-{task_id}");
+            actions = actions.child(
+                div().id(SharedString::from(open_el))
+                    .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(muted)
+                    .child("Open")
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.open_thread(worker.clone(), cx);
+                    })),
+            );
+        }
+        if active {
+            let stop_id = task_id.clone();
+            actions = actions.child(
+                div().id(SharedString::from(format!("task-stop-{task_id}")))
+                    .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(theme.danger)
+                    .child("Stop")
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.stop_bot_task(stop_id.clone(), cx);
+                    })),
+            );
+        }
+        card = card.child(actions);
+        card.into_any_element()
+    }
+
     pub(super) fn synbot_activity_card(&self, a: &Value, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let kind = str_at(a, "kind");
         if !kind.starts_with("synbot.") || kind == "synbot.control" {

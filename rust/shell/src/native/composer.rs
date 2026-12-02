@@ -754,15 +754,39 @@ impl Native {
             .cloned()
             .collect();
         synbot_sorted.sort_by(|x, y| str_at(x, "createdAt").cmp(str_at(y, "createdAt")));
-        let mut synbot_inline: std::collections::VecDeque<Value> = synbot_sorted.into();
+        // Upstream TaskCard rows: Hub tasks this thread spawned are timeline
+        // rows of their own, interleaved at their creation time.
+        let this_thread = str_at(thread_v, "id");
+        let mut timeline: Vec<(String, bool, Value)> = synbot_sorted
+            .into_iter()
+            .map(|a| (str_at(&a, "createdAt").to_string(), false, a))
+            .collect();
+        for entry in arr(&self.bots_snapshot, "tasks") {
+            let record = get(get(entry, "task"), "record");
+            if str_at(record, "sourceThreadId") != this_thread {
+                continue;
+            }
+            let created = str_at(record, "createdAt").to_string();
+            if created.is_empty() {
+                continue;
+            }
+            timeline.push((created, true, entry.clone()));
+        }
+        timeline.sort_by(|x, y| x.0.cmp(&y.0));
+        let mut synbot_inline: std::collections::VecDeque<(String, bool, Value)> = timeline.into();
         for (i, m) in messages.iter().enumerate() {
             let m_created = str_at(m, "createdAt");
-            while let Some(a) = synbot_inline.front() {
-                if str_at(a, "createdAt") > m_created {
+            while let Some((created, _, _)) = synbot_inline.front() {
+                if created.as_str() > m_created {
                     break;
                 }
-                let a = synbot_inline.pop_front().unwrap();
-                if let Some(el) = self.synbot_activity_card(&a, cx) {
+                let (_, is_task, item) = synbot_inline.pop_front().unwrap();
+                let el = if is_task {
+                    Some(self.synbot_task_card(&item, cx))
+                } else {
+                    self.synbot_activity_card(&item, cx)
+                };
+                if let Some(el) = el {
                     col = col.child(
                         crate::rtl::h_flex_dir()
                             .w_full()
@@ -1675,8 +1699,13 @@ impl Native {
             }
         }
 
-        while let Some(a) = synbot_inline.pop_front() {
-            if let Some(el) = self.synbot_activity_card(&a, cx) {
+        while let Some((_, is_task, item)) = synbot_inline.pop_front() {
+            let el = if is_task {
+                Some(self.synbot_task_card(&item, cx))
+            } else {
+                self.synbot_activity_card(&item, cx)
+            };
+            if let Some(el) = el {
                 col = col.child(
                     crate::rtl::h_flex_dir()
                         .w_full()
