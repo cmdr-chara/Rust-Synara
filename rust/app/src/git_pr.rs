@@ -940,46 +940,161 @@ fn generated_detached_worktree_path() -> Result<String, WsErr> {
     Ok(fallback.join("synara").to_string_lossy().to_string())
 }
 
-/// `listWorktreeTransferPaths`: untracked + .worktreeinclude-ignored paths.
-fn worktree_transfer_paths(source: &str) -> Result<Vec<String>, WsErr> {
-    let mut paths: Vec<String> = Vec::new();
-    let parse = |out: String| -> Vec<String> {
-        out.split('\0')
-            .filter(|e| !e.is_empty())
-            .filter(|e| {
-                let p = e;
-                !Path::new(p).is_absolute()
-                    && *p != ".."
-                    && !p.starts_with("../")
-                    && !p.split(['/', '\\']).any(|seg| seg == "..")
-            })
-            .map(String::from)
-            .collect()
-    };
+fn parse_transfer_ls_output(out: String) -> Vec<String> {
+    out.split('\0')
+        .filter(|e| !e.is_empty())
+        .filter(|e| {
+            let p = e;
+            !Path::new(p).is_absolute()
+                && *p != ".."
+                && !p.starts_with("../")
+                && !p.split(['/', '\\']).any(|seg| seg == "..")
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// Ignored paths matched by a repository-root pattern file such as
+/// `.worktreeinclude`. With `collapse_directories`, a directory matched as a
+/// whole is listed once (git `--directory`) so it can be linked as one entry.
+fn ignored_paths_matching(
+    cwd: &str,
+    pattern_file: &str,
+    collapse_directories: bool,
+) -> Result<Vec<String>, WsErr> {
+    if !Path::new(cwd).join(pattern_file).is_file() {
+        return Ok(Vec::new());
+    }
+    let exclude_arg = format!("--exclude-from={pattern_file}");
+    let mut args: Vec<&str> = vec!["ls-files", "--others", "--ignored", &exclude_arg];
+    if collapse_directories {
+        args.push("--directory");
+    }
+    args.push("-z");
+    let out = run(cwd, &args)?;
+    Ok(parse_transfer_ls_output(String::from_utf8_lossy(&out.stdout).to_string())
+        .into_iter()
+        .map(|entry| entry.trim_end_matches('/').to_string())
+        .collect())
+}
+
+/// `WorktreeTransferPlan`: which local files a new worktree receives from its
+/// source checkout, and how. `.worktreelink` paths not also claimed by copy
+/// are linked, never copied; a path both files name is copied.
+fn worktree_transfer_plan(source: &str) -> Result<(Vec<String>, Vec<String>), WsErr> {
     let untracked = run(
         source,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )?;
-    paths.extend(parse(
+    let mut copy_paths = parse_transfer_ls_output(
         String::from_utf8_lossy(&untracked.stdout).to_string(),
-    ));
-    let include_file = Path::new(source).join(".worktreeinclude");
-    if include_file.is_file() {
-        let included = run(
-            source,
-            &[
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-from=.worktreeinclude",
-                "-z",
-            ],
-        )?;
-        paths.extend(parse(String::from_utf8_lossy(&included.stdout).to_string()));
+    );
+    copy_paths.extend(ignored_paths_matching(source, ".worktreeinclude", false)?);
+    copy_paths.sort();
+    copy_paths.dedup();
+
+    let linked = ignored_paths_matching(source, ".worktreelink", true)?;
+    let is_copied = |entry: &str| {
+        copy_paths
+            .iter()
+            .any(|copied| copied == entry || copied.starts_with(&format!("{entry}/")))
+    };
+    let mut link_paths: Vec<String> = linked
+        .into_iter()
+        .filter(|entry| !entry.is_empty() && !is_copied(entry))
+        .collect();
+    link_paths.sort();
+    link_paths.dedup();
+    Ok((copy_paths, link_paths))
+}
+
+/// Link one path into a worktree. A source that is itself a symlink is
+/// re-pointed at its target rather than chained, so removing one worktree
+/// never breaks another's link. Falls back to a copy when the symlink is
+/// refused (EPERM/EACCES/ENOTSUP/EINVAL), mirroring upstream behavior on
+/// filesystems that restrict symlinks.
+fn link_worktree_path(source: &Path, target: &Path) -> Result<&'static str, WsErr> {
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|e| err(format!("could not inspect {}: {e}", source.display())))?;
+    let link_target = if meta.file_type().is_symlink() {
+        let raw = std::fs::read_link(source)
+            .map_err(|e| err(format!("could not read link {}: {e}", source.display())))?;
+        if raw.is_absolute() {
+            raw
+        } else {
+            source
+                .parent()
+                .map(|p| p.join(&raw))
+                .unwrap_or(raw)
+        }
+    } else {
+        source.to_path_buf()
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| err(format!("could not prepare {}: {e}", target.display())))?;
     }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+    #[cfg(unix)]
+    let link_result = std::os::unix::fs::symlink(&link_target, target);
+    #[cfg(not(unix))]
+    let link_result = {
+        if meta.is_dir() {
+            std::os::windows::fs::symlink_dir(&link_target, target)
+        } else {
+            std::os::windows::fs::symlink_file(&link_target, target)
+        }
+    };
+    match link_result {
+        Ok(()) => Ok("linked"),
+        Err(e) => {
+            use std::io::ErrorKind;
+            let recoverable = matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidInput
+            ) || e.raw_os_error().is_some_and(|code| code == 1 || code == 13);
+            if !recoverable {
+                return Err(err(format!(
+                    "could not link {} into the detached worktree: {e}",
+                    source.display()
+                )));
+            }
+            copy_preserve(source, target).map_err(|e| {
+                err(format!(
+                    "could not copy {} into the detached worktree: {e}",
+                    source.display()
+                ))
+            })?;
+            Ok("copied")
+        }
+    }
+}
+
+/// Before `git worktree remove`: unlink every `.worktreelink` symlink the
+/// worktree holds. On Windows git descends into junctions and would delete the
+/// shared target; unlinking first keeps removal safe everywhere. Only entries
+/// that are actually symlinks are touched — copied paths are real directories
+/// and belong to the worktree removal itself.
+pub(crate) fn detach_worktree_links(worktree: &str) -> Result<(), WsErr> {
+    if !Path::new(worktree).exists() {
+        return Ok(());
+    }
+    let link_paths = ignored_paths_matching(worktree, ".worktreelink", true)?;
+    for rel in link_paths {
+        if rel.is_empty() {
+            continue;
+        }
+        let absolute = Path::new(worktree).join(&rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&absolute) {
+            if meta.file_type().is_symlink() {
+                std::fs::remove_file(&absolute).map_err(|e| {
+                    err(format!(
+                        "could not detach linked path {rel} before removing the worktree: {e}"
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
@@ -1009,7 +1124,7 @@ fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
         )));
     }
     let patch_bytes = &patch.stdout;
-    let transfer_paths = worktree_transfer_paths(source)?;
+    let (transfer_paths, link_paths) = worktree_transfer_plan(source)?;
 
     if !patch_bytes.is_empty() {
         let tmp = std::env::temp_dir().join(format!("synara-wtp-{}", std::process::id()));
@@ -1071,6 +1186,27 @@ fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
                 "could not copy {rel} into the detached worktree: {e}"
             ))
         })?;
+    }
+
+    for rel in &link_paths {
+        if rel.is_empty() {
+            continue;
+        }
+        let src = Path::new(source).join(rel);
+        let rel_to_target = pathdiff(src.canonicalize().unwrap_or(src.clone()), wt_root);
+        if !(rel_to_target == Path::new("..")
+            || rel_to_target.starts_with("..")
+            || rel_to_target.is_absolute())
+        {
+            continue;
+        }
+        let dst = wt_root.join(rel);
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            return Err(err(format!(
+                "could not link {rel} into the detached worktree."
+            )));
+        }
+        link_worktree_path(&src, &dst)?;
     }
     Ok(())
 }
@@ -1281,7 +1417,9 @@ pub(crate) fn create_detached_worktree_streaming(
     if let Some(src) = &copy_from {
         emit("phase_started", Some("copy-changes"), None);
         if let Err(e) = copy_checkout_changes(src, &worktree_path) {
-            let _ = run(cwd, &["worktree", "remove", "--force", &worktree_path]);
+            if detach_worktree_links(&worktree_path).is_ok() {
+                let _ = run(cwd, &["worktree", "remove", "--force", &worktree_path]);
+            }
             if let Some(nb) = &new_branch {
                 let _ = run(cwd, &["branch", "-D", nb]);
             }
@@ -2024,9 +2162,10 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
         )?;
 
         // Remove the worktree; on failure restore both stashes before failing.
-        let removed = run(cwd, &["worktree", "remove", "--force", &wt_path])
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let removed = detach_worktree_links(&wt_path).is_ok()
+            && run(cwd, &["worktree", "remove", "--force", &wt_path])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
         if !removed {
             let _ = pop_stash(&wt_path, source_stash.stash_ref.as_deref());
             let _ = pop_stash(cwd, preserved_local.stash_ref.as_deref());
@@ -2331,9 +2470,10 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
     // Transfer the stashed changes into the worktree.
     let transfer = pop_stash(&wt_created_path, source_stash.stash_ref.as_deref());
     if transfer.conflicts {
-        let removed = run(cwd, &["worktree", "remove", "--force", &wt_created_path])
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let removed = detach_worktree_links(&wt_created_path).is_ok()
+            && run(cwd, &["worktree", "remove", "--force", &wt_created_path])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
         // The pop partially applied in the worktree; the stash entry itself
         // survives because apply-by-sha only drops on success.
         let rec = restore_local_source(
@@ -2410,4 +2550,189 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
 
 fn uuid_short() -> String {
     crate::orchestration_engine::uuid_v4()
+}
+
+#[cfg(test)]
+mod worktree_link_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-wtl-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@test"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        std::fs::write(dir.join(".gitignore"), "vendor/\n.env\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn plan_separates_copy_and_link_with_copy_winning_overlap() {
+        let dir = temp_repo("plan");
+        std::fs::write(dir.join("untracked.txt"), "u").unwrap();
+        std::fs::write(dir.join(".env"), "secret").unwrap();
+        std::fs::create_dir_all(dir.join("vendor/sdk")).unwrap();
+        std::fs::write(dir.join("vendor/sdk/lib.a"), "bin").unwrap();
+        std::fs::write(dir.join(".worktreeinclude"), ".env\n").unwrap();
+        std::fs::write(dir.join(".worktreelink"), "vendor\n").unwrap();
+
+        let (copy, link) = worktree_transfer_plan(dir.to_str().unwrap()).unwrap();
+        assert!(copy.iter().any(|p| p == "untracked.txt"));
+        assert!(copy.iter().any(|p| p == ".env"));
+        assert_eq!(link, vec!["vendor".to_string()]);
+
+        // overlap: once any copied path lives inside a link candidate, the
+        // whole entry is copied instead — upstream copy-wins semantics
+        std::fs::write(dir.join(".worktreeinclude"), ".env\nvendor/sdk/lib.a\n").unwrap();
+        let (_c, link3) = worktree_transfer_plan(dir.to_str().unwrap()).unwrap();
+        assert!(link3.is_empty(), "copy inside the tree wins: {link3:?}");
+        // when the whole directory is included, the link entry disappears entirely
+        std::fs::write(dir.join(".worktreeinclude"), "vendor\n").unwrap();
+        // .gitignore ignores vendor/, so git ls-files --exclude-from=.worktreeinclude
+        // with exact "vendor" pattern matches it as a whole directory worth copying
+        let (copy4, link4) = worktree_transfer_plan(dir.to_str().unwrap()).unwrap();
+        assert!(copy4.iter().any(|p| p.starts_with("vendor")));
+        assert!(link4.is_empty(), "copy claims the whole tree: {link4:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_creates_symlink_and_detach_removes_only_the_link() {
+        let dir = temp_repo("link");
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::write(dir.join("vendor/lib.a"), "bin").unwrap();
+        std::fs::write(dir.join(".worktreelink"), "vendor\n").unwrap();
+
+        let wt = std::env::temp_dir().join(format!(
+            "synara-wtl-wt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&wt).unwrap();
+        let init = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        std::fs::write(wt.join(".worktreelink"), "vendor\n").unwrap();
+
+        let outcome = link_worktree_path(&dir.join("vendor"), &wt.join("vendor")).unwrap();
+        assert_eq!(outcome, "linked");
+        let meta = std::fs::symlink_metadata(wt.join("vendor")).unwrap();
+        assert!(meta.file_type().is_symlink());
+        // reads through the link reach the shared target
+        assert_eq!(
+            std::fs::read_to_string(wt.join("vendor/lib.a")).unwrap(),
+            "bin"
+        );
+
+        detach_worktree_links(wt.to_str().unwrap());
+        assert!(std::fs::symlink_metadata(wt.join("vendor")).is_err());
+        // the shared target survives
+        assert!(dir.join("vendor/lib.a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_source_is_repointed_not_chained() {
+        let dir = temp_repo("chain");
+        std::fs::create_dir_all(dir.join("real-sdk")).unwrap();
+        std::fs::write(dir.join("real-sdk/lib.a"), "bin").unwrap();
+        std::os::unix::fs::symlink(dir.join("real-sdk"), dir.join("vendor")).unwrap();
+
+        let wt = std::env::temp_dir().join(format!(
+            "synara-wtl-chain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&wt).unwrap();
+
+        link_worktree_path(&dir.join("vendor"), &wt.join("vendor")).unwrap();
+        let target = std::fs::read_link(wt.join("vendor")).unwrap();
+        // points at the real directory, not at the source symlink
+        assert_eq!(target, dir.join("real-sdk"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_checkout_changes_links_shared_paths_into_worktree() {
+        let dir = temp_repo("e2e");
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::write(dir.join("vendor/lib.a"), "bin").unwrap();
+        std::fs::write(dir.join(".worktreelink"), "vendor\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "u").unwrap();
+
+        // create a real git worktree to copy into
+        let wt = std::env::temp_dir().join(format!(
+            "synara-wtl-e2e-wt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt)
+            .arg("HEAD")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree add: {}", String::from_utf8_lossy(&out.stderr));
+
+        copy_checkout_changes(dir.to_str().unwrap(), wt.to_str().unwrap()).unwrap();
+        // untracked file copied
+        assert!(wt.join("untracked.txt").is_file());
+        assert!(!std::fs::symlink_metadata(wt.join("untracked.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // vendor linked
+        let meta = std::fs::symlink_metadata(wt.join("vendor")).unwrap();
+        assert!(meta.file_type().is_symlink());
+
+        // removal path: detach first, then git worktree remove leaves the target intact
+        detach_worktree_links(wt.to_str().unwrap());
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["worktree", "remove", "--force"])
+            .arg(&wt)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "remove: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(dir.join("vendor/lib.a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

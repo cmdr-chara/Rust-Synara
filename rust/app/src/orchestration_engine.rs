@@ -1821,12 +1821,14 @@ fn prune_managed_worktree_if_clean(repo_root: &str, worktree_path: &str) {
         .ok()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .filter(|b| !b.is_empty());
-    let removed = std::process::Command::new("git")
-        .args(["worktree", "remove", worktree_path])
-        .current_dir(repo_root)
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false);
+    let detached = crate::git_pr::detach_worktree_links(worktree_path).is_ok();
+    let removed = detached
+        && std::process::Command::new("git")
+            .args(["worktree", "remove", worktree_path])
+            .current_dir(repo_root)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
     if removed {
         if let Some(branch) = branch {
             if branch.starts_with("synara/") {

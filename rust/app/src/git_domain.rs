@@ -1242,6 +1242,7 @@ fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         .map(|s| s.trim().to_string())
         .ok()
         .filter(|s| !s.is_empty());
+    crate::git_pr::detach_worktree_links(path)?;
     let mut args = vec!["worktree", "remove"];
     if payload.get("force").and_then(Value::as_bool) == Some(true) {
         args.push("--force");
