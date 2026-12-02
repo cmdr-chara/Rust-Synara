@@ -2247,24 +2247,41 @@ impl Native {
         self.bot_proof_loading = Some(thread_id.clone());
         let cell = self.client.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let proof_thread = thread_id.clone();
-            let proof = cx
-                .background_executor()
-                .spawn(async move {
-                    let Some(c) = ensure_client(&cell) else { return Value::Null };
-                    c.call("bots.mergeProof", json!({"threadId":proof_thread})).unwrap_or(Value::Null)
-                })
-                .await;
-            let _ = this.update(cx, |this: &mut Self, cx| {
-                this.bot_proof_loading = None;
-                if proof.is_null() {
-                    this.bot_proof_errors.insert(thread_id.clone(), "Could not read the pull request proof.".to_string());
-                } else {
-                    this.bot_proof_errors.remove(&thread_id);
-                    this.bot_proofs.insert(thread_id, proof);
+            // Checks still running: look again every 20 s, for five minutes at
+            // most — upstream ProofCard's pending poll.
+            for poll in 0..16usize {
+                if poll > 0 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(20))
+                        .await;
                 }
-                cx.notify();
-            });
+                let cell2 = cell.clone();
+                let thread2 = thread_id.clone();
+                let proof = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Some(c) = ensure_client(&cell2) else { return Value::Null };
+                        c.call("bots.mergeProof", json!({"threadId": thread2})).unwrap_or(Value::Null)
+                    })
+                    .await;
+                let pending = str_at(&proof, "state") == "open" && str_at(&proof, "checks") == "pending";
+                                let updated = this.update(cx, |this: &mut Self, cx| {
+                    this.bot_proof_loading = None;
+                    if proof.is_null() {
+                        this.bot_proof_errors.insert(thread_id.clone(), "Could not read the pull request proof.".to_string());
+                    } else {
+                        this.bot_proof_errors.remove(&thread_id);
+                        this.bot_proofs.insert(thread_id.clone(), proof.clone());
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    return;
+                }
+                if !(pending && poll < 15) {
+                    break;
+                }
+            }
         })
         .detach();
     }
