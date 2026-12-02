@@ -3194,6 +3194,13 @@ fn m151(conn: &Connection) -> Result<(), WsErr> {
     Ok(())
 }
 
+// 152 SynBotDelegationContracts
+fn m152(conn: &Connection) -> Result<(), WsErr> {
+    execute_lenient(conn, "ALTER TABLE bot_delegations ADD COLUMN contract_json TEXT")?;
+    Ok(())
+}
+
+
 pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
     vec![
         (1, "OrchestrationEvents", m001),
@@ -3347,5 +3354,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (149, "SynBotTaskModelSelection", m149),
         (150, "MindSearchAndReceipts", m150),
         (151, "MindProvenanceAndRevisions", m151),
+        (152, "SynBotDelegationContracts", m152),
     ]
 }

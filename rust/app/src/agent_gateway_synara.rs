@@ -390,6 +390,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                     "botId": {"type":"string"},
                     "brief": {"type":"string","maxLength":8000},
                     "requestId": {"type":"string","maxLength":256},
+                    "contract": {"type":"array","items":{"type":"string","maxLength":240},"maxItems":12,"description":"Optional validation contract: testable assertions that define done. The worker must verify each and report CONTRACT <n>: pass|fail per line; incomplete contracts are flagged back to you."},
                 }),
                 &["botId","brief","requestId"],
             ),
