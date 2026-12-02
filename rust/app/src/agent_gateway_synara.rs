@@ -3781,7 +3781,7 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
                     vec![json!({"threadId": caller, "messageId": format!("gateway-{request_id}")})]
                 });
             let outcome =
-                crate::hub_work::submit(caller, None, &request_id, &source_messages, &tasks)
+                crate::hub_work::submit(caller, active_caller_turn(caller).as_deref(), &request_id, &source_messages, &tasks)
                     .map_err(|e| e.0)?;
             let items: Vec<Value> = outcome
                 .items

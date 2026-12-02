@@ -3,7 +3,7 @@
 //! This module owns the bot-facing RPC surface and the small settlement loop
 //! which reports completed delegated turns back to the requester.
 
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, params, params_from_iter};
 use serde_json::{Value, json};
 
 use crate::acp_runner::err;
@@ -973,17 +973,165 @@ fn add_project_to_caller_scope(args: &Value, caller_thread: &str) -> Result<Valu
     add_project_id_to_scope(&conn, &bot_id, project_id)
 }
 
+/// Turns of `target_thread` that belong to one delegation: the turn its
+/// prompt started plus every later turn a report of an onward hand-off woke
+/// (fixed-point over the report chain, the same assessment settle_loop_once
+/// makes). Returns the included rows and their turn ids.
+fn delegation_turns(
+    conn2: &rusqlite::Connection,
+    target_thread: &str,
+    message_id: &str,
+) -> (Vec<(Option<String>, Option<String>, String)>, std::collections::HashSet<String>) {
+    let turns: Vec<(Option<String>, Option<String>, String)> = conn2
+        .prepare("SELECT turn_id,pending_message_id,state FROM projection_turns WHERE thread_id=?1 ORDER BY row_id ASC")
+        .and_then(|mut st| {
+            let rows = st.query_map([target_thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    if !turns.iter().any(|t| t.1.as_deref() == Some(message_id)) {
+        return (Vec::new(), std::collections::HashSet::new());
+    }
+    let mut report_ids = std::collections::HashSet::<String>::new();
+    for _ in 0..8 {
+        let included: Vec<&(Option<String>, Option<String>, String)> = turns
+            .iter()
+            .filter(|t| {
+                t.1.as_deref() == Some(message_id)
+                    || t.1.as_ref().is_some_and(|pending| report_ids.contains(pending))
+            })
+            .collect();
+        let turn_ids: std::collections::HashSet<String> =
+            included.iter().filter_map(|t| t.0.clone()).collect();
+        let mut stmt = match conn2.prepare("SELECT report_message_id,from_turn_id FROM bot_delegations WHERE from_thread_id=?1") {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let onward: Vec<(Option<String>, Option<String>)> = stmt
+            .query_map([target_thread], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default();
+        let before = report_ids.len();
+        for (report, from_turn) in onward {
+            if from_turn.as_ref().is_some_and(|turn| turn_ids.contains(turn)) {
+                if let Some(report) = report.filter(|v| !v.is_empty()) {
+                    report_ids.insert(report);
+                }
+            }
+        }
+        if report_ids.len() == before {
+            break;
+        }
+    }
+    let included: Vec<(Option<String>, Option<String>, String)> = turns
+        .into_iter()
+        .filter(|t| {
+            t.1.as_deref() == Some(message_id)
+                || t.1.as_ref().is_some_and(|pending| report_ids.contains(pending))
+        })
+        .collect();
+    let turn_ids = included.iter().filter_map(|t| t.0.clone()).collect();
+    (included, turn_ids)
+}
+
+/// Upstream endDelegation: interrupt the delegation's live turns, stop or
+/// cancel the hub work they claimed, cascade into the child delegations the
+/// chain handed on, then mark the record cancelled. Without this the target
+/// bot keeps working after its baton shows "cancelled".
+fn end_delegation(
+    conn2: &rusqlite::Connection,
+    id: &str,
+    visited: &mut std::collections::HashSet<String>,
+    interrupted: &mut Vec<Value>,
+) {
+    if !visited.insert(id.to_string()) {
+        return;
+    }
+    let row: Option<(String, String, String, String, String, i64, String)> = conn2
+        .query_row(
+            "SELECT state,to_thread_id,message_id,to_project_id,root_id,depth,created_at FROM bot_delegations WHERE delegation_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .ok();
+    let Some((state, target_thread, message_id, target_project, root_id, depth, created_at)) = row else { return };
+    if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
+        return;
+    }
+    let mut turn_ids = std::collections::HashSet::<String>::new();
+    if state != "awaiting-start" {
+        let (included, ids) = delegation_turns(conn2, &target_thread, &message_id);
+        turn_ids = ids;
+        if included.iter().any(|t| matches!(t.2.as_str(), "pending" | "running")) {
+            interrupt_thread_once(&target_thread, interrupted);
+        }
+        // Hub work claimed by those turns: interrupt live workers, cancel the
+        // ones still queued, as upstream does per task id.
+        if let Ok(mut stmt) = conn2.prepare("SELECT work_item_id,state,worker_thread_id,record_json FROM project_agent_work_items WHERE project_id=?1") {
+            if let Ok(rows) = stmt.query_map([&target_project], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
+            }) {
+                for row in rows.flatten() {
+                    let record = serde_json::from_str::<Value>(&row.3).unwrap_or(json!({}));
+                    let delegation_turn = record.get("delegationTurnId").and_then(Value::as_str).unwrap_or("");
+                    if delegation_turn.is_empty() || !turn_ids.contains(delegation_turn) {
+                        continue;
+                    }
+                    if matches!(row.1.as_str(), "starting" | "running" | "working" | "waiting") {
+                        if let Some(worker) = row.2.filter(|v| !v.is_empty()) {
+                            interrupt_thread_once(&worker, interrupted);
+                        }
+                    } else if matches!(row.1.as_str(), "queued" | "idle") {
+                        let _ = conn2.execute(
+                            "UPDATE project_agent_work_items SET state='cancelled',slot_held=0,revision=revision+1 WHERE work_item_id=?1",
+                            params![row.0],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Cascade: child delegations this chain handed on cancel with it, so
+    // downstream bots stop and cannot wake the cancelled bot later.
+    let children: Vec<(String, Option<String>, String, i64)> = conn2
+        .prepare("SELECT delegation_id,from_turn_id,root_id,depth FROM bot_delegations WHERE from_thread_id=?1 AND created_at>=?2 AND state NOT IN ('completed','cancelled','failed')")
+        .and_then(|mut st| {
+            let rows = st.query_map(params![target_thread, created_at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    for (child_id, child_turn, child_root, child_depth) in children {
+        if child_id == id || visited.contains(&child_id) {
+            continue;
+        }
+        let belongs = match child_turn.as_deref() {
+            Some(turn) => turn_ids.contains(turn),
+            None => child_root == root_id && child_depth == depth + 1,
+        };
+        if belongs {
+            end_delegation(conn2, &child_id, visited, interrupted);
+        }
+    }
+    let _ = conn2.execute(
+        "UPDATE bot_delegations SET state='cancelled',settled_at=?2,updated_at=?2 WHERE delegation_id=?1 AND state NOT IN ('completed','cancelled','failed')",
+        params![id, now()],
+    );
+}
+
 fn cancel_delegation(payload: &Value) -> Result<Value, WsErr> {
     let id = payload.get("delegationId").and_then(Value::as_str).unwrap_or("");
     let conn = conn()?;
-    let updated = conn.execute(
-        "UPDATE bot_delegations SET state='cancelled',settled_at=?2,updated_at=?2 WHERE delegation_id=?1 AND state IN ('awaiting-start','sent','working','waiting')",
-        params![id, now()],
-    ).map_err(|e| err(e.to_string()))?;
-    if updated == 0 {
+    let state: Option<String> = conn
+        .query_row("SELECT state FROM bot_delegations WHERE delegation_id=?1", [id], |r| r.get(0))
+        .ok();
+    let Some(state) = state else { return Err(err("Delegation was not found or is already settled.")) };
+    if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
         return Err(err("Delegation was not found or is already settled."));
     }
-    Ok(json!({"cancelled":true,"delegationId":id}))
+    let mut visited = std::collections::HashSet::new();
+    let mut interrupted = Vec::new();
+    end_delegation(&conn, id, &mut visited, &mut interrupted);
+    Ok(json!({"cancelled":true,"delegationId":id,"interruptedThreadIds":interrupted}))
 }
 
 fn interrupt_thread_once(thread_id: &str, interrupted: &mut Vec<Value>) {
@@ -1407,8 +1555,10 @@ fn settle_loop_once() {
         };
         let stamp = now();
         let task_ids = json!(items.iter().map(|(item,_,_)| item.clone()).collect::<Vec<_>>());
+        // The cancel path can land while this sweep iteration is mid-flight;
+        // a terminal record never reopens.
         let _ = conn2.execute(
-            "UPDATE bot_delegations SET state=?2,result_summary=?3,task_ids_json=?4,settled_at=?5,updated_at=?5 WHERE delegation_id=?1",
+            "UPDATE bot_delegations SET state=?2,result_summary=?3,task_ids_json=?4,settled_at=?5,updated_at=?5 WHERE delegation_id=?1 AND state IN ('sent','working','waiting')",
             params![id,final_state,summary,task_ids.to_string(),stamp],
         );
         deliver_reports(&conn2);
