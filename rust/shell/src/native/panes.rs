@@ -310,7 +310,16 @@ impl Native {
             let to_name = if to_name_raw.is_empty() { "A bot".to_string() } else { to_name_raw };
             let brief = str_at(&payload, "brief").chars().take(240).collect::<String>();
             let live = delegations.iter().find(|d| str_at(d, "id") == delegation_id).cloned();
-            let state = live.as_ref().map(|d| str_at(d, "state").to_string()).unwrap_or_else(|| "settled".to_string());
+            // Upstream GRACE_TICK_MS: a fresh delegation may not have reached the
+            // snapshot yet — treat it as sent for its first fifteen seconds
+            // instead of folding it as settled.
+            let state = live.as_ref().map(|d| str_at(d, "state").to_string()).unwrap_or_else(|| {
+                let created = str_at(&payload, "createdAt");
+                let fresh = chrono::DateTime::parse_from_rfc3339(created)
+                    .map(|t| chrono::Utc::now().signed_duration_since(t).num_milliseconds() < 15_000)
+                    .unwrap_or(false);
+                if fresh { "sent".to_string() } else { "settled".to_string() }
+            });
             let active = matches!(state.as_str(), "awaiting-start" | "sent" | "working" | "waiting");
             let side_from = str_at(a, "id").ends_with(":from");
             let mut head = crate::rtl::h_flex_dir().gap_2().items_center();
