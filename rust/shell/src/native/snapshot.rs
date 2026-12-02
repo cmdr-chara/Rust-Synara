@@ -2755,6 +2755,28 @@ fn economy_bot_model(
         .detach();
     }
 
+
+    pub(super) fn synbot_cancel_delegation(&mut self, delegation_id: String, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.cancelDelegation", json!({"delegationId":delegation_id})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if result.is_null() {
+                    this.bot_create_error = Some("Could not stop the delegation.".to_string());
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn bot_card_action(&mut self, card_id: String, option_id: String, cx: &mut Context<Self>) {
         let cell = self.client.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {

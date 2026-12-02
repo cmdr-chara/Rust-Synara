@@ -280,6 +280,160 @@ pub(super) fn bot_proof_panel(
 }
 
 impl Native {
+
+    /// SynBot activity cards: baton hand-offs, reports, resolutions — the native
+    /// counterpart of upstream BatonCard/report cards, fed by synbot.* activities.
+    pub(super) fn synbot_activity_card(&self, a: &Value, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let kind = str_at(a, "kind");
+        if !kind.starts_with("synbot.") || kind == "synbot.control" {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let payload = get(a, "payload").clone();
+        let bots = arr(&self.bots_snapshot, "bots");
+        let delegations = arr(&self.bots_snapshot, "delegations");
+        let find_bot = |id: &str| -> Value {
+            bots.iter().find(|b| str_at(b, "id") == id).cloned().unwrap_or(Value::Null)
+        };
+        let accent = theme.accent;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+
+        if kind == "synbot.delegation" {
+            let delegation_id = str_at(&payload, "delegationId").to_string();
+            if delegation_id.is_empty() { return None }
+            let from_bot = find_bot(str_at(&payload, "fromBotId"));
+            let to_bot = find_bot(str_at(&payload, "toBotId"));
+            let from_name_raw = str_at(&from_bot, "name").to_string();
+            let to_name_raw = str_at(&to_bot, "name").to_string();
+            let from_name = if from_name_raw.is_empty() { "A bot".to_string() } else { from_name_raw };
+            let to_name = if to_name_raw.is_empty() { "A bot".to_string() } else { to_name_raw };
+            let brief = str_at(&payload, "brief").chars().take(240).collect::<String>();
+            let live = delegations.iter().find(|d| str_at(d, "id") == delegation_id).cloned();
+            let state = live.as_ref().map(|d| str_at(d, "state").to_string()).unwrap_or_else(|| "settled".to_string());
+            let active = matches!(state.as_str(), "awaiting-start" | "sent" | "working" | "waiting");
+            let side_from = str_at(a, "id").ends_with(":from");
+            let mut head = crate::rtl::h_flex_dir().gap_2().items_center();
+            for (idx, bot) in [&from_bot, &to_bot].iter().enumerate() {
+                let shape_raw = str_at(get(bot, "mascot"), "shape").to_string();
+                let shape = if shape_raw.is_empty() { "circle".to_string() } else { shape_raw };
+                let color = str_at(get(bot, "mascot"), "color");
+                head = head.child(
+                    div().w(px(16.)).text_center().text_size(px(13.))
+                        .text_color(parse_bot_color(color, accent))
+                        .child(bot_shape_glyph(&shape)),
+                );
+                if idx == 0 {
+                    head = head.child(div().text_size(px(11.)).text_color(muted).child("\u{2192}"));
+                }
+            }
+            head = head.child(
+                div().text_size(px(12.)).font_weight(FontWeight::MEDIUM)
+                    .child(format!("{} \u{2192} {}", from_name, to_name)),
+            );
+            head = head.child(
+                div().px_1().rounded(px(4.)).text_size(px(10.)).text_color(muted).border_1().border_color(border)
+                    .child(state.clone()),
+            );
+            let mut actions = crate::rtl::h_flex_dir().gap_2().justify_end();
+            let other_thread = if side_from {
+                str_at(&to_bot, "threadId").to_string()
+            } else {
+                str_at(&from_bot, "threadId").to_string()
+            };
+            if !other_thread.is_empty() {
+                actions = actions.child(
+                    div().id(SharedString::from(format!("baton-open-{delegation_id}-{}", str_at(a, "id"))))
+                        .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(muted)
+                        .child("Open")
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.open_thread(other_thread.clone(), cx);
+                        })),
+                );
+            }
+            if active && side_from {
+                let cancel_id = delegation_id.clone();
+                actions = actions.child(
+                    div().id(SharedString::from(format!("baton-stop-{delegation_id}")))
+                        .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(theme.danger)
+                        .child("Stop")
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.synbot_cancel_delegation(cancel_id.clone(), cx);
+                        })),
+                );
+            }
+            if !side_from && state == "awaiting-start" {
+                for (opt, label, primary) in [("not-now", "Not now", false), ("start", "Start", true)] {
+                    let card = format!("synbot:card:start:{delegation_id}");
+                    let opt = opt.to_string();
+                    let element_id = SharedString::from(format!("baton-answer-{delegation_id}-{opt}"));
+                    let button = div()
+                        .id(element_id)
+                        .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.bot_card_action(card.clone(), opt.clone(), cx);
+                        }));
+                    actions = actions.child(if primary {
+                        button.bg(accent).text_color(theme.accent_foreground)
+                    } else {
+                        button.text_color(muted)
+                    });
+                }
+            }
+            let mut card = v_flex()
+                .mx_1().my(px(2.)).px_2().py_2().gap(px(4.))
+                .rounded(px(8.)).border_1().border_color(border)
+                .child(head);
+            if !brief.is_empty() {
+                card = card.child(div().text_size(px(11.)).text_color(muted).child(brief));
+            }
+            if !active {
+                if let Some(result) = live.as_ref().and_then(|d| d.get("resultSummary")).and_then(Value::as_str) {
+                    if !result.is_empty() {
+                        card = card.child(
+                            div().text_size(px(11.)).text_color(muted)
+                                .child(result.chars().take(300).collect::<String>()),
+                        );
+                    }
+                }
+            }
+            card = card.child(actions);
+            return Some(card.into_any_element());
+        }
+
+        if kind == "synbot.report" {
+            let summary = str_at(a, "summary").to_string();
+            let mut card = v_flex()
+                .mx_1().my(px(2.)).px_2().py_2().gap(px(3.))
+                .rounded(px(8.)).border_1().border_color(border)
+                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(if summary.is_empty() { "SynBot report".to_string() } else { summary }));
+            for entry in arr(&payload, "entries") {
+                let to_bot = find_bot(str_at(entry, "toBotId"));
+                let name_raw = str_at(&to_bot, "name").to_string();
+                let name = if name_raw.is_empty() { "A bot".to_string() } else { name_raw };
+                let state = str_at(entry, "state").to_string();
+                let result = str_at(entry, "resultSummary").chars().take(200).collect::<String>();
+                card = card.child(
+                    div().text_size(px(11.)).text_color(muted)
+                        .child(format!("{name} {state}: {result}")),
+                );
+            }
+            return Some(card.into_any_element());
+        }
+
+        if kind == "synbot.card.resolved" {
+            let option = str_at(&payload, "optionId").to_string();
+            return Some(
+                crate::rtl::h_flex_dir().gap_2()
+                    .child(div().text_xs().text_color(muted).child("\u{25e6}"))
+                    .child(div().text_xs().text_color(muted).child(format!("Card answered: {option}")))
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
     pub(super) fn build_panes(
         &mut self,
         window: &mut Window,

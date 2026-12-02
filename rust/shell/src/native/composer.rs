@@ -2108,7 +2108,7 @@ impl Native {
                                 }
                                 cx.notify();
                             }))
-                            .child(activity_row(&seg[0]))
+                            .child(match self.synbot_activity_card(&seg[0], cx) { Some(el) => el, None => activity_row(&seg[0]) })
                     }),
                 ));
             } else {
@@ -2184,7 +2184,7 @@ impl Native {
                                     }
                                     cx.notify();
                                 }))
-                                .child(activity_row(a))
+                                .child(match self.synbot_activity_card(a, cx) { Some(el) => el, None => activity_row(a) })
                         };
                         let row_with_live = crate::rtl::h_flex_dir().gap_1().child(base_row);
                         let stagger = (row_idx as f32 * 0.09).min(0.6);
