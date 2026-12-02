@@ -1125,8 +1125,13 @@ fn resolve_devin_selected_model(model_selection: &Value) -> Option<String> {
     if let Some(resolved) = resolve_devin_runtime_variant(model, model_selection) {
         return Some(resolved);
     }
-    // SWE 1.x fast variants are retired: fast mode is now expressed by the
-    // lightning variants of the current families, picked directly.
+    // Unknown swe-family selections (retired generations like swe-1-7, typos)
+    // fall back to SWE 2.1 Max instead of passing a dead model to the CLI.
+    // Non-swe models pass through: they are direct catalog model_uids that
+    // need no resolution.
+    if model.starts_with("swe") {
+        return Some("swe-2-1-max".to_string());
+    }
     Some(model.to_string())
 }
 
@@ -5928,6 +5933,28 @@ mod tests {
             std::env::remove_var("SYNARA_DEVIN_CLI");
         }
         let _ = std::fs::remove_file(script);
+    }
+
+    #[test]
+    fn unknown_swe_models_fall_back_to_swe21_max() {
+        // Retired generations and unknown swe-family selections must not reach
+        // the CLI: they fall back to SWE 2.1 Max. Non-swe direct model_uids
+        // pass through untouched.
+        let legacy = json!({"model":"swe-1-7","options":{"fastMode":true}});
+        assert_eq!(
+            resolve_devin_selected_model(&legacy),
+            Some("swe-2-1-max".to_string())
+        );
+        let unknown = json!({"model":"swe-3-9"});
+        assert_eq!(
+            resolve_devin_selected_model(&unknown),
+            Some("swe-2-1-max".to_string())
+        );
+        let direct = json!({"model":"claude-opus-5-5-max"});
+        assert_eq!(
+            resolve_devin_selected_model(&direct),
+            Some("claude-opus-5-5-max".to_string())
+        );
     }
 
     #[test]
