@@ -4128,6 +4128,7 @@ fn local_auto_gate_provider(provider: &str) -> bool {
     matches!(
         provider,
         "devin" | "devinCloud" | "cursor" | "antigravity" | "grok" | "droid" | "omp"
+        | "copilot" | "acp"
     )
 }
 
