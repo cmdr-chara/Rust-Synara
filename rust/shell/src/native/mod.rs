@@ -4225,6 +4225,9 @@ impl Native {
             }
             this.refresh(cx);
             this.fetch_settings(cx);
+            // The sidebar carries live bot rows everywhere, not just in the
+            // hubs view — upstream's SynbotSidebar is always live.
+            this.start_bots_polling(cx);
             // Upstream PR #2311: interface language preference is a client-local
             // appSettings key ("language"). Apply the persisted value at startup.
             if let Some(lang) = this

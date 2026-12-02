@@ -734,21 +734,77 @@ impl Native {
             // leading glyph cannot convey open/closed (pin or logo).
             let needs_chevron = pinned_proj || has_logo;
             let is_active_project = has_logo;
+            // Upstream useBotStatusLine: a bot's row carries what waits on the
+            // user, how many of its tasks run, paused, or its role when idle.
+            let bot_line: Option<String> = arr(&self.bots_snapshot, "bots")
+                .iter()
+                .find(|b| str_at(b, "id") == pid)
+                .map(|bot| {
+                    let st = str_at(bot, "status");
+                    if st == "paused" {
+                        "Paused".to_string()
+                    } else if st == "waiting" {
+                        "Waiting on you".to_string()
+                    } else if st == "working" {
+                        let running = arr(&self.bots_snapshot, "tasks")
+                            .iter()
+                            .filter(|t| {
+                                str_at(t, "botId") == pid
+                                    && matches!(str_at(get(t, "task"), "state"), "queued" | "starting" | "working")
+                            })
+                            .count();
+                        if running > 0 {
+                            format!("{running} task{} running", if running == 1 { "" } else { "s" })
+                        } else {
+                            "Working".to_string()
+                        }
+                    } else {
+                        let role = str_at(bot, "role").to_string();
+                        if role.is_empty() { "Idle".to_string() } else { role }
+                    }
+                });
+            let title_block: gpui::AnyElement = if let Some(line) = bot_line {
+                v_flex()
+                    .min_w_0()
+                    .gap_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13.))
+                            .child(str_at(project, "title").to_string()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(line),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(13.))
+                    .child(str_at(project, "title").to_string())
+                    .into_any_element()
+            };
+            let bot_row = arr(&self.bots_snapshot, "bots").iter().any(|b| str_at(b, "id") == pid);
             let mut row_head = crate::rtl::h_flex_dir()
                 .gap_1p5()
                 .items_center()
-                .h(px(28.))
+                .h(px(if bot_row { 38. } else { 28. }))
                 .mb(px(4.))
                 .child(glyph_el)
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(13.))
-                        .child(str_at(project, "title").to_string()),
-                );
+                .child(title_block);
             if needs_chevron {
                 row_head = row_head.child(
                     div()
