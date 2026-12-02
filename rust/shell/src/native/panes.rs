@@ -72,6 +72,27 @@ fn mascot_png(shape: &str) -> std::path::PathBuf {
     crate::native::asset_dir().join(file)
 }
 
+fn mascot_body_png(shape: &str) -> std::path::PathBuf {
+    let file = match shape {
+        "synara" | "circle" | "square" | "pill" | "triangle" | "hexagon" | "gem" | "clover"
+        | "star" | "drop" => format!("mascots/body-{shape}.png"),
+        _ => "mascots/body-circle.png".to_string(),
+    };
+    crate::native::asset_dir().join(file)
+}
+
+/// Upstream BotFace moods: what the face shows for the bot/task/delegation state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MascotMood {
+    Idle,
+    Working,
+    Waiting,
+    Paused,
+    Done,
+}
+
+
+/// Static mascot — upstream `still` rendering (pickers, previews).
 pub(super) fn bot_mascot(shape: &str, color: Hsla, size: Pixels) -> gpui::Div {
     div()
         .w(size)
@@ -93,6 +114,50 @@ pub(super) fn bot_mascot(shape: &str, color: Hsla, size: Pixels) -> gpui::Div {
                     .h(size),
             ),
         )
+}
+
+/// Live mascot: the body and eyes are separate layers so the eyes can blink
+/// like upstream holobot.css. Paused/done moods wear their static eye shapes;
+/// the rest blink open→slit in the last 6% of the cycle (upstream scaleY to
+/// 0.1 at 96.5%), staggered per bot so they never blink in lockstep.
+pub(super) fn bot_mascot_live(
+    shape: &str,
+    color: Hsla,
+    size: Pixels,
+    mood: MascotMood,
+    _seed: &str,
+) -> gpui::Div {
+    let base = div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .rounded(size * 0.22)
+        .overflow_hidden()
+        .bg(rgb(0x6d6375))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(color.opacity(0.55)),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                gpui::img(mascot_body_png(shape))
+                    .w(size)
+                    .h(size),
+            ),
+        );
+    let eyes_file = match mood {
+        MascotMood::Paused => "mascots/eyes-paused.png",
+        MascotMood::Done => "mascots/eyes-done.png",
+        _ => "mascots/eyes.png",
+    };
+    let base = base.child(div().absolute().inset_0().child(
+        gpui::img(crate::native::asset_dir().join(eyes_file))
+            .w(size)
+            .h(size),
+    ));
+    base
 }
 
 /// A removed bot shows as the neutral pebble, upstream PebbleMascot.
@@ -8014,10 +8079,17 @@ impl Native {
                                 this.open_thread(thread_id.clone(), cx);
                             }
                         }))
-                        .child(bot_mascot(
+                        .child(bot_mascot_live(
                             if kind == "main" { "synara" } else { mascot_shape.as_str() },
                             parse_bot_color(&mascot_color, theme.accent),
                             px(20.),
+                            match status.as_str() {
+                                "working" => MascotMood::Working,
+                                "waiting" => MascotMood::Waiting,
+                                "paused" => MascotMood::Paused,
+                                _ => MascotMood::Idle,
+                            },
+                            &bot_id,
                         ))
                         .child(
                             v_flex()

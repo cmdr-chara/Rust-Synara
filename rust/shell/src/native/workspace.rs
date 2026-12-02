@@ -318,6 +318,8 @@ impl Native {
                         str_at(get(b, "mascot"), "shape").to_string(),
                         str_at(get(b, "mascot"), "color").to_string(),
                         str_at(b, "kind").to_string(),
+                        str_at(b, "status").to_string(),
+                        str_at(b, "id").to_string(),
                     )
                 });
             let mut el = crate::rtl::h_flex_dir()
@@ -365,11 +367,19 @@ impl Native {
                     )
                 })
                 .child(
-                    if let Some((shape, color, kind)) = &bot_face {
-                        crate::native::panes::bot_mascot(
+                    if let Some((shape, color, kind, status, bot_id)) = &bot_face {
+                        let mood = match status.as_str() {
+                            "working" => crate::native::panes::MascotMood::Working,
+                            "waiting" => crate::native::panes::MascotMood::Waiting,
+                            "paused" => crate::native::panes::MascotMood::Paused,
+                            _ => crate::native::panes::MascotMood::Idle,
+                        };
+                        crate::native::panes::bot_mascot_live(
                             if kind == "main" { "synara" } else { shape.as_str() },
                             crate::native::panes::parse_bot_color(color, theme.accent),
                             px(16.),
+                            mood,
+                            bot_id,
                         )
                         .into_any_element()
                     } else {
