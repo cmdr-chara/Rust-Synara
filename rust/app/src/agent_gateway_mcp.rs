@@ -740,6 +740,22 @@ fn tool_definitions() -> Vec<Value> {
             ),
         ),
         tool(
+            "computer_attach_files",
+            "Inspect or attach 1-32 regular workspace files, up to 256 MiB total, without the clipboard. inspect reads metadata only. attach requires an explicit browser surface and observed file input: selector for integrated_browser. Existing route approvals apply. Never submits a form, launches a browser or switches profiles. Selection is not application upload acceptance; inspect the preview before separately authorized submission. Native OS file pickers are unsupported; use an observed app upload control rather than pasting a filename.",
+            object_schema(
+                json!({
+                    "action":{"type":"string","enum":["inspect","attach"]},
+                    "files":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}},
+                    "surface":{"type":"string","enum":["integrated_browser","computer_browser"]},
+                    "target_id":{"type":"string"},
+                    "tab_id":{"type":"string"},
+                    "ref":{"type":"string"},
+                    "selector":{"type":"string"},
+                }),
+                &["action","files"],
+            ),
+        ),
+        tool(
             "computer_launch_app",
             "Launch a macOS application by exact app name, then inspect fresh state rather than assuming readiness.",
             object_schema(
@@ -1386,8 +1402,242 @@ async fn computer_verify_state(args: &Value, thread: Option<&str>) -> Result<Val
     }))
 }
 
+
+// ---- computer_attach_files (upstream #1916 computerAttachmentTools) ----
+//
+// Metadata-only preflight. The hosts still revalidate immediately before
+// input; this layer rejects symlink components, directories, special files,
+// duplicate canonical paths and excessive payloads without opening or
+// reading file contents.
+
+const ATTACH_MAX_FILES: usize = 32;
+const ATTACH_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+fn attach_invalid(message: &str) -> String {
+    format!("attachment_invalid_input: {message}")
+}
+
+fn contained_path(root: &std::path::Path, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    // Both sides are expected canonical or root-joined; lexical normalization
+    // handles the not-yet-canonical input by stripping what prefix matches and
+    // rejecting any `..` component, exactly like upstream's relative() guard.
+    let normalized: std::path::PathBuf = path.components().collect();
+    let normalized_root: std::path::PathBuf = root.components().collect();
+    // Note: Rust components() normalize `.` but keep `..` as ParentDir, so
+    // containment must reject parent references explicitly, like upstream's
+    // relative() guard.
+    let bad_rel = |rel: &std::path::Path| {
+        rel.as_os_str().is_empty()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+    };
+    if let Ok(rel) = normalized.strip_prefix(&normalized_root) {
+        if bad_rel(rel) {
+            return Err(attach_invalid(
+                "Files must be regular files inside the active workspace.",
+            ));
+        }
+        return Ok(rel.to_path_buf());
+    }
+    // Tolerate non-canonical roots (e.g. symlinked /tmp on macOS): fall back
+    // to component-wise comparison after joining.
+    let rel_str = normalized.to_string_lossy().to_string();
+    let root_str = normalized_root.to_string_lossy().to_string();
+    if rel_str.starts_with(&root_str) {
+        let rest = rel_str[root_str.len()..].trim_start_matches('/');
+        if !rest.is_empty() && !rest.split('/').any(|part| part == "..") {
+            return Ok(std::path::PathBuf::from(rest));
+        }
+    }
+    Err(attach_invalid(
+        "Files must be regular files inside the active workspace.",
+    ))
+}
+
+#[derive(Debug)]
+struct AttachmentFile {
+    path: std::path::PathBuf,
+    relative_path: String,
+    name: String,
+    byte_len: u64,
+}
+
+fn inspect_attachment_files(
+    workspace_root: &std::path::Path,
+    raw_files: &[Value],
+) -> Result<Vec<AttachmentFile>, String> {
+    if raw_files.is_empty() || raw_files.len() > ATTACH_MAX_FILES {
+        return Err(attach_invalid("files must contain 1-32 workspace paths."));
+    }
+    let root = workspace_root
+        .canonicalize()
+        .map_err(|_| attach_invalid("The active workspace root is unavailable."))?;
+    let mut files = Vec::new();
+    let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    let mut total_bytes: u64 = 0;
+    for raw in raw_files {
+        let raw_str = raw.as_str().unwrap_or("");
+        if raw_str.trim().is_empty() || raw_str.len() > 4096 || raw_str.contains('\0') {
+            return Err(attach_invalid(
+                "Each file path must be nonempty text without NUL, at most 4096 characters.",
+            ));
+        }
+        let input = std::path::PathBuf::from(raw_str);
+        let resolved = if input.is_absolute() {
+            input.clone()
+        } else {
+            // Join against the canonical root so strip_prefix lines up even on
+            // hosts where the workspace path itself passes through a symlink
+            // (macOS /var -> /private/var).
+            root.join(&input)
+        };
+        let rel = contained_path(&root, &resolved)?;
+        // Walk every component: a symlink anywhere in the chain is rejected,
+        // matching upstream exactly.
+        let mut current = root.clone();
+        for part in rel.components() {
+            current.push(part.as_os_str());
+            let meta = std::fs::symlink_metadata(&current)
+                .map_err(|_| attach_invalid("Attachment paths must exist inside the workspace."))?;
+            if meta.file_type().is_symlink() {
+                return Err(attach_invalid(
+                    "Symlink files and directories are not supported for attachments.",
+                ));
+            }
+        }
+        let canonical = current
+            .canonicalize()
+            .map_err(|_| attach_invalid("Attachment paths must exist inside the workspace."))?;
+        contained_path(&root, &canonical)?;
+        let info = std::fs::symlink_metadata(&canonical)
+            .map_err(|_| attach_invalid("Attachment paths must exist inside the workspace."))?;
+        if !info.is_file() {
+            return Err(attach_invalid(
+                "Attachment paths must name regular files, not directories or devices.",
+            ));
+        }
+        if seen.contains(&canonical) {
+            return Err(attach_invalid(
+                "The same file cannot be attached twice in one call.",
+            ));
+        }
+        seen.insert(canonical.clone());
+        total_bytes = total_bytes.saturating_add(info.len());
+        if total_bytes > ATTACH_MAX_TOTAL_BYTES {
+            return Err(attach_invalid(
+                "Attachments exceed the 256 MiB per-call limit.",
+            ));
+        }
+        files.push(AttachmentFile {
+            relative_path: contained_path(&root, &canonical)?
+                .to_string_lossy()
+                .to_string(),
+            name: canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            byte_len: info.len(),
+            path: canonical,
+        });
+    }
+    Ok(files)
+}
+
+/// The caller thread's workspace root: worktree first, then the thread's
+/// working directory, then the project root — same resolution as the
+/// synara-tool family.
+fn attach_workspace_root(thread: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let Some(thread_id) = thread else {
+        return Err(
+            "computer_attach_files needs a thread-scoped caller so the workspace is known."
+                .to_string(),
+        );
+    };
+    let conn = crate::orchestration_engine::open_state_rw_pub()
+        .map_err(|_| "state.sqlite is unavailable".to_string())?;
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(t.worktree_path, t.working_directory,              (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id))              FROM projection_threads t WHERE t.thread_id = ?1",
+            rusqlite::params![thread_id],
+            |r| r.get(0),
+        )
+        .ok();
+    root.map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "The caller thread has no workspace root.".to_string())
+}
+
+async fn computer_attach_files(args: &Value, thread: Option<&str>) -> Result<Value, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| attach_invalid("action is required: inspect or attach."))?;
+    let raw_files: Vec<Value> = args
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let root = attach_workspace_root(thread)?;
+    let files = inspect_attachment_files(&root, &raw_files)?;
+    if action == "inspect" {
+        return Ok(json!({
+            "inspected": files.iter().map(|f| json!({
+                "path": f.path.to_string_lossy(),
+                "relativePath": f.relative_path,
+                "name": f.name,
+                "byteLength": f.byte_len,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    if action != "attach" {
+        return Err(attach_invalid("action must be inspect or attach."));
+    }
+    let surface = args
+        .get("surface")
+        .and_then(Value::as_str)
+        .ok_or_else(|| attach_invalid("attach requires an explicit surface."))?;
+    match surface {
+        "integrated_browser" => {
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    attach_invalid("integrated_browser attach requires the observed file input selector.")
+                })?;
+            let paths: Vec<String> = files
+                .iter()
+                .map(|f| f.path.to_string_lossy().to_string())
+                .collect();
+            let upload_args = json!({
+                "selector": selector,
+                "files": paths,
+            });
+            let out = crate::browser_automation::call_browser_tool("browser_upload", &upload_args, thread).await?;
+            Ok(json!({
+                "attached": files.iter().map(|f| json!({
+                    "relativePath": f.relative_path,
+                    "name": f.name,
+                    "byteLength": f.byte_len,
+                })).collect::<Vec<_>>(),
+                "surface": "integrated_browser",
+                "receipt": out,
+            }))
+        }
+        "computer_browser" => Err(
+            "computer_browser attach is unavailable in this build: the native computer-browser route is not part of the Rust port yet."
+                .to_string(),
+        ),
+        other => Err(attach_invalid(&format!(
+            "surface must be integrated_browser or computer_browser, got {other}."
+        ))),
+    }
+}
+
 async fn call_simple_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Value, String> {
     match name {
+        "computer_attach_files" => computer_attach_files(args, thread).await,
         "computer_help" => computer_help(args),
         "computer_list_windows" => native_call_scoped("computer.listWindows", &json!({}), thread),
         "computer_verify_state" => computer_verify_state(args, thread).await,
@@ -2370,5 +2620,63 @@ mod computer_scope_tests {
             "computer_write_clipboard",
             &json!({})
         ));
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    fn fixture(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("synara-attach-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.txt"), "alpha").unwrap();
+        std::fs::write(base.join("sub/b.txt"), "beta").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("a.txt"), base.join("link.txt")).unwrap();
+        base
+    }
+
+    #[test]
+    fn inspect_accepts_regular_workspace_files() {
+        let base = fixture("accept");
+        let files = inspect_attachment_files(&base, &[json!("a.txt"), json!("sub/b.txt")]).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "a.txt");
+        assert_eq!(files[0].byte_len, 5);
+        assert!(files[0].relative_path.ends_with("a.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inspect_rejects_symlink_components() {
+        let base = fixture("symlink");
+        let err = inspect_attachment_files(&base, &[json!("link.txt")]).unwrap_err();
+        assert!(err.contains("Symlink"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inspect_rejects_escape_and_duplicates() {
+        let base = fixture("escape");
+        let err = inspect_attachment_files(&base, &[json!("../outside.txt")]).unwrap_err();
+        assert!(err.contains("inside the active workspace"), "{err}");
+        let err = inspect_attachment_files(&base, &[json!("a.txt"), json!("a.txt")]).unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+        let err = inspect_attachment_files(&base, &[json!("sub")]).unwrap_err();
+        assert!(err.contains("regular files"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inspect_rejects_overcount_and_missing() {
+        let base = fixture("count");
+        let many: Vec<Value> = (0..33).map(|i| json!(format!("f{i}.txt"))).collect();
+        let err = inspect_attachment_files(&base, &many).unwrap_err();
+        assert!(err.contains("1-32"), "{err}");
+        let err = inspect_attachment_files(&base, &[json!("missing.txt")]).unwrap_err();
+        assert!(err.contains("exist"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
