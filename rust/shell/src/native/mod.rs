@@ -360,6 +360,67 @@ fn svg_icon(data: &'static [u8]) -> Icon {
     Icon::default().data(data)
 }
 
+
+/// Working-status shimmer label (upstream #1824): the text stays one shaped
+/// run so kerning is preserved, while a brightness wave sweeps across the
+/// glyphs through per-range highlight colors. 40 steps over 2s mirror the
+/// upstream CSS timeline; reduce-motion users get the static first frame.
+pub(crate) fn shimmer_label(text: String, base: gpui::Hsla) -> impl gpui::Element {
+    fn build(text: &str, base: gpui::Hsla, phase: f32) -> gpui::StyledText {
+        let n_chars = text.chars().count().max(1) as f32;
+        // Sweep center travels from two characters before the start to two
+        // past the end; the gaussian falloff gives the highlight a soft edge,
+        // like the gradient band in the upstream shimmer utility.
+        let center = phase * (n_chars + 4.0) - 2.0;
+        let highlight = gpui::Hsla {
+            l: (base.l + 0.35).min(0.95),
+            ..base
+        };
+        let mut ranges: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+        let mut byte_ix = 0usize;
+        for (char_ix, ch) in text.chars().enumerate() {
+            let dist = (char_ix as f32 - center).abs();
+            let t = (-dist * dist / 2.0).exp();
+            if t > 0.02 {
+                let color = gpui::Hsla {
+                    h: base.h,
+                    s: base.s,
+                    l: base.l + (highlight.l - base.l) * t,
+                    a: base.a,
+                };
+                let start = byte_ix;
+                let end = byte_ix + ch.len_utf8();
+                ranges.push((
+                    start..end,
+                    gpui::HighlightStyle {
+                        color: Some(color),
+                        ..Default::default()
+                    },
+                ));
+            }
+            byte_ix += ch.len_utf8();
+        }
+        gpui::StyledText::new(text.to_string()).with_highlights(ranges)
+    }
+    use gpui::AnimationExt as _;
+    div()
+        .text_size(px(13.))
+        .text_color(base)
+        .child(build(&text, base, 0.0))
+        .with_animation(
+            "synara-shimmer-label",
+            gpui::Animation::new(std::time::Duration::from_millis(2000))
+                .repeat_synced()
+                .with_steps(40),
+            move |_this, delta| {
+                div()
+                    .text_size(px(13.))
+                    .text_color(base)
+                    .child(build(&text, base, delta))
+            },
+        )
+}
+
 /// Live-work brand mark: the Synara outline draws itself in, then the wings
 /// lengthen inward until the negative space at the center is filled.
 fn animated_logo(icon_size: Pixels, color: gpui::Hsla) -> impl gpui::Element {

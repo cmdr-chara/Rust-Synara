@@ -3438,12 +3438,10 @@ impl Native {
                             .items_center()
                             .py(px(2.))
                             .child(animated_logo(px(14.), theme.primary))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(live_label.unwrap_or_else(|| "Thinking".to_string())),
-                            ),
+                            .child(super::shimmer_label(
+                                live_label.unwrap_or_else(|| "Thinking".to_string()),
+                                theme.muted_foreground,
+                            )),
                     ),
                 ),
             );
