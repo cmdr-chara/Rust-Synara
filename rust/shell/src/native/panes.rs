@@ -125,7 +125,7 @@ pub(super) fn bot_mascot_live(
     color: Hsla,
     size: Pixels,
     mood: MascotMood,
-    _seed: &str,
+    seed: &str,
 ) -> gpui::Div {
     let base = div()
         .w(size)
@@ -152,12 +152,39 @@ pub(super) fn bot_mascot_live(
         MascotMood::Done => "mascots/eyes-done.png",
         _ => "mascots/eyes.png",
     };
-    let base = base.child(div().absolute().inset_0().child(
-        gpui::img(crate::native::asset_dir().join(eyes_file))
-            .w(size)
-            .h(size),
-    ));
-    base
+    let eyes_div = move |file: &str| {
+        div().absolute().inset_0().child(
+            gpui::img(crate::native::asset_dir().join(file))
+                .w(size)
+                .h(size),
+        )
+    };
+    if matches!(mood, MascotMood::Paused | MascotMood::Done) {
+        return base.child(eyes_div(eyes_file));
+    }
+    // Blink (upstream holobot.css): open eyes for the first 94% of the cycle,
+    // slit for the last 6%, one cycle every few seconds. The period is derived
+    // from the bot seed so rows never blink in lockstep, like upstream's
+    // per-bot animation-delay. with_steps re-renders only on step boundaries,
+    // so a 100ms-stepped 4.2-6.2s cycle costs nothing while open.
+    use gpui::AnimationExt as _;
+    let hash = seed.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    let period_ms = 4200 + (hash % 2000) as u64;
+    let steps = (period_ms / 100) as usize;
+    let animated = eyes_div(eyes_file).with_animation(
+        format!("mascot-blink-{seed}"),
+        gpui::Animation::new(std::time::Duration::from_millis(period_ms))
+            .repeat_synced()
+            .with_steps(steps),
+        move |_this, delta| {
+            if delta < 0.94 {
+                eyes_div("mascots/eyes.png")
+            } else {
+                eyes_div("mascots/eyes-closed.png")
+            }
+        },
+    );
+    base.child(animated)
 }
 
 /// A removed bot shows as the neutral pebble, upstream PebbleMascot.
