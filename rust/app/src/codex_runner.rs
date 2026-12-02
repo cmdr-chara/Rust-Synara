@@ -1371,9 +1371,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         });
         if let Some(model) = selected_model.as_deref() {
             turn_params["model"] = json!(model);
-            if model == "gpt-5.3-codex-spark" {
-                turn_params["summary"] = json!("none");
-            }
         }
         if let Some(effort) = selected_effort.as_deref() {
             turn_params["effort"] = json!(effort);
@@ -1384,7 +1381,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         let plan_mode = interaction_mode == "plan";
         let collaboration_model = selected_model
             .clone()
-            .unwrap_or_else(|| "gpt-5.3-codex".to_string());
+            .unwrap_or_else(|| "gpt-6.2-sol".to_string());
         turn_params["collaborationMode"] = json!({
             "mode": if plan_mode { "plan" } else { "default" },
             "settings": {

@@ -1125,17 +1125,9 @@ fn resolve_devin_selected_model(model_selection: &Value) -> Option<String> {
     if let Some(resolved) = resolve_devin_runtime_variant(model, model_selection) {
         return Some(resolved);
     }
-    let fast_mode = model_selection
-        .pointer("/options/fastMode")
-        .and_then(Value::as_bool);
-    let resolved = match (model, fast_mode) {
-        ("swe-1-6", Some(true)) => "swe-1-6-fast",
-        ("swe-1-7", Some(true)) => "swe-1-7-lightning",
-        ("swe-1-6-fast", Some(false)) => "swe-1-6",
-        ("swe-1-7-lightning", Some(false)) => "swe-1-7",
-        _ => model,
-    };
-    Some(resolved.to_string())
+    // SWE 1.x fast variants are retired: fast mode is now expressed by the
+    // lightning variants of the current families, picked directly.
+    Some(model.to_string())
 }
 
 fn selected_acp_model(provider: &str, model_selection: &Value) -> Option<String> {
@@ -2865,11 +2857,11 @@ pub(crate) fn discover_copilot_models(cwd: &str) -> Result<Value, WsErr> {
     Ok(json!({
         "models": [
             {"slug": "auto", "name": "Auto (Copilot picks)"},
+            {"slug": "gpt-6.2-sol", "name": "GPT-6.2 Sol"},
             {"slug": "gpt-5.6-sol", "name": "GPT-5.6 Sol"},
-            {"slug": "gpt-5.5", "name": "GPT-5.5"},
-            {"slug": "claude-sonnet-4.6", "name": "Claude Sonnet 4.6"},
-            {"slug": "claude-opus-4.6", "name": "Claude Opus 4.6"},
-            {"slug": "gemini-3-pro", "name": "Gemini 3 Pro"}
+            {"slug": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5"},
+            {"slug": "claude-opus-5.5", "name": "Claude Opus 5.5"},
+            {"slug": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}
         ],
         "source": "copilot.static",
         "cached": false,
@@ -5900,6 +5892,7 @@ mod tests {
         assert_eq!(extract_proposed_plan_markdown("# Plan without tags"), None);
     }
 
+    #[test]
     fn devin_model_selection_resolves_discovered_runtime_variants() {
         let script =
             std::env::temp_dir().join(format!("synara-devin-models-test-{}", std::process::id()));

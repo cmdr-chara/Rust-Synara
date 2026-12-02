@@ -962,12 +962,30 @@ fn devin_static_models() -> Vec<Value> {
         }),
         json!({"slug":"adaptive","name":"Adaptive"}),
         json!({
-            "slug":"swe-1-6","name":"SWE 1.6","supportsFastMode":true,
-            "modelVariants":[{"model":"swe-1-6","fastMode":false},{"model":"swe-1-6-fast","fastMode":true}],
+            "slug":"swe-2","name":"SWE 2","defaultReasoningEffort":"high",
+            "supportedReasoningEfforts":[
+                {"value":"medium","label":"Medium"},
+                {"value":"high","label":"High"},
+                {"value":"max","label":"Max"},
+            ],
+            "modelVariants":[
+                {"model":"swe-2-medium","reasoningEffort":"medium"},
+                {"model":"swe-2-high","reasoningEffort":"high"},
+                {"model":"swe-2-max","reasoningEffort":"max"},
+            ],
         }),
         json!({
-            "slug":"swe-1-7","name":"SWE 1.7","supportsFastMode":true,
-            "modelVariants":[{"model":"swe-1-7","fastMode":false},{"model":"swe-1-7-lightning","fastMode":true}],
+            "slug":"swe-2-flash","name":"SWE 2 Flash","defaultReasoningEffort":"medium",
+            "supportedReasoningEfforts":[
+                {"value":"medium","label":"Medium"},
+                {"value":"high","label":"High"},
+                {"value":"max","label":"Max"},
+            ],
+            "modelVariants":[
+                {"model":"swe-2-flash-medium","reasoningEffort":"medium"},
+                {"model":"swe-2-flash-high","reasoningEffort":"high"},
+                {"model":"swe-2-flash-max","reasoningEffort":"max"},
+            ],
         }),
     ]
 }

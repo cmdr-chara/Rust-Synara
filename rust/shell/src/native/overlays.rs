@@ -1866,7 +1866,7 @@ impl Native {
                         ("swe-2-1".into(), "SWE 2.1".into(), "devin".into()),
                         ("adaptive".into(), "Adaptive".into(), "devin".into()),
                         ("swe-2".into(), "SWE 2".into(), "devin".into()),
-                        ("swe-1.7".into(), "SWE 1.7".into(), "devin".into()),
+                        ("swe-2-flash".into(), "SWE 2 Flash".into(), "devin".into()),
                         ("devin-small".into(), "Devin Small".into(), "devin".into()),
                     ],
                     "devinCloud" => vec![(
@@ -1881,13 +1881,13 @@ impl Native {
                             "claudeAgent".into(),
                         ),
                         (
-                            "claude-sonnet-5".into(),
-                            "Sonnet 5".into(),
+                            "claude-sonnet-5-5".into(),
+                            "Sonnet 5.5".into(),
                             "claudeAgent".into(),
                         ),
                         (
-                            "claude-haiku-5".into(),
-                            "Haiku 5".into(),
+                            "claude-haiku-5-5".into(),
+                            "Haiku 5.5".into(),
                             "claudeAgent".into(),
                         ),
                     ],
@@ -1898,12 +1898,9 @@ impl Native {
                     )],
                     _ => vec![
                         ("gpt-6.2-sol".into(), "Sol 6.2".into(), "codex".into()),
-                        ("gpt-6-astra".into(), "6 Astra".into(), "codex".into()),
-                        ("gpt-6-sol".into(), "6 Sol".into(), "codex".into()),
+                        ("gpt-6.2-astra".into(), "Astra 6.2".into(), "codex".into()),
+                        ("gpt-6.1-terra".into(), "Terra 6.1".into(), "codex".into()),
                         ("gpt-6-luna".into(), "6 Luna".into(), "codex".into()),
-                        ("gpt-5.4".into(), "5.4".into(), "codex".into()),
-                        ("gpt-5.4-mini".into(), "5.4 Mini".into(), "codex".into()),
-                        ("gpt-5.3-codex".into(), "5.3 Codex".into(), "codex".into()),
                     ],
                 })
                 .into_iter()
