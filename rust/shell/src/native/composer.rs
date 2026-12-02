@@ -303,7 +303,7 @@ impl Native {
                     this.snapshot = Some(s);
                 }
                 if let Some(d) = d {
-                    this.adopt_thread_detail(Some(d));
+                    this.adopt_thread_detail(Some(d), cx);
                     this.prefetch_md_images(cx);
                 }
                 cx.notify();
@@ -354,7 +354,7 @@ impl Native {
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if let Some(d) = d {
-                    this.adopt_thread_detail(Some(d));
+                    this.adopt_thread_detail(Some(d), cx);
                 }
                 cx.notify();
             });
@@ -426,7 +426,7 @@ impl Native {
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if let Some(d) = d {
-                    this.adopt_thread_detail(Some(d));
+                    this.adopt_thread_detail(Some(d), cx);
                 }
                 cx.notify();
             });
@@ -585,7 +585,7 @@ impl Native {
             let _ = this.update(cx, |this: &mut Self, cx| {
                 this.pi_responding = false;
                 if let Some(d) = d {
-                    this.adopt_thread_detail(Some(d));
+                    this.adopt_thread_detail(Some(d), cx);
                 }
                 cx.notify();
             });
@@ -629,7 +629,7 @@ impl Native {
                     .spawn(async move { c.call("orchestration.getThreadDetailSnapshot", p) })
                     .await;
                 let _ = this.update(cx, |this: &mut Self, cx| {
-                    this.adopt_thread_detail(d);
+                    this.adopt_thread_detail(d, cx);
                     cx.notify();
                 });
             }
@@ -745,6 +745,13 @@ impl Native {
             );
         }
         for (i, m) in messages.iter().enumerate() {
+            // Internal SynBot prompts (delegation briefs and reports) wake the
+            // bot; upstream never renders them — the baton/report cards carry
+            // the user-visible shape of the same hand-off.
+            let message_id = str_at(m, "id");
+            if message_id.starts_with("synbot:report:") || message_id.starts_with("synbot:delegation:") {
+                continue;
+            }
             let role = str_at(m, "role");
             let mut text = str_at(m, "text").to_string();
             if text.trim().is_empty() {
@@ -2000,7 +2007,10 @@ impl Native {
         let mut run: Vec<Value> = Vec::new();
         for a in activities {
             let reasoning_boundary = str_at(get(&a, "payload"), "itemType") == "reasoning";
-            if ui_exchanges.contains_key(str_at(&a, "id")) || reasoning_boundary {
+            // SynBot hand-off/report cards are the transcript's own beats, never
+            // folded into the collapsed tool group (upstream BatonCard parity).
+            let synbot_boundary = str_at(&a, "kind").starts_with("synbot.");
+            if ui_exchanges.contains_key(str_at(&a, "id")) || reasoning_boundary || synbot_boundary {
                 if !run.is_empty() {
                     segments.push(std::mem::take(&mut run));
                 }
@@ -3470,7 +3480,7 @@ impl Native {
                     let _ = this.update(cx, |this: &mut Self, cx| {
                         this.sending = false;
                         if let Some(d) = d {
-                            this.adopt_thread_detail(Some(d));
+                            this.adopt_thread_detail(Some(d), cx);
                         }
                         cx.notify();
                     });
@@ -3507,7 +3517,7 @@ impl Native {
                     .await;
                 let _ = this.update(cx, |this: &mut Self, cx| {
                     if let Some(d) = d {
-                        this.adopt_thread_detail(Some(d));
+                        this.adopt_thread_detail(Some(d), cx);
                     }
                     this.drain_queued(cx);
                     cx.notify();
@@ -3710,7 +3720,7 @@ impl Native {
                     this.open_thread(tid.clone(), cx);
                 }
                 if let Some(d) = d {
-                    this.adopt_thread_detail(Some(d));
+                    this.adopt_thread_detail(Some(d), cx);
                     this.transcript_scroll.scroll_to_bottom();
                 }
                 cx.notify();

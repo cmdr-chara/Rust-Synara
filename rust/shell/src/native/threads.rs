@@ -28,7 +28,7 @@ use super::thread_cache::{
 };
 
 impl Native {
-    pub(super) fn adopt_thread_detail(&mut self, detail: Option<Value>) {
+    pub(super) fn adopt_thread_detail(&mut self, detail: Option<Value>, cx: &mut Context<Self>) {
         if let Some(value) = detail.as_ref() {
             let thread = get(value, "thread");
             let thread_id = str_at(thread, "id");
@@ -43,6 +43,25 @@ impl Native {
                     queue_thread_detail_cache_write(thread_id.to_string(), value.clone());
                 }
             }
+        }
+        // Baton/report cards resolve bot names and faces from bots_snapshot;
+        // thread views never opened the hubs pane, so fetch it lazily the
+        // first time a synbot activity shows up.
+        let needs_bots = detail
+            .as_ref()
+            .and_then(|d| d.get("thread"))
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+            .map(|acts| {
+                acts.iter().any(|a| {
+                    a.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with("synbot."))
+                })
+            })
+            .unwrap_or(false);
+        if needs_bots && self.bots_snapshot.is_null() {
+            self.fetch_bots(cx);
         }
         self.detail = detail;
     }
@@ -94,7 +113,7 @@ impl Native {
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if this.selected_thread.as_deref() == Some(tid.as_str()) {
-                    this.adopt_thread_detail(detail);
+                    this.adopt_thread_detail(detail, cx);
                     this.transcript_scroll.scroll_to_bottom();
                     this.prefetch_md_images(cx);
                 }
@@ -142,7 +161,7 @@ impl Native {
                         let off = this.transcript_scroll.offset();
                         let max = this.transcript_scroll.max_offset();
                         let at_bottom = max.y + off.y <= px(120.);
-                        this.adopt_thread_detail(d);
+                        this.adopt_thread_detail(d, cx);
                         if at_bottom {
                             this.transcript_scroll.scroll_to_bottom();
                         }
