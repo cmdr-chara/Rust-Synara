@@ -247,10 +247,86 @@ fn mcp_content(value: &Value) -> Vec<Value> {
     content
 }
 
+const SPILL_THRESHOLD_BYTES: usize = 24 * 1024;
+const SPILL_HEAD_BYTES: usize = 10 * 1024;
+const SPILL_TAIL_BYTES: usize = 4 * 1024;
+
+fn spill_dir() -> std::path::PathBuf {
+    let base = std::env::var("SYNARA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("tmp").join("tool-spills")
+}
+
+fn utf8_floor(s: &str, mut at: usize) -> usize {
+    while at > 0 && !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn utf8_ceil(s: &str, mut at: usize) -> usize {
+    while at < s.len() && !s.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
+/// Large tool results spill to a file instead of inflating the agent's
+/// context, upstream the pattern Droid popularized: inline head+tail preview,
+/// full output on disk, and guidance to read it in slices instead of
+/// re-running the tool. Image results stay inline so the model can see them.
 fn tool_json(value: Value) -> Value {
+    let serialized = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    let has_image = value
+        .get("bytesBase64")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .is_some()
+        || value
+            .pointer("/screenshot/bytesBase64")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .is_some();
+    if serialized.len() <= SPILL_THRESHOLD_BYTES || has_image {
+        return json!({
+            "content": mcp_content(&value),
+            "structuredContent": value,
+        });
+    }
+    static SPILL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SPILL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let dir = spill_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("tool-result-{millis}-{seq}.json"));
+    let written = std::fs::write(&path, &serialized).is_ok();
+    let head_end = utf8_floor(&serialized, SPILL_HEAD_BYTES.min(serialized.len()));
+    let tail_start = utf8_ceil(&serialized, serialized.len().saturating_sub(SPILL_TAIL_BYTES));
+    let envelope = if written {
+        json!({
+            "truncated": true,
+            "outputBytes": serialized.len(),
+            "outputFile": path.to_string_lossy(),
+            "preview": &serialized[..head_end],
+            "tail": &serialized[tail_start..],
+            "guidance": "Result too large to return inline. The full JSON output is in outputFile: read it in slices or search it with rg instead of re-running the tool.",
+        })
+    } else {
+        json!({
+            "truncated": true,
+            "outputBytes": serialized.len(),
+            "preview": &serialized[..head_end],
+            "tail": &serialized[tail_start..],
+            "guidance": "Result too large to return inline and the spill file could not be written; narrow the tool arguments and retry.",
+        })
+    };
     json!({
-        "content": mcp_content(&value),
-        "structuredContent": value,
+        "content": mcp_content(&envelope),
+        "structuredContent": envelope,
     })
 }
 
@@ -2096,6 +2172,58 @@ async fn computer_wait(args: &Value, thread: Option<&str>) -> Result<Value, Stri
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn small_results_stay_inline() {
+        let value = json!({"ok": true, "items": [1, 2, 3]});
+        let out = tool_json(value);
+        assert!(out.get("structuredContent").and_then(|v| v.get("ok")).is_some());
+        assert!(out
+            .get("structuredContent")
+            .and_then(|v| v.get("truncated"))
+            .is_none());
+    }
+
+    #[test]
+    fn large_results_spill_to_file_with_preview_and_tail() {
+        let big = "x".repeat(40 * 1024);
+        let value = json!({"log": big});
+        let out = tool_json(value);
+        let sc = out.get("structuredContent").cloned().unwrap();
+        assert_eq!(sc.get("truncated").and_then(Value::as_bool), Some(true));
+        let bytes = sc.get("outputBytes").and_then(Value::as_u64).unwrap();
+        assert!(bytes > 40 * 1024);
+        let file = sc.get("outputFile").and_then(Value::as_str).unwrap_or("");
+        assert!(!file.is_empty(), "spill file path present");
+        let on_disk = std::fs::read_to_string(file).expect("spill file readable");
+        assert_eq!(on_disk.len() as u64, bytes);
+        let preview = sc.get("preview").and_then(Value::as_str).unwrap();
+        let tail = sc.get("tail").and_then(Value::as_str).unwrap();
+        assert!(preview.len() <= SPILL_HEAD_BYTES);
+        assert!(tail.len() <= SPILL_TAIL_BYTES + 4);
+        assert!(sc.get("guidance").and_then(Value::as_str).unwrap().contains("outputFile"));
+        // the inline result is far smaller than the original
+        assert!(serde_json::to_string(&out).unwrap().len() < bytes as usize);
+    }
+
+    #[test]
+    fn multibyte_spill_does_not_panic_on_char_boundaries() {
+        let big = "é".repeat(30 * 1024);
+        let value = json!({"log": big});
+        let out = tool_json(value);
+        let sc = out.get("structuredContent").cloned().unwrap();
+        assert_eq!(sc.get("truncated").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn image_results_stay_inline_regardless_of_size() {
+        let big = "a".repeat(60 * 1024);
+        let value = json!({"mimeType": "image/png", "bytesBase64": big});
+        let out = tool_json(value);
+        let sc = out.get("structuredContent").cloned().unwrap();
+        assert!(sc.get("bytesBase64").is_some(), "image not spilled");
+        assert!(sc.get("truncated").is_none());
+    }
 
     #[test]
     fn fallback_definitions_stay_inside_antigravity_budget() {
