@@ -1854,13 +1854,46 @@ impl Native {
             };
             // Rows: the open provider tab's catalog slice, or its seeded list.
             let active_prov = self.model_picker_provider.clone();
-            let mut rows: Vec<(String, String, String, String)> = self
-                .model_catalog
-                .iter()
-                .filter(|(_, _, prov, _)| *prov == active_prov)
-                .cloned()
-                .collect();
-            if rows.is_empty() {
+            // Saved composer presets (upstream "starred" tab): each preset is
+            // {provider, modelSlug, displayName, instance, effort} persisted
+            // under settings.composerModelPresets.
+            let presets: Vec<Value> = get(
+                get(&self.settings_data, "settings"),
+                "composerModelPresets",
+            )
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+            let mut rows: Vec<(String, String, String, String)> = if active_prov == "__starred" {
+                presets
+                    .iter()
+                    .filter_map(|p| {
+                        let slug = p.get("modelSlug").and_then(Value::as_str)?;
+                        let prov = p.get("provider").and_then(Value::as_str)?;
+                        if slug.is_empty() || prov.is_empty() {
+                            return None;
+                        }
+                        let name = p
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(slug)
+                            .to_string();
+                        let inst = p
+                            .get("instance")
+                            .and_then(Value::as_str)
+                            .unwrap_or(prov)
+                            .to_string();
+                        Some((slug.to_string(), name, prov.to_string(), inst))
+                    })
+                    .collect()
+            } else {
+                self.model_catalog
+                    .iter()
+                    .filter(|(_, _, prov, _)| *prov == active_prov)
+                    .cloned()
+                    .collect()
+            };
+            if rows.is_empty() && active_prov != "__starred" {
                 rows = (match active_prov.as_str() {
                     "devin" => vec![
                         ("swe-2-1".into(), "SWE 2.1".into(), "devin".into()),
@@ -1929,6 +1962,14 @@ impl Native {
                 let name_c = name.clone();
                 let prov_c = prov.clone();
                 let inst_c = inst.clone();
+                let is_preset = presets.iter().any(|p| {
+                    p.get("modelSlug").and_then(Value::as_str) == Some(slug.as_str())
+                        && p.get("provider").and_then(Value::as_str) == Some(prov.as_str())
+                });
+                let star_slug = slug.clone();
+                let star_name = name.clone();
+                let star_prov = prov.clone();
+                let star_inst = inst.clone();
                 let star_rows = crate::rtl::h_flex_dir()
                     .gap_1()
                     .items_center()
@@ -1958,7 +1999,35 @@ impl Native {
                                     .child(hint),
                             ),
                     )
-                    .child(svg_icon(icons::STAR).size(px(14.)).text_color(muted_fg));
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("mp-star-{slug}").into()))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(
+                                    move |this, _ev: &gpui::MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_model_preset(
+                                            star_prov.clone(),
+                                            star_slug.clone(),
+                                            star_name.clone(),
+                                            star_inst.clone(),
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            )
+                            .child(
+                                svg_icon(if is_preset { icons::STAR_FILLED } else { icons::STAR })
+                                    .size(px(14.))
+                                    .text_color(if is_preset {
+                                        accent_orange
+                                    } else {
+                                        muted_fg
+                                    }),
+                            ),
+                    );
                 let row = crate::rtl::h_flex_dir()
                     .id(ElementId::Name(format!("mp-{slug}").into()))
                     .w_full()
@@ -1992,6 +2061,31 @@ impl Native {
                         }
                         this.composer_model = (prov_c.clone(), slug_c.clone(), name_c.clone(), inst_c.clone());
                         this.composer_model_defaulted = false;
+                        // A preset carries its effort: re-resolve the saved
+                        // label against this model's ladder.
+                        let preset_effort = get(
+                            get(&this.settings_data, "settings"),
+                            "composerModelPresets",
+                        )
+                        .as_array()
+                        .and_then(|arr| {
+                            arr.iter().find(|p| {
+                                p.get("modelSlug").and_then(Value::as_str) == Some(slug_c.as_str())
+                                    && p.get("provider").and_then(Value::as_str)
+                                        == Some(prov_c.as_str())
+                            })
+                        })
+                        .and_then(|p| p.get("effort").and_then(Value::as_str))
+                        .map(str::to_string);
+                        if let Some(effort_label) = preset_effort {
+                            let ladder = this.effort_ladder_for(&prov_c, &slug_c);
+                            if let Some(idx) = ladder
+                                .iter()
+                                .position(|(_, label)| *label == effort_label)
+                            {
+                                this.composer_effort_idx = idx;
+                            }
+                        }
                         this.model_picker_open = false;
                         cx.notify();
                     }))
@@ -2088,8 +2182,10 @@ impl Native {
                         .gap(px(4.))
                         .border_b_1()
                         .border_color(theme.border.opacity(0.5))
-                        .child(
-                            div()
+                        .child({
+                            let starred_active = active_prov == "__starred";
+                            let mut star_tab = div()
+                                .id(ElementId::Name("mp-tab-starred".into()))
                                 .h(px(28.))
                                 .min_w(px(28.))
                                 .flex()
@@ -2097,12 +2193,40 @@ impl Native {
                                 .justify_center()
                                 .rounded(px(8.))
                                 .px(px(6.))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(
+                                        move |this, _ev: &gpui::MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.model_picker_provider = "__starred".to_string();
+                                            cx.notify();
+                                        },
+                                    ),
+                                )
                                 .child(
                                     svg_icon(icons::STAR_FILLED)
                                         .size(px(16.))
-                                        .text_color(theme.foreground),
-                                ),
-                        )
+                                        .text_color(if starred_active {
+                                            accent_orange
+                                        } else {
+                                            theme.foreground
+                                        }),
+                                );
+                            if starred_active {
+                                star_tab = star_tab.child(
+                                    div()
+                                        .absolute()
+                                        .inset_sd(px(6.))
+                                        .top(px(32.))
+                                        .inset_ed(px(6.))
+                                        .h(px(2.))
+                                        .rounded(px(1.))
+                                        .bg(accent_orange),
+                                );
+                            }
+                            star_tab
+                        })
                         .children(
                             // One icon tab per provider account (upstream
                             // ComposerModelPickerTabs); the open tab carries
@@ -6038,5 +6162,63 @@ impl Native {
             wn_pop_overlay: wn_pop_overlay.into_any(),
             wn_dialog_overlay: wn_dialog_overlay.into_any(),
         }
+    }
+}
+
+impl Native {
+    /// Toggle a composer model preset (upstream starred models): stores
+    /// {provider, modelSlug, displayName, instance, effort} under
+    /// settings.composerModelPresets and write-throughs the patch to the
+    /// server like persist_appearance does for appearance.
+    pub(super) fn toggle_model_preset(
+        &mut self,
+        provider: String,
+        slug: String,
+        name: String,
+        instance: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut presets = get(get(&self.settings_data, "settings"), "composerModelPresets")
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let existing = presets.iter().position(|p| {
+            p.get("modelSlug").and_then(Value::as_str) == Some(slug.as_str())
+                && p.get("provider").and_then(Value::as_str) == Some(provider.as_str())
+        });
+        if let Some(idx) = existing {
+            presets.remove(idx);
+        } else {
+            let ladder = self.effort_ladder_for(&provider, &slug);
+            let effort = self
+                .draft_effort_index(&ladder)
+                .and_then(|idx| ladder.get(idx))
+                .map(|(_, label)| label.clone())
+                .unwrap_or_default();
+            presets.push(json!({
+                "provider": provider,
+                "modelSlug": slug,
+                "displayName": name,
+                "instance": instance,
+                "effort": effort,
+            }));
+        }
+        if let Some(obj) =
+            get_mut(&mut self.settings_data, "settings").and_then(|s| s.as_object_mut())
+        {
+            obj.insert("composerModelPresets".to_string(), json!(presets.clone()));
+        }
+        cx.notify();
+        let cell = self.client.clone();
+        let payload = json!({"composerModelPresets": presets});
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ =
+                        ensure_client(&cell).and_then(|c| c.call("server.updateSettings", payload));
+                })
+                .await;
+        })
+        .detach();
     }
 }
