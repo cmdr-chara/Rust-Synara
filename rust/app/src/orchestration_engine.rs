@@ -2583,6 +2583,9 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     let put = |ep: &mut Map<String, Value>, k: &str, v: Value| {
         ep.insert(k.to_string(), v);
     };
+    if command.get("autoReview").and_then(Value::as_bool).unwrap_or(false) {
+        ep.insert("autoReview".to_string(), json!(true));
+    }
     put(&mut ep, "threadId", json!(thread_id));
     put(&mut ep, "projectId", json!(project_id));
     put(&mut ep, "title", json!(title));
@@ -2776,6 +2779,13 @@ fn project_thread_created(conn: &Connection, p: &Map<String, Value>) -> Result<(
         ],
     )
     .map_err(|e| err(format!("project thread: {e}")))?;
+    if p.get("autoReview").and_then(Value::as_bool).unwrap_or(false) {
+        conn.execute(
+            "UPDATE projection_threads SET auto_review = 1 WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(|e| err(format!("project auto_review: {e}")))?;
+    }
     Ok(())
 }
 
@@ -4058,6 +4068,42 @@ fn cancel_any_provider_turn(thread_id: &str) {
     crate::commandcode_runner::cancel_turn(thread_id);
 }
 
+pub(crate) const AUTO_REVIEW_MARKER: &str = "[auto-review]";
+
+/// The adversarial review pass: spec-as-literal-contract at arbitrary scale,
+/// post-failure state invariance in tests, mutant-killing test design.
+/// Ends forbidding further questions so the pass runs autonomously.
+pub(crate) fn auto_review_prompt() -> String {
+    format!(
+        "{AUTO_REVIEW_MARKER} Before considering this work finished, perform one adversarial review pass over everything you wrote in this thread, then fix what you find. This is part of the task, not an optional extra.
+
+        1. Re-read every requirement, docstring and specification you were given as a literal contract. For each one ask: does my implementation honor it for EVERY input it names, including inputs of arbitrary scale? Requirements like exactness \"however large\" mean exactly that — test integers of thousands of digits, values at float precision boundaries, empty inputs, maximum sizes. If you convert strings to integers, check what happens beyond the interpreter's digit conversion limit and handle it.
+
+        2. For every test that asserts an error is raised, also assert the operation left the system's state completely unchanged. A failing removal must not mutate the collection; a rejected operation must not partially apply.
+
+        3. Ask for each behavior you implemented: which deliberately broken implementation (mutant) would survive my test suite? Write the test that kills it — especially mutated state after failures, stale cached values, methods that mutate their inputs, off-by-one quantities, wrong lookups.
+
+        4. Re-run the complete verification suite and report honestly what the review changed.
+
+        Do not ask questions. Work autonomously until the review is complete and everything passes.",
+    )
+}
+
+/// Auto-review fires only when the thread opted in, the latest turn finished
+/// successfully, and the message it consumed was not itself a review —
+/// otherwise every review would chain another one forever.
+pub(crate) fn should_fire_auto_review(
+    auto_review: bool,
+    last_turn_state: Option<&str>,
+    last_consumed_text: Option<&str>,
+) -> bool {
+    auto_review
+        && last_turn_state == Some("completed")
+        && !last_consumed_text
+            .map(|t| t.starts_with(AUTO_REVIEW_MARKER))
+            .unwrap_or(true)
+}
+
 /// After a provider turn completes, start the oldest queued user message
 /// that no turn has consumed yet. Queued messages are recorded with
 /// dispatch_mode 'queue'; consumption is proven by a projection_turns row
@@ -4076,6 +4122,9 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .ok();
+    if next.is_none() {
+        fire_auto_review(thread_id);
+    }
     let Some((message_id, text)) = next else {
         return;
     };
@@ -4117,6 +4166,60 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     } else if crate::acp_runner::supports_provider(&provider) {
         crate::acp_runner::start_turn(provider, tid, message_id, text, cwd);
     }
+}
+
+/// When the queue is empty, threads that opted into auto-review get exactly
+/// one adversarial review turn after a successful user turn. Dispatched through
+/// the same internal path as /goal turns so it projects as a normal queued
+/// user message. Returns the (message_id, text) pair so the caller can start
+/// it through the standard provider dispatch.
+fn fire_auto_review(thread_id: &str) -> Option<()> {
+    let conn = open_state_rw().ok()?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    let auto_review: bool = conn
+        .query_row(
+            "SELECT auto_review FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let latest: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT state, pending_message_id FROM projection_turns WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![thread_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .ok();
+    let (state, consumed_id) = latest?;
+    let consumed_text: Option<String> = consumed_id.as_deref().and_then(|mid| {
+        conn.query_row(
+            "SELECT text FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, mid],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    });
+    if !should_fire_auto_review(auto_review, Some(state.as_str()), consumed_text.as_deref()) {
+        return None;
+    }
+    let text = auto_review_prompt();
+    let message_id = format!("auto-review:{}", uuid_v4());
+    let turn_command = json!({
+        "type": "thread.turn.start",
+        "commandId": uuid_v4(),
+        "threadId": thread_id,
+        "createdAt": iso_now_ms(),
+        "dispatchMode": "queue",
+        "dispatchOrigin": "auto-review",
+        "message": {
+            "messageId": message_id,
+            "text": text,
+            "source": "native",
+        },
+    });
+    thread_turn_start(turn_command.as_object().unwrap()).ok()?;
+    Some(())
 }
 
 /// Event-only commands: validate the thread exists, append one event whose
@@ -10286,5 +10389,27 @@ mod runtime_mode_tests {
             );
             assert_eq!(issue.is_some(), expected, "{provider}: {issue:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_review_tests {
+    use super::{should_fire_auto_review, AUTO_REVIEW_MARKER};
+
+    #[test]
+    fn fires_only_for_opted_in_completed_user_turns() {
+        assert!(should_fire_auto_review(true, Some("completed"), Some("fix the parser")));
+        assert!(!should_fire_auto_review(false, Some("completed"), Some("fix the parser")));
+        assert!(!should_fire_auto_review(true, Some("failed"), Some("fix the parser")));
+        assert!(!should_fire_auto_review(true, Some("cancelled"), Some("fix the parser")));
+        assert!(!should_fire_auto_review(true, None, Some("fix the parser")));
+    }
+
+    #[test]
+    fn never_chains_review_after_review() {
+        let review_text = format!("{AUTO_REVIEW_MARKER} do the review");
+        assert!(!should_fire_auto_review(true, Some("completed"), Some(&review_text)));
+        // A missing consumed text (unresolvable message) also blocks firing.
+        assert!(!should_fire_auto_review(true, Some("completed"), None));
     }
 }

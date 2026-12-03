@@ -3200,6 +3200,21 @@ fn m152(conn: &Connection) -> Result<(), WsErr> {
     Ok(())
 }
 
+// 154 ProjectionThreadsAutoReview
+//
+// Per-thread opt-in: after a user turn completes successfully, the engine
+// enqueues exactly one adversarial review turn (spec-as-literal-contract,
+// post-failure state invariance, mutant-killing tests). Review turns never
+// chain further reviews.
+fn m154(conn: &Connection) -> Result<(), WsErr> {
+    execute_lenient(
+        conn,
+        "ALTER TABLE projection_threads ADD COLUMN auto_review INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
+
 // 153 ExternalMcpOptionalConcurrency
 //
 // Upstream 133_ExternalMcpOptionalConcurrency: per-pairing capacity becomes
@@ -3418,5 +3433,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (151, "MindProvenanceAndRevisions", m151),
         (152, "SynBotDelegationContracts", m152),
         (153, "ExternalMcpOptionalConcurrency", m153),
+        (154, "ProjectionThreadsAutoReview", m154),
     ]
 }
