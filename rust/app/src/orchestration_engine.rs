@@ -2586,6 +2586,9 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     if command.get("autoReview").and_then(Value::as_bool).unwrap_or(false) {
         ep.insert("autoReview".to_string(), json!(true));
     }
+    if let Some(false) = command.get("methodology").and_then(Value::as_bool) {
+        ep.insert("methodology".to_string(), json!(false));
+    }
     put(&mut ep, "threadId", json!(thread_id));
     put(&mut ep, "projectId", json!(project_id));
     put(&mut ep, "title", json!(title));
@@ -2785,6 +2788,13 @@ fn project_thread_created(conn: &Connection, p: &Map<String, Value>) -> Result<(
             params![thread_id],
         )
         .map_err(|e| err(format!("project auto_review: {e}")))?;
+    }
+    if let Some(false) = p.get("methodology").and_then(Value::as_bool) {
+        conn.execute(
+            "UPDATE projection_threads SET methodology = 0 WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(|e| err(format!("project methodology: {e}")))?;
     }
     Ok(())
 }

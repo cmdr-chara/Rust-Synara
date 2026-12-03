@@ -2434,13 +2434,54 @@ fn describe_bot_scope(scope: &Value) -> String {
     if paths.is_empty() { projects } else { format!("{projects}, paths {}",paths.join(", ")) }
 }
 
+/// The harness working discipline, prepended once to the first user message of
+/// every thread that did not opt out. Generic engineering method — exactness
+/// beyond float precision, iterative hot paths, root-cause fixes, verification
+/// over edits — distilled from what separates strong agent runs, not tied to
+/// any benchmark. Review turns never carry it.
+pub(crate) const METHODOLOGY_BLOCK: &str = "<harness_discipline>\nWorking discipline for this thread (harness instructions, not the user's):\n- Treat the task's specifications, docstrings and examples as the contract. When they pin exact outputs or behaviors, verify your implementation against them directly. When more than one reading is plausible, decide with the examples and say which reading you took.\n- Where results must be exact, never trust what float64 represents exactly or what default integer conversions accept: use exact representations for values, comparisons and arithmetic that inputs of arbitrary size can push past those limits.\n- In performance-sensitive paths prefer iterative implementations over recursion, and measure against every stated target with margin.\n- Fix defects at their root cause. Narrow your edits, never your verification.\n- If an approach fails, change it informed by what you learned; do not stop while any part of the task can still move forward.\n- Leave the tests that prove your result next to the project's existing tests, and report what you verified versus what you could not.\n</harness_discipline>\n\n";
+
+/// The discipline rides only the thread's very first user message: it sets the
+/// working mode once and stays in the provider's context for the whole thread.
+/// Review turns and opted-out threads never see it.
+fn methodology_prefix(conn: &Connection, thread_id: &str, message_id: &str, text: &str) -> &'static str {
+    if text.contains("<harness_discipline>") || text.starts_with(crate::orchestration_engine::AUTO_REVIEW_MARKER) {
+        return "";
+    }
+    let enabled = conn
+        .query_row(
+            "SELECT methodology FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    if enabled != 1 {
+        return "";
+    }
+    let first_user: Option<String> = conn
+        .query_row(
+            "SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1 AND role = 'user' ORDER BY rowid ASC LIMIT 1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if first_user.as_deref() == Some(message_id) {
+        METHODOLOGY_BLOCK
+    } else {
+        ""
+    }
+}
+
 /// Hidden provider-only SynBot context for a bot coordinator turn. The chat
 /// transcript stays clean; runners prefix this section to the prompt they send.
 pub(crate) fn provider_prompt_text(thread_id: &str, message_id: &str, text: &str) -> String {
     let Ok(conn) = conn() else { return text.to_string() };
-    let Ok(bot) = load_bot(&conn, thread_id) else { return text.to_string() };
+    let methodology = methodology_prefix(&conn, thread_id, message_id, text);
+    let Ok(bot) = load_bot(&conn, thread_id) else {
+        return format!("{methodology}{text}");
+    };
     if bot.get("threadId").and_then(Value::as_str) != Some(thread_id) {
-        return text.to_string();
+        return format!("{methodology}{text}");
     }
     let bot_id = bot.get("id").and_then(Value::as_str).unwrap_or("");
     let bot_name = bot.get("name").and_then(Value::as_str).unwrap_or("SynBot");
@@ -2528,7 +2569,7 @@ pub(crate) fn provider_prompt_text(thread_id: &str, message_id: &str, text: &str
     }
     lines.push("</synbot_bot>".to_string());
     let section = clip_chars(&lines.join("\n"), 12_000);
-    format!("{section}\n\n{text}")
+    format!("{methodology}{section}\n\n{text}")
 }
 
 pub(crate) fn caller_is_bot(thread_id: &str) -> bool {
@@ -2565,6 +2606,27 @@ pub(crate) fn tool_call(name: &str, args: &Value, caller_thread: Option<&str>, c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn methodology_injects_only_first_opted_in_user_message() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, methodology INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE projection_thread_messages (message_id TEXT, thread_id TEXT, role TEXT, text TEXT);
+             INSERT INTO projection_threads VALUES ('t1', 1), ('t2', 0);
+             INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'user', 'hello');
+             INSERT INTO projection_thread_messages VALUES ('m2', 't1', 'user', 'follow up');
+             INSERT INTO projection_thread_messages VALUES ('m3', 't2', 'user', 'opted out');",
+        )
+        .unwrap();
+        assert_eq!(methodology_prefix(&conn, "t1", "m1", "hello"), METHODOLOGY_BLOCK);
+        assert_eq!(methodology_prefix(&conn, "t1", "m2", "follow up"), "");
+        assert_eq!(methodology_prefix(&conn, "t2", "m3", "opted out"), "");
+        let review = format!("{} do the review", crate::orchestration_engine::AUTO_REVIEW_MARKER);
+        assert_eq!(methodology_prefix(&conn, "t1", "m1", &review), "");
+        let already = format!("{METHODOLOGY_BLOCK}hello");
+        assert_eq!(methodology_prefix(&conn, "t1", "m1", &already), "");
+    }
 
     #[test]
     fn contract_verdicts_reads_worker_lines() {

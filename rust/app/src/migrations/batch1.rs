@@ -3200,6 +3200,21 @@ fn m152(conn: &Connection) -> Result<(), WsErr> {
     Ok(())
 }
 
+// 155 ProjectionThreadsMethodology
+//
+// Per-thread opt-out (default on): the harness prepends a compact working
+// discipline to the first user message of the thread — contract-faithful
+// reading of specifications, exact arithmetic beyond float precision,
+// iterative hot paths, root-cause fixes, persistent verification. One-time
+// cost per thread; review turns never carry it.
+fn m155(conn: &Connection) -> Result<(), WsErr> {
+    execute_lenient(
+        conn,
+        "ALTER TABLE projection_threads ADD COLUMN methodology INTEGER NOT NULL DEFAULT 1",
+    )?;
+    Ok(())
+}
+
 // 154 ProjectionThreadsAutoReview
 //
 // Per-thread opt-in: after a user turn completes successfully, the engine
@@ -3434,5 +3449,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (152, "SynBotDelegationContracts", m152),
         (153, "ExternalMcpOptionalConcurrency", m153),
         (154, "ProjectionThreadsAutoReview", m154),
+        (155, "ProjectionThreadsMethodology", m155),
     ]
 }
