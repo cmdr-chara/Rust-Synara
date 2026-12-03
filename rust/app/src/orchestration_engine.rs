@@ -4085,7 +4085,9 @@ pub(crate) fn auto_review_prompt() -> String {
 
         4. Ask for each behavior you implemented: which deliberately broken implementation (mutant) would survive my test suite? Write the test that kills it — especially mutated state after failures, stale cached values, methods that mutate their inputs, off-by-one quantities, wrong lookups.
 
-        5. Re-run the complete verification suite and report honestly what the review changed.
+        5. Re-verify every documented claim against the implementation as it now stands: re-run each command, example and output quoted in the documentation and confirm it reproduces exactly. Documentation that drifted from the implementation after your edits is a defect — update the docs, never leave them stale.
+
+        6. Re-run the complete verification suite and report honestly what the review changed.
 
         Do not ask questions. Work autonomously until the review is complete and everything passes.",
     )
