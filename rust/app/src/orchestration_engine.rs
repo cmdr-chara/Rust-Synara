@@ -4077,13 +4077,15 @@ pub(crate) fn auto_review_prompt() -> String {
     format!(
         "{AUTO_REVIEW_MARKER} Before considering this work finished, perform one adversarial review pass over everything you wrote in this thread, then fix what you find. This is part of the task, not an optional extra.
 
-        1. Re-read every requirement, docstring and specification you were given as a literal contract. For each one ask: does my implementation honor it for EVERY input it names, including inputs of arbitrary scale? Requirements like exactness \"however large\" mean exactly that — test integers of thousands of digits, values at float precision boundaries, empty inputs, maximum sizes. If you convert strings to integers, check what happens beyond the interpreter's digit conversion limit and handle it.
+        1. Re-read every requirement, docstring and specification you were given as a literal contract. For each one ask: does my implementation honor it for EVERY input it names, including inputs of arbitrary scale? Requirements like exactness \"however large\" mean exactly that — test integers of thousands of digits, values at float precision boundaries, empty inputs, maximum sizes. If you convert strings to integers, check what happens beyond the interpreter's digit conversion limit and handle it. Wherever the spec demands exact results, do not rely on what float64 can represent exactly: use arbitrary-precision or exact representations for any value, comparison or arithmetic that inputs of arbitrary size can push beyond float precision.
 
         2. For every test that asserts an error is raised, also assert the operation left the system's state completely unchanged. A failing removal must not mutate the collection; a rejected operation must not partially apply.
 
-        3. Ask for each behavior you implemented: which deliberately broken implementation (mutant) would survive my test suite? Write the test that kills it — especially mutated state after failures, stale cached values, methods that mutate their inputs, off-by-one quantities, wrong lookups.
+        3. Review performance-critical paths structurally, not just by measurement: prefer iterative implementations over recursion plus memoization wherever inputs can be large or deeply nested, eliminate per-element work that a batch operation or better algorithm removes, and measure hot paths against every performance target in the spec with margin. A pass barely inside the time limit on this machine is a failure on a slower one.
 
-        4. Re-run the complete verification suite and report honestly what the review changed.
+        4. Ask for each behavior you implemented: which deliberately broken implementation (mutant) would survive my test suite? Write the test that kills it — especially mutated state after failures, stale cached values, methods that mutate their inputs, off-by-one quantities, wrong lookups.
+
+        5. Re-run the complete verification suite and report honestly what the review changed.
 
         Do not ask questions. Work autonomously until the review is complete and everything passes.",
     )
