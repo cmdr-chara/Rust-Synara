@@ -2384,6 +2384,101 @@ impl Native {
         .detach();
     }
 
+    pub(super) fn handoff_thread(
+        &mut self,
+        thread_id: String,
+        target_mode: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cwd) = self
+            .thread_workspace_cwd(&thread_id)
+            .or_else(|| self.git_cwd())
+        else {
+            let msg = "Could not resolve the thread workspace.".to_string();
+            self.handoff_status.insert(thread_id, msg.clone());
+            self.feedback_toast = Some((msg, true));
+            cx.notify();
+            return;
+        };
+        let thread = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| {
+                arr(s, "threads")
+                    .iter()
+                    .find(|t| str_at(t, "id") == thread_id)
+                    .cloned()
+            })
+            .unwrap_or(Value::Null);
+        let mut payload = json!({
+            "cwd": cwd,
+            "commandId": uuid(),
+            "threadId": thread_id,
+            "targetMode": target_mode,
+        });
+        for (key, thread_key) in [
+            ("currentBranch", "branch"),
+            ("worktreePath", "worktreePath"),
+            ("associatedWorktreePath", "associatedWorktreePath"),
+            ("associatedWorktreeBranch", "associatedWorktreeBranch"),
+            ("associatedWorktreeRef", "associatedWorktreeRef"),
+        ] {
+            let v = get(&thread, thread_key);
+            if !v.is_null() {
+                payload[key] = v.clone();
+            }
+        }
+        let cell = self.client.clone();
+        let snapshot_cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let handoff_thread = thread_id.clone();
+            let mode = target_mode.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("git.handoffThread", payload).unwrap_or(Value::Null)
+                })
+                .await;
+            let snapshot = if !result.is_null() {
+                cx.background_executor()
+                    .spawn(async move {
+                        let Some(c) = ensure_client(&snapshot_cell) else { return Value::Null };
+                        c.call("orchestration.getShellSnapshot", json!({}))
+                            .unwrap_or(Value::Null)
+                    })
+                    .await
+            } else {
+                Value::Null
+            };
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if result.is_null() {
+                    let msg = "Could not hand off the thread.".to_string();
+                    this.handoff_status.insert(handoff_thread, msg.clone());
+                    this.feedback_toast = Some((msg, true));
+                } else {
+                    let message = str_at(&result, "message").to_string();
+                    let msg = if message.is_empty() {
+                        if mode == "worktree" {
+                            "Handed off to worktree.".to_string()
+                        } else {
+                            "Handed off to local.".to_string()
+                        }
+                    } else {
+                        message
+                    };
+                    this.handoff_status.insert(handoff_thread, msg.clone());
+                    this.feedback_toast = Some((msg, false));
+                    if !snapshot.is_null() {
+                        this.adopt_snapshot(snapshot, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn stop_all_bots(&mut self, cx: &mut Context<Self>) {
         self.bot_stop_all_confirm = false;
         let cell = self.client.clone();

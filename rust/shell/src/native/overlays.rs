@@ -145,6 +145,8 @@ impl Native {
                     "ctx-markunread" => Some(icons::EYE),
                     "ctx-markdone" => Some(icons::CHECK),
                     "ctx-handoff" => Some(icons::HANDOFF),
+                    "ctx-move-worktree" => Some(icons::HANDOFF),
+                    "ctx-move-local" => Some(icons::HANDOFF),
                     "ctx-quick-review" => Some(icons::SEARCH),
                     "ctx-stop-agent" => Some(icons::ROBOT),
                     "ctx-open-term" => Some(icons::TERMINAL),
@@ -171,6 +173,8 @@ impl Native {
                         | "ctx-markdone"
                         | "ctx-snooze-cancel"
                         | "ctx-handoff"
+                        | "ctx-move-worktree"
+                        | "ctx-move-local"
                         | "ctx-quick-review"
                         | "ctx-stop-agent"
                         | "ctx-open-term"
@@ -315,6 +319,10 @@ impl Native {
                 })
                 .unwrap_or(Value::Null);
             let is_snoozed = !get(&menu_thread, "snoozedUntil").is_null();
+            let menu_wt_path = str_at(&menu_thread, "worktreePath");
+            let menu_env_mode = str_at(&menu_thread, "envMode");
+            let in_worktree = !menu_wt_path.is_empty()
+                || (!menu_env_mode.is_empty() && menu_env_mode != "local");
             let session = get(&menu_thread, "session");
             let cloud_session_id = if str_at(session, "providerName") == "devinCloud" {
                 str_at(session, "providerSessionId")
@@ -651,6 +659,26 @@ impl Native {
                             this.lineage(tid_hand.clone(), true, None, cx);
                         }),
                     ))
+                    .when(!in_worktree, |m| {
+                        let tid_wt = menu_tid.clone();
+                        m.child(row(
+                            "ctx-move-worktree",
+                            "Move to worktree".to_string(),
+                            Box::new(move |this, _w, cx| {
+                                this.handoff_thread(tid_wt.clone(), "worktree".to_string(), cx);
+                            }),
+                        ))
+                    })
+                    .when(in_worktree, |m| {
+                        let tid_loc = menu_tid.clone();
+                        m.child(row(
+                            "ctx-move-local",
+                            "Move to local".to_string(),
+                            Box::new(move |this, _w, cx| {
+                                this.handoff_thread(tid_loc.clone(), "local".to_string(), cx);
+                            }),
+                        ))
+                    })
                     .when(can_quick_review, |m| {
                         let tid_review = menu_tid.clone();
                         m.child(row(
