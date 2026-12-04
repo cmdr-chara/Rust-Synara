@@ -9170,6 +9170,7 @@ impl Native {
                             .label("Apply")
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.bot_apply_confirm = Some(apply_thread.clone());
+                                this.bot_apply_status.remove(&apply_thread);
                                 cx.notify();
                             })),
                     );
