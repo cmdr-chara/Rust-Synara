@@ -1734,6 +1734,8 @@ impl Native {
                             .child(
                                 div()
                                     .id("pc-pin")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Pin project")
                                     .cursor_pointer()
                                     .rounded_sm()
                                     .p_1()
@@ -2830,6 +2832,8 @@ impl Native {
                     input_row = input_row.child(
                         div()
                             .id("palette-back")
+                            .role(gpui::Role::Button)
+                            .aria_label("Back to search")
                             .w(px(20.))
                             .h(px(20.))
                             .flex()
@@ -3334,6 +3338,8 @@ impl Native {
                         .child(
                             div()
                                 .id("fb-close")
+                                .role(gpui::Role::Button)
+                                .aria_label("Close feedback")
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|d| d.text_color(theme.foreground))
@@ -3729,6 +3735,8 @@ impl Native {
                         .child(
                             div()
                                 .id("tour-close")
+                                .role(gpui::Role::Button)
+                                .aria_label("Close tour")
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|d| d.text_color(theme.foreground))
@@ -3884,6 +3892,8 @@ impl Native {
                         .child(
                             div()
                                 .id("gitdlg-close")
+                                .role(gpui::Role::Button)
+                                .aria_label("Close dialog")
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|d| d.text_color(theme.foreground))

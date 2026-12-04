@@ -879,6 +879,8 @@ impl Native {
             right = right.child(
                 div()
                     .id("issue-open-external")
+                    .role(gpui::Role::Button)
+                    .aria_label("Open issue in browser")
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -1400,6 +1402,8 @@ impl Native {
         right = right.child(
             div()
                 .id("pr-close")
+                .role(gpui::Role::Button)
+                .aria_label("Close details")
                 .size(px(28.))
                 .flex()
                 .items_center()

@@ -108,6 +108,8 @@ impl Native {
                     row.child(
                         div()
                             .id("dock-tabs-left")
+                            .role(gpui::Role::Button)
+                            .aria_label("Scroll tabs left")
                             .px(px(1.))
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
@@ -215,6 +217,8 @@ impl Native {
                         row.child(
                             div()
                                 .id("dock-tabs-right")
+                                .role(gpui::Role::Button)
+                                .aria_label("Scroll tabs right")
                                 .px(px(1.))
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
@@ -673,6 +677,8 @@ impl Native {
                         .child(
                             div()
                                 .id("design-back")
+                                .role(gpui::Role::Button)
+                                .aria_label("Back to design works")
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .on_click(cx.listener(|this, _ev, _w, cx| {

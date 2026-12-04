@@ -2137,6 +2137,8 @@ impl Native {
                         right = right.child(
                             crate::rtl::h_flex_dir()
                                 .id(SharedString::from(format!("sc-edit-{row_idx}-{bi}")))
+                                .role(gpui::Role::Button)
+                                .aria_label("Edit shortcut")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.sc_open(
@@ -2157,6 +2159,8 @@ impl Native {
                         right = right.child(
                             crate::rtl::h_flex_dir()
                                 .id(SharedString::from(format!("sc-del-{row_idx}-{bi}")))
+                                .role(gpui::Role::Button)
+                                .aria_label("Delete shortcut")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.sc_remove_binding(&rm, cx);
@@ -2174,6 +2178,8 @@ impl Native {
                             right = right.child(
                                 crate::rtl::h_flex_dir()
                                     .id(SharedString::from(format!("sc-add-{row_idx}")))
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Add shortcut")
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.sc_open(
@@ -2199,6 +2205,8 @@ impl Native {
                         right = right.child(
                             crate::rtl::h_flex_dir()
                                 .id(SharedString::from(format!("sc-rec-{row_idx}")))
+                                .role(gpui::Role::Button)
+                                .aria_label("Set shortcut")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.sc_open(
@@ -7462,6 +7470,8 @@ impl Native {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("gh-pin-{kind}-{repo}-{num}")))
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Pin item")
                                     .size(px(28.))
                                     .mt(px(5.))
                                     .med(px(3.))
