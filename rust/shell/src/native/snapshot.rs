@@ -2480,6 +2480,7 @@ impl Native {
                 this.bots_snapshot = snapshot;
                 this.bots_fetched_at = std::time::Instant::now();
                 this.bots_loading = false;
+                this.bots_loaded_once = true;
                 cx.notify();
             });
         })
