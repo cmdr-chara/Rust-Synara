@@ -1,0 +1,13 @@
+{
+  "name": "synara-shell-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "test:e2e": "e2e run",
+    "prepare-app": "scripts/prepare-app.sh"
+  },
+  "devDependencies": {
+    "@e2e-dev/desktop": "^0.1.1",
+    "e2e": "^0.26.1"
+  }
+}

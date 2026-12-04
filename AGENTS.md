@@ -66,6 +66,9 @@ Write replies and completion reports as a TL;DR: the result first, then only wha
 
 ## Verification and completion
 
+Native GPUI shell UI work is verified with the desktop e2e suite in [rust/e2e](rust/e2e/README.md), not screenshots: `npx e2e run` there drives the real shell over the macOS accessibility tree. The e2e agent skill is at `.agents/skills/e2e/SKILL.md`; read it before writing or debugging a test. When shell controls are invisible or inert to the suite, the usual cause is a missing `aria_label`/role or a missing `on_click` in the shell — fix the shell, not the test.
+
+
 Migration changes require an independent review of data preservation, replay safety, and backup/recovery.
 
 Keep unrelated formatter changes out of logic commits. If those formatting changes are necessary, place them in a separate format-only commit.

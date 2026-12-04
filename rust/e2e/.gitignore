@@ -1,0 +1,4 @@
+node_modules/
+.runtime/
+.e2e/
+SynaraShell.app/

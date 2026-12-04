@@ -1,0 +1,55 @@
+#!/bin/bash
+# Builds the SynaraShell.app test bundle for the e2e desktop suite.
+# The bundle is a thin wrapper: it injects an isolated SYNARA_HOME, a fixed
+# port and the backend path, then execs the real shell binary. Rebuild the
+# shell (`cargo build` in rust/shell) and re-run this script after changes.
+set -euo pipefail
+
+E2E_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+RUST_DIR="$(cd "$E2E_DIR/.." && pwd)"
+SHELL_BIN="$RUST_DIR/shell/target/debug/synara-shell"
+BACKEND_BIN="$RUST_DIR/app/target/debug/index"
+APP="$E2E_DIR/SynaraShell.app"
+RUNTIME="$E2E_DIR/.runtime"
+
+if [ ! -f "$SHELL_BIN" ]; then
+  echo "shell binary missing: build it with (cd rust/shell && cargo build)" >&2
+  exit 1
+fi
+if [ ! -f "$BACKEND_BIN" ]; then
+  echo "backend binary missing: build it with (cd rust/app && cargo build)" >&2
+  exit 1
+fi
+
+mkdir -p "$APP/Contents/MacOS" "$RUNTIME/home"
+
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>synara-shell</string>
+  <key>CFBundleIdentifier</key><string>dev.synara.shell-e2e</string>
+  <key>CFBundleName</key><string>SynaraShell</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+
+cp "$SHELL_BIN" "$APP/Contents/MacOS/synara-shell-bin"
+
+cat > "$APP/Contents/MacOS/synara-shell" <<WRAP
+#!/bin/bash
+# e2e test launcher: isolated home, fixed port, managed backend
+export SYNARA_HOME="$RUNTIME/home"
+export PORT=8100
+export SYNARA_HTTP=http://127.0.0.1:8100
+export SYNARA_NATIVE=1
+export SYNARA_NO_UPSTREAM=1
+export SYNARA_BACKEND_BIN="$BACKEND_BIN"
+exec "\$(dirname "\$0")/synara-shell-bin" "\$@"
+WRAP
+chmod +x "$APP/Contents/MacOS/synara-shell"
+echo "bundle ready: $APP"
