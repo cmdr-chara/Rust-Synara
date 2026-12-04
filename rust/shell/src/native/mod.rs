@@ -5709,6 +5709,31 @@ impl Render for Native {
             main = main.child(update_toast);
         }
 
+        // Debug probe (SYNARA_ANIM_PROBE=1): a small corner square pulsing on
+        // a self-driven animation, used to verify whether animations advance
+        // on idle windows. Not user-visible in normal runs.
+        if std::env::var("SYNARA_ANIM_PROBE").ok().as_deref() == Some("1") {
+            use gpui::AnimationExt as _;
+            let probe = div()
+                .absolute()
+                .bottom(px(8.))
+                .right(px(8.))
+                .size(px(24.))
+                .rounded(px(4.))
+                .bg(rgb(0xff3366))
+                .with_animation(
+                    "synara-anim-probe",
+                    gpui::Animation::new(std::time::Duration::from_millis(4200))
+                        .repeat_synced()
+                        .with_steps(42),
+                    |this, delta| {
+                        let tri = 1.0 - (delta * 2.0 - 1.0).abs();
+                        this.opacity(0.15 + 0.85 * tri)
+                    },
+                );
+            main = main.child(probe);
+        }
+
         let chrome_parts = self.build_chrome(window, cx);
         let chrome::NativeChrome { changes_pane } = chrome_parts;
 
