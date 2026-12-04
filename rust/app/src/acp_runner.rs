@@ -3210,11 +3210,24 @@ fn tracing_error(thread_id: &str, e: &WsErr) {
                 "providerName": provider_name,
                 "activeTurnId": null,
                 "runtimeMode": runtime_mode,
-                "lastError": e.0,
+                "lastError": sanitize_session_error_detail(&e.0),
                 "updatedAt": iso_now_ms(),
             }),
         );
     }
+}
+
+/// Session errors reach the transcript verbatim; provider failures can carry
+/// multi-line stderr or serialized protocol payloads. Keep the first
+/// meaningful line for the UI and leave the full text in the logs.
+fn sanitize_session_error_detail(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Session error")
+        .chars()
+        .take(300)
+        .collect()
 }
 
 struct Rpc {
@@ -5368,7 +5381,7 @@ fn run_turn(
                     "providerName": provider,
                     "activeTurnId": null,
                     "runtimeMode": turn_runtime_mode,
-                    "lastError": e.0,
+                    "lastError": sanitize_session_error_detail(&e.0),
                     "updatedAt": iso_now_ms(),
                 }),
             )?;

@@ -9127,6 +9127,19 @@ impl Native {
                         })),
                 );
             }
+            if !worker.is_empty() && pr_url.is_empty() {
+                let apply_thread = worker.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("apply-bot-task-{index}")))
+                        .ghost()
+                        .compact()
+                        .h(px(24.))
+                        .label("Apply")
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.apply_bot_local(apply_thread.clone(), cx);
+                        })),
+                );
+            }
             if !worker.is_empty() {
                 let worker_open = worker.clone();
                 actions = actions.child(
@@ -9180,6 +9193,10 @@ impl Native {
             }
             if let Some(error) = self.bot_proof_errors.get(&worker) {
                 task_body = task_body.child(div().text_size(px(11.)).text_color(theme.danger).child(error.clone()));
+            }
+            if let Some(status) = self.bot_apply_status.get(&worker) {
+                let applied = status.starts_with("Applied") || status.starts_with("Already");
+                task_body = task_body.child(div().text_size(px(11.)).text_color(if applied { theme.success } else { theme.danger }).child(status.clone()));
             }
             if let Some(proof) = self.bot_proofs.get(&worker).cloned() {
                 let confirming = self.bot_merge_confirm.as_deref() == Some(worker.as_str());

@@ -2341,6 +2341,43 @@ impl Native {
         .detach();
     }
 
+    pub(super) fn apply_bot_local(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let apply_thread = thread_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.applyLocal", json!({"threadId":apply_thread})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                let outcome = str_at(&result, "outcome").to_string();
+                if result.is_null() {
+                    this.bot_apply_status.insert(thread_id.clone(), "Could not apply the branch.".to_string());
+                } else if outcome == "merged" {
+                    this.bot_apply_status.insert(thread_id.clone(), "Applied to project.".to_string());
+                } else if outcome == "uptodate" {
+                    this.bot_apply_status.insert(thread_id.clone(), "Already up to date.".to_string());
+                } else {
+                    let message = str_at(&result, "message").to_string();
+                    let files = arr(&result, "conflictingFiles").len();
+                    let detail = if files > 0 {
+                        format!("Merge conflicts in {files} file{} — resolve manually.", if files == 1 { "" } else { "s" })
+                    } else if !message.is_empty() {
+                        message
+                    } else {
+                        "The branch could not be applied.".to_string()
+                    };
+                    this.bot_apply_status.insert(thread_id.clone(), detail);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn stop_all_bots(&mut self, cx: &mut Context<Self>) {
         self.bot_stop_all_confirm = false;
         let cell = self.client.clone();

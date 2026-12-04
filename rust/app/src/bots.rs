@@ -262,20 +262,40 @@ fn provider_binary_available(provider: &str) -> bool {
     }
 }
 
+fn probed_auth_status(provider: &str) -> String {
+    crate::provider_cache::provider_statuses()
+        .iter()
+        .find(|s| s.get("provider").and_then(Value::as_str) == Some(provider))
+        .and_then(|s| s.get("authStatus").and_then(Value::as_str))
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 fn default_model_selection() -> Value {
     // Strong local providers first, then the CLIs this port already runs.
     // The fallback stays Codex so the validation error names the missing tool.
-    for (provider, model) in [
+    // A provider whose probe reports it signed out is never chosen as the
+    // default, and verified-authenticated providers win over unprobed ones —
+    // otherwise the first bot a user creates silently picks a CLI that cannot
+    // run a turn.
+    let candidates: Vec<(&str, &str)> = [
         ("codex", "gpt-6.2-sol"),
         ("claudeAgent", "claude-opus-5-5"),
         ("commandcode", "deepseek/deepseek-v4.1-flash"),
         ("opencode", "opencode"),
         ("pi", "pi"),
         ("devin", "auto"),
-    ] {
-        if provider_binary_available(provider) {
-            return json!({"provider":provider,"model":model,"options":{}});
-        }
+    ]
+    .into_iter()
+    .filter(|(provider, _)| provider_binary_available(provider))
+    .filter(|(provider, _)| probed_auth_status(provider) != "unauthenticated")
+    .collect();
+    if let Some((provider, model)) = candidates
+        .iter()
+        .find(|(provider, _)| probed_auth_status(provider) == "authenticated")
+        .or_else(|| candidates.first())
+    {
+        return json!({"provider":provider,"model":model,"options":{}});
     }
     json!({"provider":"codex","model":"gpt-6.2-sol","options":{}})
 }
@@ -1850,6 +1870,66 @@ fn merge_rpc(payload: &Value) -> Result<Value, WsErr> {
     Ok(json!({"outcome":"merged","proof":public_merge_proof(&after)}))
 }
 
+fn git_in_dir(cwd: &str, args: &[&str]) -> Result<std::process::Output, WsErr> {
+    std::process::Command::new("git")
+        .arg("-C").arg(cwd)
+        .args(args)
+        .output()
+        .map_err(|e| err(format!("Could not run git: {e}")))
+}
+
+fn apply_local_rpc(payload: &Value) -> Result<Value, WsErr> {
+    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+    let conn = conn()?;
+    let (project_id, branch, pr_raw): (String,Option<String>,Option<String>) = conn.query_row(
+        "SELECT project_id,COALESCE(associated_worktree_branch,branch),last_known_pr_json FROM projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+        [thread_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).map_err(|_| err("Task was not found."))?;
+    let branch = branch.filter(|b| !b.is_empty())
+        .ok_or_else(|| err("This task has no worktree branch to apply."))?;
+    let pr = pr_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
+    let url = pr.pointer("/pullRequest/url").and_then(Value::as_str)
+        .or_else(|| pr.pointer("/url").and_then(Value::as_str)).unwrap_or("");
+    if !url.is_empty() {
+        return Err(err("This task already has a pull request — merge it there instead."));
+    }
+    let running: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projection_turns WHERE thread_id=?1 AND state IN ('pending','running')",
+        [thread_id], |r| r.get(0),
+    ).unwrap_or(0);
+    if running > 0 {
+        return Err(err("Wait for the current turn to finish before applying."));
+    }
+    let root: String = conn.query_row(
+        "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
+        [project_id.clone()], |r| r.get(0),
+    ).map_err(|_| err("Project was not found."))?;
+    let status = git_in_dir(&root, &["status","--porcelain"])?;
+    if !status.status.success() {
+        return Err(err("The project folder is not a git repository."));
+    }
+    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+        return Err(err("The project has uncommitted changes — commit or stash them before applying."));
+    }
+    let ancestor = git_in_dir(&root, &["merge-base","--is-ancestor",&branch,"HEAD"])?;
+    if ancestor.status.success() {
+        return Ok(json!({"outcome":"uptodate"}));
+    }
+    let merge = git_in_dir(&root, &["merge","--no-edit",&branch])?;
+    if merge.status.success() {
+        return Ok(json!({"outcome":"merged"}));
+    }
+    let conflicts: Vec<String> = git_in_dir(&root, &["diff","--name-only","--diff-filter=U"]).ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    let _ = git_in_dir(&root, &["merge","--abort"]);
+    Ok(json!({
+        "outcome":"refused",
+        "message":String::from_utf8_lossy(&merge.stderr).trim().to_string(),
+        "conflictingFiles":conflicts,
+    }))
+}
+
 fn update_branch_rpc(payload: &Value) -> Result<Value, WsErr> {
     let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
     let before = compute_merge_proof(thread_id)?;
@@ -2373,7 +2453,7 @@ pub(crate) fn handles(tag: &str) -> bool {
         "bots.ensureMain" | "bots.list" | "bots.create" | "bots.update" | "bots.remove"
             | "bots.updateSettings" | "bots.snapshot" | "bots.subscribe" | "bots.delegate"
             | "bots.delegations" | "bots.cancelDelegation" | "bots.stopAll" | "bots.suggest"
-            | "bots.cardAction" | "bots.mergeProof" | "bots.merge" | "bots.updateBranch"
+            | "bots.cardAction" | "bots.mergeProof" | "bots.merge" | "bots.updateBranch" | "bots.applyLocal"
     )
 }
 
@@ -2417,6 +2497,7 @@ pub(crate) fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "bots.mergeProof" => merge_proof_rpc(payload),
         "bots.merge" => merge_rpc(payload),
         "bots.updateBranch" => update_branch_rpc(payload),
+        "bots.applyLocal" => apply_local_rpc(payload),
         _ => Err(err("Unknown bots method")),
     }
 }
