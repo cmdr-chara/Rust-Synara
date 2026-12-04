@@ -5759,7 +5759,7 @@ impl Render for Native {
                         "nav-automations" => "Automations",
                         "nav-studio" => "Studio",
                         "nav-sidebartoggle" => "Toggle sidebar",
-                        "nav-handoff" => "Git actions",
+                        "nav-handoff" => "Handoff",
                         "nav-env" => "Environment panel",
                         "nav-dock" => "Changes panel",
                         _ => id,
@@ -5897,6 +5897,7 @@ impl Render for Native {
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();
                 Button::new("nav-more")
+                    .accessibility_label("More actions")
                     .ghost()
                     .compact()
                     .icon(svg_icon(icons::MORE).size(px(20.)).text_color(glyph_idle))
@@ -5982,6 +5983,7 @@ impl Render for Native {
                     ("Play local videos", "Nov 17"),
                 ];
                 Button::new("nav-help")
+                    .accessibility_label("Help")
                     .ghost()
                     .compact()
                     .icon(svg_icon(icons::HELP).size(px(20.)).text_color(glyph_idle))
@@ -6060,6 +6062,7 @@ impl Render for Native {
                 let label = crate::updater::desktop_update_button_label(&update_state, self.desktop_update_installing);
                 rail.child(
                     Button::new("nav-update")
+                        .accessibility_label("Update available")
                         .ghost()
                         .compact()
                         .w(px(36.))
@@ -6105,6 +6108,7 @@ impl Render for Native {
                 // shell's equivalent surface is Settings → Accounts.
                 let user_weak = cx.weak_entity();
                 Button::new("nav-user")
+                    .accessibility_label("Account")
                     .ghost()
                     .compact()
                     .icon(svg_icon(icons::USER).size(px(20.)).text_color(glyph_idle))
@@ -6423,6 +6427,7 @@ impl Render for Native {
                     let weak_chat = cx.weak_entity();
                     let weak_term = cx.weak_entity();
                     Button::new("nav-newtab")
+                        .accessibility_label("New chat or terminal")
                         .ghost()
                         .compact()
                         .icon(svg_icon(icons::PLUS))
@@ -6510,6 +6515,7 @@ impl Render for Native {
                     }
                 };
                 Button::new("nav-git")
+                    .accessibility_label("Git actions")
                     .ghost()
                     .compact()
                     .icon(
