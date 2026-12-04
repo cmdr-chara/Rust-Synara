@@ -2342,6 +2342,7 @@ impl Native {
     }
 
     pub(super) fn apply_bot_local(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        self.bot_apply_confirm = None;
         let cell = self.client.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let apply_thread = thread_id.clone();

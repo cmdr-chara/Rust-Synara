@@ -9128,17 +9128,32 @@ impl Native {
                 );
             }
             if !worker.is_empty() && pr_url.is_empty() {
-                let apply_thread = worker.clone();
-                actions = actions.child(
-                    Button::new(SharedString::from(format!("apply-bot-task-{index}")))
-                        .ghost()
-                        .compact()
-                        .h(px(24.))
-                        .label("Apply")
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.apply_bot_local(apply_thread.clone(), cx);
-                        })),
-                );
+                if self.bot_apply_confirm.as_deref() == Some(worker.as_str()) {
+                    let apply_thread = worker.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("confirm-apply-bot-task-{index}")))
+                            .ghost()
+                            .compact()
+                            .h(px(24.))
+                            .label("Confirm apply")
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.apply_bot_local(apply_thread.clone(), cx);
+                            })),
+                    );
+                } else {
+                    let apply_thread = worker.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("apply-bot-task-{index}")))
+                            .ghost()
+                            .compact()
+                            .h(px(24.))
+                            .label("Apply")
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.bot_apply_confirm = Some(apply_thread.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
             }
             if !worker.is_empty() {
                 let worker_open = worker.clone();
