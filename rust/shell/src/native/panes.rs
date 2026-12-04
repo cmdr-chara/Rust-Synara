@@ -9359,7 +9359,7 @@ impl Native {
                 )
             })
             .when(!bot_tasks.is_empty(), |d| d.child(task_list))
-            .when(bot_tasks.is_empty(), |d| {
+            .when(bot_tasks.is_empty() && self.bots_loaded_once, |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
