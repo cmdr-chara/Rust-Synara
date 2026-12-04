@@ -9146,7 +9146,9 @@ impl Native {
                 );
             }
             if !worker.is_empty() && pr_url.is_empty() {
-                if self.bot_apply_confirm.as_deref() == Some(worker.as_str()) {
+                if self.bot_apply_loading.as_deref() == Some(worker.as_str()) {
+                    actions = actions.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("Applying…"));
+                } else if self.bot_apply_confirm.as_deref() == Some(worker.as_str()) {
                     let apply_thread = worker.clone();
                     actions = actions.child(
                         Button::new(SharedString::from(format!("confirm-apply-bot-task-{index}")))

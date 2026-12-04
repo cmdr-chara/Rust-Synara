@@ -2343,6 +2343,7 @@ impl Native {
 
     pub(super) fn apply_bot_local(&mut self, thread_id: String, cx: &mut Context<Self>) {
         self.bot_apply_confirm = None;
+        self.bot_apply_loading = Some(thread_id.clone());
         let cell = self.client.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let apply_thread = thread_id.clone();
@@ -2354,6 +2355,7 @@ impl Native {
                 })
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
+                this.bot_apply_loading = None;
                 let outcome = str_at(&result, "outcome").to_string();
                 if result.is_null() {
                     this.bot_apply_status.insert(thread_id.clone(), "Could not apply the branch.".to_string());
@@ -2374,6 +2376,9 @@ impl Native {
                     this.bot_apply_status.insert(thread_id.clone(), detail);
                 }
                 cx.notify();
+                if outcome == "merged" || outcome == "uptodate" {
+                    this.fetch_bots(cx);
+                }
             });
         })
         .detach();
