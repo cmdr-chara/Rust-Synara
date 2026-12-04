@@ -335,6 +335,8 @@ pub(super) fn bot_proof_panel(
             proof_actions = proof_actions.child(
                 div()
                     .id(SharedString::from(format!("confirm-merge-{id_prefix}")))
+                    .role(gpui::Role::Button)
+                    .aria_label("Confirm merge")
                     .px_2()
                     .py_1()
                     .rounded(px(5.))
@@ -352,6 +354,8 @@ pub(super) fn bot_proof_panel(
             proof_actions = proof_actions.child(
                 div()
                     .id(SharedString::from(format!("merge-{id_prefix}")))
+                    .role(gpui::Role::Button)
+                    .aria_label("Merge")
                     .px_2()
                     .py_1()
                     .rounded(px(5.))
@@ -371,6 +375,8 @@ pub(super) fn bot_proof_panel(
         proof_actions = proof_actions.child(
             div()
                 .id(SharedString::from(format!("update-branch-{id_prefix}")))
+                .role(gpui::Role::Button)
+                .aria_label("Update branch")
                 .px_2()
                 .py_1()
                 .rounded(px(5.))
@@ -388,6 +394,8 @@ pub(super) fn bot_proof_panel(
     proof_actions = proof_actions.child(
         div()
             .id(SharedString::from(format!("refresh-proof-{id_prefix}")))
+            .role(gpui::Role::Button)
+            .aria_label("Refresh proof")
             .px_2()
             .py_1()
             .rounded(px(5.))
@@ -496,6 +504,8 @@ impl Native {
             let open_el = format!("task-open-{task_id}");
             actions = actions.child(
                 div().id(SharedString::from(open_el))
+                    .role(gpui::Role::Button)
+                    .aria_label("Open task")
                     .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(muted)
                     .child("Open")
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -507,6 +517,8 @@ impl Native {
             let stop_id = task_id.clone();
             actions = actions.child(
                 div().id(SharedString::from(format!("task-stop-{task_id}")))
+                    .role(gpui::Role::Button)
+                    .aria_label("Stop task")
                     .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(theme.danger)
                     .child("Stop")
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -584,6 +596,8 @@ impl Native {
             if !other_thread.is_empty() {
                 actions = actions.child(
                     div().id(SharedString::from(format!("baton-open-{delegation_id}-{}", str_at(a, "id"))))
+                        .role(gpui::Role::Button)
+                        .aria_label("Open delegation")
                         .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(muted)
                         .child("Open")
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -595,6 +609,8 @@ impl Native {
                 let cancel_id = delegation_id.clone();
                 actions = actions.child(
                     div().id(SharedString::from(format!("baton-stop-{delegation_id}")))
+                        .role(gpui::Role::Button)
+                        .aria_label("Stop delegation")
                         .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.)).text_color(theme.danger)
                         .child("Stop")
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -609,6 +625,8 @@ impl Native {
                     let element_id = SharedString::from(format!("baton-answer-{delegation_id}-{opt}"));
                     let button = div()
                         .id(element_id)
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
                         .px_2().py_1().rounded(px(6.)).cursor_pointer().text_size(px(11.))
                         .child(label)
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -1382,6 +1400,8 @@ impl Native {
                 head = head.child(
                     crate::rtl::h_flex_dir()
                         .id("sc-reset-all")
+                        .role(gpui::Role::Button)
+                        .aria_label("Reset all shortcuts")
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.apply_kb_edits(vec![json!({"type": "reset"})], cx);
@@ -1631,6 +1651,8 @@ impl Native {
                                 "See where Activity, Tasks, Inbox, and Code review live.",
                                 div()
                                     .id("btn-replay-tour")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Replay tour")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.clear_views();
@@ -2770,6 +2792,8 @@ impl Native {
                             .child(
                                 div()
                                     .id(ElementId::Name(format!("acp-edit-{id}").into()))
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Edit agent")
                                     .flex_1()
                                     .min_w_0()
                                     .cursor_pointer()
@@ -2811,6 +2835,8 @@ impl Native {
                 }
                 let add_agent = div()
                     .id(ElementId::Name("add-acp-agent".into()))
+                    .role(gpui::Role::Button)
+                    .aria_label("Add agent")
                     .h(px(28.))
                     .px(px(9.))
                     .flex()
@@ -2876,6 +2902,8 @@ impl Native {
                                     .child(
                                         div()
                                             .id(ElementId::Name("cancel-acp-agent".into()))
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Cancel")
                                             .px_3()
                                             .py_1p5()
                                             .rounded(px(8.))
@@ -2891,6 +2919,8 @@ impl Native {
                                     .child(
                                         div()
                                             .id(ElementId::Name("save-acp-agent".into()))
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Save agent")
                                             .px_3()
                                             .py_1p5()
                                             .rounded(px(8.))
@@ -3760,6 +3790,8 @@ impl Native {
                 };
                 let refresh_btn = crate::rtl::h_flex_dir()
                     .id("usage-refresh")
+                    .role(gpui::Role::Button)
+                    .aria_label("Refresh usage")
                     .flex_shrink_0()
                     .h(px(24.))
                     .px(px(7.))
@@ -4266,6 +4298,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id(ElementId::Name(format!("mcp-edit-{row_id}").into()))
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Edit integration")
                                         .flex_1()
                                         .min_w_0()
                                         .cursor_pointer()
@@ -4308,6 +4342,8 @@ impl Native {
                                     .child(
                                         div()
                                             .id(ElementId::Name("cancel-mcp-edit".into()))
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Cancel")
                                             .px_3()
                                             .py_1p5()
                                             .rounded(px(8.))
@@ -4321,6 +4357,8 @@ impl Native {
                                     .child(
                                         div()
                                             .id(ElementId::Name("save-mcp-edit".into()))
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Save integration")
                                             .px_3()
                                             .py_1p5()
                                             .rounded(px(8.))
@@ -4722,6 +4760,8 @@ impl Native {
                             .child(
                                 div()
                                     .id("vault-retry")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Retry")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         this.vault_error = None;
@@ -4782,6 +4822,8 @@ impl Native {
                                         .child(
                                             div()
                                                 .id("vault-lock-toggle")
+                                                .role(gpui::Role::Button)
+                                                .aria_label("Toggle vault lock")
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                                     if configured && !locked {
@@ -4821,6 +4863,8 @@ impl Native {
                                             .child(
                                                 div()
                                                     .id("vault-master-submit")
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label("Submit master password")
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _ev, w, cx| {
                                                         this.submit_vault_master(!configured, w, cx);
@@ -4904,6 +4948,8 @@ impl Native {
                                                     .id(ElementId::Name(
                                                         format!("vault-prompt-skip-{index}").into(),
                                                     ))
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label("Not now")
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(
                                                         move |this, _ev, _w, cx| {
@@ -4919,6 +4965,8 @@ impl Native {
                                                     .id(ElementId::Name(
                                                         format!("vault-prompt-save-{index}").into(),
                                                     ))
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label("Save password")
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(
                                                         move |this, _ev, _w, cx| {
@@ -5023,6 +5071,8 @@ impl Native {
                                         .child(
                                             div()
                                                 .id(ElementId::Name(format!("vault-reveal-{index}").into()))
+                                                .role(gpui::Role::Button)
+                                                .aria_label("Reveal login")
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                                     if !configured {
@@ -5044,6 +5094,8 @@ impl Native {
                                         .child(
                                             div()
                                                 .id(ElementId::Name(format!("vault-delete-{index}").into()))
+                                                .role(gpui::Role::Button)
+                                                .aria_label("Delete login")
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                                     this.vault_delete_id = Some(delete_id.clone());
@@ -5070,6 +5122,8 @@ impl Native {
                                                 .id(ElementId::Name(
                                                     format!("vault-reveal-submit-{index}").into(),
                                                 ))
+                                                .role(gpui::Role::Button)
+                                                .aria_label("Reveal password")
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _ev, w, cx| {
                                                     this.submit_vault_reveal(w, cx);
@@ -5112,6 +5166,8 @@ impl Native {
                                                             format!("vault-cancel-delete-{index}")
                                                                 .into(),
                                                         ))
+                                                        .role(gpui::Role::Button)
+                                                        .aria_label("Cancel delete")
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(
                                                             move |this, _ev, _w, cx| {
@@ -5133,6 +5189,8 @@ impl Native {
                                                             format!("vault-confirm-delete-{index}")
                                                                 .into(),
                                                         ))
+                                                        .role(gpui::Role::Button)
+                                                        .aria_label("Confirm delete")
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(
                                                             move |this, _ev, _w, cx| {
@@ -5167,6 +5225,8 @@ impl Native {
                     browser_rows = browser_rows.child(
                         div()
                             .id(ElementId::Name(format!("cookie-browser-{id}").into()))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Select browser {name}"))
                             .cursor_pointer()
                             .rounded_full()
                             .border_1()
@@ -5196,6 +5256,8 @@ impl Native {
                             profile_rows = profile_rows.child(
                                 div()
                                     .id(ElementId::Name(format!("cookie-profile-{id}").into()))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("Select profile {name}"))
                                     .cursor_pointer()
                                     .rounded_full()
                                     .border_1()
@@ -5229,6 +5291,8 @@ impl Native {
                             .child(
                                 div()
                                     .id("cookie-import-submit")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Import cookies")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         if !this.cookie_importing {
@@ -5256,6 +5320,8 @@ impl Native {
                             .child(
                                 switch_track(confirmed, theme.primary, &theme)
                                     .id("cookie-profile-confirmed")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Confirm whole-profile import")
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.cookie_profile_confirmed = !confirmed;
@@ -5345,6 +5411,8 @@ impl Native {
                                    cx: &mut Context<Self>| {
                     div()
                         .id(ElementId::Name(format!("beta-{id}").into()))
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.perform_beta_action(action, cx)
@@ -5455,6 +5523,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("theme-card-system")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("System theme")
                                         .cursor_pointer()
                                         .child(theme_card(0, "System", self.appearance_mode == 0))
                                         .on_click(cx.listener(|this, _ev, w, cx| {
@@ -5464,6 +5534,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("theme-card-light")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Light theme")
                                         .cursor_pointer()
                                         .child(theme_card(1, "Light", self.appearance_mode == 1))
                                         .on_click(cx.listener(|this, _ev, w, cx| {
@@ -5473,6 +5545,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("theme-card-dark")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Dark theme")
                                         .cursor_pointer()
                                         .child(theme_card(2, "Dark", self.appearance_mode == 2))
                                         .on_click(cx.listener(|this, _ev, w, cx| {
@@ -5707,6 +5781,8 @@ impl Native {
                                 key,
                                 if dark { "dark" } else { "light" }
                             )))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Edit {} color", key))
                             .cursor_pointer()
                             .child(pill)
                             .on_click(cx.listener(move |this, _ev, w, cx| {
@@ -5758,6 +5834,8 @@ impl Native {
                                    opaque_value: bool| {
                         div()
                             .id(id)
+                            .role(gpui::Role::Button)
+                            .aria_label(label)
                             .h(px(24.))
                             .px_2p5()
                             .flex()
@@ -5798,6 +5876,8 @@ impl Native {
                         ));
                     let sidebar_toggle = div()
                         .id(SharedString::from(format!("tp-side-{var_key}")))
+                        .role(gpui::Role::Button)
+                        .aria_label("Toggle sidebar only")
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             let mut t = this
@@ -5839,6 +5919,8 @@ impl Native {
                                                         .id(SharedString::from(format!(
                                                             "tp-reset-{var_key}"
                                                         )))
+                                                        .role(gpui::Role::Button)
+                                                        .aria_label("Reset theme pack")
                                                         .cursor_pointer()
                                                         .text_size(px(12.))
                                                         .text_color(theme.muted_foreground)
@@ -5864,6 +5946,8 @@ impl Native {
                                                         "tp-import-{}",
                                                         if dark { "dark" } else { "light" }
                                                     )))
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label("Import theme pack")
                                                     .cursor_pointer()
                                                     .text_size(px(13.))
                                                     .text_color(theme.muted_foreground)
@@ -5890,6 +5974,8 @@ impl Native {
                                                         "tp-copy-{}",
                                                         if dark { "dark" } else { "light" }
                                                     )))
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label("Copy theme pack")
                                                     .cursor_pointer()
                                                     .text_size(px(13.))
                                                     .text_color(theme.muted_foreground)
@@ -5981,6 +6067,8 @@ impl Native {
                                                         "use-{}-theme",
                                                         if dark { "dark" } else { "light" }
                                                     )))
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label(if dark { "Use dark theme" } else { "Use light theme" })
                                                     .h(px(24.))
                                                     .px_2p5()
                                                     .items_center()
@@ -6249,6 +6337,8 @@ impl Native {
             let active = id == self.settings_section;
             let mut row = crate::rtl::h_flex_dir()
                 .id(ElementId::Name(format!("setnav-{id}").into()))
+                .role(gpui::Role::Button)
+                .aria_label(crate::i18n::t_text(label))
                 .flex_shrink_0()
                 .h(px(28.))
                 .px_2()
@@ -6391,6 +6481,8 @@ impl Native {
             .child(seg_chip("seg-tasks-list", "List", true))
             .child(
                 seg_chip("seg-tasks-kanban", "Kanban", false)
+                    .role(gpui::Role::Button)
+                    .aria_label("Kanban view")
                     .on_click(cx.listener(|this, _e, _w, cx| this.open_route(2, cx))),
             );
         let mind_pane = {
@@ -6816,6 +6908,8 @@ impl Native {
                                             .id(ElementId::Name(
                                                 format!("tasks-task-check-{id}").into(),
                                             ))
+                                            .role(gpui::Role::Button)
+                                            .aria_label(if done { "Mark task incomplete" } else { "Mark task complete" })
                                             .cursor_pointer()
                                             .child(
                                                 Icon::new(if done {
@@ -6862,9 +6956,13 @@ impl Native {
                                     );
                                 }
                                 if !tid.is_empty() && tid != "null" {
-                                    row = row.cursor_pointer().on_click(cx.listener(
-                                        move |this, _ev, _w, cx| this.open_thread(tid.clone(), cx),
-                                    ));
+                                    row = row
+                                        .cursor_pointer()
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Open task")
+                                        .on_click(cx.listener(
+                                            move |this, _ev, _w, cx| this.open_thread(tid.clone(), cx),
+                                        ));
                                 }
                                 rows = rows.child(row);
                             }
@@ -7116,10 +7214,14 @@ impl Native {
                     .gap(px(4.))
                     .child(
                         seg_chip("seg-kb-list", "List", false)
+                            .role(gpui::Role::Button)
+                            .aria_label("List view")
                             .on_click(cx.listener(|this, _e, _w, cx| this.open_route(1, cx))),
                     )
                     .child(
                         seg_chip("seg-kb-kanban", "Kanban", true)
+                            .role(gpui::Role::Button)
+                            .aria_label("Kanban view")
                             .on_click(cx.listener(|this, _e, _w, cx| this.open_route(2, cx))),
                     ),
             )
@@ -7398,6 +7500,8 @@ impl Native {
                                         kind.replace("pullRequest", "pr"),
                                         str_at(item, "projectId")
                                     )))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(if kind == "issue" { "Open issue" } else { "Open pull request" })
                                     .flex_1()
                                     .min_w_0()
                                     .gap_1()
@@ -7510,6 +7614,8 @@ impl Native {
                                 d.child(
                                     div()
                                         .id(SharedString::from(format!("{key_more}-more")))
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Show more")
                                         .py_1()
                                         .cursor_pointer()
                                         .text_size(px(12.))
@@ -7531,6 +7637,8 @@ impl Native {
                                 d.child(
                                     div()
                                         .id(SharedString::from(format!("{key_less}-less")))
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Show less")
                                         .py_1()
                                         .cursor_pointer()
                                         .text_size(px(12.))
@@ -7598,6 +7706,8 @@ impl Native {
             kind_tabs = kind_tabs.child(
                 crate::rtl::h_flex_dir()
                     .id(SharedString::from(format!("gh-kind-{kind}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
                     .h(px(24.))
                     .px_2()
                     .gap_1()
@@ -7815,6 +7925,8 @@ impl Native {
             .child(
                 crate::rtl::h_flex_dir()
                     .id("autom-new")
+                    .role(gpui::Role::Button)
+                    .aria_label("New automation")
                     .h(px(28.))
                     .px_2()
                     .gap_2()
@@ -7843,6 +7955,8 @@ impl Native {
             autom_panel = autom_panel.child(
                 crate::rtl::h_flex_dir()
                     .id(ElementId::Name(format!("autom-{id}").into()))
+                    .role(gpui::Role::Button)
+                    .aria_label("Select automation")
                     .px_2()
                     .py_1p5()
                     .gap_2()
@@ -8079,6 +8193,8 @@ impl Native {
                     .child(
                         div()
                             .id("autom-runnow")
+                            .role(gpui::Role::Button)
+                            .aria_label("Run automation now")
                             .h(px(28.))
                             .px_3()
                             .flex()
@@ -8099,6 +8215,8 @@ impl Native {
                     .child(
                         div()
                             .id("autom-edit")
+                            .role(gpui::Role::Button)
+                            .aria_label("Edit automation")
                             .h(px(28.))
                             .px_3()
                             .flex()
@@ -8120,6 +8238,8 @@ impl Native {
                     .child(
                         div()
                             .id("autom-delete")
+                            .role(gpui::Role::Button)
+                            .aria_label("Delete automation")
                             .h(px(28.))
                             .px_3()
                             .flex()
@@ -8179,6 +8299,8 @@ impl Native {
                     .child(
                         div()
                             .id("autom-new2")
+                            .role(gpui::Role::Button)
+                            .aria_label("New automation")
                             .mt(px(24.))
                             .h(px(30.))
                             .px_4()
@@ -8260,6 +8382,8 @@ impl Native {
                 bot_list = bot_list.child(
                     crate::rtl::h_flex_dir()
                         .id(SharedString::from(format!("bot-row-{bot_id}")))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Open bot {name}"))
                         .px_2()
                         .py(px(7.))
                         .gap_2()
@@ -8385,6 +8509,8 @@ impl Native {
                 let element_id = SharedString::from(format!("synbot-card-{card_id}-{option_id}"));
                 let button = div()
                     .id(element_id)
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -8438,6 +8564,8 @@ impl Native {
             .child(
                 crate::rtl::h_flex_dir()
                     .id("toggle-bot-settings")
+                    .role(gpui::Role::Button)
+                    .aria_label("Toggle bot settings")
                     .h(px(26.))
                     .px_2()
                     .items_center()
@@ -8476,6 +8604,8 @@ impl Native {
                 .child(
                     div()
                         .id("bot-setting-recap")
+                        .role(gpui::Role::Button)
+                        .aria_label("Toggle recap mode")
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.update_bot_settings(json!({"recapMode":if recap_task {"request"} else {"task"}}), cx);
@@ -8485,6 +8615,8 @@ impl Native {
                 .child(
                     div()
                         .id("bot-setting-control")
+                        .role(gpui::Role::Button)
+                        .aria_label("Toggle control of other chats")
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.update_bot_settings(json!({"controlWithoutAsking":!control_without_asking}), cx);
@@ -8494,6 +8626,8 @@ impl Native {
                 .child(
                     div()
                         .id("bot-setting-merge-proof")
+                        .role(gpui::Role::Button)
+                        .aria_label("Toggle merge proof")
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.update_bot_settings(json!({"mergeProofEnabled":!merge_proof_enabled}), cx);
@@ -8503,6 +8637,8 @@ impl Native {
                 .child(
                     div()
                         .id("bot-setting-parallel")
+                        .role(gpui::Role::Button)
+                        .aria_label("Cycle parallel tasks")
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.update_bot_settings(json!({"maxParallelTasks":if max_parallel >= 8 {1} else {max_parallel + 1}}), cx);
@@ -8520,6 +8656,8 @@ impl Native {
             template_row = template_row.child(
                 div()
                     .id(SharedString::from(format!("bot-template-{index}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(*template_name)
                     .px_2()
                     .py_1()
                     .rounded(px(5.))
@@ -8545,6 +8683,8 @@ impl Native {
             shape_picker = shape_picker.child(
                 div()
                     .id(SharedString::from(format!("bot-shape-{index}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{shape} shape"))
                     .w(px(26.))
                     .h(px(24.))
                     .flex()
@@ -8567,6 +8707,8 @@ impl Native {
             color_picker = color_picker.child(
                 div()
                     .id(SharedString::from(format!("bot-color-{index}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{color} color"))
                     .size(px(14.))
                     .rounded_full()
                     .cursor_pointer()
@@ -8596,6 +8738,8 @@ impl Native {
             .child(
                 crate::rtl::h_flex_dir()
                     .id("toggle-bot-scope-projects")
+                    .role(gpui::Role::Button)
+                    .aria_label("Toggle scope projects")
                     .px_2()
                     .py_1()
                     .items_center()
@@ -8616,6 +8760,8 @@ impl Native {
             project_picker = project_picker.child(
             div()
                 .id("bot-scope-all-projects")
+                .role(gpui::Role::Button)
+                .aria_label("All projects")
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
@@ -8644,6 +8790,8 @@ impl Native {
             project_rows = project_rows.child(
                 div()
                     .id(SharedString::from(format!("bot-scope-project-{project_count}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Toggle project {title}"))
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -8698,6 +8846,8 @@ impl Native {
             .child(
                 crate::rtl::h_flex_dir()
                     .id("toggle-bot-task-engine")
+                    .role(gpui::Role::Button)
+                    .aria_label("Toggle task engine")
                     .px_2()
                     .py_1()
                     .items_center()
@@ -8718,6 +8868,8 @@ impl Native {
             task_engine_picker = task_engine_picker.child(
             div()
                 .id("bot-task-engine-chat")
+                .role(gpui::Role::Button)
+                .aria_label("Same as bot chat")
                 .px_2()
                 .py_1()
                 .rounded(px(6.))
@@ -8741,6 +8893,8 @@ impl Native {
             provider_row = provider_row.child(
                 div()
                     .id(SharedString::from(format!("bot-task-provider-{provider_index}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(provider.clone())
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -8773,6 +8927,8 @@ impl Native {
                 model_row = model_row.child(
                     div()
                         .id(SharedString::from(format!("bot-task-model-{model_count}")))
+                        .role(gpui::Role::Button)
+                        .aria_label(name.clone())
                         .px_2()
                         .py_1()
                         .rounded(px(6.))
@@ -8809,6 +8965,8 @@ impl Native {
             .child(
                 crate::rtl::h_flex_dir()
                     .id("toggle-bot-pinned-skills")
+                    .role(gpui::Role::Button)
+                    .aria_label("Toggle pinned skills")
                     .px_2()
                     .py_1()
                     .items_center()
@@ -8837,6 +8995,8 @@ impl Native {
             skill_rows = skill_rows.child(
                 div()
                     .id(SharedString::from(format!("bot-skill-{skill_count}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(name.clone())
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -8896,6 +9056,8 @@ impl Native {
             .child(
                 crate::rtl::h_flex_dir()
                     .id("new-bot")
+                    .role(gpui::Role::Button)
+                    .aria_label("New bot")
                     .h(px(28.))
                     .px_2()
                     .gap_2()
@@ -8940,6 +9102,8 @@ impl Native {
                 d.child(
                     crate::rtl::h_flex_dir()
                         .id("new-bot-crew")
+                        .role(gpui::Role::Button)
+                        .aria_label("Create a team of bots")
                         .h(px(28.))
                         .px_2()
                         .gap_2()
@@ -9003,6 +9167,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("toggle-bot-autonomy")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Toggle bot autonomy")
                                         .px_2()
                                         .py_1()
                                         .rounded(px(6.))
@@ -9032,6 +9198,8 @@ impl Native {
                                     d.child(
                                         div()
                                             .id("delete-bot")
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Delete bot")
                                             .px_2()
                                             .py_1()
                                             .rounded(px(6.))
@@ -9052,6 +9220,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("cancel-new-bot")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Cancel")
                                         .px_2()
                                         .py_1()
                                         .rounded(px(6.))
@@ -9069,6 +9239,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("save-new-bot")
+                                        .role(gpui::Role::Button)
+                                        .aria_label(if self.bot_editing_id.is_some() { "Save bot" } else { "Create bot" })
                                         .px_2()
                                         .py_1()
                                         .rounded(px(6.))
@@ -9289,6 +9461,8 @@ impl Native {
                 d.child(
                     div()
                         .id("open-synbot-main")
+                        .role(gpui::Role::Button)
+                        .aria_label("Open SynBot")
                         .mt(px(16.))
                         .h(px(30.))
                         .px_3()
@@ -9329,6 +9503,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("cancel-stop-all-bots")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Cancel")
                                         .px_2()
                                         .py_1()
                                         .rounded(px(6.))
@@ -9343,6 +9519,8 @@ impl Native {
                                 .child(
                                     div()
                                         .id("confirm-stop-all-bots")
+                                        .role(gpui::Role::Button)
+                                        .aria_label("Stop all bots")
                                         .px_2()
                                         .py_1()
                                         .rounded(px(6.))
@@ -9381,6 +9559,8 @@ impl Native {
             let is_sel = ti == self.term_sel;
             let mut chip = div()
                 .id(SharedString::from(format!("term-tab-{ti}")))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Terminal {}", ti + 1))
                 .h(px(28.))
                 .mb(px(-1.))
                 .px_3()
@@ -9406,6 +9586,8 @@ impl Native {
                 chip = chip.child(
                     div()
                         .id(SharedString::from(format!("term-tab-x-{ti}")))
+                        .role(gpui::Role::Button)
+                        .aria_label("Close terminal tab")
                         .size(px(14.))
                         .flex()
                         .items_center()
@@ -9426,6 +9608,8 @@ impl Native {
             .child(
                 div()
                     .id("term-new-tab")
+                    .role(gpui::Role::Button)
+                    .aria_label("New terminal tab")
                     .h(px(28.))
                     .mb(px(-1.))
                     .px_2()
@@ -9440,6 +9624,8 @@ impl Native {
             .child(
                 div()
                     .id("term-surface-chat")
+                    .role(gpui::Role::Button)
+                    .aria_label("Show chat")
                     .h(px(28.))
                     .px_3()
                     .flex()
