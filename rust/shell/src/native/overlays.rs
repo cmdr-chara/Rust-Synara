@@ -30,6 +30,7 @@ pub(super) struct NativeOverlays {
     pub(super) mp_overlay: gpui::AnyElement,
     pub(super) bp_overlay: gpui::AnyElement,
     pub(super) ren_overlay: gpui::AnyElement,
+    pub(super) handoff_overlay: gpui::AnyElement,
     pub(super) palette_overlay: gpui::AnyElement,
     pub(super) sc_overlay: gpui::AnyElement,
     pub(super) fb_overlay: gpui::AnyElement,
@@ -661,11 +662,12 @@ impl Native {
                     ))
                     .when(!in_worktree, |m| {
                         let tid_wt = menu_tid.clone();
+                        let title_wt = menu_title.clone();
                         m.child(row(
                             "ctx-move-worktree",
                             "Move to worktree".to_string(),
-                            Box::new(move |this, _w, cx| {
-                                this.handoff_thread(tid_wt.clone(), "worktree".to_string(), cx);
+                            Box::new(move |this, w, cx| {
+                                this.open_handoff_dialog(tid_wt.clone(), title_wt.clone(), w, cx);
                             }),
                         ))
                     })
@@ -675,7 +677,7 @@ impl Native {
                             "ctx-move-local",
                             "Move to local".to_string(),
                             Box::new(move |this, _w, cx| {
-                                this.handoff_thread(tid_loc.clone(), "local".to_string(), cx);
+                                this.handoff_thread(tid_loc.clone(), "local".to_string(), None, cx);
                             }),
                         ))
                     })
@@ -2763,6 +2765,105 @@ impl Native {
                             this.proj_rename_input = None;
                             this.proj_relocate = None;
                             this.proj_relocate_input = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(dlg),
+            );
+        }
+
+        // "Move to worktree" dialog: pick the worktree name before firing
+        // the handoff RPC; Escape/backdrop close, Move is gated on a non-empty
+        // name.
+        let mut handoff_overlay = div().absolute().inset_0().size_full();
+        if let Some((_, handoff_input)) = self.handoff_dialog.clone() {
+            let can_move = !handoff_input.read(cx).value().trim().is_empty();
+            let dlg = v_flex()
+                .w(px(448.))
+                .bg(popover_bg)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(px(14.))
+                .shadow_md()
+                .overflow_hidden()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|_this, _ev, _w, cx| cx.stop_propagation()),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.handoff_dialog = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "enter" {
+                        this.commit_handoff(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .px(px(20.))
+                        .pt(px(20.))
+                        .pb(px(8.))
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Move to worktree"),
+                )
+                .child(
+                    crate::rtl::h_flex_dir()
+                        .mx(px(20.))
+                        .my(px(8.))
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&handoff_input).aria_label("Worktree name")),
+                        ),
+                )
+                .child(
+                    crate::rtl::h_flex_dir()
+                        .w_full()
+                        .px(px(20.))
+                        .py(px(16.))
+                        .gap_2()
+                        .justify_flex_end()
+                        .child(
+                            Button::new("handoff-cancel")
+                                .ghost()
+                                .role(gpui::Role::Button)
+                                .accessibility_label("Cancel")
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.handoff_dialog = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("handoff-move")
+                                .primary()
+                                .role(gpui::Role::Button)
+                                .accessibility_label("Move")
+                                .disabled(!can_move)
+                                .label("Move")
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    if !can_move {
+                                        return;
+                                    }
+                                    this.commit_handoff(cx);
+                                })),
+                        ),
+                );
+            handoff_overlay = handoff_overlay.child(
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::black().opacity(0.3))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.handoff_dialog = None;
                             cx.notify();
                         }),
                     )
@@ -6194,6 +6295,7 @@ impl Native {
             mp_overlay: mp_overlay.into_any(),
             bp_overlay: bp_overlay.into_any(),
             ren_overlay: ren_overlay.into_any(),
+            handoff_overlay: handoff_overlay.into_any(),
             palette_overlay: palette_overlay.into_any(),
             sc_overlay: sc_overlay.into_any(),
             fb_overlay: fb_overlay.into_any(),

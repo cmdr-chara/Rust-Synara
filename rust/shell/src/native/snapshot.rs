@@ -2384,10 +2384,69 @@ impl Native {
         .detach();
     }
 
+    /// Sanitized worktree-name suggestion from a thread title: lowercase,
+    /// spaces to dashes, alphanumeric and dashes only, at most 40 chars.
+    fn suggest_worktree_name(title: &str) -> String {
+        let name: String = title
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_whitespace() { '-' } else { c })
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(40)
+            .collect();
+        if name.is_empty() {
+            "handoff-worktree".to_string()
+        } else {
+            name
+        }
+    }
+
+    /// Open the "Move to worktree" name dialog; the handoff RPC fires only
+    /// after the user confirms the typed name.
+    pub(super) fn open_handoff_dialog(
+        &mut self,
+        thread_id: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Worktree name"));
+        input.update(cx, |s, cx| {
+            s.set_value(Self::suggest_worktree_name(&title), window, cx);
+        });
+        cx.subscribe_in(&input, window, |this: &mut Self, _s, event, _w, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.commit_handoff(cx),
+                _ => {}
+            }
+        })
+        .detach();
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.handoff_dialog = Some((thread_id, input));
+        cx.notify();
+    }
+
+    /// Confirm the handoff dialog: hand the thread off to a worktree named
+    /// by the typed value.
+    pub(super) fn commit_handoff(&mut self, cx: &mut Context<Self>) {
+        let Some((thread_id, input)) = self.handoff_dialog.take() else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_string();
+        cx.notify();
+        if name.is_empty() {
+            return;
+        }
+        self.handoff_thread(thread_id, "worktree".to_string(), Some(name), cx);
+    }
+
     pub(super) fn handoff_thread(
         &mut self,
         thread_id: String,
         target_mode: String,
+        preferred_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(cwd) = self
@@ -2416,6 +2475,9 @@ impl Native {
             "threadId": thread_id,
             "targetMode": target_mode,
         });
+        if let Some(name) = preferred_name {
+            payload["preferredNewWorktreeName"] = json!(name);
+        }
         for (key, thread_key) in [
             ("currentBranch", "branch"),
             ("worktreePath", "worktreePath"),

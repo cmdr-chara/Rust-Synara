@@ -1766,6 +1766,8 @@ pub struct Native {
     ascii_fresh: bool,
     renaming: bool,
     rename_input: Option<Entity<InputState>>,
+    /// "Move to worktree" name dialog: (thread_id, name input).
+    handoff_dialog: Option<(String, Entity<InputState>)>,
     view_changes: bool,
     staged_files: Vec<Value>,
     unstaged_files: Vec<Value>,
@@ -4066,6 +4068,7 @@ impl Native {
                 split_composer: Some(split_composer),
                 renaming: false,
                 rename_input: None,
+                handoff_dialog: None,
                 view_changes: false,
                 staged_files: Vec::new(),
                 unstaged_files: Vec::new(),
@@ -6805,6 +6808,7 @@ impl Render for Native {
             mp_overlay,
             bp_overlay,
             ren_overlay,
+            handoff_overlay,
             palette_overlay,
             sc_overlay,
             fb_overlay,
@@ -6902,6 +6906,7 @@ impl Render for Native {
                 self.renaming || self.proj_rename.is_some() || self.proj_relocate.is_some(),
                 |d| d.child(ren_overlay),
             )
+            .when(self.handoff_dialog.is_some(), |d| d.child(handoff_overlay))
             .when(self.palette_mode.is_some(), |d| d.child(palette_overlay))
             .when(self.sc_rec.is_some(), |d| d.child(sc_overlay))
             .when(self.feedback_open, |d| d.child(fb_overlay))
