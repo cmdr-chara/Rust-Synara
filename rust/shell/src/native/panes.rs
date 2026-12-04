@@ -9357,7 +9357,15 @@ impl Native {
                         ),
                 )
             })
-            .when(!bot_tasks.is_empty(), |d| d.child(task_list));
+            .when(!bot_tasks.is_empty(), |d| d.child(task_list))
+            .when(bot_tasks.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child("No bot tasks yet. Ask SynBot to delegate work."),
+                )
+            });
 
         // ---- terminal surface (upstream workspace mode: the Terminal surface
         // replaces transcript + composer; TerminalWorkspaceTabs switches surfaces) ----
