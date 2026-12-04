@@ -2795,6 +2795,8 @@ impl Native {
                             .child(
                                 div()
                                     .id(ElementId::Name(format!("acp-del-{id}").into()))
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Delete agent")
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.delete_acp_agent(&del_id, cx);
@@ -7901,6 +7903,8 @@ impl Native {
         let mut autom_pane = v_flex().flex_1().h_full().relative().child(
             div()
                 .id("autom-refresh")
+                .role(gpui::Role::Button)
+                .aria_label("Refresh automations")
                 .absolute()
                 .top(topbar_y)
                 .inset_ed(px(24.))
@@ -8312,6 +8316,8 @@ impl Native {
                         .child(
                             div()
                                 .id(SharedString::from(format!("pin-{bot_id}")))
+                                .role(gpui::Role::Button)
+                                .aria_label("Pin bot")
                                 .cursor_pointer()
                                 .on_click(cx.listener({
                                     let pin_bot_id = bot_id.clone();
@@ -8329,6 +8335,8 @@ impl Native {
                         .child(
                             div()
                                 .id(SharedString::from(format!("edit-{bot_id}")))
+                                .role(gpui::Role::Button)
+                                .aria_label("Edit bot")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _ev, w, cx| {
                                     cx.stop_propagation();
@@ -9440,6 +9448,8 @@ impl Native {
             .child(
                 div()
                     .id("term-search-btn")
+                    .role(gpui::Role::Button)
+                    .aria_label("Search terminal")
                     .size(px(20.))
                     .flex()
                     .items_center()
@@ -9454,6 +9464,8 @@ impl Native {
             .child(
                 div()
                     .id("term-surface-close")
+                    .role(gpui::Role::Button)
+                    .aria_label("Close terminal")
                     .size(px(20.))
                     .flex()
                     .items_center()

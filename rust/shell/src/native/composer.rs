@@ -1937,6 +1937,8 @@ impl Native {
                     d.child(
                         div()
                             .id(SharedString::from(format!("tr-bgtask-stop-{}", stop_tid)))
+                            .role(gpui::Role::Button)
+                            .aria_label("Stop background task")
                             .px_1()
                             .rounded(px(4.))
                             .cursor_pointer()
@@ -3159,6 +3161,8 @@ impl Native {
                         .child(
                             div()
                                 .id(ElementId::Name(format!("pi-prev-{rid}").into()))
+                                .role(gpui::Role::Button)
+                                .aria_label("Previous question")
                                 .px_1()
                                 .rounded(px(4.))
                                 .when(can_back, |d| {
@@ -3186,6 +3190,8 @@ impl Native {
                         .child(
                             div()
                                 .id(ElementId::Name(format!("pi-next-{rid}").into()))
+                                .role(gpui::Role::Button)
+                                .aria_label("Next question")
                                 .px_1()
                                 .rounded(px(4.))
                                 .when(can_fwd, |d| d.cursor_pointer().hover(|h| h.bg(subtle)))

@@ -3518,6 +3518,8 @@ impl Native {
                         .child(
                             div()
                                 .id("scd-close")
+                                .role(gpui::Role::Button)
+                                .aria_label("Close dialog")
                                 .cursor_pointer()
                                 .text_color(theme.muted_foreground)
                                 .hover(|d| d.text_color(theme.foreground))
@@ -4558,6 +4560,8 @@ impl Native {
                         .child(
                             div()
                                 .id("wn-popout-dismiss")
+                                .role(gpui::Role::Button)
+                                .aria_label("Dismiss what's new")
                                 .absolute()
                                 .top(px(10.))
                                 .inset_ed(px(10.))
@@ -4714,6 +4718,8 @@ impl Native {
                             .child(
                                 div()
                                     .id("wn-back")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Back to what's new")
                                     .size(px(28.))
                                     .flex()
                                     .items_center()
@@ -5251,6 +5257,8 @@ impl Native {
                         .child(
                             div()
                                 .id("imp-close")
+                                .role(gpui::Role::Button)
+                                .aria_label("Close import")
                                 .size(px(26.))
                                 .flex_none()
                                 .flex()
