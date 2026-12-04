@@ -3696,6 +3696,7 @@ impl Native {
         // Upstream ComposerExtrasTrigger: a size-7 (28px) circle with a
         // size-3.5 (14px) plus icon — not the 36/20 the shell started with.
         let plus_btn = Button::new("composer-attach")
+                    .accessibility_label("Attach")
             .compact()
             // The button sizes its icon from the size preset (Medium = 16px);
             // Small gives the upstream 14px. Width/height stay 28 below.
@@ -3832,6 +3833,7 @@ impl Native {
             // so the row is built as children with the upstream sizes.
             let caret_ink = gpui::Hsla::from(mode_accent).opacity(0.7);
             Button::new("composer-mode")
+                    .accessibility_label("Interaction mode")
                 .compact()
                 .with_size(gpui_kit::component::Size::XSmall)
                 .h(px(28.))
@@ -4009,6 +4011,8 @@ impl Native {
                     // size-3 chevron at opacity-60 over the muted tone.
                     div()
                         .id("composer-model")
+                .role(gpui::Role::Button)
+                .aria_label("Model picker")
                         .h(px(28.))
                         .px(px(10.))
                         .gap(px(6.))
@@ -4029,6 +4033,8 @@ impl Native {
                                 let count = chip_ladder.len();
                                 let mut bars = crate::rtl::h_flex_dir()
                                     .id("composer-effort-bars")
+                .role(gpui::Role::Button)
+                .aria_label("Reasoning effort")
                                     .h(px(20.))
                                     .items_end()
                                     .gap(px(1.))
@@ -4277,6 +4283,8 @@ impl Native {
             };
             let base = div()
                 .id("mic")
+                .role(gpui::Role::Button)
+                .aria_label("Voice input")
                 .size(px(28.))
                 .flex()
                 .flex_none()
@@ -4309,6 +4317,8 @@ impl Native {
         let send_btn = if turn_live {
             div()
                 .id("send")
+                .role(gpui::Role::Button)
+                .aria_label("Send message")
                 .size(px(28.))
                 .flex()
                 .flex_none()
@@ -4325,6 +4335,8 @@ impl Native {
             // the web composer; filled primary once there's text.
             div()
                 .id("send")
+                .role(gpui::Role::Button)
+                .aria_label("Send message")
                 .size(px(28.))
                 .flex()
                 .flex_none()
