@@ -34,6 +34,7 @@ mod rtl;
 mod theme_presets;
 mod updater;
 mod visual_embed;
+mod visual_formula;
 mod voice;
 mod window_material;
 mod window_state;

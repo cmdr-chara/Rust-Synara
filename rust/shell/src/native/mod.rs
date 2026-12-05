@@ -1649,6 +1649,7 @@ pub struct Native {
     /// never double-fire it.
     visual_cache: std::collections::HashMap<String, crate::visual_embed::VisualFetch>,
     visual_tab_state: std::collections::HashMap<String, usize>,
+    visual_calc_values: std::collections::HashMap<String, f64>,
     bot_proof_loading: Option<String>,
     bot_apply_loading: Option<String>,
     bot_merge_confirm: Option<String>,
@@ -3971,6 +3972,7 @@ impl Native {
                 handoff_status: std::collections::HashMap::new(),
                 visual_cache: std::collections::HashMap::new(),
                 visual_tab_state: std::collections::HashMap::new(),
+                visual_calc_values: std::collections::HashMap::new(),
                 bot_proof_loading: None,
                 bot_apply_loading: None,
                 bot_merge_confirm: None,

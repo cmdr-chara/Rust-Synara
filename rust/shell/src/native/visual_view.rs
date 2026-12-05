@@ -51,6 +51,8 @@ enum Block {
     Choices(ChoicesBlock),
     #[serde(rename = "tabs")]
     Tabs(TabsBlock),
+    #[serde(rename = "calculator")]
+    Calculator(CalculatorBlock),
     /// Calculator, tabs, and types this build does not know yet.
     #[serde(other)]
     Unsupported,
@@ -239,6 +241,38 @@ struct TabItem {
     blocks: Vec<Block>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CalculatorBlock {
+    title: Option<String>,
+    inputs: Vec<CalculatorInput>,
+    outputs: Vec<CalculatorOutput>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CalculatorInput {
+    id: String,
+    label: String,
+    value: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+    unit: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CalculatorOutput {
+    id: Option<String>,
+    label: String,
+    formula: String,
+    unit: Option<String>,
+    prefix: Option<String>,
+    decimals: Option<usize>,
+    emphasis: Option<bool>,
+}
+
 // ---- entry point --------------------------------------------------------
 
 /// Render a visual source into an element, or None when the source is not a
@@ -249,6 +283,7 @@ pub fn render_visual(
     source: &str,
     theme: &Theme,
     tab_state: &std::collections::HashMap<String, usize>,
+    calc_state: &std::collections::HashMap<String, f64>,
     cx: &mut Context<Native>,
 ) -> Option<AnyElement> {
     let spec: Spec = serde_json::from_str(source.trim()).ok()?;
@@ -257,7 +292,7 @@ pub fn render_visual(
     let tag = source_tag(source);
     let mut column = v_flex().w_full().min_w_0().gap(px(10.));
     for (index, block) in spec.blocks.iter().enumerate() {
-        let element = render_block_dispatch(block, theme, tag, index, tab_state, cx);
+        let element = render_block_dispatch(block, theme, tag, index, tab_state, calc_state, cx);
         if let Some(element) = element {
             column = column.child(element);
         }
@@ -280,6 +315,7 @@ fn render_block_dispatch(
     tag: u64,
     index: usize,
     tab_state: &std::collections::HashMap<String, usize>,
+    calc_state: &std::collections::HashMap<String, f64>,
     cx: &mut Context<Native>,
 ) -> Option<AnyElement> {
     match block {
@@ -292,7 +328,8 @@ fn render_block_dispatch(
         Block::Compare(block) => render_compare(block, theme),
         Block::LineChart(block) => render_line_chart(block, theme),
         Block::Choices(block) => render_choices(block, theme, tag, index, cx),
-        Block::Tabs(block) => render_tabs(block, theme, tag, index, tab_state, cx),
+        Block::Tabs(block) => render_tabs(block, theme, tag, index, tab_state, calc_state, cx),
+        Block::Calculator(block) => render_calculator(block, theme, tag, index, calc_state, cx),
         Block::Unsupported => None,
     }
 }
@@ -953,6 +990,7 @@ fn render_tabs(
     tag: u64,
     index: usize,
     tab_state: &std::collections::HashMap<String, usize>,
+    calc_state: &std::collections::HashMap<String, f64>,
     cx: &mut Context<Native>,
 ) -> Option<AnyElement> {
     if block.tabs.len() < 2 {
@@ -996,7 +1034,7 @@ fn render_tabs(
     let mut pane = v_flex().w_full().min_w_0().gap(px(10.)).mt(px(6.));
     for (leaf_index, leaf) in block.tabs[selected].blocks.iter().enumerate() {
         let leaf_key_index = index * 1000 + leaf_index + 1;
-        if let Some(element) = render_block_dispatch(leaf, theme, tag, leaf_key_index, tab_state, cx) {
+        if let Some(element) = render_block_dispatch(leaf, theme, tag, leaf_key_index, tab_state, calc_state, cx) {
             pane = pane.child(element);
         }
     }
@@ -1010,7 +1048,270 @@ fn render_tabs(
     )
 }
 
+/// Calculator: labeled inputs the reader edits, outputs recomputed live from
+/// the formulas. Values live in `visual_calc_values` keyed by visual tag,
+/// block index and input id. The native stepper (+/-) stands in for the web
+/// slider/number input: bounded inputs also show their position in range.
+fn render_calculator(
+    block: &CalculatorBlock,
+    theme: &Theme,
+    tag: u64,
+    index: usize,
+    calc_state: &std::collections::HashMap<String, f64>,
+    cx: &mut Context<Native>,
+) -> Option<AnyElement> {
+    if block.inputs.is_empty() || block.outputs.is_empty() {
+        return None;
+    }
+    let key = |input_id: &str| format!("{tag:016x}-{index}-{input_id}");
+    let mut values: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for input in &block.inputs {
+        let current = calc_state.get(&key(&input.id)).copied().unwrap_or(input.value);
+        values.insert(input.id.clone(), current);
+    }
+
+    let mut column = v_flex().w_full().min_w_0().gap(px(8.));
+    if let Some(title) = &block.title {
+        if !title.trim().is_empty() {
+            column = column.child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(title.clone()),
+            );
+        }
+    }
+
+    for input in &block.inputs {
+        let current = values[&input.id];
+        let bounded = input.min.is_some() && input.max.is_some();
+        let step = input.step.unwrap_or_else(|| {
+            if bounded {
+                default_step(input.min.unwrap(), input.max.unwrap())
+            } else {
+                1.0
+            }
+        });
+        let input_key = key(&input.id);
+        let (min, max) = (input.min, input.max);
+        let clamp_value = move |v: f64| -> f64 {
+            let mut v = v;
+            if let Some(lo) = min {
+                v = v.max(lo);
+            }
+            if let Some(hi) = max {
+                v = v.min(hi);
+            }
+            v
+        };
+        let key_minus = input_key.clone();
+        let key_plus = input_key.clone();
+        let minus = div()
+            .id(ElementId::Name(
+                format!("vis-calc-minus-{tag:016x}-{index}-{}", input.id).into(),
+            ))
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(format!("Decrease {}", input.label))
+            .text_color(theme.foreground)
+            .hover(|d| d.bg(theme.secondary))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let cur = this
+                    .visual_calc_values
+                    .get(&key_minus)
+                    .copied()
+                    .unwrap_or(current);
+                this.visual_calc_values
+                    .insert(key_minus.clone(), clamp_value(cur - step));
+                cx.notify();
+            }))
+            .child("−");
+        let plus = div()
+            .id(ElementId::Name(
+                format!("vis-calc-plus-{tag:016x}-{index}-{}", input.id).into(),
+            ))
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(format!("Increase {}", input.label))
+            .text_color(theme.foreground)
+            .hover(|d| d.bg(theme.secondary))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let cur = this
+                    .visual_calc_values
+                    .get(&key_plus)
+                    .copied()
+                    .unwrap_or(current);
+                this.visual_calc_values
+                    .insert(key_plus.clone(), clamp_value(cur + step));
+                cx.notify();
+            }))
+            .child("+");
+
+        let mut control = crate::rtl::h_flex_dir()
+            .gap(px(6.))
+            .items_center()
+            .child(minus)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(format_calc_number(current, None, None, input.unit.as_deref())),
+            )
+            .child(plus);
+        if bounded {
+            let lo = input.min.unwrap();
+            let hi = input.max.unwrap();
+            let fraction = if hi > lo {
+                ((current - lo) / (hi - lo)).clamp(0., 1.) as f32
+            } else {
+                0.
+            };
+            control = control.child(
+                div().flex_1().h(px(4.)).rounded(px(2.)).bg(theme.border).child(
+                    div()
+                        .w(relative(fraction))
+                        .h_full()
+                        .rounded(px(2.))
+                        .bg(theme.accent),
+                ),
+            );
+        }
+
+        column = column.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    crate::rtl::h_flex_dir()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child(input.label.clone()),
+                        ),
+                )
+                .child(control),
+        );
+    }
+
+    // Outputs evaluate in order; an output id joins the visible names for the
+    // formulas below it, matching upstream.
+    let mut names: std::collections::HashSet<String> =
+        block.inputs.iter().map(|i| i.id.clone()).collect();
+    let mut eval_values = values.clone();
+    let mut outputs_panel = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(theme.secondary);
+    for output in &block.outputs {
+        let compiled = crate::visual_formula::compile_inline_visual_formula(
+            &output.formula,
+            &names,
+        );
+        let result = match compiled {
+            Ok(formula) => formula.evaluate(&eval_values),
+            Err(_) => f64::NAN,
+        };
+        if let Some(id) = &output.id {
+            names.insert(id.clone());
+            eval_values.insert(id.clone(), result);
+        }
+        let formatted = format_calc_number(
+            result,
+            output.decimals,
+            output.prefix.as_deref(),
+            output.unit.as_deref(),
+        );
+        let emphasis = output.emphasis.unwrap_or(false);
+        let value_text = if emphasis {
+            div()
+                .text_size(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(formatted)
+        } else {
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(formatted)
+        };
+        let label_text = div()
+            .text_size(px(12.))
+            .text_color(theme.muted_foreground)
+            .child(output.label.clone());
+        let row = if emphasis {
+            v_flex().gap(px(1.)).child(label_text).child(value_text)
+        } else {
+            v_flex()
+                .gap(px(1.))
+                .child(crate::rtl::h_flex_dir().justify_between().child(label_text).child(value_text))
+        };
+        outputs_panel = outputs_panel.child(row);
+    }
+    column = column.child(outputs_panel);
+    Some(column.into_any_element())
+}
+
+/// About a hundred stops across the range, on a round number — ported from
+/// upstream `defaultStep`.
+fn default_step(min: f64, max: f64) -> f64 {
+    let rough = (max - min) / 100.;
+    if !(rough > 0.) {
+        return 1.;
+    }
+    let magnitude = 10f64.powi(rough.log10().floor() as i32);
+    [1., 2., 5., 10.]
+        .map(|factor| factor * magnitude)
+        .into_iter()
+        .find(|step| *step >= rough)
+        .unwrap_or(1.)
+}
+
+fn format_calc_number(
+    value: f64,
+    decimals: Option<usize>,
+    prefix: Option<&str>,
+    unit: Option<&str>,
+) -> String {
+    if !value.is_finite() {
+        return "—".to_string();
+    }
+    let body = match decimals {
+        Some(d) => format!("{value:.d$}"),
+        None => {
+            let rounded = format!("{value:.2}");
+            let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+            trimmed.to_string()
+        }
+    };
+    format!(
+        "{}{}{}",
+        prefix.unwrap_or(""),
+        body,
+        unit.map(|u| format!(" {u}")).unwrap_or_default()
+    )
+}
+
 // ---- shared helpers -----------------------------------------------------
+
 
 
 /// Semantic tone -> theme ink. Unknown tones read as muted secondary ink so
