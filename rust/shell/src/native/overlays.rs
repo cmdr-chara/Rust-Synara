@@ -6542,6 +6542,35 @@ impl Native {
     /// settings.composerModelPresets and write-throughs the patch to the
     /// server like persist_appearance does for appearance.
 
+
+    /// Open picker tabs in cycle order — upstream openTabs: starred first,
+    /// then each provider the catalog carries models for (the hardcoded order
+    /// is the startup fallback). Shared by the strip render and Tab cycling.
+    pub(super) fn picker_open_tabs(&self) -> Vec<String> {
+        let order = [
+            "codex",
+            "devin",
+            "devinCloud",
+            "claudeAgent",
+            "pi",
+            "copilot",
+            "commandcode",
+            "acp",
+        ];
+        let providers: Vec<String> = if self.model_catalog.is_empty() {
+            order.iter().map(|s| s.to_string()).collect()
+        } else {
+            order
+                .into_iter()
+                .filter(|prov| self.model_catalog.iter().any(|(_, _, p, _)| p == prov))
+                .map(str::to_string)
+                .collect()
+        };
+        let mut tabs = vec!["__starred".to_string()];
+        tabs.extend(providers);
+        tabs
+    }
+
     /// Visible rows of the model picker's active tab, search-filtered —
     /// upstream `rows` in ComposerModelPicker: starred presets for the starred
     /// tab, catalog models for a provider tab, static fallback when the

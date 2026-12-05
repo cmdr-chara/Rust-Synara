@@ -405,6 +405,23 @@ impl Native {
         // Upstream ComposerModelPicker: mod+1..9 picks the nth *visible* row
         // while the picker is open (capture-phase; the sidebar's thread-jump
         // chord yields to it).
+        // Upstream: Tab walks the provider tabs instead of leaving (and
+        // closing) the menu; shift+Tab cycles backwards.
+        if self.model_picker_open && event.keystroke.key.as_str() == "tab" && !m.platform && !m.control && !m.alt && !m.function {
+            let tabs = self.picker_open_tabs();
+            if !tabs.is_empty() {
+                let cur = tabs
+                    .iter()
+                    .position(|t| *t == self.model_picker_provider)
+                    .unwrap_or(0);
+                let dir: isize = if m.shift { -1 } else { 1 };
+                let n = tabs.len() as isize;
+                let next = ((cur as isize + dir + n) % n) as usize;
+                self.model_picker_provider = tabs[next].clone();
+                cx.notify();
+            }
+            return;
+        }
         if self.model_picker_open && (m.platform || m.control) && !m.alt && !m.shift && !m.function
         {
             let key = event.keystroke.key.as_str();
