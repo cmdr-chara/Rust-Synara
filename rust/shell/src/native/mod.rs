@@ -45,6 +45,7 @@ mod git;
 mod git_prompt_tests;
 mod keybindings;
 mod mermaid_view;
+mod visual_view;
 mod overlays;
 mod palette;
 mod panes;

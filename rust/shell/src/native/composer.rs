@@ -1643,7 +1643,13 @@ impl Native {
                                                         }
                                                         _ => "html",
                                                     };
-                                                    format!("Visual \u{b7} {kind}")
+                                                    if kind == "blocks" {
+                                                        // Shown only when no implemented block
+                                                        // renderer survives (forward compat).
+                                                        "This visual uses blocks the native shell does not draw yet".to_string()
+                                                    } else {
+                                                        "HTML visuals are not supported in the native shell yet".to_string()
+                                                    }
                                                 }
                                                 Some(crate::visual_embed::VisualFetch::Failed) => {
                                                     "This visual is no longer available."
@@ -1651,28 +1657,36 @@ impl Native {
                                                 }
                                                 _ => "Loading visual\u{2026}".to_string(),
                                             };
-                                            seg_col = seg_col.child(
-                                                div()
-                                                    .id(ElementId::Name(
-                                                        format!(
-                                                            "visual-{i}-{}-{vis_seg}",
-                                                            str_at(m, "id")
-                                                        )
-                                                        .into(),
-                                                    ))
-                                                    .role(gpui::Role::Image)
-                                                    .aria_label("Inline visual")
-                                                    .mt(px(6.))
-                                                    .mb(px(2.))
+                                            let native_visual = match self.visual_cache.get(&visual_id) {
+                                                Some(crate::visual_embed::VisualFetch::Loaded(source)) => {
+                                                    crate::native::visual_view::render_visual(source, &theme)
+                                                }
+                                                _ => None,
+                                            };
+                                            let frame = div()
+                                                .id(ElementId::Name(
+                                                    format!(
+                                                        "visual-{i}-{}-{vis_seg}",
+                                                        str_at(m, "id")
+                                                    )
+                                                    .into(),
+                                                ))
+                                                .role(gpui::Role::Image)
+                                                .aria_label("Inline visual")
+                                                .mt(px(6.))
+                                                .mb(px(2.))
+                                                .text_size(px(12.))
+                                                .text_color(theme.muted_foreground);
+                                            seg_col = seg_col.child(match native_visual {
+                                                Some(el) => frame.child(el),
+                                                None => frame
                                                     .px(px(10.))
                                                     .py(px(8.))
                                                     .rounded(px(8.))
                                                     .border_1()
                                                     .border_color(theme.border)
-                                                    .text_size(px(12.))
-                                                    .text_color(theme.muted_foreground)
                                                     .child(label),
-                                            );
+                                            });
                                             vis_seg += 1;
                                             continue;
                                         }
