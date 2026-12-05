@@ -2,6 +2,7 @@
 //! native WS-RPC protocol; renders the workspace natively.
 
 mod appsnap;
+mod commands;
 mod backend;
 mod bridge;
 mod desktop_identity;
@@ -53,6 +54,43 @@ mod state {
         }
     }
 
+    pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
+        let Some(activities) = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let mut out = Vec::new();
+        for a in activities {
+            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
+            let role = a.get("role").and_then(Value::as_str).unwrap_or("");
+            let text_body = a
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    a.get("message")
+                        .and_then(|m| m.get("text"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("");
+            if text_body.is_empty() {
+                continue;
+            }
+            let r = if role == "user" || kind.contains("user") {
+                "user"
+            } else {
+                "assistant"
+            };
+            out.push(MessageRow {
+                role: r.to_string(),
+                body: text_body.to_string(),
+            });
+        }
+        s.messages = out;
+    }
+
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
         s.projects = snap
             .get("projects")
@@ -99,12 +137,16 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     let mut list = col().key("sidebar-list").gap(2.0).padding(space::S2);
     for t in &s.threads {
         let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
+        let tid = t.id.clone();
         list = list.child(
             row().key(format!("thread-{}", t.id))
                 .padding(space::S2)
                 .radius(6.0)
                 .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(t.title.clone()).font(type_::BODY).color(k.c.text_base)),
+                .child(text(t.title.clone()).font(type_::BODY).color(k.c.text_base))
+                .on_press(move |_s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+                }),
         );
     }
     col().key("sidebar")
@@ -148,7 +190,19 @@ fn composer(s: &ShellState, k: &Kit) -> El {
         .padding(space::S3)
         .fill(k.c.layer_01)
         .radius(12.0)
-        .child(text_input(&s.prompt, type_::BODY).key("prompt").w_full())
+        .grow(1.0)
+        .child(
+            text_input(&s.prompt, type_::BODY)
+                .key("prompt")
+                .w_full()
+                .on_submit(|s: &mut ShellState, _tx| {
+                    let text = s.prompt.text.clone();
+                    if !text.trim().is_empty() {
+                        s.prompt = rune::TextEdit::new("");
+                        crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                    }
+                }),
+        )
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
@@ -186,6 +240,7 @@ fn main() {
     let handle = app.handle();
     let app = app.init(move || {
         bridge::start(handle.clone());
+        commands::start_executor(handle.clone());
         ShellState::default()
     });
     rune::set_app_id("dev.synara.shell");

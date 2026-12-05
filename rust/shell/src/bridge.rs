@@ -21,6 +21,9 @@ pub fn start(handle: AppHandle<ShellState>) {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             };
+            if let Ok(mut guard) = crate::commands::client_cell().lock() {
+                *guard = Some(client.clone());
+            }
             handle.update(|s, _tx| {
                 s.status = "connected".into();
             });
