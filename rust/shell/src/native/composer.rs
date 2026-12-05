@@ -707,19 +707,25 @@ impl Native {
                 }
             }
         }
+        let dark = match self.appearance_mode {
+            2 => true,
+            1 => false,
+            _ => matches!(
+                cx.window_appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
+        };
         for (id, source) in needed {
+            // A theme flip rebuilds the frame: the document's theme variables
+            // are baked in at build time and there is no cheap postMessage
+            // equivalent for re-theming a live wry frame.
             if self.html_visual_views.contains_key(&id) {
-                continue;
+                if self.html_visual_dark.get(&id) == Some(&dark) {
+                    continue;
+                }
+                self.html_visual_views.remove(&id);
             }
             let theme = cx.theme().clone();
-            let dark = match self.appearance_mode {
-                2 => true,
-                1 => false,
-                _ => matches!(
-                    cx.window_appearance(),
-                    gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-                ),
-            };
             let document = crate::visual_html::build_inline_visual_document(&source, &theme, dark);
             let heights = self.html_visual_heights.clone();
             let links = self.html_visual_links.clone();
@@ -781,6 +787,7 @@ impl Native {
                 gpui_webview::WebView::build(builder, window, cx)
                     .expect("Failed to create html visual webview")
             });
+            self.html_visual_dark.insert(id.clone(), dark);
             self.html_visual_views.insert(id, webview);
         }
     }
