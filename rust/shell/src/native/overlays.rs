@@ -2156,6 +2156,29 @@ impl Native {
                                 n
                             }),
                     )
+                    // Upstream row.detail: in the starred tab the preset's effort
+                    // label trails the name in the muted accent tone.
+                    .child({
+                        let detail = if active_prov == "__starred" {
+                            presets
+                                .iter()
+                                .find(|p| {
+                                    p.get("modelSlug").and_then(Value::as_str)
+                                        == Some(slug.as_str())
+                                        && p.get("provider").and_then(Value::as_str)
+                                            == Some(prov.as_str())
+                                })
+                                .and_then(|p| p.get("effort").and_then(Value::as_str))
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            String::new()
+                        };
+                        div()
+                            .text_size(px(12.))
+                            .text_color(muted_fg)
+                            .child(detail)
+                    })
                     .child(star_rows);
                 list = list.child(row);
             }

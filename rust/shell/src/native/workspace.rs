@@ -3998,6 +3998,8 @@ impl Native {
             })
         };
         let effort_bars_enabled = self.setting_bool("composerEffortBars", true);
+        let model_picker_open_chip = self.model_picker_open;
+        let uses_slider_chip = self.setting_bool("composerEffortSlider", true);
         let theme_chip = theme.clone();
         let chip_origin_slot = self.model_chip_origin.clone();
         let build_model_chip =
@@ -4039,11 +4041,44 @@ impl Native {
                                 |_b, _pre, _w, _cx| {},
                             )),
                         )
-                        .child(svg_icon(model_icon).size(px(14.)))
+                        .child(
+                            div()
+                                .when(
+                                    model_picker_open_chip
+                                        && uses_slider_chip
+                                        && chip_effort.is_some(),
+                                    |d| d.opacity(0.0),
+                                )
+                                .child(svg_icon(model_icon).size(px(14.))),
+                        )
+                        .map(|chip| {
+                            // Upstream ComposerModelMenuTrigger: while the picker is open in
+                            // slider mode the trigger freezes to the centered muted "Select
+                            // effort" placeholder — the live label stays mounted invisible
+                            // underneath so opening never resizes the trigger under the cursor.
+                            let frozen = model_picker_open_chip
+                                && uses_slider_chip
+                                && chip_effort.is_some();
+                            if !frozen {
+                                return chip;
+                            }
+                            chip.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .text_color(eff_muted)
+                                    .child("Select effort"),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(fg)
+                                .when(model_picker_open_chip && uses_slider_chip && chip_effort.is_some(), |d| d.opacity(0.0))
                                 .child(model_label.clone()),
                         )
                         .children(chip_effort.clone().map(|(idx, effort_value)| {
@@ -4117,6 +4152,12 @@ impl Native {
                                 // Upstream chip: the effort word in muted text
                                 // precedes the bars ("SWE 2.1 Medium ▪▪▪").
                                 crate::rtl::h_flex_dir()
+                                    .when(
+                                        model_picker_open_chip
+                                            && uses_slider_chip
+                                            && chip_effort.is_some(),
+                                        |d| d.opacity(0.0),
+                                    )
                                     .items_center()
                                     .gap(px(4.))
                                     .child(
@@ -4129,6 +4170,12 @@ impl Native {
                                     .into_any_element()
                             } else {
                                 div()
+                                    .when(
+                                        model_picker_open_chip
+                                            && uses_slider_chip
+                                            && chip_effort.is_some(),
+                                        |d| d.opacity(0.0),
+                                    )
                                     .text_size(px(12.))
                                     .text_color(eff_muted)
                                     .child(effort_label(&effort_value))
