@@ -10,6 +10,12 @@ use rune::{Color, El, col, el, row, text, text_input};
 use rune_theme_opencode::icons::{ARROW_UP, CHEVRON_DOWN};
 
 pub const CHAT_COLUMN_MAX: f32 = 736.0;
+
+/// Upstream chips show the short model name, not the full provider/model slug.
+pub fn display_name(name_or_slug: &str) -> String {
+    let short = name_or_slug.rsplit('/').next().unwrap_or(name_or_slug);
+    short.to_string()
+}
 const COMPOSER_RADIUS: f32 = 19.2;
 const CAPSULE_H: f32 = 28.0;
 
@@ -42,7 +48,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .border(1.0, t.border)
         .fill(t.chip_fill)
         .child(
-            text(s.model_name.clone())
+            text(display_name(&s.model_name))
                 .font(type_::LABEL)
                 .color(t.foreground),
         )

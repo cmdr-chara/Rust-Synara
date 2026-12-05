@@ -163,50 +163,88 @@ mod state {
 
 use state::ShellState;
 
-fn sidebar(s: &ShellState, k: &Kit) -> El {
-    // upstream: threads grouped under their project header rows.
-    let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
-    for p in &s.projects {
-        list = list.child(
-            row().key(format!("project-{}", p.id))
-                .px(8.0)
-                .py(6.0)
+// upstream sidebar thread card: star + bold title, then a muted subtitle line
+// (message preview and project name); compact 2-row card, radius 8.
+fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: String, k: &Kit) -> El {
+    let subtitle = if project.is_empty() { String::new() } else { project };
+    let mut card = col().key(format!("thread-{}", t.id))
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+        .child(
+            row().key(format!("tc-title-{}", t.id))
                 .gap(6.0)
                 .items_center()
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
+                    rune::icon(&rune_kit::glyphs::SPARKLE, 11.0)
                         .color(k.c.text_muted),
                 )
                 .child(
-                    el().key(format!("pt-{}", p.id)).shrink().child(
-                        text(p.name.clone())
+                    el().key(format!("tt-{}", t.id)).shrink().child(
+                        text(t.title.clone())
                             .font(type_::LABEL)
-                            .color(k.c.text_muted)
+                            .color(k.c.text_base)
                             .truncate(),
                     ),
                 ),
         );
+    if !subtitle.is_empty() {
+        card = card.child(
+            row().key(format!("tc-sub-{}", t.id))
+                .pl(17.0)
+                .child(
+                    el().key(format!("ts-{}", t.id)).shrink().child(
+                        text(subtitle)
+                            .font(type_::LABEL)
+                            .color(k.c.text_faint)
+                            .truncate(),
+                    ),
+                ),
+        );
+    }
+    card.on_press(move |_s: &mut ShellState| {
+        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+    })
+}
+
+fn sidebar(s: &ShellState, k: &Kit) -> El {
+    // upstream: threads grouped under their project header rows.
+    let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
+    list = list.child(
+        row().key("all-activity")
+            .px(8.0)
+            .py(5.0)
+            .gap(4.0)
+            .items_center()
+            .child(
+                text("All activity")
+                    .font(type_::LABEL)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                text("›".to_string())
+                    .font(type_::LABEL)
+                    .color(k.c.text_faint),
+            ),
+    );
+    list = list.child(
+        row().key("priority-label")
+            .px(8.0)
+            .py(4.0)
+            .child(
+                text("Priority")
+                    .font(type_::LABEL)
+                    .color(k.c.text_faint),
+            ),
+    );
+    for p in &s.projects {
         for t in s.threads.iter().filter(|t| t.project_id == p.id) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
-            list = list.child(
-                row().key(format!("thread-{}", t.id))
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-                    .child(
-                        el().key(format!("tt-{}", t.id)).shrink().child(
-                            text(t.title.clone())
-                                .font(type_::BODY)
-                                .color(if selected { k.c.text_base } else { k.c.text_muted })
-                                .truncate(),
-                        ),
-                    )
-                    .on_press(move |_s: &mut ShellState| {
-                        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
-                    }),
-            );
+            let proj = p.name.clone();
+            list = list.child(thread_card(t, proj, selected, tid, k));
         }
     }
     // threads without a matching project still show, ungrouped
@@ -218,24 +256,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     for t in orphan {
         let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
         let tid = t.id.clone();
-        list = list.child(
-            row().key(format!("thread-{}", t.id))
-                .px(8.0)
-                .py(5.0)
-                .radius(6.0)
-                .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(
-                    el().key(format!("tt-{}", t.id)).shrink().child(
-                        text(t.title.clone())
-                            .font(type_::BODY)
-                            .color(if selected { k.c.text_base } else { k.c.text_muted })
-                            .truncate(),
-                    ),
-                )
-                .on_press(move |_s: &mut ShellState| {
-                    crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
-                }),
-        );
+        list = list.child(thread_card(t, String::new(), selected, tid, k));
     }
     col().key("sidebar")
         .w(240.0)
@@ -243,7 +264,18 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .child(
             row().key("sidebar-header")
                 .padding(space::S3)
-                .child(text("Synara").font(type_::TITLE).color(k.c.text_base)),
+                .gap(4.0)
+                .items_center()
+                .child(text("Synara").font(type_::TITLE).color(k.c.text_base))
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0)
+                        .color(k.c.text_muted),
+                )
+                .child(el().key("sh-spacer").grow(1.0))
+                .child(
+                    rune::icon(&rune_kit::glyphs::SEARCH, 12.0)
+                        .color(k.c.text_muted),
+                ),
         )
         .child(
             row().key("new-thread-row")
@@ -380,11 +412,17 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 col().key(format!("msg-{i}")).w_full().items_end().child(bubble),
             );
         } else {
-            let time_label = m
-                .created_at
-                .get(11..16)
-                .unwrap_or("")
-                .to_string();
+            let time_label = {
+                let hhmm = m.created_at.get(11..16).unwrap_or("");
+                let h: u32 = hhmm.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                let mm = hhmm.get(3..5).unwrap_or("00");
+                if hhmm.is_empty() {
+                    String::new()
+                } else {
+                    let (h12, ampm) = if h == 0 { (12, "AM") } else if h < 12 { (h, "AM") } else if h == 12 { (12, "PM") } else { (h - 12, "PM") };
+                    format!("{h12}:{mm} {ampm}")
+                }
+            };
             let actions = row().key(format!("msg-{i}-actions"))
                 .gap(10.0)
                 .pt(2.0)
@@ -397,6 +435,17 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         .center()
                         .child(
                             rune::icon(&rune_theme_opencode::icons::COPY, 12.0)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(
+                    el().key(format!("star-{i}"))
+                        .role("button")
+                        .label("Star message")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(
+                            rune::icon(&rune_kit::glyphs::STAR, 12.0)
                                 .color(k.c.text_muted),
                         ),
                 )
