@@ -2289,17 +2289,34 @@ impl Native {
                         .children(
                             // One icon tab per provider account (upstream
                             // ComposerModelPickerTabs); the open tab carries
-                            // the accent marker.
-                            [
-                                ("codex", icons::CODEX),
-                                ("devin", icons::P_DEVIN),
-                                ("devinCloud", icons::P_DEVIN),
-                                ("claudeAgent", icons::P_CLAUDE),
-                                ("pi", icons::P_PI),
-                                ("copilot", icons::P_COPILOT),
-                                ("commandcode", icons::ZAP),
-                                ("acp", icons::S_PLUGIN),
-                            ]
+                            // the accent marker. Tabs derive from the providers
+                            // the catalog actually carries models for — the
+                            // hardcoded order is only the startup fallback
+                            // before the first catalog lands.
+                            {
+                                let order = [
+                                    ("codex", icons::CODEX),
+                                    ("devin", icons::P_DEVIN),
+                                    ("devinCloud", icons::P_DEVIN),
+                                    ("claudeAgent", icons::P_CLAUDE),
+                                    ("pi", icons::P_PI),
+                                    ("copilot", icons::P_COPILOT),
+                                    ("commandcode", icons::ZAP),
+                                    ("acp", icons::S_PLUGIN),
+                                ];
+                                if self.model_catalog.is_empty() {
+                                    order.to_vec()
+                                } else {
+                                    order
+                                        .into_iter()
+                                        .filter(|(prov, _)| {
+                                            self.model_catalog
+                                                .iter()
+                                                .any(|(_, _, p, _)| p == prov)
+                                        })
+                                        .collect::<Vec<_>>()
+                                }
+                            }
                             .into_iter()
                             .map(|(prov, icon)| {
                                 let is_active = prov == active_prov;
