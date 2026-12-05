@@ -2493,6 +2493,19 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
             return Ok((path, None));
         }
         if let Some(name) = &intent_name {
+            if list_local_branches(cwd).iter().any(|b| b == name) {
+                let v = crate::git_domain::handle(
+                    "git.createWorktree",
+                    &json!({"cwd": cwd, "branch": name, "path": assoc_path}),
+                )?;
+                let path = v
+                    .as_ref()
+                    .and_then(|v| v.pointer("/worktree/path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                return Ok((path, Some(name.clone())));
+            }
             let Some(base) = &base_branch else {
                 return Err(err("Select a base branch before creating a new worktree."));
             };
