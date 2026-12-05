@@ -1720,6 +1720,10 @@ pub struct Native {
     composer_model_defaulted: bool,
     /// Model picker panel open (upstream ComposerModelPicker popup).
     model_picker_open: bool,
+    /// Screen-space origin of the composer model chip, written each frame by a
+    /// zero-size canvas anchored inside the chip — the picker panel positions
+    /// itself from it like upstream's trigger-anchored positioner.
+    model_chip_origin: std::rc::Rc<std::cell::RefCell<Option<(f32, f32)>>>,
     /// Search input inside the model picker panel.
     model_picker_search: Entity<InputState>,
     /// Catalog rows (slug, display name, provider) from provider.listModels,
@@ -4049,6 +4053,7 @@ impl Native {
                 ),
                 composer_model_defaulted: true,
                 model_picker_open: false,
+                model_chip_origin: Default::default(),
                 model_picker_search: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Search models...")),
                 model_catalog: Vec::new(),

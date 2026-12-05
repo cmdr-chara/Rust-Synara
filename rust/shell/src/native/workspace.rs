@@ -3999,6 +3999,7 @@ impl Native {
         };
         let effort_bars_enabled = self.setting_bool("composerEffortBars", true);
         let theme_chip = theme.clone();
+        let chip_origin_slot = self.model_chip_origin.clone();
         let build_model_chip =
             move |cx: &mut Context<Self>| {
                 let _cur = model_cur.clone();
@@ -4021,6 +4022,23 @@ impl Native {
                         .rounded(px(10.))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme_chip.muted.opacity(0.6)))
+                        .child(
+                            // Zero-size probe recording the chip's screen origin
+                            // every frame; the picker overlay anchors to it like
+                            // upstream's trigger-positioned popup.
+                            div().absolute().left_0().top_0().size_0().child(gpui::canvas(
+                                {
+                                    let slot = chip_origin_slot.clone();
+                                    move |bounds: gpui::Bounds<gpui::Pixels>, _w, _cx| {
+                                        *slot.borrow_mut() = Some((
+                                            bounds.origin.x.into(),
+                                            bounds.origin.y.into(),
+                                        ));
+                                    }
+                                },
+                                |_b, _pre, _w, _cx| {},
+                            )),
+                        )
                         .child(svg_icon(model_icon).size(px(14.)))
                         .child(
                             div()
