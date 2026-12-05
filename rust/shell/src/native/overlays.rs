@@ -2279,6 +2279,8 @@ impl Native {
                                 let prov_c = prov.to_string();
                                 let mut tab = div()
                                     .id(ElementId::Name(format!("mp-tab-{prov}").into()))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("{prov} models"))
                                     .h(px(28.))
                                     .min_w(px(28.))
                                     .flex()
