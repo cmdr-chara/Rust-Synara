@@ -49,6 +49,8 @@ enum Block {
     LineChart(LineChartBlock),
     #[serde(rename = "choices")]
     Choices(ChoicesBlock),
+    #[serde(rename = "tabs")]
+    Tabs(TabsBlock),
     /// Calculator, tabs, and types this build does not know yet.
     #[serde(other)]
     Unsupported,
@@ -224,31 +226,38 @@ struct ChoiceOption {
     message: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TabsBlock {
+    tabs: Vec<TabItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TabItem {
+    label: String,
+    blocks: Vec<Block>,
+}
+
 // ---- entry point --------------------------------------------------------
 
 /// Render a visual source into an element, or None when the source is not a
 /// spec document (an HTML visual, or a spec that failed to parse). A spec
 /// whose blocks are all unimplemented still renders — as an empty column —
 /// so unknown block types skip silently.
-pub fn render_visual(source: &str, theme: &Theme, cx: &mut Context<Native>) -> Option<AnyElement> {
+pub fn render_visual(
+    source: &str,
+    theme: &Theme,
+    tab_state: &std::collections::HashMap<String, usize>,
+    cx: &mut Context<Native>,
+) -> Option<AnyElement> {
     let spec: Spec = serde_json::from_str(source.trim()).ok()?;
     // Keyed by source so two visuals never share one TextView's keyed state
     // while re-renders of the same visual keep theirs.
     let tag = source_tag(source);
     let mut column = v_flex().w_full().min_w_0().gap(px(10.));
     for (index, block) in spec.blocks.iter().enumerate() {
-        let element: Option<AnyElement> = match block {
-            Block::Markdown(block) => render_markdown(block, theme, tag, index),
-            Block::Stats(block) => render_stats(block, theme),
-            Block::Table(block) => render_table(block, theme),
-            Block::List(block) => render_list(block, theme),
-            Block::Callout(block) => render_callout(block, theme),
-            Block::BarChart(block) => render_bar_chart(block, theme),
-            Block::Compare(block) => render_compare(block, theme),
-            Block::LineChart(block) => render_line_chart(block, theme),
-            Block::Choices(block) => render_choices(block, theme, tag, index, cx),
-            Block::Unsupported => None,
-        };
+        let element = render_block_dispatch(block, theme, tag, index, tab_state, cx);
         if let Some(element) = element {
             column = column.child(element);
         }
@@ -261,6 +270,31 @@ fn source_tag(source: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Dispatch one block to its renderer. Shared by the top level and by tabs,
+/// whose panes hold leaf blocks of the same shapes.
+fn render_block_dispatch(
+    block: &Block,
+    theme: &Theme,
+    tag: u64,
+    index: usize,
+    tab_state: &std::collections::HashMap<String, usize>,
+    cx: &mut Context<Native>,
+) -> Option<AnyElement> {
+    match block {
+        Block::Markdown(block) => render_markdown(block, theme, tag, index),
+        Block::Stats(block) => render_stats(block, theme),
+        Block::Table(block) => render_table(block, theme),
+        Block::List(block) => render_list(block, theme),
+        Block::Callout(block) => render_callout(block, theme),
+        Block::BarChart(block) => render_bar_chart(block, theme),
+        Block::Compare(block) => render_compare(block, theme),
+        Block::LineChart(block) => render_line_chart(block, theme),
+        Block::Choices(block) => render_choices(block, theme, tag, index, cx),
+        Block::Tabs(block) => render_tabs(block, theme, tag, index, tab_state, cx),
+        Block::Unsupported => None,
+    }
 }
 
 // ---- blocks -------------------------------------------------------------
@@ -910,7 +944,74 @@ fn render_choices(
     Some(column.into_any_element())
 }
 
+/// Tabs: a row of labels switching panes of leaf blocks. The selection lives
+/// in `visual_tab_state` on the shell keyed by visual tag and block index, so
+/// re-renders keep it and two visuals never share it.
+fn render_tabs(
+    block: &TabsBlock,
+    theme: &Theme,
+    tag: u64,
+    index: usize,
+    tab_state: &std::collections::HashMap<String, usize>,
+    cx: &mut Context<Native>,
+) -> Option<AnyElement> {
+    if block.tabs.len() < 2 {
+        return None;
+    }
+    let state_key = format!("{tag:016x}-{index}");
+    let selected = tab_state
+        .get(&state_key)
+        .copied()
+        .unwrap_or(0)
+        .min(block.tabs.len() - 1);
+    let mut row = crate::rtl::h_flex_dir().w_full().min_w_0().gap(px(2.));
+    for (tab_index, tab) in block.tabs.iter().enumerate() {
+        let key = state_key.clone();
+        let is_selected = tab_index == selected;
+        let mut btn = div()
+            .id(ElementId::Name(
+                format!("vis-tab-{tag:016x}-{index}-{tab_index}").into(),
+            ))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(format!("Tab: {}", tab.label))
+            .text_size(px(12.))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.visual_tab_state.insert(key.clone(), tab_index);
+                cx.notify();
+            }));
+        btn = if is_selected {
+            btn.bg(theme.secondary)
+                .text_color(theme.foreground)
+                .font_weight(FontWeight::MEDIUM)
+        } else {
+            btn.text_color(theme.muted_foreground)
+                .hover(|d| d.bg(theme.secondary.opacity(0.5)))
+        };
+        row = row.child(btn.child(tab.label.clone()));
+    }
+    let mut pane = v_flex().w_full().min_w_0().gap(px(10.)).mt(px(6.));
+    for (leaf_index, leaf) in block.tabs[selected].blocks.iter().enumerate() {
+        let leaf_key_index = index * 1000 + leaf_index + 1;
+        if let Some(element) = render_block_dispatch(leaf, theme, tag, leaf_key_index, tab_state, cx) {
+            pane = pane.child(element);
+        }
+    }
+    Some(
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .child(row)
+            .child(pane)
+            .into_any_element(),
+    )
+}
+
 // ---- shared helpers -----------------------------------------------------
+
 
 /// Semantic tone -> theme ink. Unknown tones read as muted secondary ink so
 /// a tone added upstream never loses the block.

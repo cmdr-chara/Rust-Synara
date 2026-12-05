@@ -1633,9 +1633,10 @@ impl Native {
                                                 ) => Some(source.as_str()),
                                                 _ => None,
                                             };
+                                            let tab_state_copy = self.visual_tab_state.clone();
                                             let native_visual = loaded.and_then(|source| {
                                                 crate::native::visual_view::render_visual(
-                                                    source, &theme, cx,
+                                                    source, &theme, &tab_state_copy, cx,
                                                 )
                                             });
                                             // A source that is not a `{"blocks": [...]}`

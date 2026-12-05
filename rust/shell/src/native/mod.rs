@@ -1648,6 +1648,7 @@ pub struct Native {
     /// fetch state. Loading is inserted before the fetch spawns so re-renders
     /// never double-fire it.
     visual_cache: std::collections::HashMap<String, crate::visual_embed::VisualFetch>,
+    visual_tab_state: std::collections::HashMap<String, usize>,
     bot_proof_loading: Option<String>,
     bot_apply_loading: Option<String>,
     bot_merge_confirm: Option<String>,
@@ -3969,6 +3970,7 @@ impl Native {
                 bot_apply_status: std::collections::HashMap::new(),
                 handoff_status: std::collections::HashMap::new(),
                 visual_cache: std::collections::HashMap::new(),
+                visual_tab_state: std::collections::HashMap::new(),
                 bot_proof_loading: None,
                 bot_apply_loading: None,
                 bot_merge_confirm: None,
