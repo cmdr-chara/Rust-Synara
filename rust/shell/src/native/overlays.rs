@@ -2175,6 +2175,7 @@ impl Native {
                 .get(picker_effort_idx)
                 .map(|(_, label)| label.clone())
                 .unwrap_or_default();
+            let uses_effort_slider = self.setting_bool("composerEffortSlider", false);
             let _ = panel_bg;
             let panel = v_flex()
                 .w(px(296.))
@@ -2342,8 +2343,61 @@ impl Native {
                         .overflow_y_scrollbar()
                         .child(list),
                 )
-                // effort section
-                .when(picker_effort_count >= 2, |panel| {
+                // effort section — upstream footer: "menu" mode (default) is a
+                // trait row opening a radio flyout, "slider" mode the stepped card
+                .when(picker_effort_count >= 2 && !uses_effort_slider, |panel| {
+                    panel.child(
+                        // TraitRow upstream: "<Trait> …… <value> ›" opening the
+                        // radio submenu; picking a value closes only the flyout.
+                        crate::rtl::h_flex_dir()
+                            .id("effort-trait-row")
+                            .role(gpui::Role::Button)
+                            .aria_label("Effort")
+                            .w_full()
+                            .px(px(10.))
+                            .h(px(36.))
+                            .items_center()
+                            .gap(px(8.))
+                            .border_t_1()
+                            .border_color(theme.border.opacity(0.5))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.muted.opacity(0.5)))
+                            .on_click(cx.listener(|this, _ev: &gpui::ClickEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.picker_trait_menu = !this.picker_trait_menu;
+                                cx.notify();
+                            }))
+                            .child(
+                                svg_icon(icons::ZAP).size(px(13.)).text_color(muted_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme.foreground)
+                                    .child("Effort"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .mx(px(4.))
+                                    .border_b_1()
+                                    .border_color(theme.border.opacity(0.4))
+                                    .h(px(1.)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(accent_orange)
+                                    .child(picker_effort_label.clone()),
+                            )
+                            .child(
+                                svg_icon(icons::CHEVRON_RIGHT)
+                                    .size(px(12.))
+                                    .text_color(muted_fg),
+                            ),
+                    )
+                })
+                .when(picker_effort_count >= 2 && uses_effort_slider, |panel| {
                     panel.child(
                     v_flex()
                         .w_full()
@@ -2552,7 +2606,105 @@ impl Native {
                     .justify_flex_end()
                     .pl(px(pad_start))
                     .pb(px(pad_bottom))
-                    .child(panel),
+                    .child({
+                        // Effort radio flyout (upstream menu-mode trait
+                        // submenu): opens beside the panel's footer row,
+                        // bottom-aligned with the panel; flips left when the
+                        // right side would leave the window.
+                        let mut row = crate::rtl::h_flex_dir().items_end();
+                        let flyout = if self.picker_trait_menu && picker_effort_count >= 2 {
+                            let mut items = v_flex().w_full().py(px(4.));
+                            for (i, (_, label)) in picker_ladder.iter().enumerate() {
+                                let cur = i == picker_effort_idx;
+                                items = items.child(
+                                    crate::rtl::h_flex_dir()
+                                        .id(ElementId::Name(format!("effort-radio-{i}").into()))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(label.clone())
+                                        .w_full()
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.muted.opacity(0.5)))
+                                        .on_click(cx.listener(
+                                            move |this, _ev: &gpui::ClickEvent, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.commit_effort_index(i, cx);
+                                                this.picker_trait_menu = false;
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(12.))
+                                                .h(px(12.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(if cur {
+                                                    accent_orange
+                                                } else {
+                                                    muted_fg
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(cur, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .rounded(px(3.))
+                                                            .bg(accent_orange),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(theme.foreground)
+                                                .child(label.clone()),
+                                        ),
+                                );
+                            }
+                            let fly = v_flex()
+                                .w(px(180.))
+                                .rounded(px(14.))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.6))
+                                .bg(if dark_ui {
+                                    hsla(0.059, 0.18, 0.0865, 1.0)
+                                } else {
+                                    gpui::hsla(0.0, 0.0, 1.0, 1.0)
+                                })
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .child(items)
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|_this, _ev: &gpui::MouseDownEvent, _w, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                                );
+                            Some(fly)
+                        } else {
+                            None
+                        };
+                        let flip_left = pad_start + 296.0 + 6.0 + 180.0 > vw;
+                        if flip_left {
+                            if let Some(fly) = flyout {
+                                row = row.child(div().mr(px(6.)).child(fly));
+                            }
+                            row.child(panel)
+                        } else {
+                            row = row.child(panel);
+                            if let Some(fly) = flyout {
+                                row = row.child(div().ml(px(6.)).child(fly));
+                            }
+                            row
+                        }
+                    }),
             );
         }
 

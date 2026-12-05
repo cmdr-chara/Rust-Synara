@@ -4130,6 +4130,9 @@ impl Native {
                         )
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.model_picker_open = !this.model_picker_open;
+                            if !this.model_picker_open {
+                                this.picker_trait_menu = false;
+                            }
                             if this.model_picker_open {
                                 // Open on the tab of the current model's provider.
                                 let picker_detail = this.detail.clone().unwrap_or(Value::Null);

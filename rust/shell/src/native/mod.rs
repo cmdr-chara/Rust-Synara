@@ -1724,6 +1724,9 @@ pub struct Native {
     /// zero-size canvas anchored inside the chip — the picker panel positions
     /// itself from it like upstream's trigger-anchored positioner.
     model_chip_origin: std::rc::Rc<std::cell::RefCell<Option<(f32, f32)>>>,
+    /// Effort trait-row radio flyout open inside the model picker (upstream
+    /// menu-mode footer submenu).
+    picker_trait_menu: bool,
     /// Search input inside the model picker panel.
     model_picker_search: Entity<InputState>,
     /// Catalog rows (slug, display name, provider) from provider.listModels,
@@ -4054,6 +4057,7 @@ impl Native {
                 composer_model_defaulted: true,
                 model_picker_open: false,
                 model_chip_origin: Default::default(),
+                picker_trait_menu: false,
                 model_picker_search: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Search models...")),
                 model_catalog: Vec::new(),
