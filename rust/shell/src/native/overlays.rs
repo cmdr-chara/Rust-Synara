@@ -2289,10 +2289,9 @@ impl Native {
                                     .rounded(px(8.))
                                     .px(px(6.))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
+                                    .on_click(
                                         cx.listener(
-                                            move |this, _ev: &gpui::MouseDownEvent, _w, cx| {
+                                            move |this, _ev: &gpui::ClickEvent, _w, cx| {
                                                 cx.stop_propagation();
                                                 this.model_picker_provider = prov_c.clone();
                                                 cx.notify();
