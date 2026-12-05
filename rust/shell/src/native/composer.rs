@@ -4107,7 +4107,27 @@ impl Native {
                 .unwrap_or_else(|| att_thread.clone().unwrap_or_else(uuid));
             let mut cmds = Vec::new();
             if selected.is_none() {
-                if let Some(pid) = project_id {
+                // Fresh installs have no projects at all: sending must still
+                // work, so fall back to a scratch local project created inline.
+                // Without this the turn.start below races a thread that was
+                // never created and the message silently vanishes.
+                let pid = project_id.clone().or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "~".into());
+                    let root = format!("{home}/Documents/Synara/scratch");
+                    let _ = std::fs::create_dir_all(&root);
+                    let pid = format!("scratch-{}", &uuid()[..8]);
+                    cmds.push(json!({
+                        "type": "project.create",
+                        "commandId": uuid(),
+                        "projectId": pid,
+                        "title": "Scratch",
+                        "workspaceRoot": root,
+                        "kind": "project",
+                        "createdAt": now_iso(),
+                    }));
+                    Some(pid)
+                });
+                if let Some(pid) = pid {
                     cmds.push(json!({
                         "type": "thread.create",
                         "commandId": uuid(),
@@ -4139,15 +4159,21 @@ impl Native {
                 "modelSelection": model_selection,
                 "createdAt": now_iso(),
             }));
+            let mut first_dispatch_error: Option<String> = None;
             for cmd in cmds {
                 let c = client.clone();
                 let r = cx
                     .background_executor()
-                    .spawn(async move { c.call("orchestration.dispatchCommand", cmd) })
+                    .spawn(async move { c.call_result("orchestration.dispatchCommand", cmd) })
                     .await;
-                if r.is_none() {
-                    eprintln!("native: dispatchCommand failed");
-                } else {
+                match r {
+                    Ok(_) => {}
+                    Err(message) => {
+                        eprintln!("native: dispatchCommand failed: {message}");
+                        if first_dispatch_error.is_none() {
+                            first_dispatch_error = Some(message);
+                        }
+                    }
                 }
             }
             // Refresh snapshot + detail.
@@ -4164,6 +4190,9 @@ impl Native {
                 .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
                 this.sending = false;
+                if let Some(message) = first_dispatch_error {
+                    this.feedback_toast = Some((format!("The message was not sent: {message}"), true));
+                }
                 if let Some(s) = s {
                     this.snapshot = Some(s);
                 }
