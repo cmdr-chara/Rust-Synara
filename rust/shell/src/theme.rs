@@ -3,7 +3,7 @@
 
 use rune::Color;
 
-fn c(hex: &str) -> Color {
+pub fn c(hex: &str) -> Color {
     rune::color::hex(hex).unwrap_or(Color::TRANSPARENT)
 }
 

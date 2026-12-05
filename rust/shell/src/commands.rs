@@ -130,8 +130,8 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             "text": text,
             "attachments": [],
         },
-        "runtimeMode": "local",
-        "interactionMode": "chat",
+        "runtimeMode": "full-access",
+        "interactionMode": "default",
         "createdAt": now_iso(),
     });
     let result = client.call_result("orchestration.dispatchCommand", cmd);

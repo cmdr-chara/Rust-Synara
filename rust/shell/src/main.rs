@@ -165,20 +165,36 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .child(list)
 }
 
+fn user_bubble_fill() -> Color {
+    // upstream: --app-user-message-background = chatCodeSurface (dark ≈ white 7% on bg)
+    crate::theme::c("#ffffff").alpha(0.07)
+}
+
 fn transcript(s: &ShellState, k: &Kit) -> El {
-    let mut list = col().key("transcript-list").gap(space::S3).padding(space::S3);
+    // upstream MessagesTimeline: user rows are right-aligned bubbles
+    // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
+    // full-width markdown with no role label, in the same 736px chat column as the composer.
+    let mut list = col().key("transcript-list").gap(28.0).px(16.0).pt(16.0).pb(24.0).w_full();
     for (i, m) in s.messages.iter().enumerate() {
-        let (name, color) = if m.role == "user" {
-            ("You", k.c.bg_accent)
+        if m.role == "user" {
+            let bubble = col()
+                .key(format!("msg-{i}-bubble"))
+                .max_w(448.0)
+                .fill(user_bubble_fill())
+                .radius(16.0)
+                .px(14.0)
+                .py(10.0)
+                .child(text(m.body.clone()).font(type_::BODY).color(k.c.text_base));
+            list = list.child(
+                col().key(format!("msg-{i}")).w_full().items_end().child(bubble),
+            );
         } else {
-            ("Assistant", k.c.text_muted)
-        };
-        list = list.child(
-            col().key(format!("msg-{i}"))
-                .gap(2.0)
-                .child(text(name).font(type_::LABEL).color(color))
-                .child(text(m.body.clone()).font(type_::BODY).color(k.c.text_base)),
-        );
+            list = list.child(
+                col().key(format!("msg-{i}"))
+                    .w_full()
+                    .child(rune_kit::Markdown::new(m.body.clone()).build(k)),
+            );
+        }
     }
     if s.messages.is_empty() {
         list = list.child(
@@ -187,7 +203,11 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .color(k.c.text_faint),
         );
     }
-    col().key("transcript").grow(1.0).child(list)
+    col().key("transcript")
+        .grow(1.0)
+        .w_full()
+        .items_center()
+        .child(col().key("transcript-column").w_full().max_w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
