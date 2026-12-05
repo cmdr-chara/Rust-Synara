@@ -691,6 +691,129 @@ impl Native {
         cx.notify();
     }
 
+    /// Create or reuse one webview per HTML visual in the cache. Runs at the
+    /// top of render, where the window handle is available; the transcript
+    /// then inserts the entities as ordinary elements. Spec visuals never
+    /// reach this: they render natively instead.
+    pub(super) fn sync_html_visual_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut needed: Vec<(String, String)> = Vec::new();
+        for (id, fetch) in &self.visual_cache {
+            if let crate::visual_embed::VisualFetch::Loaded(source) = fetch {
+                let is_spec = serde_json::from_str::<Value>(source.trim())
+                    .ok()
+                    .is_some_and(|v| v.get("blocks").and_then(Value::as_array).is_some());
+                if !is_spec {
+                    needed.push((id.clone(), source.clone()));
+                }
+            }
+        }
+        for (id, source) in needed {
+            if self.html_visual_views.contains_key(&id) {
+                continue;
+            }
+            let theme = cx.theme().clone();
+            let dark = match self.appearance_mode {
+                2 => true,
+                1 => false,
+                _ => matches!(
+                    cx.window_appearance(),
+                    gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+                ),
+            };
+            let document = crate::visual_html::build_inline_visual_document(&source, &theme, dark);
+            let heights = self.html_visual_heights.clone();
+            let links = self.html_visual_links.clone();
+            let vid = id.clone();
+            let webview = cx.new(|cx| {
+                let builder = wry::WebViewBuilder::new()
+                    .with_html(document)
+                    .with_ipc_handler(move |request| {
+                        let body = request.body();
+                        let Ok(message) = serde_json::from_str::<Value>(body) else {
+                            return;
+                        };
+                        match message.get("method").and_then(Value::as_str) {
+                            Some("ui/notifications/size-changed") => {
+                                if let Some(height) = message
+                                    .get("params")
+                                    .and_then(|p| p.get("height"))
+                                    .and_then(Value::as_f64)
+                                {
+                                    if let Ok(mut map) = heights.lock() {
+                                        map.insert(
+                                            vid.clone(),
+                                            crate::visual_html::clamp_inline_visual_height(
+                                                height as f32
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            Some("ui/open-link") => {
+                                if let Some(url) = message
+                                    .get("params")
+                                    .and_then(|p| p.get("url"))
+                                    .and_then(Value::as_str)
+                                {
+                                    if url.len() <= 2048
+                                        && (url.starts_with("https://") || url.starts_with("http://"))
+                                    {
+                                        if let Ok(mut queue) = links.lock() {
+                                            queue.push(url.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                gpui_webview::WebView::build(builder, window, cx)
+                    .expect("Failed to create html visual webview")
+            });
+            self.html_visual_views.insert(id, webview);
+        }
+    }
+
+    /// Drain height reports and link-open requests the webview IPC handlers
+    /// queue outside the gpui context. Polls lightly; notifies only when a
+    /// height actually changed.
+    pub(super) fn ensure_html_visual_pump(&mut self, cx: &mut Context<Self>) {
+        if self.html_visual_pump_started {
+            return;
+        }
+        self.html_visual_pump_started = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut seen: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let mut dirty = false;
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    if let Ok(map) = this.html_visual_heights.lock() {
+                        for (id, height) in map.iter() {
+                            if seen.get(id) != Some(height) {
+                                seen.insert(id.clone(), *height);
+                                dirty = true;
+                            }
+                        }
+                    }
+                    let mut pending: Vec<String> = Vec::new();
+                    if let Ok(mut queue) = this.html_visual_links.lock() {
+                        pending.append(&mut queue);
+                    }
+                    for url in pending {
+                        let _ = std::process::Command::new("open").arg(&url).spawn();
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn transcript_body(
         &mut self,
         detail: &Value,
@@ -1722,15 +1845,35 @@ impl Native {
                                                 .mb(px(2.))
                                                 .text_size(px(12.))
                                                 .text_color(theme.muted_foreground);
+                                            let html_view = if native_visual.is_none() && !is_spec {
+                                                self.html_visual_views.get(&visual_id).cloned()
+                                            } else {
+                                                None
+                                            };
                                             seg_col = seg_col.child(match native_visual {
                                                 Some(el) => frame.child(el),
-                                                None => frame
-                                                    .px(px(10.))
-                                                    .py(px(8.))
-                                                    .rounded(px(8.))
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .child(label),
+                                                None => match html_view {
+                                                    Some(view) => {
+                                                        let height = self
+                                                            .html_visual_heights
+                                                            .lock()
+                                                            .ok()
+                                                            .and_then(|map| map.get(&visual_id).copied())
+                                                            .unwrap_or(crate::visual_html::INLINE_VISUAL_DEFAULT_HEIGHT);
+                                                        frame
+                                                            .h(px(height))
+                                                            .w_full()
+                                                            .text_color(theme.foreground)
+                                                            .child(view)
+                                                    }
+                                                    None => frame
+                                                        .px(px(10.))
+                                                        .py(px(8.))
+                                                        .rounded(px(8.))
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .child(label),
+                                                },
                                             });
                                             vis_seg += 1;
                                             continue;

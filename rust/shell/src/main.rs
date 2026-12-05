@@ -35,6 +35,7 @@ mod theme_presets;
 mod updater;
 mod visual_embed;
 mod visual_formula;
+mod visual_html;
 mod voice;
 mod window_material;
 mod window_state;

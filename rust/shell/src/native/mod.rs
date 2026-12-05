@@ -1651,6 +1651,10 @@ pub struct Native {
     visual_tab_state: std::collections::HashMap<String, usize>,
     visual_calc_values: std::collections::HashMap<String, f64>,
     visual_fetch_attempts: std::collections::HashMap<String, u32>,
+    html_visual_views: std::collections::HashMap<String, Entity<gpui_webview::WebView>>,
+    html_visual_heights: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f32>>>,
+    html_visual_links: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    html_visual_pump_started: bool,
     bot_proof_loading: Option<String>,
     bot_apply_loading: Option<String>,
     bot_merge_confirm: Option<String>,
@@ -3975,6 +3979,10 @@ impl Native {
                 visual_tab_state: std::collections::HashMap::new(),
                 visual_calc_values: std::collections::HashMap::new(),
                 visual_fetch_attempts: std::collections::HashMap::new(),
+                html_visual_views: std::collections::HashMap::new(),
+                html_visual_heights: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                html_visual_links: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                html_visual_pump_started: false,
                 bot_proof_loading: None,
                 bot_apply_loading: None,
                 bot_merge_confirm: None,
@@ -4626,6 +4634,8 @@ impl Render for Native {
         }
         self.notification_window = Some(window.window_handle());
         self.notification_window_active = window.is_window_active();
+        self.sync_html_visual_views(window, cx);
+        self.ensure_html_visual_pump(cx);
         if let Some(action) = crate::take_synbot_menu_action() {
             if !self.view_studio {
                 self.open_route(5, cx);
