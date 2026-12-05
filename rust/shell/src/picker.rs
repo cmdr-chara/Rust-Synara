@@ -83,7 +83,11 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
 
 fn model_rows(s: &ShellState, t: &Synara) -> El {
     let query = s.picker_search.text.trim().to_lowercase();
-    let mut rows = col().key("picker-rows").w_full().gap(1.0).px(6.0);
+    let mut rows = col().key("picker-rows").w_full().gap(1.0).px(6.0)
+        .max_h(230.0)
+        .min_h(0.0)
+        .shrink()
+        .scroll(rune::ScrollSpec::default());
     let mut idx = 0usize;
     for m in &s.models {
         if s.picker_tab == "starred" {
@@ -97,9 +101,6 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
             continue;
         }
         idx += 1;
-        if idx > 12 {
-            break;
-        }
         let slug = m.slug.clone();
         let name = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
         let selected = s.model_slug == m.slug;
