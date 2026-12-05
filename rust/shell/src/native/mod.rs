@@ -1730,6 +1730,10 @@ pub struct Native {
     /// Horizontal scroll of the picker's provider tab strip (upstream
     /// SurfaceTabStrip scrolls; the add-providers button stays outside it).
     picker_tabs_scroll: ScrollHandle,
+    /// Generation bumped every time the model picker closes — keys the
+    /// composer chip label's enter animation (upstream
+    /// composer-trigger-label-enter: fade+rise 240ms when the label returns).
+    chip_label_gen: u64,
     /// Search input inside the model picker panel.
     model_picker_search: Entity<InputState>,
     /// Catalog rows (slug, display name, provider) from provider.listModels,
@@ -4062,6 +4066,7 @@ impl Native {
                 model_chip_origin: Default::default(),
                 picker_trait_menu: false,
                 picker_tabs_scroll: ScrollHandle::new(),
+                chip_label_gen: 0,
                 model_picker_search: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Search models...")),
                 model_catalog: Vec::new(),

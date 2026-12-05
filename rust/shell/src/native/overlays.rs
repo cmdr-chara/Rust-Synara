@@ -1859,6 +1859,7 @@ impl Native {
                         gpui::MouseButton::Left,
                         cx.listener(|this, _ev, _w, cx| {
                             this.model_picker_open = false;
+                            this.chip_label_gen += 1;
                             cx.notify();
                         }),
                     ),
@@ -2128,6 +2129,7 @@ impl Native {
                             && !this.effort_ladder_for(&prov_c, &slug_c).is_empty();
                         if !keep_open {
                             this.model_picker_open = false;
+                            this.chip_label_gen += 1;
                             this.picker_trait_menu = false;
                         }
                         cx.notify();
@@ -2406,6 +2408,7 @@ impl Native {
                                 .on_click(cx.listener(|this, _ev: &gpui::ClickEvent, _w, cx| {
                                     cx.stop_propagation();
                                     this.model_picker_open = false;
+                            this.chip_label_gen += 1;
                                     this.picker_trait_menu = false;
                                     this.clear_views();
                                     this.view_settings = true;

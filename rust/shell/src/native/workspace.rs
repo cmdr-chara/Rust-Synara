@@ -4000,6 +4000,7 @@ impl Native {
         let effort_bars_enabled = self.setting_bool("composerEffortBars", true);
         let model_picker_open_chip = self.model_picker_open;
         let uses_slider_chip = self.setting_bool("composerEffortSlider", true);
+        let chip_label_gen_v = self.chip_label_gen;
         let theme_chip = theme.clone();
         let chip_origin_slot = self.model_chip_origin.clone();
         let build_model_chip =
@@ -4074,13 +4075,38 @@ impl Native {
                                     .child("Select effort"),
                             )
                         })
-                        .child(
-                            div()
+                        .child({
+                            // Upstream composer-trigger-label-enter: when the picker
+                            // closes, the returning label plays fade+rise 240ms
+                            // (blur omitted — no cheap blur in gpui). Keyed by the
+                            // close generation so it replays on every close, never
+                            // on mount.
+                            let label_div = div()
                                 .text_size(px(12.))
                                 .text_color(fg)
                                 .when(model_picker_open_chip && uses_slider_chip && chip_effort.is_some(), |d| d.opacity(0.0))
-                                .child(model_label.clone()),
-                        )
+                                .child(model_label.clone());
+                            if chip_label_gen_v > 0 && !model_picker_open_chip {
+                                label_div
+                                    .with_animation(
+                                        ElementId::Name(
+                                            format!("chip-label-enter-{chip_label_gen_v}").into(),
+                                        ),
+                                        Animation::new(std::time::Duration::from_millis(240)),
+                                        |this, delta| {
+                                            // ease-out cubic approximating upstream's
+                                            // cubic-bezier(0.22, 1, 0.36, 1); the rise is
+                                            // 3px over the run.
+                                            let eased = 1.0 - (1.0 - delta).powi(3);
+                                            this.opacity(eased)
+                                                .mt(px(-3.0 * (1.0 - eased)))
+                                        },
+                                    )
+                                    .into_any_element()
+                            } else {
+                                label_div.into_any_element()
+                            }
+                        })
                         .children(chip_effort.clone().map(|(idx, effort_value)| {
                             if effort_bars_enabled && chip_ladder.len() >= 2 {
                                 let count = chip_ladder.len();
@@ -4189,6 +4215,9 @@ impl Native {
                         )
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.model_picker_open = !this.model_picker_open;
+                            if !this.model_picker_open {
+                                this.chip_label_gen += 1;
+                            }
                             if !this.model_picker_open {
                                 this.picker_trait_menu = false;
                             }
