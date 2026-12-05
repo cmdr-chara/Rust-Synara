@@ -56,6 +56,7 @@ mod state {
     pub struct MessageRow {
         pub role: String,
         pub body: String,
+        pub created_at: String,
     }
 
     impl Default for ShellState {
@@ -100,10 +101,11 @@ mod state {
                     .unwrap_or("")
                     .to_string();
                 Some((
-                    created,
+                    created.clone(),
                     MessageRow {
                         role: role.to_string(),
                         body: body.to_string(),
+                        created_at: created,
                     },
                 ))
             })
@@ -244,6 +246,50 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .child(list)
 }
 
+fn tab_bar(s: &ShellState, k: &Kit) -> El {
+    // upstream: thread tabs across the top of the chat surface ("❀ title ✕" + new-tab +)
+    let mut bar = row().key("tab-bar")
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center();
+    if let Some(sel) = s.selected_thread.as_deref() {
+        if let Some(t) = s.threads.iter().find(|t| t.id == sel) {
+            bar = bar.child(
+                row().key("tab-active")
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .items_center()
+                    .radius(7.0)
+                    .border(1.0, k.c.border_base)
+                    .fill(k.c.layer_01)
+                    .child(
+                        el().key("tab-title").shrink().child(
+                            text(t.title.clone()).font(type_::LABEL).color(k.c.text_base).truncate(),
+                        ),
+                    )
+                    .child(
+                        text("✕".to_string()).font(type_::LABEL).color(k.c.text_muted),
+                    ),
+            );
+        }
+    }
+    bar = bar.child(
+        el().key("tab-new")
+            .role("button")
+            .label("New thread")
+            .size(24.0, 24.0)
+            .center()
+            .child(text("+".to_string()).font(type_::BODY).color(k.c.text_muted))
+            .on_press(|_s: &mut ShellState| {
+                crate::commands::send(crate::commands::ShellCommand::NewThread);
+            }),
+    );
+    bar.child(el().key("tab-spacer").grow(1.0))
+}
+
 fn user_bubble_fill() -> Color {
     // upstream: --app-user-message-background = chatCodeSurface (dark ≈ white 7% on bg)
     crate::theme::c("#ffffff").alpha(0.07)
@@ -268,10 +314,35 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 col().key(format!("msg-{i}")).w_full().items_end().child(bubble),
             );
         } else {
+            let time_label = m
+                .created_at
+                .get(11..16)
+                .unwrap_or("")
+                .to_string();
+            let actions = row().key(format!("msg-{i}-actions"))
+                .gap(10.0)
+                .pt(2.0)
+                .items_center()
+                .child(
+                    el().key(format!("copy-{i}"))
+                        .role("button")
+                        .label("Copy message")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::COPY, 12.0)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(
+                    text(time_label).font(type_::LABEL).color(k.c.text_faint),
+                );
             list = list.child(
                 col().key(format!("msg-{i}"))
                     .w_full()
-                    .child(rune_kit::Markdown::new(m.body.clone()).build(k)),
+                    .gap(2.0)
+                    .child(rune_kit::Markdown::new(m.body.clone()).build(k))
+                    .child(actions),
             );
         }
     }
@@ -284,8 +355,10 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
     }
     col().key("transcript")
         .grow(1.0)
+        .min_h(0.0)
         .w_full()
         .items_center()
+        .scroll(rune::ScrollSpec::stick_bottom())
         .child(col().key("transcript-column").w_full().max_w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
 
@@ -305,6 +378,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                 .child(
                     col().key("main")
                         .grow(1.0)
+                        .child(tab_bar(s, &k))
                         .child(transcript(s, &k))
                         .child(composer::composer_wrap(s, &crate::theme::dark())),
                 ),

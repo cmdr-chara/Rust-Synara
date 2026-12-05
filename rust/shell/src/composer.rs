@@ -79,7 +79,76 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         })
 }
 
-pub fn composer(s: &ShellState, t: &Synara) -> El {
+fn plus_button(t: &Synara) -> El {
+    el().key("composer-plus")
+        .role("button")
+        .label("Add attachment")
+        .size(28.0, 28.0)
+        .radius(9999.0)
+        .center()
+        .child(text("+".to_string()).font(type_::BODY).color(t.muted_foreground))
+}
+
+fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
+    text_input(&s.prompt, type_::BODY)
+        .key("prompt")
+        .w_full()
+        .placeholder(placeholder, t.muted_foreground)
+        .on_submit(|s: &mut ShellState, _tx| {
+            let text = s.prompt.text.clone();
+            if !text.trim().is_empty() {
+                s.prompt = rune::TextEdit::new("");
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+            }
+        })
+        .into()
+}
+
+fn footer_strip(s: &ShellState, t: &Synara) -> El {
+    // upstream started-thread strip BELOW the pill: runtime mode left, model chip right
+    row().key("composer-strip")
+        .w_full()
+        .px(8.0)
+        .pt(4.0)
+        .items_center()
+        .child(
+            row().key("runtime-mode-chip")
+                .role("button")
+                .label("Runtime mode")
+                .gap(4.0)
+                .items_center()
+                .child(text("⚠".to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .child(text("Full access".to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
+        )
+        .child(el().key("strip-spacer").grow(1.0))
+        .child(model_chip(s, t))
+}
+
+fn pill_composer(s: &ShellState, t: &Synara) -> El {
+    // upstream in-thread composer: one pill row (+ / input / send), footer strip outside
+    let pill = row().key("composer-pill")
+        .w_full()
+        .h(44.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(6.0)
+        .items_center()
+        .fill(t.card)
+        .border(1.0, t.border)
+        .radius(9999.0)
+        .child(plus_button(t))
+        .child(input_editor(s, t, "Do anything in Synara").grow(1.0))
+        .child(send_button(s, t));
+    col().key("composer-column")
+        .w_full()
+        .max_w(CHAT_COLUMN_MAX)
+        .child(pill)
+        .child(footer_strip(s, t))
+}
+
+fn block_composer(s: &ShellState, t: &Synara) -> El {
+    // upstream home/empty-state composer: editor inside the card, footer inside
     let footer = row().key("composer-footer")
         .px(8.0)
         .py(6.0)
@@ -92,18 +161,7 @@ pub fn composer(s: &ShellState, t: &Synara) -> El {
     let editor = row().key("composer-editor")
         .px(14.0)
         .py(10.0)
-        .child(
-            text_input(&s.prompt, type_::BODY)
-                .key("prompt")
-                .w_full()
-                .on_submit(|s: &mut ShellState, _tx| {
-                    let text = s.prompt.text.clone();
-                    if !text.trim().is_empty() {
-                        s.prompt = rune::TextEdit::new("");
-                        crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
-                    }
-                }),
-        );
+        .child(input_editor(s, t, "Do anything in Synara"));
 
     col().key("composer-column")
         .w_full()
@@ -117,6 +175,14 @@ pub fn composer(s: &ShellState, t: &Synara) -> El {
                 .child(editor)
                 .child(footer),
         )
+}
+
+pub fn composer(s: &ShellState, t: &Synara) -> El {
+    if s.selected_thread.is_some() {
+        pill_composer(s, t)
+    } else {
+        block_composer(s, t)
+    }
 }
 
 /// Centered wrapper: the composer column sits in the middle of the main area
