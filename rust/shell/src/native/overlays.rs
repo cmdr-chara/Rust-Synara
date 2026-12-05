@@ -2034,22 +2034,25 @@ impl Native {
                     .child(
                         div()
                             .id(ElementId::Name(format!("mp-star-{slug}").into()))
+                            .role(gpui::Role::Button)
+                            .aria_label(if is_preset {
+                                format!("Unstar {name}")
+                            } else {
+                                format!("Star {name} with its current effort")
+                            })
                             .cursor_pointer()
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(
-                                    move |this, _ev: &gpui::MouseDownEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_model_preset(
-                                            star_prov.clone(),
-                                            star_slug.clone(),
-                                            star_name.clone(),
-                                            star_inst.clone(),
-                                            cx,
-                                        );
-                                    },
-                                ),
-                            )
+                            .on_click(cx.listener(
+                                move |this, _ev: &gpui::ClickEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_model_preset(
+                                        star_prov.clone(),
+                                        star_slug.clone(),
+                                        star_name.clone(),
+                                        star_inst.clone(),
+                                        cx,
+                                    );
+                                },
+                            ))
                             .child(
                                 svg_icon(if is_preset { icons::STAR_FILLED } else { icons::STAR })
                                     .size(px(14.))
