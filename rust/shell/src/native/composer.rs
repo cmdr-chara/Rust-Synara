@@ -707,6 +707,20 @@ impl Native {
                 }
             }
         }
+        // Webviews are expensive native objects: drop any whose visual is no
+        // longer part of the loaded set (thread switch, cache eviction).
+        let needed_ids: std::collections::HashSet<&str> =
+            needed.iter().map(|(id, _)| id.as_str()).collect();
+        let stale: Vec<String> = self
+            .html_visual_views
+            .keys()
+            .filter(|id| !needed_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.html_visual_views.remove(&id);
+            self.html_visual_dark.remove(&id);
+        }
         let dark = match self.appearance_mode {
             2 => true,
             1 => false,
@@ -932,6 +946,23 @@ impl Native {
         }
         timeline.sort_by(|x, y| x.0.cmp(&y.0));
         let mut synbot_inline: std::collections::VecDeque<(String, bool, Value)> = timeline.into();
+        // Visual ids in the current transcript: drives both webview creation
+        // and the dropping of frames that belong to other threads.
+        let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for m in messages.iter() {
+            let text = str_at(m, "text");
+            for (is_visual, seg) in crate::visual_embed::split_visual_blocks(&text) {
+                if is_visual {
+                    ids.insert(seg);
+                }
+            }
+        }
+        if ids != self.active_visual_ids {
+            // Sync ran before this body in the same pass with the previous
+            // thread's ids; one more pass creates and drops the right frames.
+            self.active_visual_ids = ids;
+            cx.notify();
+        }
         for (i, m) in messages.iter().enumerate() {
             let m_created = str_at(m, "createdAt");
             while let Some((created, _, _)) = synbot_inline.front() {
