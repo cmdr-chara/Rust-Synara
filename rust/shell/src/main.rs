@@ -567,10 +567,16 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         .child(composer::composer_wrap(s, &crate::theme::dark())),
                 ),
         )
+        // upstream has no persistent status line; surface only errors/reconnecting states
         .child(
-            row().key("statusbar")
-                .padding(space::S1)
-                .child(text(s.status.clone()).font(type_::LABEL).color(k.c.text_faint)),
+            if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
+                el().key("statusbar-empty").h(0.0)
+            } else {
+                row().key("statusbar")
+                    .padding(space::S1)
+                    .child(text(s.status.clone()).font(type_::LABEL).color(k.c.text_faint))
+                    .into()
+            },
         )
 }
 
