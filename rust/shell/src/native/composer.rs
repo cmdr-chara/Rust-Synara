@@ -723,6 +723,7 @@ impl Native {
             let document = crate::visual_html::build_inline_visual_document(&source, &theme, dark);
             let heights = self.html_visual_heights.clone();
             let links = self.html_visual_links.clone();
+            let intents = self.html_visual_scroll_intents.clone();
             let vid = id.clone();
             let webview = cx.new(|cx| {
                 let builder = wry::WebViewBuilder::new()
@@ -762,6 +763,16 @@ impl Native {
                                             queue.push(url.to_string());
                                         }
                                     }
+                                }
+                            }
+                            Some("synara/notifications/scroll-intent") => {
+                                let upward = message
+                                    .get("params")
+                                    .and_then(|p| p.get("upward"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if let Ok(mut queue) = intents.lock() {
+                                    queue.push(upward);
                                 }
                             }
                             _ => {}
@@ -804,6 +815,23 @@ impl Native {
                     }
                     for url in pending {
                         let _ = std::process::Command::new("open").arg(&url).spawn();
+                    }
+                    // Scroll gestures over an embedded visual, forwarded by the
+                    // bootstrap: step the transcript so scrolling never dies on
+                    // a visual. offset.y is 0 at the top, -max at the bottom.
+                    let mut steps = 0f32;
+                    if let Ok(mut queue) = this.html_visual_scroll_intents.lock() {
+                        for upward in queue.drain(..) {
+                            steps += if upward { 1.0 } else { -1.0 };
+                        }
+                    }
+                    if steps != 0.0 {
+                        let off = this.transcript_scroll.offset();
+                        let max = this.transcript_scroll.max_offset();
+                        let delta = steps * 48.0;
+                        let y = (off.y + px(delta)).min(px(0.)).max(-max.y);
+                        this.transcript_scroll.set_offset(point(off.x, y));
+                        dirty = true;
                     }
                     if dirty {
                         cx.notify();
