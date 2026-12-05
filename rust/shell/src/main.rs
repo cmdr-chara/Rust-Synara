@@ -289,6 +289,29 @@ fn rail(k: &Kit) -> El {
     strip
 }
 
+fn hero(_s: &ShellState, k: &Kit) -> El {
+    // upstream empty-state: centered logo glyph + "What should we work on?"
+    col().key("hero")
+        .grow(1.0)
+        .w_full()
+        .center()
+        .child(
+            col().key("hero-inner")
+                .gap(16.0)
+                .items_center()
+                .child(
+                    text("𝚈".to_string())
+                        .font(rune::TextStyle::new(34.0, 400.0))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("What should we work on?")
+                        .font(rune::TextStyle::new(20.0, 500.0))
+                        .color(k.c.text_base),
+                ),
+        )
+}
+
 fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream: thread tabs across the top of the chat surface ("❀ title ✕" + new-tab +)
     let mut bar = row().key("tab-bar")
@@ -389,9 +412,9 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
             );
         }
     }
-    if s.messages.is_empty() {
+    if s.messages.is_empty() && s.selected_thread.is_some() {
         list = list.child(
-            text("Select a thread or start a new conversation")
+            text("")
                 .font(type_::BODY)
                 .color(k.c.text_faint),
         );
@@ -423,7 +446,11 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                     col().key("main")
                         .grow(1.0)
                         .child(tab_bar(s, &k))
-                        .child(transcript(s, &k))
+                        .child(if s.selected_thread.is_some() {
+                            transcript(s, &k)
+                        } else {
+                            hero(s, &k)
+                        })
                         .child(composer::composer_wrap(s, &crate::theme::dark())),
                 ),
         )
