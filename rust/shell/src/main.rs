@@ -35,6 +35,7 @@ mod state {
         pub models: Vec<ModelOption>,
         pub starred: Vec<String>,
         pub picker_tab: String,
+        pub working: bool,
     }
 
     pub struct ModelOption {
@@ -77,6 +78,7 @@ mod state {
                 starred: Vec::new(),
                 model_slug: String::new(),
                 picker_tab: "starred".to_string(),
+                working: false,
             }
         }
     }
@@ -114,6 +116,16 @@ mod state {
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         s.messages = rows.into_iter().map(|(_, r)| r).collect();
+        s.working = detail
+            .get("thread")
+            .and_then(|t| t.get("messages"))
+            .and_then(Value::as_array)
+            .map(|ms| {
+                ms.iter().any(|m| {
+                    m.get("streaming").and_then(Value::as_bool).unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
     }
 
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
@@ -302,13 +314,18 @@ fn rail(k: &Kit) -> El {
         .gap(10.0)
         .items_center()
         .fill(k.c.bg_base);
-    let icons: [&'static rune::Icon; 4] = [
+    // upstream rail: home, threads, folder, pin, branch, kanban, activity;
+    // bottom cluster: settings, help, account. Best-match glyphs from the kit.
+    let top: [&'static rune::Icon; 7] = [
         &rune_theme_opencode::icons::TERMINAL,
         &rune_theme_opencode::icons::PROMPT,
+        &rune_kit::glyphs::FOLDER,
+        &rune_kit::glyphs::STAR,
         &rune_theme_opencode::icons::BRAIN,
         &rune_theme_opencode::icons::BULLET_LIST,
+        &rune_kit::glyphs::CLOCK,
     ];
-    for (i, ic) in icons.iter().enumerate() {
+    for (i, ic) in top.iter().enumerate() {
         strip = strip.child(
             el().key(format!("rail-{i}"))
                 .role("button")
@@ -316,6 +333,21 @@ fn rail(k: &Kit) -> El {
                 .center()
                 .radius(8.0)
                 .child(rune::icon(*ic, 16.0).color(if i == 0 { k.c.text_base } else { k.c.text_muted })),
+        );
+    }
+    strip = strip.child(el().key("rail-spacer").grow(1.0));
+    let bottom: [&'static rune::Icon; 2] = [
+        &rune_kit::glyphs::INFO,
+        &rune_kit::glyphs::CIRCLE_CHECK,
+    ];
+    for (i, ic) in bottom.iter().enumerate() {
+        strip = strip.child(
+            el().key(format!("rail-bottom-{i}"))
+                .role("button")
+                .size(32.0, 32.0)
+                .center()
+                .radius(8.0)
+                .child(rune::icon(*ic, 15.0).color(k.c.text_faint)),
         );
     }
     strip
@@ -464,6 +496,22 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                     .child(actions),
             );
         }
+    }
+    if s.working {
+        list = list.child(
+            row().key("working-row")
+                .gap(6.0)
+                .items_center()
+                .child(
+                    rune::icon(&rune_kit::glyphs::SPARKLE, 12.0)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text("Working…")
+                        .font(type_::BODY)
+                        .color(k.c.text_muted),
+                ),
+        );
     }
     if s.messages.is_empty() && s.selected_thread.is_some() {
         list = list.child(
