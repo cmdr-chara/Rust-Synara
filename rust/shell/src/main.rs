@@ -364,6 +364,10 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     .border(1.0, k.c.border_base)
                     .fill(k.c.layer_01)
                     .child(
+                        rune::icon(&rune_kit::glyphs::SPARKLE, 11.0)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
                         el().key("tab-title").shrink().child(
                             text(t.title.clone()).font(type_::LABEL).color(k.c.text_base).truncate(),
                         ),

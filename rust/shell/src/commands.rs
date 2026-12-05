@@ -112,13 +112,12 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
 
 fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
     let tid = handle_thread_target(handle);
-    let Some(tid) = tid else {
-        // No thread selected: create one first (upstream auto-creates Scratch
-        // project + thread). TODO: full upstream flow; for now require a thread.
-        handle.update(|s, _tx| {
-            s.status = "select a thread first (auto-create pending)".into();
-        });
-        return;
+    let tid = match tid {
+        Some(t) => t,
+        None => match create_thread(client, handle, &text) {
+            Some(t) => t,
+            None => return,
+        },
     };
     let cmd = json!({
         "type": "thread.turn.start",
@@ -133,6 +132,15 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
         "runtimeMode": "full-access",
         "interactionMode": "default",
         "createdAt": now_iso(),
+    });
+    // optimistic: upstream renders the user bubble immediately on send
+    let optimistic = text.clone();
+    handle.update(move |s, _tx| {
+        s.messages.push(crate::state::MessageRow {
+            role: "user".into(),
+            body: optimistic,
+            created_at: now_iso(),
+        });
     });
     let result = client.call_result("orchestration.dispatchCommand", cmd);
     handle.update(move |s, _tx| match result {
@@ -164,5 +172,60 @@ fn dump_detail_once(detail: &Value) {
     }
     if let Ok(pretty) = serde_json::to_string_pretty(detail) {
         let _ = std::fs::write("/tmp/thread-detail.json", pretty);
+    }
+}
+
+/// Upstream behavior: sending with no open thread auto-creates a thread in the
+/// first project, selects it, then starts the turn.
+fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Option<String> {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
+    });
+    let Some(pid) = rx.recv().ok().flatten() else {
+        handle.update(|s, _tx| {
+            s.status = "send failed: no project".into();
+        });
+        return None;
+    };
+    let tid = uuid();
+    let title: String = text.chars().take(40).collect();
+    let mut create = json!({
+        "type": "thread.create",
+        "commandId": uuid(),
+        "threadId": tid,
+        "projectId": pid,
+        "title": title,
+        "runtimeMode": "full-access",
+        "interactionMode": "default",
+        "envMode": "local",
+        "createdAt": now_iso(),
+    });
+    for key in ["branch", "worktreePath", "associatedWorktreePath", "associatedWorktreeBranch", "associatedWorktreeRef"] {
+        create[key] = Value::Null;
+    }
+    let result = client.call_result("orchestration.dispatchCommand", create);
+    match result {
+        Ok(Some(_)) => {
+            let tid2 = tid.clone();
+            handle.update(move |s, _tx| {
+                s.selected_thread = Some(tid2);
+                s.messages.clear();
+            });
+            // pick up live streaming for the new thread
+            crate::commands::send(ShellCommand::OpenThread(tid.clone()));
+            Some(tid)
+        }
+        other => {
+            let err = match other {
+                Ok(None) => "empty reply".to_string(),
+                Err(e) => e,
+                _ => unreachable!(),
+            };
+            handle.update(move |s, _tx| {
+                s.status = format!("thread create failed: {err}");
+            });
+            None
+        }
     }
 }
