@@ -55,6 +55,11 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .child(rune::icon(&CHEVRON_DOWN, 12.0).color(t.muted_foreground))
         .on_press(|s: &mut ShellState| {
             s.picker_open = !s.picker_open;
+            if s.picker_open {
+                if let Some(m) = s.models.iter().find(|m| m.slug == s.model_slug) {
+                    s.picker_tab = m.provider.clone();
+                }
+            }
         })
 }
 
@@ -126,25 +131,49 @@ fn footer_strip(s: &ShellState, t: &Synara) -> El {
 }
 
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
-    // upstream in-thread composer: one pill row (+ / input / send), footer strip outside
+    // upstream in-thread composer: ONE card contains both the input pill row and
+    // the strip below (runtime mode accent left, model chip right).
     let pill = row().key("composer-pill")
         .w_full()
-        .h(44.0)
+        .h(40.0)
         .pl(8.0)
         .pr(6.0)
         .gap(6.0)
         .items_center()
-        .fill(t.card)
-        .border(1.0, t.border)
+        .fill(t.chip_fill)
         .radius(9999.0)
         .child(plus_button(t))
         .child(input_editor(s, t, "Do anything in Synara").grow(1.0))
         .child(send_button(s, t));
+    let strip = row().key("composer-strip")
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .items_center()
+        .child(
+            row().key("runtime-mode-chip")
+                .role("button")
+                .label("Runtime mode")
+                .gap(4.0)
+                .items_center()
+                .child(text("⚠".to_string()).font(type_::LABEL).color(t.accent_orange))
+                .child(text("Full access".to_string()).font(type_::LABEL).color(t.accent_orange))
+                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
+        )
+        .child(el().key("strip-spacer").grow(1.0))
+        .child(model_chip(s, t));
     col().key("composer-column")
         .w_full()
         .max_w(CHAT_COLUMN_MAX)
-        .child(pill)
-        .child(footer_strip(s, t))
+        .child(
+            col().key("composer-surface")
+                .w_full()
+                .fill(t.card)
+                .border(1.0, t.border)
+                .radius(COMPOSER_RADIUS)
+                .child(row().key("pill-row").px(8.0).pt(8.0).child(pill))
+                .child(strip),
+        )
 }
 
 fn block_composer(s: &ShellState, t: &Synara) -> El {

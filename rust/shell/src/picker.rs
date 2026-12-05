@@ -17,11 +17,82 @@ fn star_icon(filled: bool, t: &Synara) -> El {
         .color(if filled { t.accent_blue } else { t.muted_foreground })
 }
 
+fn tab_strip(s: &ShellState, t: &Synara) -> El {
+    // upstream: starred tab + one icon tab per configured provider + "+" add button
+    let mut strip = row().key("picker-tabs")
+        .w_full()
+        .px(6.0)
+        .gap(2.0)
+        .items_center();
+    let starred_active = s.picker_tab == "starred";
+    strip = strip.child(
+        el().key("tab-starred")
+            .role("button")
+            .label("Starred models")
+            .size(26.0, 26.0)
+            .center()
+            .radius(6.0)
+            .fill(if starred_active { t.chip_fill } else { Color::TRANSPARENT })
+            .child(
+                text("★".to_string())
+                    .font(type_::LABEL)
+                    .color(if starred_active { t.accent_blue } else { t.muted_foreground }),
+            )
+            .on_press(|s: &mut ShellState| {
+                s.picker_tab = "starred".to_string();
+            }),
+    );
+    let mut providers: Vec<String> = Vec::new();
+    for m in &s.models {
+        if !providers.contains(&m.provider) {
+            providers.push(m.provider.clone());
+        }
+    }
+    for p in providers {
+        let active = s.picker_tab == p;
+        let p2 = p.clone();
+        strip = strip.child(
+            el().key(format!("tab-{p}"))
+                .role("button")
+                .label(format!("{p} models"))
+                .size(26.0, 26.0)
+                .center()
+                .radius(6.0)
+                .fill(if active { t.chip_fill } else { Color::TRANSPARENT })
+                .child(
+                    text(p.chars().next().unwrap_or('?').to_uppercase().to_string())
+                        .font(type_::LABEL)
+                        .color(if active { t.foreground } else { t.muted_foreground }),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    s.picker_tab = p2.clone();
+                }),
+        );
+    }
+    strip
+        .child(el().key("tabs-spacer").grow(1.0))
+        .child(
+            el().key("tab-add")
+                .role("button")
+                .label("Add provider")
+                .size(26.0, 26.0)
+                .center()
+                .child(text("+".to_string()).font(type_::BODY).color(t.muted_foreground)),
+        )
+}
+
 fn model_rows(s: &ShellState, t: &Synara) -> El {
     let query = s.picker_search.text.trim().to_lowercase();
     let mut rows = col().key("picker-rows").w_full().gap(1.0).px(6.0);
     let mut idx = 0usize;
     for m in &s.models {
+        if s.picker_tab == "starred" {
+            if !s.starred.contains(&m.slug) && query.is_empty() {
+                continue;
+            }
+        } else if m.provider != s.picker_tab {
+            continue;
+        }
         if !query.is_empty() && !m.name.to_lowercase().contains(&query) && !m.slug.to_lowercase().contains(&query) {
             continue;
         }
@@ -133,6 +204,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara) -> El {
         .radius(12.0)
         .py(6.0)
         .gap(4.0)
+        .child(tab_strip(s, t))
         .child(
             row().key("picker-search")
                 .px(10.0)

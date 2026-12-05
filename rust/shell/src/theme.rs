@@ -17,6 +17,7 @@ pub struct Synara {
     pub border: Color,
     pub input_border: Color,
     pub accent_blue: Color,
+    pub accent_orange: Color,
     pub button_secondary_hover: Color,
     pub chip_fill: Color,
 }
@@ -39,6 +40,7 @@ pub fn dark() -> Synara {
         input_border: c("#ffffff0d"),
         // info-foreground dark: #6073cc
         accent_blue: c("#6073cc"),
+        accent_orange: c("#f59e0b"),
         button_secondary_hover: c("#ffffff0e"),
         chip_fill: c("#ffffff08"),
     }

@@ -34,6 +34,7 @@ mod state {
         pub picker_search: TextEdit,
         pub models: Vec<ModelOption>,
         pub starred: Vec<String>,
+        pub picker_tab: String,
     }
 
     pub struct ModelOption {
@@ -75,6 +76,7 @@ mod state {
                 models: Vec::new(),
                 starred: Vec::new(),
                 model_slug: String::new(),
+                picker_tab: "starred".to_string(),
             }
         }
     }
@@ -243,7 +245,48 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .padding(space::S3)
                 .child(text("Synara").font(type_::TITLE).color(k.c.text_base)),
         )
+        .child(
+            row().key("new-thread-row")
+                .px(16.0)
+                .py(4.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::PROMPT, 12.0).color(k.c.text_base),
+                )
+                .child(text("New thread").font(type_::BODY).color(k.c.text_base))
+                .on_press(|_s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::NewThread);
+                }),
+        )
         .child(list)
+}
+
+fn rail(k: &Kit) -> El {
+    // upstream far-left narrow icon rail
+    let mut strip = col().key("rail")
+        .w(48.0)
+        .py(8.0)
+        .gap(10.0)
+        .items_center()
+        .fill(k.c.bg_base);
+    let icons: [&'static rune::Icon; 4] = [
+        &rune_theme_opencode::icons::TERMINAL,
+        &rune_theme_opencode::icons::PROMPT,
+        &rune_theme_opencode::icons::BRAIN,
+        &rune_theme_opencode::icons::BULLET_LIST,
+    ];
+    for (i, ic) in icons.iter().enumerate() {
+        strip = strip.child(
+            el().key(format!("rail-{i}"))
+                .role("button")
+                .size(32.0, 32.0)
+                .center()
+                .radius(8.0)
+                .child(rune::icon(*ic, 16.0).color(if i == 0 { k.c.text_base } else { k.c.text_muted })),
+        );
+    }
+    strip
 }
 
 fn tab_bar(s: &ShellState, k: &Kit) -> El {
@@ -374,6 +417,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
         .child(
             row().key("body")
                 .grow(1.0)
+                .child(rail(&k))
                 .child(sidebar(s, &k))
                 .child(
                     col().key("main")
