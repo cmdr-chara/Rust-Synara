@@ -1,378 +1,1131 @@
-//! GPUI rendering of inline visual specs (`synara_show_visual`). The source
-//! document is a JSON object with a `blocks` array; blocks render natively in
-//! reading order. Block types that need interactivity or richer geometry
-//! (charts, tabs, compare, calculator, choices) are skipped until their
-//! stages land; unknown types are skipped for forward compatibility.
+//! GPUI rendering of inline visual component specs (`synara_show_visual`).
+//! The source document is a JSON object with a `blocks` array
+//! (tsref/inlineVisualSpec.ts); blocks render natively in reading order.
+//! This stage covers the reading blocks — markdown, stats, table, list,
+//! callout, bar-chart, compare and line-chart. Calculator, choices and tabs
+//! need interactivity their stages bring, so they render as nothing; unknown
+//! types are skipped too, keeping an older shell forward compatible with a
+//! newer agent. Nothing here is interactive.
+//!
+//! The look follows the transcript's typography (13px body, muted secondary
+//! ink) and the theme's semantic tone tokens, like the synbot activity cards.
 
 use super::*;
-use gpui_kit::component::{h_flex, text::TextView, Theme};
+use gpui_kit::component::text::TextView;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+// ---- spec types ---------------------------------------------------------
+//
+// Every field defaults, so a block missing an optional (or newly added)
+// field never takes the whole spec down with it. Small vocabularies (tone,
+// trend, format, style, status) stay strings for the same reason.
+
+/// A component spec document. `blocks` is required: that field is what
+/// marks the source as a spec rather than an HTML visual (or other JSON).
+#[derive(Clone, Debug, Deserialize)]
 struct Spec {
-    #[serde(default)]
     blocks: Vec<Block>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type")]
 enum Block {
     #[serde(rename = "markdown")]
-    Markdown { text: String },
-    #[serde(rename = "callout")]
-    Callout {
-        #[serde(default)]
-        tone: Option<String>,
-        #[serde(default)]
-        title: Option<String>,
-        text: String,
-    },
+    Markdown(MarkdownBlock),
     #[serde(rename = "stats")]
-    Stats {
-        #[serde(default)]
-        items: Vec<StatItem>,
-    },
+    Stats(StatsBlock),
     #[serde(rename = "table")]
-    Table {
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        columns: Vec<TableColumn>,
-        #[serde(default)]
-        rows: Vec<Vec<serde_json::Value>>,
-        #[serde(default, rename = "highlightRow")]
-        highlight_row: Option<usize>,
-    },
+    Table(TableBlock),
     #[serde(rename = "list")]
-    List {
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        style: Option<String>,
-        #[serde(default)]
-        items: Vec<ListItem>,
-    },
-    // Parsed so unknown-but-known blocks are skipped rather than failing the
-    // whole spec; rendering lands in later stages.
+    List(ListBlock),
+    #[serde(rename = "callout")]
+    Callout(CalloutBlock),
+    #[serde(rename = "bar-chart")]
+    BarChart(BarChartBlock),
+    #[serde(rename = "compare")]
+    Compare(CompareBlock),
+    #[serde(rename = "line-chart")]
+    LineChart(LineChartBlock),
+    /// Calculator, choices, tabs, and types this build does not know yet.
     #[serde(other)]
-    Other,
+    Unsupported,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct MarkdownBlock {
+    text: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct StatsBlock {
+    items: Vec<StatItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 struct StatItem {
     label: String,
     value: String,
-    #[serde(default)]
+    /// A short change or context line under the value, such as
+    /// "+12% vs last week".
     detail: Option<String>,
-    #[serde(default)]
+    /// "up" | "down" | "flat".
     trend: Option<String>,
-    #[serde(default)]
     tone: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct TableBlock {
+    title: Option<String>,
+    columns: Vec<TableColumn>,
+    rows: Vec<Vec<TableCell>>,
+    /// Index of the row to emphasize.
+    highlight_row: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 struct TableColumn {
     label: String,
-    #[serde(default)]
+    /// "text" | "number" | "percent". Numbers right-align; percent appends
+    /// "%".
     format: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum TableCell {
+    Text(String),
+    Number(f64),
+    Null,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ListBlock {
+    title: Option<String>,
+    /// "bullets" | "numbered" | "checklist" | "steps".
+    style: Option<String>,
+    items: Vec<ListItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 struct ListItem {
     title: String,
-    #[serde(default)]
     detail: Option<String>,
-    #[serde(default)]
+    /// checklist: done starts ticked. steps: the item's state on the rail.
+    /// "done" | "current" | "pending" | "failed".
     status: Option<String>,
-    #[serde(default)]
     tone: Option<String>,
 }
 
-fn tone_color(tone: Option<&str>, theme: &Theme) -> Hsla {
-    match tone {
-        Some("accent") => theme.accent,
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CalloutBlock {
+    /// "info" | "success" | "warning" | "danger".
+    tone: Option<String>,
+    title: Option<String>,
+    text: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BarChartBlock {
+    title: Option<String>,
+    /// Shown after each value, such as "ms" or "%".
+    unit: Option<String>,
+    items: Vec<BarChartItem>,
+    /// Bars keep the given order unless this is "value", which sorts them
+    /// largest first.
+    sort: Option<String>,
+    /// Legend names for the baseline and value bars, such as "Before" and
+    /// "After".
+    baseline_label: Option<String>,
+    value_label: Option<String>,
+    /// Which direction of change is good; colors each item's change from its
+    /// baseline. "lower" | "higher".
+    better: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct BarChartItem {
+    label: String,
+    value: f64,
+    /// The earlier value ("before") of a before/after comparison, drawn as a
+    /// faint bar above the main one.
+    baseline: Option<f64>,
+    /// The one bar that matters; the rest stay muted.
+    highlight: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CompareBlock {
+    options: Vec<CompareOption>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct CompareOption {
+    title: String,
+    subtitle: Option<String>,
+    /// The recommended option; at most one sets it.
+    highlight: Option<bool>,
+    points: Vec<ComparePoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ComparePoint {
+    label: String,
+    value: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct LineChartBlock {
+    title: Option<String>,
+    unit: Option<String>,
+    /// X-axis labels; every series has one value (or null for a gap) per
+    /// label.
+    labels: Vec<String>,
+    series: Vec<LineSeries>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct LineSeries {
+    name: String,
+    values: Vec<Option<f64>>,
+}
+
+// ---- entry point --------------------------------------------------------
+
+/// Render a visual source into an element, or None when the source is not a
+/// spec document (an HTML visual, or a spec that failed to parse). A spec
+/// whose blocks are all unimplemented still renders — as an empty column —
+/// so unknown block types skip silently.
+pub fn render_visual(source: &str, theme: &Theme) -> Option<AnyElement> {
+    let spec: Spec = serde_json::from_str(source.trim()).ok()?;
+    // Keyed by source so two visuals never share one TextView's keyed state
+    // while re-renders of the same visual keep theirs.
+    let tag = source_tag(source);
+    let mut column = v_flex().w_full().min_w_0().gap(px(10.));
+    for (index, block) in spec.blocks.iter().enumerate() {
+        let element: Option<AnyElement> = match block {
+            Block::Markdown(block) => render_markdown(block, theme, tag, index),
+            Block::Stats(block) => render_stats(block, theme),
+            Block::Table(block) => render_table(block, theme),
+            Block::List(block) => render_list(block, theme),
+            Block::Callout(block) => render_callout(block, theme),
+            Block::BarChart(block) => render_bar_chart(block, theme),
+            Block::Compare(block) => render_compare(block, theme),
+            Block::LineChart(block) => render_line_chart(block, theme),
+            Block::Unsupported => None,
+        };
+        if let Some(element) = element {
+            column = column.child(element);
+        }
+    }
+    Some(column.into_any_element())
+}
+
+fn source_tag(source: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
+}
+
+// ---- blocks -------------------------------------------------------------
+
+fn render_markdown(
+    block: &MarkdownBlock,
+    theme: &Theme,
+    tag: u64,
+    index: usize,
+) -> Option<AnyElement> {
+    if block.text.trim().is_empty() {
+        return None;
+    }
+    // Same renderer and style as transcript markdown, so block typography
+    // matches the reply it sits in.
+    Some(
+        div()
+            .w_full()
+            .text_size(px(13.))
+            .line_height(relative(1.625))
+            .child(
+                TextView::markdown(
+                    ElementId::Name(format!("vis-md-{tag:016x}-{index}").into()),
+                    block.text.clone(),
+                )
+                .style(markdown_style_with_heading(theme.is_dark(), None))
+                .selectable(true),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_stats(block: &StatsBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.items.is_empty() {
+        return None;
+    }
+    let mut row = crate::rtl::h_flex_dir()
+        .w_full()
+        .items_stretch()
+        .flex_wrap()
+        .gap(px(8.));
+    for item in &block.items {
+        let ink = item
+            .tone
+            .as_deref()
+            .map(|tone| tone_color(tone, theme))
+            .unwrap_or(theme.foreground);
+        let mut tile = v_flex()
+            .flex_basis(px(112.))
+            .flex_grow_1()
+            .flex_shrink_1()
+            .min_w(px(96.))
+            .gap(px(1.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(theme.secondary)
+            .child(
+                div()
+                    .text_size(px(19.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink)
+                    .child(item.value.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child(item.label.clone()),
+            );
+        // Trend arrows stay minimal: direction only, tone carries the color.
+        let trend = match item.trend.as_deref() {
+            Some("up") => Some("\u{25b2}"),
+            Some("down") => Some("\u{25bc}"),
+            Some("flat") => Some("\u{25a0}"),
+            _ => None,
+        };
+        if trend.is_some() || item.detail.is_some() {
+            let mut line = crate::rtl::h_flex_dir().gap(px(3.));
+            if let Some(trend) = trend {
+                line = line.child(div().text_size(px(9.)).text_color(ink).child(trend));
+            }
+            if let Some(detail) = &item.detail {
+                line = line.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.muted_foreground)
+                        .child(detail.clone()),
+                );
+            }
+            tile = tile.child(line);
+        }
+        row = row.child(tile);
+    }
+    Some(row.into_any_element())
+}
+
+fn render_table(block: &TableBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.columns.is_empty() {
+        return None;
+    }
+    let mut column = v_flex().w_full().min_w_0();
+    if let Some(title) = &block.title {
+        column = column.child(
+            div()
+                .pb(px(5.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(title.clone()),
+        );
+    }
+    let mut header = crate::rtl::h_flex_dir()
+        .w_full()
+        .gap(px(8.))
+        .px(px(6.))
+        .py(px(4.))
+        .border_b_1()
+        .border_color(theme.border);
+    for definition in &block.columns {
+        let mut cell = div()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.muted_foreground);
+        if is_numeric_format(definition.format.as_deref()) {
+            cell = cell.text_right();
+        }
+        header = header.child(cell.child(definition.label.clone()));
+    }
+    column = column.child(header);
+    for (row_index, row) in block.rows.iter().enumerate() {
+        let mut row_el = crate::rtl::h_flex_dir()
+            .w_full()
+            .gap(px(8.))
+            .px(px(6.))
+            .py(px(5.));
+        if block.highlight_row == Some(row_index as i64) {
+            row_el = row_el.bg(theme.accent.opacity(0.10)).rounded(px(4.));
+        }
+        let empty = TableCell::Null;
+        for (cell_index, definition) in block.columns.iter().enumerate() {
+            let cell = row.get(cell_index).unwrap_or(&empty);
+            let mut cell_el = div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .text_color(theme.foreground)
+                .child(table_cell_text(cell, definition.format.as_deref()));
+            if is_numeric_format(definition.format.as_deref()) {
+                cell_el = cell_el.text_right();
+            }
+            row_el = row_el.child(cell_el);
+        }
+        if row_index + 1 < block.rows.len() {
+            row_el = row_el.border_b_1().border_color(theme.border.opacity(0.5));
+        }
+        column = column.child(row_el);
+    }
+    Some(column.into_any_element())
+}
+
+fn render_list(block: &ListBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.items.is_empty() {
+        return None;
+    }
+    let style = block.style.as_deref().unwrap_or("bullets");
+    let numbered = matches!(style, "numbered" | "steps");
+    let mut column = v_flex().w_full().min_w_0().gap(px(6.));
+    if let Some(title) = &block.title {
+        column = column.child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(title.clone()),
+        );
+    }
+    for (index, item) in block.items.iter().enumerate() {
+        let status = item.status.as_deref();
+        let status_ink = match status {
+            Some("done") => Some(theme.success),
+            Some("current") => Some(theme.accent),
+            Some("failed") => Some(theme.danger),
+            _ => None,
+        };
+        let tone_ink = item.tone.as_deref().map(|tone| tone_color(tone, theme));
+        let (marker, marker_ink) = match style {
+            "checklist" => (
+                match status {
+                    Some("done") => "\u{2713}",
+                    Some("current") => "\u{25b8}",
+                    Some("failed") => "\u{2717}",
+                    _ => "\u{25cb}",
+                }
+                .to_string(),
+                status_ink.unwrap_or(theme.muted_foreground),
+            ),
+            "steps" => (
+                format!("{}.", index + 1),
+                status_ink.unwrap_or(theme.muted_foreground),
+            ),
+            "numbered" => (
+                format!("{}.", index + 1),
+                tone_ink.unwrap_or(theme.muted_foreground),
+            ),
+            _ => (
+                "\u{2022}".to_string(),
+                tone_ink.unwrap_or(theme.muted_foreground),
+            ),
+        };
+        let title_ink = tone_ink.unwrap_or(if status == Some("failed") {
+            theme.danger
+        } else {
+            theme.foreground
+        });
+        let mut body = v_flex().flex_1().min_w_0().gap(px(1.)).child(
+            div()
+                .text_size(px(13.))
+                .text_color(title_ink)
+                .child(item.title.clone()),
+        );
+        if let Some(detail) = &item.detail {
+            body = body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(detail.clone()),
+            );
+        }
+        column = column.child(
+            crate::rtl::h_flex_dir()
+                .w_full()
+                .items_start()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(if numbered { 20. } else { 16. }))
+                        .text_size(px(12.))
+                        .text_color(marker_ink)
+                        .child(marker),
+                )
+                .child(body),
+        );
+    }
+    Some(column.into_any_element())
+}
+
+fn render_callout(block: &CalloutBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.title.is_none() && block.text.trim().is_empty() {
+        return None;
+    }
+    // Callouts have no neutral tone upstream; a missing one reads as info.
+    let ink = match block.tone.as_deref() {
         Some("success") => theme.success,
         Some("warning") => theme.warning,
         Some("danger") => theme.danger,
+        _ => theme.info,
+    };
+    let mut callout = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(3.))
+        .border_l_2()
+        .border_color(ink)
+        .rounded(px(6.))
+        .bg(ink.opacity(0.07))
+        .pl(px(10.))
+        .pr(px(10.))
+        .py(px(7.));
+    if let Some(title) = &block.title {
+        callout = callout.child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                .child(title.clone()),
+        );
+    }
+    if !block.text.trim().is_empty() {
+        callout = callout.child(
+            div()
+                .text_size(px(13.))
+                .text_color(theme.foreground)
+                .child(block.text.clone()),
+        );
+    }
+    Some(callout.into_any_element())
+}
+
+fn render_bar_chart(block: &BarChartBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.items.is_empty() {
+        return None;
+    }
+    let mut column = v_flex().w_full().min_w_0().gap(px(6.));
+    if let Some(title) = &block.title {
+        column = column.child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(title.clone()),
+        );
+    }
+    if block.baseline_label.is_some() || block.value_label.is_some() {
+        let mut legend = crate::rtl::h_flex_dir().w_full().flex_wrap().gap(px(12.));
+        if let Some(label) = &block.value_label {
+            legend = legend.child(legend_item(
+                theme.muted_foreground.opacity(0.5),
+                label,
+                theme,
+            ));
+        }
+        if let Some(label) = &block.baseline_label {
+            legend = legend.child(legend_item(
+                theme.muted_foreground.opacity(0.25),
+                label,
+                theme,
+            ));
+        }
+        column = column.child(legend);
+    }
+    // Baselines share the scale with values so a faint bar never overflows
+    // the track its value bar sits in.
+    let max = block.items.iter().fold(0.0f64, |max, item| {
+        max.max(item.value).max(item.baseline.unwrap_or(0.0))
+    });
+    for item in sorted_bar_items(&block.items, block.sort.as_deref()) {
+        let mut track = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h(px(14.))
+            .justify_center()
+            .gap(px(2.))
+            .rounded(px(3.))
+            .overflow_hidden();
+        if let Some(baseline) = item.baseline {
+            track = track.child(bar_row(
+                bar_fraction(baseline, max),
+                theme.muted_foreground.opacity(0.25),
+                2.0,
+            ));
+        }
+        track = track.child(bar_row(
+            bar_fraction(item.value, max),
+            bar_fill(item, block.better.as_deref(), theme),
+            if item.baseline.is_some() { 10.0 } else { 14.0 },
+        ));
+        let value_text = match block.unit.as_deref() {
+            Some(unit) if !unit.is_empty() => format!("{}{unit}", format_number(item.value)),
+            _ => format_number(item.value),
+        };
+        column = column.child(
+            crate::rtl::h_flex_dir()
+                .w_full()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(120.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.))
+                        .text_color(theme.muted_foreground)
+                        .child(item.label.clone()),
+                )
+                .child(track)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(theme.foreground)
+                        .child(value_text),
+                ),
+        );
+    }
+    Some(column.into_any_element())
+}
+
+fn render_compare(block: &CompareBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.options.is_empty() {
+        return None;
+    }
+    let mut row = crate::rtl::h_flex_dir()
+        .w_full()
+        .items_stretch()
+        .gap(px(10.));
+    for option in &block.options {
+        let highlighted = option.highlight.unwrap_or(false);
+        let mut column = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if highlighted {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .px(px(10.))
+            .py(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if highlighted {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    })
+                    .child(option.title.clone()),
+            );
+        if let Some(subtitle) = &option.subtitle {
+            column = column.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child(subtitle.clone()),
+            );
+        }
+        for point in &option.points {
+            column = column.child(
+                v_flex()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(point.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.foreground)
+                            .child(point.value.clone()),
+                    ),
+            );
+        }
+        row = row.child(column);
+    }
+    Some(row.into_any_element())
+}
+
+fn render_line_chart(block: &LineChartBlock, theme: &Theme) -> Option<AnyElement> {
+    if block.labels.is_empty() || block.series.is_empty() {
+        return None;
+    }
+    let mut column = v_flex().w_full().min_w_0().gap(px(6.));
+    if let Some(title) = &block.title {
+        let title = match block.unit.as_deref() {
+            Some(unit) if !unit.is_empty() => format!("{title} ({unit})"),
+            _ => title.clone(),
+        };
+        column = column.child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(title),
+        );
+    }
+    let mut legend = crate::rtl::h_flex_dir().w_full().flex_wrap().gap(px(12.));
+    for (index, series) in block.series.iter().enumerate() {
+        legend = legend.child(legend_item(series_color(index, theme), &series.name, theme));
+    }
+    column = column.child(legend);
+
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for series in &block.series {
+        for value in series.values.iter().flatten() {
+            if value.is_finite() {
+                low = low.min(*value);
+                high = high.max(*value);
+            }
+        }
+    }
+    if !low.is_finite() || !high.is_finite() {
+        low = 0.0;
+        high = 1.0;
+    }
+    // 10% headroom above and below the data; a flat series gets a small band
+    // around its value instead of a zero-height range.
+    let pad = if high > low {
+        (high - low) * 0.1
+    } else {
+        high.abs().max(1.0) * 0.1
+    };
+    let lo = low - pad;
+    let hi = high + pad;
+    let mid = (low + high) / 2.0;
+    let label_count = block.labels.len();
+    let grid_ink = theme.border.opacity(0.55);
+    let paint_series: Vec<(Hsla, Vec<Option<f64>>)> = block
+        .series
+        .iter()
+        .enumerate()
+        .map(|(index, series)| (series_color(index, theme), series.values.clone()))
+        .collect();
+
+    let canvas_el = gpui::canvas(
+        move |_bounds, _w, _cx| {},
+        move |bounds, _pre, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            for grid in [low, mid, high] {
+                let y = chart_y(grid, lo, hi, oy, height);
+                let mut builder = PathBuilder::stroke(px(1.0));
+                builder.move_to(point(px(ox), px(y)));
+                builder.line_to(point(px(ox + width), px(y)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, grid_ink);
+                }
+            }
+            let last = label_count.saturating_sub(1).max(1) as f32;
+            for (ink, values) in &paint_series {
+                // Nulls split the series into separate paths so gaps stay
+                // visible instead of being bridged.
+                let mut pen: Option<PathBuilder> = None;
+                let mut first = true;
+                for (index, value) in values.iter().enumerate().take(label_count) {
+                    match value {
+                        Some(value) if value.is_finite() => {
+                            let x = ox + (index as f32 / last) * width;
+                            let y = chart_y(*value, lo, hi, oy, height);
+                            let builder = pen.get_or_insert_with(|| PathBuilder::stroke(px(1.6)));
+                            if first {
+                                builder.move_to(point(px(x), px(y)));
+                                first = false;
+                            } else {
+                                builder.line_to(point(px(x), px(y)));
+                            }
+                        }
+                        _ => {
+                            if let Some(builder) = pen.take() {
+                                if let Ok(path) = builder.build() {
+                                    window.paint_path(path, *ink);
+                                }
+                            }
+                            first = true;
+                        }
+                    }
+                }
+                if let Some(builder) = pen.take() {
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, *ink);
+                    }
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(px(140.));
+    column = column.child(canvas_el);
+
+    let mut axis = crate::rtl::h_flex_dir().w_full().justify_between();
+    for index in axis_label_indices(label_count) {
+        let label = block.labels.get(index).cloned().unwrap_or_default();
+        axis = axis.child(
+            div()
+                .text_size(px(10.))
+                .text_color(theme.muted_foreground)
+                .child(label),
+        );
+    }
+    column = column.child(axis);
+    Some(column.into_any_element())
+}
+
+// ---- shared helpers -----------------------------------------------------
+
+/// Semantic tone -> theme ink. Unknown tones read as muted secondary ink so
+/// a tone added upstream never loses the block.
+fn tone_color(tone: &str, theme: &Theme) -> Hsla {
+    match tone {
+        "accent" => theme.accent,
+        "success" => theme.success,
+        "warning" => theme.warning,
+        "danger" => theme.danger,
+        "info" => theme.info,
+        "neutral" => theme.foreground,
         _ => theme.muted_foreground,
     }
 }
 
-fn cell_text(value: &serde_json::Value, format: Option<&str>) -> String {
-    if value.is_null() {
-        return "—".to_string();
-    }
-    let text = match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => {
-            let raw = n.to_string();
-            raw.strip_suffix(".0").unwrap_or(raw.as_str()).to_string()
-        }
-        other => other.to_string(),
+fn is_numeric_format(format: Option<&str>) -> bool {
+    matches!(format, Some("number") | Some("percent"))
+}
+
+fn table_cell_text(cell: &TableCell, format: Option<&str>) -> String {
+    let text = match cell {
+        TableCell::Text(text) => text.clone(),
+        TableCell::Number(number) => format_number(*number),
+        TableCell::Null => "\u{2014}".to_string(),
     };
-    if format == Some("percent") {
+    if format == Some("percent") && !text.is_empty() && !text.ends_with('%') {
         format!("{text}%")
     } else {
         text
     }
 }
 
-fn is_numeric(format: Option<&str>) -> bool {
-    matches!(format, Some("number") | Some("percent"))
+fn format_number(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value}")
+    } else {
+        String::new()
+    }
 }
 
-/// Render a visual source document. Returns None when the source is not a
-/// parseable spec (the caller treats it as an HTML document or a failure).
-pub fn render_visual(source: &str, theme: &Theme) -> Option<AnyElement> {
-    let spec: Spec = serde_json::from_str(source.trim()).ok()?;
-    let mut col = v_flex().w_full().gap(px(10.));
-    let mut any = false;
-    for (idx, block) in spec.blocks.iter().enumerate() {
-        if let Some(el) = render_block(block, theme, idx) {
-            col = col.child(el);
-            any = true;
-        }
+/// Bars scale against the largest value or baseline so every bar fits the
+/// same track.
+fn bar_fraction(value: f64, max: f64) -> f32 {
+    if !value.is_finite() || !max.is_finite() || max <= 0.0 {
+        return 0.0;
     }
-    if !any {
-        return None;
-    }
-    Some(col.into_any_element())
+    (value.max(0.0) / max).min(1.0) as f32
 }
 
-fn render_block(block: &Block, theme: &Theme, idx: usize) -> Option<AnyElement> {
-    match block {
-        Block::Markdown { text } => Some(
+/// "value" sorts bars largest first; every other value keeps the given
+/// order.
+fn sorted_bar_items<'a>(items: &'a [BarChartItem], sort: Option<&str>) -> Vec<&'a BarChartItem> {
+    let mut ordered: Vec<&BarChartItem> = items.iter().collect();
+    if sort == Some("value") {
+        ordered.sort_by(|a, b| b.value.total_cmp(&a.value));
+    }
+    ordered
+}
+
+/// A bar's ink: highlighted bars take the accent, the rest stay muted. A
+/// baseline comparison recolors the bar by whether the change is good.
+fn bar_fill(item: &BarChartItem, better: Option<&str>, theme: &Theme) -> Hsla {
+    let default = if item.highlight.unwrap_or(false) {
+        theme.accent
+    } else {
+        theme.muted_foreground.opacity(0.5)
+    };
+    let Some(baseline) = item.baseline else {
+        return default;
+    };
+    match better {
+        Some("lower") if item.value < baseline => theme.success,
+        Some("lower") if item.value > baseline => theme.danger,
+        Some("higher") if item.value > baseline => theme.success,
+        Some("higher") if item.value < baseline => theme.danger,
+        _ => default,
+    }
+}
+
+/// One proportional bar row: an invisible spacer takes the rest of the
+/// track. Integer flex weights split it exactly without measuring the track.
+fn bar_row(fraction: f32, ink: Hsla, height: f32) -> AnyElement {
+    let fill = (fraction.clamp(0.0, 1.0) * 1000.0).round() as u32;
+    let rest = 1000u32.saturating_sub(fill);
+    crate::rtl::h_flex_dir()
+        .w_full()
+        .h(px(height))
+        .child(
             div()
-                .w_full()
-                .text_size(px(13.))
-                .line_height(relative(1.625))
-                .child(
-                    TextView::markdown(
-                        ElementId::Name(format!("vis-md-{idx}").into()),
-                        text.clone(),
-                    )
-                    .style(markdown_style(theme.is_dark()))
-                    .selectable(true),
-                )
-                .into_any_element(),
-        ),
-        Block::Callout { tone, title, text } => {
-            let color = tone_color(tone.as_deref(), theme);
-            let mut inner = v_flex().gap(px(2.));
-            if let Some(t) = title {
-                inner = inner.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(t.clone()),
-                );
+                .flex_basis(px(0.))
+                .flex_grow(fill as f32)
+                .h_full()
+                .bg(ink),
+        )
+        .child(div().flex_basis(px(0.)).flex_grow(rest as f32).h_full())
+        .into_any_element()
+}
+
+/// 6px legend swatch + 10px muted name.
+fn legend_item(ink: Hsla, label: &str, theme: &Theme) -> AnyElement {
+    crate::rtl::h_flex_dir()
+        .gap(px(5.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded(px(3.))
+                .bg(ink),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(theme.muted_foreground)
+                .child(label.to_string()),
+        )
+        .into_any_element()
+}
+
+/// Line-chart ink by series index: the theme accent, then fixed hues chosen
+/// to stay apart on both light and dark surfaces (green/amber/red/violet/cyan).
+fn series_color(index: usize, theme: &Theme) -> Hsla {
+    match index {
+        0 => theme.accent,
+        1 => hsla(0.38, 0.62, 0.46, 1.0),
+        2 => hsla(0.10, 0.80, 0.52, 1.0),
+        3 => hsla(0.0, 0.66, 0.56, 1.0),
+        4 => hsla(0.75, 0.55, 0.60, 1.0),
+        _ => hsla(0.52, 0.55, 0.48, 1.0),
+    }
+}
+
+/// Plot a value into a canvas: low sits at the bottom, high at the top.
+fn chart_y(value: f64, low: f64, high: f64, top: f32, height: f32) -> f32 {
+    let span = high - low;
+    let normalized = if span > 0.0 {
+        ((value - low) / span).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    top + (1.0 - normalized as f32) * height
+}
+
+/// First/middle/last x labels, deduped for short axes.
+fn axis_label_indices(len: usize) -> Vec<usize> {
+    let mut indices = Vec::new();
+    if len > 0 {
+        for index in [0, len / 2, len - 1] {
+            if !indices.contains(&index) {
+                indices.push(index);
             }
-            inner = inner.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme.foreground)
-                    .child(text.clone()),
-            );
-            Some(
-                div()
-                    .w_full()
-                    .border_l_2()
-                    .border_color(color)
-                    .pl(px(10.))
-                    .py(px(2.))
-                    .child(inner)
-                    .into_any_element(),
-            )
         }
-        Block::Stats { items } => {
-            if items.is_empty() {
-                return None;
+    }
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_blocks_parse_with_camel_case_fields() {
+        let source = r#"{"blocks":[
+            {"type":"markdown","text":"Hello"},
+            {"type":"stats","items":[{"label":"Users","value":"1,204","detail":"+12% vs last week","trend":"up","tone":"success"}]},
+            {"type":"table","title":"Rows","columns":[{"label":"Name"},{"label":"Share","format":"percent"}],"rows":[["a",12.5],["b",null]],"highlightRow":1},
+            {"type":"list","title":"Plan","style":"checklist","items":[{"title":"Ship","status":"done","detail":"today","tone":"accent"}]},
+            {"type":"callout","tone":"warning","title":"Careful","text":"Read this"}
+        ]}"#;
+        let spec: Spec = serde_json::from_str(source).expect("spec parses");
+        assert_eq!(spec.blocks.len(), 5);
+        match &spec.blocks[2] {
+            Block::Table(table) => {
+                assert_eq!(table.highlight_row, Some(1));
+                assert_eq!(table.columns[1].format.as_deref(), Some("percent"));
+                assert!(matches!(table.rows[1][1], TableCell::Null));
+                assert!(matches!(table.rows[0][1], TableCell::Number(_)));
             }
-            let mut row = div().w_full().flex().flex_wrap().gap(px(12.));
-            for item in items {
-                let value_color = if item.tone.is_some() {
-                    tone_color(item.tone.as_deref(), theme)
-                } else {
-                    theme.foreground
-                };
-                let mut value_row = h_flex().gap(px(3.));
-                if let Some(trend) = item.trend.as_deref() {
-                    let (glyph, color) = match trend {
-                        "up" => ("▲", theme.success),
-                        "down" => ("▼", theme.danger),
-                        _ => ("■", theme.muted_foreground),
-                    };
-                    value_row =
-                        value_row.child(div().text_size(px(10.)).text_color(color).child(glyph));
-                }
-                value_row = value_row.child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(value_color)
-                        .child(item.value.clone()),
-                );
-                let mut tile = v_flex().gap(px(1.)).min_w(px(72.));
-                tile = tile.child(value_row);
-                tile = tile.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.muted_foreground)
-                        .child(item.label.clone()),
-                );
-                if let Some(detail) = &item.detail {
-                    tile = tile.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(detail.clone()),
-                    );
-                }
-                row = row.child(tile);
-            }
-            Some(row.into_any_element())
+            other => panic!("expected table, got {other:?}"),
         }
-        Block::Table {
-            title,
-            columns,
-            rows,
-            highlight_row,
-        } => {
-            if columns.is_empty() {
-                return None;
+    }
+
+    #[test]
+    fn unimplemented_and_unknown_blocks_are_skipped() {
+        let source = r#"{"blocks":[
+            {"type":"tabs","tabs":[]},
+            {"type":"gauge"},
+            {"type":"markdown","text":"Hi"}
+        ]}"#;
+        let spec: Spec = serde_json::from_str(source).expect("spec parses");
+        assert!(matches!(spec.blocks[0], Block::Unsupported));
+        assert!(matches!(spec.blocks[1], Block::Unsupported));
+        assert!(matches!(spec.blocks[2], Block::Markdown(_)));
+    }
+
+    #[test]
+    fn chart_blocks_parse_with_camel_case_fields() {
+        let source = r#"{"blocks":[
+            {"type":"bar-chart","title":"Latency","unit":"ms","sort":"value","baselineLabel":"Before","valueLabel":"After","better":"lower","items":[{"label":"api","value":12.5,"baseline":9.5,"highlight":true}]},
+            {"type":"compare","options":[{"title":"A","subtitle":"first","highlight":true,"points":[{"label":"cost","value":"$1"}]}]},
+            {"type":"line-chart","title":"Trend","labels":["Mon","Tue","Wed"],"series":[{"name":"CPU","values":[1.5,null,2.0]}]}
+        ]}"#;
+        let spec: Spec = serde_json::from_str(source).expect("spec parses");
+        match &spec.blocks[0] {
+            Block::BarChart(block) => {
+                assert_eq!(block.unit.as_deref(), Some("ms"));
+                assert_eq!(block.sort.as_deref(), Some("value"));
+                assert_eq!(block.baseline_label.as_deref(), Some("Before"));
+                assert_eq!(block.value_label.as_deref(), Some("After"));
+                assert_eq!(block.better.as_deref(), Some("lower"));
+                assert_eq!(block.items[0].baseline, Some(9.5));
+                assert_eq!(block.items[0].highlight, Some(true));
             }
-            let mut col = v_flex().w_full().gap(px(4.));
-            if let Some(t) = title {
-                col = col.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(t.clone()),
-                );
-            }
-            let mut body = v_flex().w_full();
-            let mut header = h_flex()
-                .w_full()
-                .items_start()
-                .pb(px(3.))
-                .border_b_1()
-                .border_color(theme.border.opacity(0.5));
-            for column in columns {
-                let mut cell = div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(4.))
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
-                    .child(column.label.clone());
-                if is_numeric(column.format.as_deref()) {
-                    cell = cell.text_right();
-                }
-                header = header.child(cell);
-            }
-            body = body.child(header);
-            for (ri, row) in rows.iter().enumerate() {
-                let mut row_div = h_flex()
-                    .w_full()
-                    .items_start()
-                    .py(px(4.))
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.35));
-                if *highlight_row == Some(ri) {
-                    row_div = row_div.bg(theme.accent.opacity(0.08)).rounded(px(4.));
-                }
-                for (ci, column) in columns.iter().enumerate() {
-                    let value = row.get(ci).cloned().unwrap_or(serde_json::Value::Null);
-                    let mut cell = div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme.foreground)
-                        .child(cell_text(&value, column.format.as_deref()));
-                    if is_numeric(column.format.as_deref()) {
-                        cell = cell.text_right();
-                    }
-                    row_div = row_div.child(cell);
-                }
-                body = body.child(row_div);
-            }
-            col = col.child(body);
-            Some(col.into_any_element())
+            other => panic!("expected bar-chart, got {other:?}"),
         }
-        Block::List {
-            title,
-            style,
-            items,
-        } => {
-            if items.is_empty() {
-                return None;
+        match &spec.blocks[1] {
+            Block::Compare(block) => {
+                assert_eq!(block.options[0].subtitle.as_deref(), Some("first"));
+                assert_eq!(block.options[0].highlight, Some(true));
+                assert_eq!(block.options[0].points[0].value, "$1");
             }
-            let style = style.as_deref().unwrap_or("bullets");
-            let mut col = v_flex().w_full().gap(px(6.));
-            if let Some(t) = title {
-                col = col.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(t.clone()),
-                );
-            }
-            let mut list = v_flex().w_full().gap(px(4.));
-            for (i, item) in items.iter().enumerate() {
-                let (prefix, prefix_color) = match style {
-                    "numbered" => (format!("{}.", i + 1), theme.muted_foreground),
-                    "checklist" | "steps" => match item.status.as_deref() {
-                        Some("done") => ("✓".to_string(), theme.success),
-                        Some("current") => ("▸".to_string(), theme.accent),
-                        Some("failed") => ("✗".to_string(), theme.danger),
-                        _ => ("○".to_string(), theme.muted_foreground),
-                    },
-                    _ => ("•".to_string(), theme.muted_foreground),
-                };
-                let title_color = if item.tone.is_some() {
-                    tone_color(item.tone.as_deref(), theme)
-                } else {
-                    theme.foreground
-                };
-                let mut text = v_flex().flex_1().min_w_0().gap(px(1.));
-                text = text.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(title_color)
-                        .child(item.title.clone()),
-                );
-                if let Some(detail) = &item.detail {
-                    text = text.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(detail.clone()),
-                    );
-                }
-                list = list.child(
-                    h_flex()
-                        .w_full()
-                        .items_start()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .min_w(px(12.))
-                                .flex_shrink_0()
-                                .text_size(px(12.))
-                                .text_color(prefix_color)
-                                .child(prefix),
-                        )
-                        .child(text),
-                );
-            }
-            col = col.child(list);
-            Some(col.into_any_element())
+            other => panic!("expected compare, got {other:?}"),
         }
-        _ => None,
+        match &spec.blocks[2] {
+            Block::LineChart(block) => {
+                assert_eq!(block.labels.len(), 3);
+                assert_eq!(block.series[0].values, vec![Some(1.5), None, Some(2.0)]);
+            }
+            other => panic!("expected line-chart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bar_fraction_scales_and_clamps() {
+        assert!((bar_fraction(5.0, 10.0) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(bar_fraction(20.0, 10.0), 1.0);
+        assert_eq!(bar_fraction(-2.0, 10.0), 0.0);
+        assert_eq!(bar_fraction(0.0, 0.0), 0.0);
+        assert_eq!(bar_fraction(f64::NAN, 10.0), 0.0);
+    }
+
+    #[test]
+    fn sort_value_orders_bars_descending() {
+        let items = vec![
+            BarChartItem {
+                label: "one".into(),
+                value: 1.0,
+                ..Default::default()
+            },
+            BarChartItem {
+                label: "three".into(),
+                value: 3.0,
+                ..Default::default()
+            },
+            BarChartItem {
+                label: "two".into(),
+                value: 2.0,
+                ..Default::default()
+            },
+        ];
+        let labels = |sort: Option<&str>| {
+            sorted_bar_items(&items, sort)
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(Some("value")), vec!["three", "two", "one"]);
+        assert_eq!(labels(Some("none")), vec!["one", "three", "two"]);
+        assert_eq!(labels(None), vec!["one", "three", "two"]);
+    }
+
+    #[test]
+    fn chart_y_maps_low_to_bottom_and_high_to_top() {
+        let (top, height) = (10.0, 100.0);
+        assert!((chart_y(0.0, 0.0, 10.0, top, height) - 110.0).abs() < 0.01);
+        assert!((chart_y(10.0, 0.0, 10.0, top, height) - 10.0).abs() < 0.01);
+        assert!((chart_y(5.0, 0.0, 10.0, top, height) - 60.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn axis_labels_pick_first_middle_last() {
+        assert_eq!(axis_label_indices(0), Vec::<usize>::new());
+        assert_eq!(axis_label_indices(1), vec![0]);
+        assert_eq!(axis_label_indices(2), vec![0, 1]);
+        assert_eq!(axis_label_indices(5), vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn non_spec_sources_do_not_parse() {
+        assert!(serde_json::from_str::<Spec>("<!doctype html><html></html>").is_err());
+        assert!(serde_json::from_str::<Spec>(r#"{"html":"<p>hi</p>"}"#).is_err());
+    }
+
+    #[test]
+    fn table_cells_follow_column_format() {
+        assert_eq!(
+            table_cell_text(&TableCell::Number(12.5), Some("percent")),
+            "12.5%"
+        );
+        assert_eq!(table_cell_text(&TableCell::Number(12.0), None), "12");
+        assert_eq!(
+            table_cell_text(&TableCell::Text("12%".into()), Some("percent")),
+            "12%"
+        );
+        assert_eq!(
+            table_cell_text(&TableCell::Null, Some("number")),
+            "\u{2014}"
+        );
     }
 }

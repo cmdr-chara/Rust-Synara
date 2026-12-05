@@ -1625,43 +1625,50 @@ impl Native {
                                                 )
                                                 .detach();
                                             }
-                                            let label = match self.visual_cache.get(&visual_id) {
+                                            let loaded = match self.visual_cache.get(&visual_id) {
                                                 Some(
                                                     crate::visual_embed::VisualFetch::Loaded(
                                                         source,
                                                     ),
-                                                ) => {
-                                                    let kind = match serde_json::from_str::<Value>(
-                                                        source.trim(),
-                                                    ) {
-                                                        Ok(v)
-                                                            if v.get("blocks")
-                                                                .and_then(Value::as_array)
-                                                                .is_some() =>
-                                                        {
-                                                            "blocks"
-                                                        }
-                                                        _ => "html",
-                                                    };
-                                                    if kind == "blocks" {
-                                                        // Shown only when no implemented block
-                                                        // renderer survives (forward compat).
-                                                        "This visual uses blocks the native shell does not draw yet".to_string()
-                                                    } else {
-                                                        "HTML visuals are not supported in the native shell yet".to_string()
-                                                    }
+                                                ) => Some(source.as_str()),
+                                                _ => None,
+                                            };
+                                            let native_visual = loaded.and_then(|source| {
+                                                crate::native::visual_view::render_visual(
+                                                    source, &theme,
+                                                )
+                                            });
+                                            // A source that is not a `{"blocks": [...]}`
+                                            // spec is an HTML document. A spec whose blocks
+                                            // will not parse falls back to the failure text.
+                                            let is_spec = loaded.is_some_and(|source| {
+                                                serde_json::from_str::<Value>(source.trim())
+                                                    .ok()
+                                                    .is_some_and(|v| {
+                                                        v.get("blocks")
+                                                            .and_then(Value::as_array)
+                                                            .is_some()
+                                                    })
+                                            });
+                                            let label = match self.visual_cache.get(&visual_id) {
+                                                Some(
+                                                    crate::visual_embed::VisualFetch::Loaded(
+                                                        _,
+                                                    ),
+                                                ) if !is_spec => {
+                                                    "HTML visuals are not supported in the native shell yet"
+                                                        .to_string()
                                                 }
-                                                Some(crate::visual_embed::VisualFetch::Failed) => {
+                                                Some(
+                                                    crate::visual_embed::VisualFetch::Loaded(
+                                                        _,
+                                                    ),
+                                                )
+                                                | Some(crate::visual_embed::VisualFetch::Failed) => {
                                                     "This visual is no longer available."
                                                         .to_string()
                                                 }
                                                 _ => "Loading visual\u{2026}".to_string(),
-                                            };
-                                            let native_visual = match self.visual_cache.get(&visual_id) {
-                                                Some(crate::visual_embed::VisualFetch::Loaded(source)) => {
-                                                    crate::native::visual_view::render_visual(source, &theme)
-                                                }
-                                                _ => None,
                                             };
                                             let frame = div()
                                                 .id(ElementId::Name(
