@@ -6475,7 +6475,37 @@ impl Render for Native {
             .when(!route_view, |d| {
                 d
             .child(
-                rail_btn("nav-handoff", icons::HANDOFF, false, cx),
+                rail_btn("nav-handoff", icons::HANDOFF, false, cx).on_click(cx.listener(
+                    |this, _ev, w, cx| {
+                        let Some(tid) = this.selected_thread.clone() else {
+                            this.feedback_toast =
+                                Some(("Open a thread first.".to_string(), true));
+                            cx.notify();
+                            return;
+                        };
+                        let thread =
+                            arr(this.snapshot.as_ref().unwrap_or(&Value::Null), "threads")
+                                .iter()
+                                .find(|t| str_at(t, "id") == tid)
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                        let wt_path = str_at(&thread, "worktreePath");
+                        let env_mode = str_at(&thread, "envMode");
+                        let in_worktree = !wt_path.is_empty()
+                            || (!env_mode.is_empty() && env_mode != "local");
+                        if in_worktree {
+                            this.handoff_thread(tid, "local".to_string(), None, cx);
+                        } else {
+                            let title = str_at(&thread, "title").to_string();
+                            let title = if title.is_empty() {
+                                tid.chars().take(8).collect()
+                            } else {
+                                title
+                            };
+                            this.open_handoff_dialog(tid, title, w, cx);
+                        }
+                    },
+                )),
             )
             .child({
                 // Upstream GitActionsControl: git quick-action menu. Commit
