@@ -1072,6 +1072,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn debug_fixture_parse() {
+        let src = std::fs::read_to_string("/tmp/spec-test.json").unwrap();
+        let r: Result<Spec, _> = serde_json::from_str(src.trim());
+        if let Err(e) = &r {
+            panic!("PARSE ERR: {}", e);
+        }
+    }
+
+    #[test]
     fn simple_blocks_parse_with_camel_case_fields() {
         let source = r#"{"blocks":[
             {"type":"markdown","text":"Hello"},
