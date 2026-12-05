@@ -4131,19 +4131,9 @@ impl Native {
                         .on_click(cx.listener(move |this, _ev, window, cx| {
                             this.model_picker_open = !this.model_picker_open;
                             if this.model_picker_open {
-                                // Open on the tab of the current model's provider.
-                                let picker_detail = this.detail.clone().unwrap_or(Value::Null);
-                                let thread_provider = str_at(
-                                    get(get(&picker_detail, "thread"), "modelSelection"),
-                                    "provider",
-                                );
-                                this.model_picker_provider = if this.selected_thread.is_some()
-                                    && !thread_provider.is_empty()
-                                {
-                                    thread_provider.to_string()
-                                } else {
-                                    this.composer_model.0.clone()
-                                };
+                                // Upstream opens the root menu collapsed: no
+                                // provider flyout until one is clicked.
+                                this.model_picker_provider = String::new();
                             }
                             if this.model_picker_open && this.model_catalog.is_empty() {
                                 // Lazy-fill the catalog from the backend once per
