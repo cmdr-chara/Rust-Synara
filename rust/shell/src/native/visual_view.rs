@@ -2,10 +2,11 @@
 //! The source document is a JSON object with a `blocks` array
 //! (tsref/inlineVisualSpec.ts); blocks render natively in reading order.
 //! This stage covers the reading blocks — markdown, stats, table, list,
-//! callout, bar-chart, compare and line-chart. Calculator, choices and tabs
-//! need interactivity their stages bring, so they render as nothing; unknown
-//! types are skipped too, keeping an older shell forward compatible with a
-//! newer agent. Nothing here is interactive.
+//! callout, bar-chart, compare and line-chart — plus choices, whose rows send
+//! the reader's next message through the composer. Calculator and tabs need
+//! interactivity their stages bring, so they render as nothing; unknown types
+//! are skipped too, keeping an older shell forward compatible with a newer
+//! agent.
 //!
 //! The look follows the transcript's typography (13px body, muted secondary
 //! ink) and the theme's semantic tone tokens, like the synbot activity cards.
@@ -46,7 +47,9 @@ enum Block {
     Compare(CompareBlock),
     #[serde(rename = "line-chart")]
     LineChart(LineChartBlock),
-    /// Calculator, choices, tabs, and types this build does not know yet.
+    #[serde(rename = "choices")]
+    Choices(ChoicesBlock),
+    /// Calculator, tabs, and types this build does not know yet.
     #[serde(other)]
     Unsupported,
 }
@@ -204,13 +207,30 @@ struct LineSeries {
     values: Vec<Option<f64>>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ChoicesBlock {
+    /// A question or lead-in above the options.
+    prompt: Option<String>,
+    options: Vec<ChoiceOption>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ChoiceOption {
+    label: String,
+    description: Option<String>,
+    /// What a click sends as the reader's next message; defaults to the label.
+    message: Option<String>,
+}
+
 // ---- entry point --------------------------------------------------------
 
 /// Render a visual source into an element, or None when the source is not a
 /// spec document (an HTML visual, or a spec that failed to parse). A spec
 /// whose blocks are all unimplemented still renders — as an empty column —
 /// so unknown block types skip silently.
-pub fn render_visual(source: &str, theme: &Theme) -> Option<AnyElement> {
+pub fn render_visual(source: &str, theme: &Theme, cx: &mut Context<Native>) -> Option<AnyElement> {
     let spec: Spec = serde_json::from_str(source.trim()).ok()?;
     // Keyed by source so two visuals never share one TextView's keyed state
     // while re-renders of the same visual keep theirs.
@@ -226,6 +246,7 @@ pub fn render_visual(source: &str, theme: &Theme) -> Option<AnyElement> {
             Block::BarChart(block) => render_bar_chart(block, theme),
             Block::Compare(block) => render_compare(block, theme),
             Block::LineChart(block) => render_line_chart(block, theme),
+            Block::Choices(block) => render_choices(block, theme, tag, index, cx),
             Block::Unsupported => None,
         };
         if let Some(element) = element {
@@ -818,6 +839,77 @@ fn render_line_chart(block: &LineChartBlock, theme: &Theme) -> Option<AnyElement
     Some(column.into_any_element())
 }
 
+/// Quick replies: a prompt line, then one clickable row per option. A click
+/// puts the option's message (its label when there is none) in the composer
+/// and sends it as the reader's next turn, matching upstream.
+fn render_choices(
+    block: &ChoicesBlock,
+    theme: &Theme,
+    tag: u64,
+    index: usize,
+    cx: &mut Context<Native>,
+) -> Option<AnyElement> {
+    if block.options.is_empty() {
+        return None;
+    }
+    let mut column = v_flex().w_full().min_w_0().gap(px(6.));
+    if let Some(prompt) = &block.prompt {
+        if !prompt.trim().is_empty() {
+            column = column.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(prompt.clone()),
+            );
+        }
+    }
+    for (option_index, option) in block.options.iter().enumerate() {
+        let message = option
+            .message
+            .clone()
+            .unwrap_or_else(|| option.label.clone());
+        let mut row = v_flex()
+            .id(ElementId::Name(
+                format!("vis-choice-{tag:016x}-{index}-{option_index}").into(),
+            ))
+            .w_full()
+            .min_w_0()
+            .gap(px(1.))
+            .p(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(option.label.clone())
+            .hover(|d| d.bg(theme.secondary))
+            .on_click(cx.listener(move |this, _ev, w, cx| {
+                this.composer
+                    .update(cx, |s, cx| s.set_value(message.clone(), w, cx));
+                this.send(w, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .child(option.label.clone()),
+            );
+        if let Some(description) = &option.description {
+            if !description.trim().is_empty() {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.muted_foreground)
+                        .child(description.clone()),
+                );
+            }
+        }
+        column = column.child(row);
+    }
+    Some(column.into_any_element())
+}
+
 // ---- shared helpers -----------------------------------------------------
 
 /// Semantic tone -> theme ink. Unknown tones read as muted secondary ink so
@@ -1048,6 +1140,34 @@ mod tests {
                 assert_eq!(block.series[0].values, vec![Some(1.5), None, Some(2.0)]);
             }
             other => panic!("expected line-chart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn choices_parse_with_prompt_and_optional_fields() {
+        let source = r#"{"blocks":[
+            {"type":"choices","prompt":"What next?","options":[
+                {"label":"Ship it","description":"Send the reply","message":"Ship this change"},
+                {"label":"Hold"}
+            ]}
+        ]}"#;
+        let spec: Spec = serde_json::from_str(source).expect("spec parses");
+        match &spec.blocks[0] {
+            Block::Choices(block) => {
+                assert_eq!(block.prompt.as_deref(), Some("What next?"));
+                assert_eq!(block.options.len(), 2);
+                assert_eq!(block.options[0].label, "Ship it");
+                assert_eq!(
+                    block.options[0].description.as_deref(),
+                    Some("Send the reply")
+                );
+                assert_eq!(
+                    block.options[0].message.as_deref(),
+                    Some("Ship this change")
+                );
+                assert_eq!(block.options[1].message, None);
+            }
+            other => panic!("expected choices, got {other:?}"),
         }
     }
 

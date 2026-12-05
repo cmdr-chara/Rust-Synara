@@ -1635,7 +1635,7 @@ impl Native {
                                             };
                                             let native_visual = loaded.and_then(|source| {
                                                 crate::native::visual_view::render_visual(
-                                                    source, &theme,
+                                                    source, &theme, cx,
                                                 )
                                             });
                                             // A source that is not a `{"blocks": [...]}`
