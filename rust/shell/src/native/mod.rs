@@ -1643,6 +1643,10 @@ pub struct Native {
     bot_proof_errors: std::collections::HashMap<String, String>,
     bot_apply_status: std::collections::HashMap<String, String>,
     handoff_status: std::collections::HashMap<String, String>,
+    /// Inline `synara-visual` embeds in the transcript: visual id -> source
+    /// fetch state. Loading is inserted before the fetch spawns so re-renders
+    /// never double-fire it.
+    visual_cache: std::collections::HashMap<String, crate::visual_embed::VisualFetch>,
     bot_proof_loading: Option<String>,
     bot_apply_loading: Option<String>,
     bot_merge_confirm: Option<String>,
@@ -3963,6 +3967,7 @@ impl Native {
                 bot_proof_errors: std::collections::HashMap::new(),
                 bot_apply_status: std::collections::HashMap::new(),
                 handoff_status: std::collections::HashMap::new(),
+                visual_cache: std::collections::HashMap::new(),
                 bot_proof_loading: None,
                 bot_apply_loading: None,
                 bot_merge_confirm: None,

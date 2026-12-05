@@ -11,6 +11,13 @@
 //! that position, the same way mermaid diagrams do. The body is exactly one
 //! visual id matching ^vis_[0-9a-f]{32}$; anything else stays markdown.
 
+/// Fetch state of one inline visual's source in the transcript.
+pub enum VisualFetch {
+    Loading,
+    Loaded(String),
+    Failed,
+}
+
 /// Split markdown into segments. `(true, id)` is a visual embed carrying the
 /// visual id; `(false, text)` is markdown. Same shape as
 /// `mermaid::split_mermaid_blocks` so call sites can compose the two.

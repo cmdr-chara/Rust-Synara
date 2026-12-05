@@ -692,7 +692,7 @@ impl Native {
     }
 
     pub(super) fn transcript_body(
-        &self,
+        &mut self,
         detail: &Value,
         has_thread: bool,
         show_landing: bool,
@@ -1459,10 +1459,10 @@ impl Native {
             } else {
                 // Upstream transcript body: 13px chat font at 1.625 line-height
                 // (measured computed web values); the markdown TextView inherits both.
-                // Mermaid fences leave the markdown and render as native
-                // diagram elements after it (upstream has no such feature —
-                // community invention, no visual reference).
-                let md_segments = crate::mermaid::split_mermaid_blocks(&text);
+                // Mermaid and `synara-visual` fences leave the markdown and
+                // render as native elements inline (upstream has no such
+                // features — community invention, no visual reference).
+                let visual_segments = crate::visual_embed::split_visual_blocks(&text);
                 let mut wrap = div().w_full().text_size(px(13.)).line_height(relative(1.625));
                 if is_match {
                     wrap = wrap.border_l_2().border_color(theme.warning).pl_2();
@@ -1570,132 +1570,245 @@ impl Native {
                                 .child(wrap.child({
                                     let mut seg_col = v_flex().w_full();
                                     let mut md_seg = 0usize;
-                                    for (is_mmd, seg) in &md_segments {
-                                        if *is_mmd {
-                                            if let Some(el) =
-                                                crate::native::mermaid_view::render_diagram(
-                                                    seg, dark_ui,
-                                                )
-                                            {
-                                                seg_col = seg_col
-                                                    .child(div().mt(px(6.)).mb(px(2.)).child(el));
-                                            }
-                                            continue;
-                                        }
-                                        if seg.trim().is_empty() {
-                                            continue;
-                                        }
-                                        let seg_text = seg.clone();
-                                        seg_col = seg_col.child(
-                                            TextView::markdown(
-                                                ElementId::Name(
-                                                    format!("md-{i}-{}-{md_seg}", str_at(m, "id"))
-                                                        .into(),
-                                                ),
-                                                seg_text,
-                                            )
-                                            .image_source({
-                                                let cache = self.md_images.clone();
-                                                move |uri: &SharedUri| -> ImageSource {
-                                                    let key = uri.as_str();
-                                                    if let Some(img) =
-                                                        cache.lock().unwrap().get(key).cloned()
-                                                    {
-                                                        ImageSource::Render(img)
-                                                    } else if key.starts_with("http://")
-                                                        || key.starts_with("https://")
-                                                    {
-                                                        // Remote image still in flight: perpetual-loading
-                                                        // custom source; the cache fill re-renders.
-                                                        ImageSource::Custom(std::sync::Arc::new(
-                                                            |_w, _cx| None,
-                                                        ))
-                                                    } else {
-                                                        uri.clone().into()
-                                                    }
-                                                }
-                                            })
-                                            .style({
-                                                // Code starts below upstream's 27px header row
-                                                // plus the 8px pre padding (35px).
-                                                let mut s = markdown_style_with_heading(
-                                                    theme.is_dark(),
-                                                    chat_heading_color(
-                                                        &self.theme_packs,
-                                                        theme.is_dark(),
-                                                    ),
+                                    let mut vis_seg = 0usize;
+                                    for (is_visual, seg) in &visual_segments {
+                                        if *is_visual {
+                                            let visual_id = seg.clone();
+                                            if !self.visual_cache.contains_key(&visual_id) {
+                                                self.visual_cache.insert(
+                                                    visual_id.clone(),
+                                                    crate::visual_embed::VisualFetch::Loading,
                                                 );
-                                                s.code_block.padding.top = Some(px(35.).into());
-                                                s
-                                            })
-                                            .code_block_actions({
-                                                // Upstream chat-markdown-codeblock__header: language
-                                                // 11.52px mono 10px from the left; wrap, then copy, as
-                                                // 24px buttons (12px icons) 6px from the right, muted.
-                                                // gpui pins this slot 8px from the top-right on a muted
-                                                // chip, so the row spans the block, sits 7px higher and
-                                                // repaints the block colour over the chip.
-                                                let hdr_ink = theme.foreground.opacity(0.58);
-                                                let page_bg: gpui::Hsla = if dark_ui {
-                                                    rgb(0x111111).into()
-                                                } else {
-                                                    theme.background
-                                                };
-                                                let hdr_bg = page_bg.blend(if dark_ui {
-                                                    gpui::hsla(0.0, 0.0, 0.988, 0.027)
-                                                } else {
-                                                    gpui::hsla(0.0, 0.0, 0.0, 0.03)
-                                                });
-                                                let hdr_w = if chat_mw < px(2000.) {
-                                                    chat_mw - px(18.)
-                                                } else {
-                                                    px(700.)
-                                                };
-                                                move |cb, _w, _cx| {
-                                                    let lang = cb
-                                                        .lang()
-                                                        .map(|l| l.to_string())
-                                                        .unwrap_or_default();
-                                                    let btn = |icon: &'static [u8]| {
-                                                        div()
-                                                            .size(px(24.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded(px(6.))
-                                                            .child(
-                                                                svg_icon(icon)
-                                                                    .size(px(12.))
-                                                                    .text_color(hdr_ink),
-                                                            )
+                                                let cell = self.client.clone();
+                                                let thread_id = this_thread.to_string();
+                                                let fetch_id = visual_id.clone();
+                                                let cache_id = visual_id.clone();
+                                                cx.spawn(
+                                                    async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                                        let payload = json!({
+                                                            "threadId": thread_id,
+                                                            "visualId": fetch_id,
+                                                        });
+                                                        let out = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                let Some(client) =
+                                                                    ensure_client(&cell)
+                                                                else {
+                                                                    return None;
+                                                                };
+                                                                client.call(
+                                                                    "orchestration.getInlineVisual",
+                                                                    payload,
+                                                                )
+                                                            })
+                                                            .await;
+                                                        let state = match out {
+                                                            Some(v) => {
+                                                                crate::visual_embed::VisualFetch::Loaded(
+                                                                    str_at(&v, "html").to_string(),
+                                                                )
+                                                            }
+                                                            None => {
+                                                                crate::visual_embed::VisualFetch::Failed
+                                                            }
+                                                        };
+                                                        let _ = this.update(
+                                                            cx,
+                                                            |this: &mut Self, cx| {
+                                                                this.visual_cache
+                                                                    .insert(cache_id, state);
+                                                                cx.notify();
+                                                            },
+                                                        );
+                                                    },
+                                                )
+                                                .detach();
+                                            }
+                                            let label = match self.visual_cache.get(&visual_id) {
+                                                Some(
+                                                    crate::visual_embed::VisualFetch::Loaded(
+                                                        source,
+                                                    ),
+                                                ) => {
+                                                    let kind = match serde_json::from_str::<Value>(
+                                                        source.trim(),
+                                                    ) {
+                                                        Ok(v)
+                                                            if v.get("blocks")
+                                                                .and_then(Value::as_array)
+                                                                .is_some() =>
+                                                        {
+                                                            "blocks"
+                                                        }
+                                                        _ => "html",
                                                     };
-                                                    crate::rtl::h_flex_dir()
-                                                        .w(hdr_w)
-                                                        .h(px(24.))
-                                                        .mt(px(-7.))
-                                                        .med(px(-2.))
-                                                        .bg(hdr_bg)
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .child(
-                                                            div()
-                                                                .font_family("JetBrains Mono")
-                                                                .text_size(px(11.52))
-                                                                .line_height(px(16.128))
-                                                                .text_color(hdr_ink)
-                                                                .child(lang),
-                                                        )
-                                                        .child(
-                                                            crate::rtl::h_flex_dir()
-                                                                .gap(px(2.))
-                                                                .child(btn(icons::TEXT_WRAP))
-                                                                .child(btn(icons::COPY)),
-                                                        )
+                                                    format!("Visual \u{b7} {kind}")
                                                 }
-                                            })
-                                            .selectable(true),
-                                        );
-                                        md_seg += 1;
+                                                Some(crate::visual_embed::VisualFetch::Failed) => {
+                                                    "This visual is no longer available."
+                                                        .to_string()
+                                                }
+                                                _ => "Loading visual\u{2026}".to_string(),
+                                            };
+                                            seg_col = seg_col.child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!(
+                                                            "visual-{i}-{}-{vis_seg}",
+                                                            str_at(m, "id")
+                                                        )
+                                                        .into(),
+                                                    ))
+                                                    .role(gpui::Role::Image)
+                                                    .aria_label("Inline visual")
+                                                    .mt(px(6.))
+                                                    .mb(px(2.))
+                                                    .px(px(10.))
+                                                    .py(px(8.))
+                                                    .rounded(px(8.))
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_size(px(12.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(label),
+                                            );
+                                            vis_seg += 1;
+                                            continue;
+                                        }
+                                        let md_segments = crate::mermaid::split_mermaid_blocks(seg);
+                                        for (is_mmd, seg) in &md_segments {
+                                            if *is_mmd {
+                                                if let Some(el) =
+                                                    crate::native::mermaid_view::render_diagram(
+                                                        seg, dark_ui,
+                                                    )
+                                                {
+                                                    seg_col = seg_col.child(
+                                                        div().mt(px(6.)).mb(px(2.)).child(el),
+                                                    );
+                                                }
+                                                continue;
+                                            }
+                                            if seg.trim().is_empty() {
+                                                continue;
+                                            }
+                                            let seg_text = seg.clone();
+                                            seg_col = seg_col.child(
+                                                TextView::markdown(
+                                                    ElementId::Name(
+                                                        format!(
+                                                            "md-{i}-{}-{md_seg}",
+                                                            str_at(m, "id")
+                                                        )
+                                                        .into(),
+                                                    ),
+                                                    seg_text,
+                                                )
+                                                .image_source({
+                                                    let cache = self.md_images.clone();
+                                                    move |uri: &SharedUri| -> ImageSource {
+                                                        let key = uri.as_str();
+                                                        if let Some(img) =
+                                                            cache.lock().unwrap().get(key).cloned()
+                                                        {
+                                                            ImageSource::Render(img)
+                                                        } else if key.starts_with("http://")
+                                                            || key.starts_with("https://")
+                                                        {
+                                                            // Remote image still in flight: perpetual-loading
+                                                            // custom source; the cache fill re-renders.
+                                                            ImageSource::Custom(std::sync::Arc::new(
+                                                                |_w, _cx| None,
+                                                            ))
+                                                        } else {
+                                                            uri.clone().into()
+                                                        }
+                                                    }
+                                                })
+                                                .style({
+                                                    // Code starts below upstream's 27px header row
+                                                    // plus the 8px pre padding (35px).
+                                                    let mut s = markdown_style_with_heading(
+                                                        theme.is_dark(),
+                                                        chat_heading_color(
+                                                            &self.theme_packs,
+                                                            theme.is_dark(),
+                                                        ),
+                                                    );
+                                                    s.code_block.padding.top =
+                                                        Some(px(35.).into());
+                                                    s
+                                                })
+                                                .code_block_actions({
+                                                    // Upstream chat-markdown-codeblock__header: language
+                                                    // 11.52px mono 10px from the left; wrap, then copy, as
+                                                    // 24px buttons (12px icons) 6px from the right, muted.
+                                                    // gpui pins this slot 8px from the top-right on a muted
+                                                    // chip, so the row spans the block, sits 7px higher and
+                                                    // repaints the block colour over the chip.
+                                                    let hdr_ink = theme.foreground.opacity(0.58);
+                                                    let page_bg: gpui::Hsla = if dark_ui {
+                                                        rgb(0x111111).into()
+                                                    } else {
+                                                        theme.background
+                                                    };
+                                                    let hdr_bg = page_bg.blend(if dark_ui {
+                                                        gpui::hsla(0.0, 0.0, 0.988, 0.027)
+                                                    } else {
+                                                        gpui::hsla(0.0, 0.0, 0.0, 0.03)
+                                                    });
+                                                    let hdr_w = if chat_mw < px(2000.) {
+                                                        chat_mw - px(18.)
+                                                    } else {
+                                                        px(700.)
+                                                    };
+                                                    move |cb, _w, _cx| {
+                                                        let lang = cb
+                                                            .lang()
+                                                            .map(|l| l.to_string())
+                                                            .unwrap_or_default();
+                                                        let btn = |icon: &'static [u8]| {
+                                                            div()
+                                                                .size(px(24.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .rounded(px(6.))
+                                                                .child(
+                                                                    svg_icon(icon)
+                                                                        .size(px(12.))
+                                                                        .text_color(hdr_ink),
+                                                                )
+                                                        };
+                                                        crate::rtl::h_flex_dir()
+                                                            .w(hdr_w)
+                                                            .h(px(24.))
+                                                            .mt(px(-7.))
+                                                            .med(px(-2.))
+                                                            .bg(hdr_bg)
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .font_family("JetBrains Mono")
+                                                                    .text_size(px(11.52))
+                                                                    .line_height(px(16.128))
+                                                                    .text_color(hdr_ink)
+                                                                    .child(lang),
+                                                            )
+                                                            .child(
+                                                                crate::rtl::h_flex_dir()
+                                                                    .gap(px(2.))
+                                                                    .child(btn(icons::TEXT_WRAP))
+                                                                    .child(btn(icons::COPY)),
+                                                            )
+                                                    }
+                                                })
+                                                .selectable(true),
+                                            );
+                                            md_seg += 1;
+                                        }
                                     }
                                     seg_col
                                 }))
