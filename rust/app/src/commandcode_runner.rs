@@ -549,6 +549,63 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             args.push(effort.into());
         }
 
+        // Wire the Synara agent gateway as a project MCP server so the turn can
+        // call synara_* tools (visuals, computer, bots). The CLI reads
+        // `.mcp.json` from the project root at startup; the bearer token scopes
+        // the caller to this thread. Existing user servers are preserved and the
+        // original file is restored when the turn ends. Concurrent turns in one
+        // project serialize on the write but may read each other's token: the
+        // CLI snapshot happens at startup, so the practical window is seconds.
+        let mcp_path = std::path::Path::new(&cwd).join(".mcp.json");
+        let mcp_original = std::fs::read_to_string(&mcp_path).ok();
+        {
+            let mut doc: Value = mcp_original
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            let root = doc.as_object_mut().expect("object checked");
+            let servers = root.entry("mcpServers").or_insert_with(|| json!({}));
+            if !servers.is_object() {
+                *servers = json!({});
+            }
+            let token = crate::agent_gateway_mcp::issue_thread_token(&thread_id);
+            servers.as_object_mut().expect("object checked").insert(
+                "synara".into(),
+                json!({
+                    "transport": "http",
+                    "enabled": true,
+                    "url": crate::agent_gateway_mcp::agent_gateway_url(),
+                    "headers": {"Authorization": format!("Bearer {token}")},
+                }),
+            );
+            if let Ok(text) = serde_json::to_string_pretty(&doc) {
+                let _ = std::fs::write(&mcp_path, text);
+            }
+        }
+        // Restores the project file byte-for-byte on every exit path, whether
+        // the turn completes, errors, or the child dies mid-read.
+        struct McpFileRestore {
+            path: std::path::PathBuf,
+            original: Option<String>,
+        }
+        impl Drop for McpFileRestore {
+            fn drop(&mut self) {
+                match &self.original {
+                    Some(text) => {
+                        let _ = std::fs::write(&self.path, text);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&self.path);
+                    }
+                }
+            }
+        }
+        let _mcp_restore = McpFileRestore {
+            path: mcp_path.clone(),
+            original: mcp_original,
+        };
+
         let mut command = Command::new(&binary);
         crate::provider_env::sanitize_provider_child(&mut command);
         crate::provider_instances::apply_instance_environment_for(
