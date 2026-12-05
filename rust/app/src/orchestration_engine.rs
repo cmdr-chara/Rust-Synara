@@ -111,6 +111,9 @@ mod persisted_metadata_tests {
                 command_id TEXT, aggregate_kind TEXT, aggregate_id TEXT, accepted_at TEXT,
                 result_sequence INTEGER, status TEXT, error TEXT,
                 fingerprint_version TEXT, command_fingerprint TEXT
+            );
+            CREATE TABLE projection_state (
+                projector TEXT PRIMARY KEY, last_applied_sequence INTEGER, updated_at TEXT
             );",
         )
         .unwrap();
@@ -1585,6 +1588,16 @@ fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Re
     let last = events
         .last()
         .ok_or_else(|| err("dispatch produced no events"))?;
+    // Advance the shared projection cursor so shell subscribers rebuild:
+    // snapshot_sequence() is MAX(projection_state.last_applied_sequence) and
+    // without this stamp it never moved outside the repair path, leaving
+    // subscribeShell permanently silent for every live mutation.
+    tx.execute(
+        "INSERT OR REPLACE INTO projection_state \
+         (projector, last_applied_sequence, updated_at) VALUES ('projection.hot', ?1, ?2)",
+        params![sequence, iso_now_ms()],
+    )
+    .map_err(|e| err(format!("stamp projection cursor: {e}")))?;
     tx.execute(
         "INSERT INTO orchestration_command_receipts \
          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
