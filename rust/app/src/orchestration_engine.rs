@@ -2235,46 +2235,51 @@ pub(crate) fn thread_meta_update(command: &Map<String, Value>) -> Result<Value, 
         "associatedWorktreeRef",
     ];
     if workspace_keys.iter().any(|k| command.contains_key(*k)) {
-        let branch = if is_group {
-            Value::Null
-        } else {
-            opt(command, "branch")
-        };
-        let worktree = if is_group {
-            Value::Null
-        } else {
-            opt(command, "worktreePath")
-        };
-        let working = if is_group {
-            if command.contains_key("workingDirectory") {
+        if is_group {
+            // Group/studio containers cannot carry worktree state: any
+            // workspace patch force-clears it, matching upstream.
+            let working = if command.contains_key("workingDirectory") {
                 opt(command, "workingDirectory")
             } else {
                 opt(command, "worktreePath")
+            };
+            ep.insert("envMode".into(), json!("local"));
+            ep.insert("branch".into(), Value::Null);
+            ep.insert("worktreePath".into(), Value::Null);
+            ep.insert("workingDirectory".into(), working.clone());
+            sets.push(("env_mode", json!("local")));
+            sets.push(("branch", Value::Null));
+            sets.push(("worktree_path", Value::Null));
+            sets.push(("working_directory", working));
+        } else {
+            // Partial-update semantics: only the keys the command actually
+            // carries are patched, both in the journal payload and in the
+            // projection. Absent keys must not be written as null, or an
+            // unrelated patch would clear them (and poison journal
+            // validation with explicit-null enum values).
+            for (key, column) in [
+                ("envMode", "env_mode"),
+                ("branch", "branch"),
+                ("worktreePath", "worktree_path"),
+                ("workingDirectory", "working_directory"),
+            ] {
+                if command.contains_key(key) {
+                    let value = opt(command, key);
+                    ep.insert(key.into(), value.clone());
+                    sets.push((column, value));
+                }
             }
-        } else {
-            opt(command, "workingDirectory")
-        };
-        let env_mode = if is_group {
-            json!("local")
-        } else {
-            opt(command, "envMode")
-        };
-        ep.insert("envMode".into(), env_mode.clone());
-        ep.insert("branch".into(), branch.clone());
-        ep.insert("worktreePath".into(), worktree.clone());
-        ep.insert("workingDirectory".into(), working.clone());
-        sets.push(("env_mode", env_mode));
-        sets.push(("branch", branch.clone()));
-        sets.push(("worktree_path", worktree.clone()));
-        sets.push(("working_directory", working));
-        if !is_group {
-            let (ap, ab, ar) = derive_associated(command, &branch, &worktree);
-            ep.insert("associatedWorktreePath".into(), ap.clone());
-            ep.insert("associatedWorktreeBranch".into(), ab.clone());
-            ep.insert("associatedWorktreeRef".into(), ar.clone());
-            sets.push(("associated_worktree_path", ap));
-            sets.push(("associated_worktree_branch", ab));
-            sets.push(("associated_worktree_ref", ar));
+            if command.contains_key("branch") || command.contains_key("worktreePath") {
+                let branch = opt(command, "branch");
+                let worktree = opt(command, "worktreePath");
+                let (ap, ab, ar) = derive_associated(command, &branch, &worktree);
+                ep.insert("associatedWorktreePath".into(), ap.clone());
+                ep.insert("associatedWorktreeBranch".into(), ab.clone());
+                ep.insert("associatedWorktreeRef".into(), ar.clone());
+                sets.push(("associated_worktree_path", ap));
+                sets.push(("associated_worktree_branch", ab));
+                sets.push(("associated_worktree_ref", ar));
+            }
         }
     }
     ep.insert("updatedAt".into(), json!(occurred_at));
