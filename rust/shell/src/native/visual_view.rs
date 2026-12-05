@@ -1436,7 +1436,18 @@ fn legend_item(ink: Hsla, label: &str, theme: &Theme) -> AnyElement {
 /// to stay apart on both light and dark surfaces (green/amber/red/violet/cyan).
 fn series_color(index: usize, theme: &Theme) -> Hsla {
     match index {
-        0 => theme.accent,
+        // The brand accent is a high-lightness salmon that nearly vanishes
+        // against a light surface, so chart ink pulls it toward readable
+        // contrast: darker in light mode, lighter in dark mode.
+        0 => {
+            let mut ink = theme.accent;
+            if theme.is_dark() {
+                ink.l = ink.l.max(0.62);
+            } else {
+                ink.l = ink.l.min(0.5);
+            }
+            ink
+        }
         1 => hsla(0.38, 0.62, 0.46, 1.0),
         2 => hsla(0.10, 0.80, 0.52, 1.0),
         3 => hsla(0.0, 0.66, 0.56, 1.0),
