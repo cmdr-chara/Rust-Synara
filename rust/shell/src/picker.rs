@@ -158,46 +158,57 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
     rows
 }
 
-fn effort_footer(s: &ShellState, t: &Synara) -> El {
-    // upstream slider card: label + stepped control; simplified to five tappable steps
-    let mut steps = row().key("effort-steps").gap(4.0).items_center();
-    for (i, label) in crate::composer::EFFORTS.iter().enumerate() {
-        let active = s.effort == i;
-        steps = steps.child(
-            el().key(format!("effort-{i}"))
-                .role("button")
-                .label(format!("effort {label}"))
-                .h(20.0)
-                .px(6.0)
-                .center()
-                .radius(5.0)
-                .fill(if active { t.chip_fill } else { Color::TRANSPARENT })
+fn effort_footer(s: &ShellState, t: &Synara, k: &Kit) -> El {
+    // upstream slider card: zap spacer left, accent effort label centered,
+    // reset button right, stepped slider below (5 steps, wheel-stepping upstream).
+    let label = crate::composer::EFFORTS[s.effort.min(4)];
+    col().key("picker-effort")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .child(
+            row().key("effort-head")
+                .w_full()
+                .items_center()
+                .child(el().key("effort-zap-spacer").size(16.0, 16.0))
+                .child(el().key("effort-sp").grow(1.0))
                 .child(
                     text(label.to_string())
                         .font(type_::LABEL)
-                        .color(if active { t.accent_blue } else { t.muted_foreground }),
+                        .color(t.accent_blue),
                 )
-                .on_press(move |s: &mut ShellState| {
-                    s.effort = i;
-                }),
-        );
-    }
-    col().key("picker-effort")
-        .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(4.0)
-        .child(
-            row().key("effort-head")
-                .items_center()
-                .gap(6.0)
-                .child(text("Effort".to_string()).font(type_::LABEL).color(t.muted_foreground))
-                .child(el().key("effort-sp").grow(1.0)),
+                .child(el().key("effort-sp2").grow(1.0))
+                .child(
+                    el().key("effort-reset")
+                        .role("button")
+                        .label("Reset effort")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(
+                            text("↺".to_string())
+                                .font(type_::LABEL)
+                                .color(t.muted_foreground),
+                        )
+                        .on_press(|s: &mut ShellState| {
+                            s.effort = 2; // Medium
+                        }),
+                ),
         )
-        .child(steps)
+        .child(
+            rune_kit::Slider::new("effort-slider", s.effort as f32)
+                .range(0.0..=4.0)
+                .step(1.0)
+                .hide_label()
+                .fill()
+                .on_change(|s: &mut ShellState, v: f32, _done| {
+                    s.effort = v.round().clamp(0.0, 4.0) as usize;
+                })
+                .build(k),
+        )
 }
 
-pub fn picker_panel(s: &ShellState, t: &Synara) -> El {
+pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
     col().key("picker-panel")
         .w(PICKER_W)
         .fill(t.card)
@@ -224,7 +235,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara) -> El {
                 .h(1.0)
                 .fill(t.border),
         )
-        .child(effort_footer(s, t))
+        .child(effort_footer(s, t, k))
 }
 
 /// Anchored overlay: upstream uses side="top" align="start" against the chip.
@@ -234,7 +245,7 @@ pub fn picker_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
     }
     rune_kit::popover::anchored(
         k,
-        picker_panel(s, t),
+        picker_panel(s, t, k),
         "model-chip",
         rune_kit::Placement::TopStart,
         4.0,
