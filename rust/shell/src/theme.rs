@@ -1,0 +1,45 @@
+//! Synara's exact palette, extracted from upstream apps/web/src/index.css.
+//! Dark-first. Colors use rune's hex constructor (sRGB in, linear out).
+
+use rune::Color;
+
+fn c(hex: &str) -> Color {
+    rune::color::hex(hex).unwrap_or(Color::TRANSPARENT)
+}
+
+pub struct Synara {
+    pub background: Color,
+    pub foreground: Color,
+    pub card: Color,
+    pub popover: Color,
+    pub muted_foreground: Color,
+    pub faint: Color,
+    pub border: Color,
+    pub input_border: Color,
+    pub accent_blue: Color,
+    pub button_secondary_hover: Color,
+    pub chip_fill: Color,
+}
+
+pub fn dark() -> Synara {
+    Synara {
+        // --background: #0e0e0e
+        background: c("#0e0e0e"),
+        // neutral-100
+        foreground: c("#f5f5f5"),
+        // card: background 99% + white 1% ≈ #131313
+        card: c("#131313"),
+        popover: c("#141414"),
+        // neutral-500 90% + white ≈ #a8a8a8
+        muted_foreground: c("#a8a8a8"),
+        faint: c("#6b6b6b"),
+        // white 4%
+        border: c("#ffffff0a"),
+        // white 5%
+        input_border: c("#ffffff0d"),
+        // info-foreground dark: #6073cc
+        accent_blue: c("#6073cc"),
+        button_secondary_hover: c("#ffffff0e"),
+        chip_fill: c("#ffffff08"),
+    }
+}

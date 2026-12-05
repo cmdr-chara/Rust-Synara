@@ -1,0 +1,137 @@
+//! The composer, structured 1:1 with upstream Electron: a centered 736px
+//! column, the surface card (radius 19.2, card fill, hairline border), the
+//! editor area, and the footer row with the model chip capsule on the left
+//! and the round send button on the right.
+
+use crate::state::ShellState;
+use crate::theme::Synara;
+use rune::tok::type_;
+use rune::{Color, El, col, el, row, text, text_input};
+use rune_theme_opencode::icons::{ARROW_UP, CHEVRON_DOWN};
+
+pub const CHAT_COLUMN_MAX: f32 = 736.0;
+const COMPOSER_RADIUS: f32 = 19.2;
+const CAPSULE_H: f32 = 28.0;
+
+pub const EFFORTS: [&str; 5] = ["Minimal", "Low", "Medium", "High", "Max"];
+
+fn effort_bars(t: &Synara, effort: usize) -> El {
+    let mut bars = row().key("effort-bars").gap(1.0).items_end().h(12.0);
+    for i in 0..4 {
+        let h = 3.0 + 2.0 * i as f32;
+        let filled = i < effort;
+        bars = bars.child(
+            el().key(format!("bar-{i}"))
+                .size(3.0, h)
+                .radius(1.0)
+                .fill(if filled { t.accent_blue } else { t.border }),
+        );
+    }
+    bars
+}
+
+fn model_chip(s: &ShellState, t: &Synara) -> El {
+    row().key("model-chip")
+        .role("button")
+        .label("Model picker")
+        .h(CAPSULE_H)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .radius(9999.0)
+        .border(1.0, t.border)
+        .fill(t.chip_fill)
+        .child(
+            text(s.model_name.clone())
+                .font(type_::LABEL)
+                .color(t.foreground),
+        )
+        .child(
+            text(EFFORTS[s.effort])
+                .font(type_::LABEL)
+                .color(t.muted_foreground),
+        )
+        .child(effort_bars(t, s.effort))
+        .child(rune::icon(&CHEVRON_DOWN, 12.0).color(t.muted_foreground))
+        .on_press(|s: &mut ShellState| {
+            s.picker_open = !s.picker_open;
+        })
+}
+
+fn send_button(s: &ShellState, t: &Synara) -> El {
+    let has_text = !s.prompt.text.trim().is_empty();
+    el().key("send-button")
+        .role("button")
+        .label("Send message")
+        .size(28.0, 28.0)
+        .radius(9999.0)
+        .center()
+        .fill(if has_text { t.foreground } else { t.chip_fill })
+        .child(
+            rune::icon(&ARROW_UP, 14.0).color(if has_text { t.background } else { t.muted_foreground }),
+        )
+        .on_press(|s: &mut ShellState| {
+            let text = s.prompt.text.clone();
+            if !text.trim().is_empty() {
+                s.prompt = rune::TextEdit::new("");
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+            }
+        })
+}
+
+pub fn composer(s: &ShellState, t: &Synara) -> El {
+    let footer = row().key("composer-footer")
+        .px(8.0)
+        .py(6.0)
+        .gap(6.0)
+        .items_center()
+        .child(model_chip(s, t))
+        .child(el().key("footer-spacer").grow(1.0))
+        .child(send_button(s, t));
+
+    let editor = row().key("composer-editor")
+        .px(14.0)
+        .py(10.0)
+        .child(
+            text_input(&s.prompt, type_::BODY)
+                .key("prompt")
+                .w_full()
+                .on_submit(|s: &mut ShellState, _tx| {
+                    let text = s.prompt.text.clone();
+                    if !text.trim().is_empty() {
+                        s.prompt = rune::TextEdit::new("");
+                        crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                    }
+                }),
+        );
+
+    col().key("composer-column")
+        .w_full()
+        .max_w(CHAT_COLUMN_MAX)
+        .child(
+            col().key("composer-surface")
+                .w_full()
+                .fill(t.card)
+                .border(1.0, t.border)
+                .radius(COMPOSER_RADIUS)
+                .child(editor)
+                .child(footer),
+        )
+}
+
+/// Centered wrapper: the composer column sits in the middle of the main area
+/// with upstream's side breathing room.
+pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
+    row().key("composer-wrap")
+        .w_full()
+        .px(24.0)
+        .py(12.0)
+        .center()
+        .child(composer(s, t).grow(1.0).max_w(CHAT_COLUMN_MAX))
+}
+
+/// Silence unused-import warnings during scaffolding.
+#[allow(dead_code)]
+fn _unused(t: &Synara) -> Color {
+    t.input_border
+}

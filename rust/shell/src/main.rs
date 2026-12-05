@@ -2,6 +2,8 @@
 //! native WS-RPC protocol; renders the workspace natively.
 
 mod appsnap;
+mod composer;
+mod theme;
 mod commands;
 mod backend;
 mod bridge;
@@ -24,6 +26,9 @@ mod state {
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
+        pub model_name: String,
+        pub effort: usize,
+        pub picker_open: bool,
     }
 
     pub struct ThreadRow {
@@ -50,45 +55,45 @@ mod state {
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
+                model_name: "Sol 6.2".into(),
+                effort: 2,
+                picker_open: false,
             }
         }
     }
 
     pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
-        let Some(activities) = detail
+        let Some(messages) = detail
             .get("thread")
-            .and_then(|t| t.get("activities"))
+            .and_then(|t| t.get("messages"))
             .and_then(Value::as_array)
         else {
             return;
         };
-        let mut out = Vec::new();
-        for a in activities {
-            let kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
-            let role = a.get("role").and_then(Value::as_str).unwrap_or("");
-            let text_body = a
-                .get("text")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    a.get("message")
-                        .and_then(|m| m.get("text"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("");
-            if text_body.is_empty() {
-                continue;
-            }
-            let r = if role == "user" || kind.contains("user") {
-                "user"
-            } else {
-                "assistant"
-            };
-            out.push(MessageRow {
-                role: r.to_string(),
-                body: text_body.to_string(),
-            });
-        }
-        s.messages = out;
+        let mut rows: Vec<(String, MessageRow)> = messages
+            .iter()
+            .filter_map(|m| {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                let body = m.get("text").and_then(Value::as_str).unwrap_or("");
+                if body.trim().is_empty() {
+                    return None;
+                }
+                let created = m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Some((
+                    created,
+                    MessageRow {
+                        role: role.to_string(),
+                        body: body.to_string(),
+                    },
+                ))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        s.messages = rows.into_iter().map(|(_, r)| r).collect();
     }
 
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
@@ -185,26 +190,6 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
     col().key("transcript").grow(1.0).child(list)
 }
 
-fn composer(s: &ShellState, k: &Kit) -> El {
-    col().key("composer")
-        .padding(space::S3)
-        .fill(k.c.layer_01)
-        .radius(12.0)
-        .grow(1.0)
-        .child(
-            text_input(&s.prompt, type_::BODY)
-                .key("prompt")
-                .w_full()
-                .on_submit(|s: &mut ShellState, _tx| {
-                    let text = s.prompt.text.clone();
-                    if !text.trim().is_empty() {
-                        s.prompt = rune::TextEdit::new("");
-                        crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
-                    }
-                }),
-        )
-}
-
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
     col().key("root")
@@ -217,11 +202,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
                     col().key("main")
                         .grow(1.0)
                         .child(transcript(s, &k))
-                        .child(
-                            row().key("composer-wrap")
-                                .padding(space::S3)
-                                .child(composer(s, &k)),
-                        ),
+                        .child(composer::composer_wrap(s, &crate::theme::dark())),
                 ),
         )
         .child(

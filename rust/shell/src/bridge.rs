@@ -28,9 +28,19 @@ pub fn start(handle: AppHandle<ShellState>) {
                 s.status = "connected".into();
             });
             if let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) {
+                let first_thread = snap
+                    .get("threads")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|rows| rows.first())
+                    .and_then(|t| t.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
                 handle.update(move |s, _tx| {
                     state::apply_snapshot(s, &snap);
                 });
+                if let Some(tid) = first_thread {
+                    crate::commands::send(crate::commands::ShellCommand::OpenThread(tid));
+                }
             }
             let (tx, rx) = channel::<()>();
             let streamer = client.clone();
