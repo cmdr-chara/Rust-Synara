@@ -4001,6 +4001,8 @@ impl Native {
         let model_picker_open_chip = self.model_picker_open;
         let uses_slider_chip = self.setting_bool("composerEffortSlider", true);
         let chip_label_gen_v = self.chip_label_gen;
+        let chip_fast_badge = self.fast_mode
+            && (self.composer_model.0 == "devin" || self.composer_model.0 == "devinCloud");
         let theme_chip = theme.clone();
         let chip_origin_slot = self.model_chip_origin.clone();
         let build_model_chip =
@@ -4232,6 +4234,21 @@ impl Native {
                                     .into_any_element()
                             }
                         }))
+                        .when(chip_fast_badge, |d| {
+                                // Upstream trigger fast badge: an accent zap in the
+                                // chip while fast mode is on for a fast-capable
+                                // (devin-family) model.
+                                d.child(
+                                    svg_icon(icons::ZAP)
+                                        .size(px(12.))
+                                        .text_color(if dark_ui {
+                                            hsla(0.048, 0.98, 0.63, 1.0)
+                                        } else {
+                                            hsla(0.048, 0.9, 0.45, 1.0)
+                                        }),
+                                )
+                            },
+                        )
                         .child(
                             svg_icon(icons::CHEVRON_DOWN)
                                 .size(px(12.))
