@@ -402,6 +402,24 @@ impl Native {
         // submits — but only while no input holds focus, where digits stay
         // composer text (the custom answer).
         let m = event.keystroke.modifiers;
+        // Upstream ComposerModelPicker: mod+1..9 picks the nth *visible* row
+        // while the picker is open (capture-phase; the sidebar's thread-jump
+        // chord yields to it).
+        if self.model_picker_open && (m.platform || m.control) && !m.alt && !m.shift && !m.function
+        {
+            let key = event.keystroke.key.as_str();
+            if key.len() == 1 {
+                let digit = key.as_bytes()[0];
+                if (b'1'..=b'9').contains(&digit) {
+                    let oi = (digit - b'1') as usize;
+                    let rows = self.picker_visible_rows(cx);
+                    if let Some((slug, name, prov, inst)) = rows.get(oi).cloned() {
+                        self.select_picker_row(prov, slug, name, inst, cx);
+                    }
+                    return;
+                }
+            }
+        }
         if !m.platform && !m.control && !m.alt && !m.function {
             let tv = self
                 .detail

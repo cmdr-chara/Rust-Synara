@@ -1897,93 +1897,13 @@ impl Native {
             .as_array()
             .cloned()
             .unwrap_or_default();
-            let mut rows: Vec<(String, String, String, String)> = if active_prov == "__starred" {
-                presets
-                    .iter()
-                    .filter_map(|p| {
-                        let slug = p.get("modelSlug").and_then(Value::as_str)?;
-                        let prov = p.get("provider").and_then(Value::as_str)?;
-                        if slug.is_empty() || prov.is_empty() {
-                            return None;
-                        }
-                        let name = p
-                            .get("displayName")
-                            .and_then(Value::as_str)
-                            .unwrap_or(slug)
-                            .to_string();
-                        let inst = p
-                            .get("instance")
-                            .and_then(Value::as_str)
-                            .unwrap_or(prov)
-                            .to_string();
-                        Some((slug.to_string(), name, prov.to_string(), inst))
-                    })
-                    .collect()
-            } else {
-                self.model_catalog
-                    .iter()
-                    .filter(|(_, _, prov, _)| *prov == active_prov)
-                    .cloned()
-                    .collect()
-            };
-            if rows.is_empty() && active_prov != "__starred" {
-                rows = (match active_prov.as_str() {
-                    "devin" => vec![
-                        ("swe-2-1".into(), "SWE 2.1".into(), "devin".into()),
-                        ("adaptive".into(), "Adaptive".into(), "devin".into()),
-                        ("swe-2".into(), "SWE 2".into(), "devin".into()),
-                        ("swe-2-flash".into(), "SWE 2 Flash".into(), "devin".into()),
-                        ("devin-small".into(), "Devin Small".into(), "devin".into()),
-                    ],
-                    "devinCloud" => vec![(
-                        "account-default".into(),
-                        "Account default".into(),
-                        "devinCloud".into(),
-                    )],
-                    "claudeAgent" => vec![
-                        (
-                            "claude-opus-5-5".into(),
-                            "Opus 5.5".into(),
-                            "claudeAgent".into(),
-                        ),
-                        (
-                            "claude-sonnet-5-5".into(),
-                            "Sonnet 5.5".into(),
-                            "claudeAgent".into(),
-                        ),
-                        (
-                            "claude-haiku-5-5".into(),
-                            "Haiku 5.5".into(),
-                            "claudeAgent".into(),
-                        ),
-                    ],
-                    "commandcode" => vec![(
-                        "deepseek/deepseek-v4.1-flash".into(),
-                        "DeepSeek V4.1 Flash".into(),
-                        "commandcode".into(),
-                    )],
-                    _ => vec![
-                        ("gpt-6.2-sol".into(), "Sol 6.2".into(), "codex".into()),
-                        ("gpt-6.2-astra".into(), "Astra 6.2".into(), "codex".into()),
-                        ("gpt-6.1-terra".into(), "Terra 6.1".into(), "codex".into()),
-                        ("gpt-6-luna".into(), "6 Luna".into(), "codex".into()),
-                    ],
-                })
-                .into_iter()
-                .map(|(slug, name, prov): (String, String, String)| {
-                    let instance = prov.clone();
-                    (slug, name, prov, instance)
-                })
-                .collect();
-            }
+            let rows = self.picker_visible_rows(cx);
             let query = self.model_picker_search.read(cx).value().to_lowercase();
+            let _ = &query;
             let cur_slug = self.composer_model.1.clone();
             let mut list = v_flex().w_full().py(px(4.));
             let mut idx = 0;
             for (slug, name, prov, inst) in rows.iter() {
-                if !query.is_empty() && !name.to_lowercase().contains(query.as_str()) {
-                    continue;
-                }
                 idx += 1;
                 let selected = *slug == cur_slug;
                 let hint = if idx <= 9 {
@@ -2092,47 +2012,13 @@ impl Native {
                         })
                     })
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if prov_c == "devin" && slug_c == "swe-2-1" {
-                            this.composer_effort_idx = 4;
-                        }
-                        this.composer_model = (prov_c.clone(), slug_c.clone(), name_c.clone(), inst_c.clone());
-                        this.composer_model_defaulted = false;
-                        // A preset carries its effort: re-resolve the saved
-                        // label against this model's ladder.
-                        let preset_effort = get(
-                            get(&this.settings_data, "settings"),
-                            "composerModelPresets",
-                        )
-                        .as_array()
-                        .and_then(|arr| {
-                            arr.iter().find(|p| {
-                                p.get("modelSlug").and_then(Value::as_str) == Some(slug_c.as_str())
-                                    && p.get("provider").and_then(Value::as_str)
-                                        == Some(prov_c.as_str())
-                            })
-                        })
-                        .and_then(|p| p.get("effort").and_then(Value::as_str))
-                        .map(str::to_string);
-                        if let Some(effort_label) = preset_effort {
-                            let ladder = this.effort_ladder_for(&prov_c, &slug_c);
-                            if let Some(idx) = ladder
-                                .iter()
-                                .position(|(_, label)| *label == effort_label)
-                            {
-                                this.composer_effort_idx = idx;
-                            }
-                        }
-                        // Upstream slider mode: picking a model that exposes an
-                        // effort ladder keeps the panel open so the footer
-                        // slider can tune it; menu mode always closes.
-                        let keep_open = this.setting_bool("composerEffortSlider", true)
-                            && !this.effort_ladder_for(&prov_c, &slug_c).is_empty();
-                        if !keep_open {
-                            this.model_picker_open = false;
-                            this.chip_label_gen += 1;
-                            this.picker_trait_menu = false;
-                        }
-                        cx.notify();
+                        this.select_picker_row(
+                            prov_c.clone(),
+                            slug_c.clone(),
+                            name_c.clone(),
+                            inst_c.clone(),
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -6655,6 +6541,152 @@ impl Native {
     /// {provider, modelSlug, displayName, instance, effort} under
     /// settings.composerModelPresets and write-throughs the patch to the
     /// server like persist_appearance does for appearance.
+
+    /// Visible rows of the model picker's active tab, search-filtered —
+    /// upstream `rows` in ComposerModelPicker: starred presets for the starred
+    /// tab, catalog models for a provider tab, static fallback when the
+    /// catalog is empty. Shared by the panel render and the mod+1..9 row
+    /// shortcuts (which pick the nth *visible* row).
+    pub(super) fn picker_visible_rows(&self, cx: &App) -> Vec<(String, String, String, String)> {
+        let active_prov = self.model_picker_provider.clone();
+        let presets: Vec<Value> = get(get(&self.settings_data, "settings"), "composerModelPresets")
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut rows: Vec<(String, String, String, String)> = if active_prov == "__starred" {
+            presets
+                .iter()
+                .filter_map(|p| {
+                    let slug = p.get("modelSlug").and_then(Value::as_str)?;
+                    let prov = p.get("provider").and_then(Value::as_str)?;
+                    if slug.is_empty() || prov.is_empty() {
+                        return None;
+                    }
+                    let name = p
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(slug)
+                        .to_string();
+                    let inst = p
+                        .get("instance")
+                        .and_then(Value::as_str)
+                        .unwrap_or(prov)
+                        .to_string();
+                    Some((slug.to_string(), name, prov.to_string(), inst))
+                })
+                .collect()
+        } else {
+            self.model_catalog
+                .iter()
+                .filter(|(_, _, prov, _)| *prov == active_prov)
+                .cloned()
+                .collect()
+        };
+        if rows.is_empty() && active_prov != "__starred" {
+            rows = (match active_prov.as_str() {
+                "devin" => vec![
+                    ("swe-2-1".into(), "SWE 2.1".into(), "devin".into()),
+                    ("adaptive".into(), "Adaptive".into(), "devin".into()),
+                    ("swe-2".into(), "SWE 2".into(), "devin".into()),
+                    ("swe-2-flash".into(), "SWE 2 Flash".into(), "devin".into()),
+                    ("devin-small".into(), "Devin Small".into(), "devin".into()),
+                ],
+                "devinCloud" => vec![(
+                    "account-default".into(),
+                    "Account default".into(),
+                    "devinCloud".into(),
+                )],
+                "claudeAgent" => vec![
+                    (
+                        "claude-opus-5-5".into(),
+                        "Opus 5.5".into(),
+                        "claudeAgent".into(),
+                    ),
+                    (
+                        "claude-sonnet-5-5".into(),
+                        "Sonnet 5.5".into(),
+                        "claudeAgent".into(),
+                    ),
+                    (
+                        "claude-haiku-5-5".into(),
+                        "Haiku 5.5".into(),
+                        "claudeAgent".into(),
+                    ),
+                ],
+                "commandcode" => vec![(
+                    "deepseek/deepseek-v4.1-flash".into(),
+                    "DeepSeek V4.1 Flash".into(),
+                    "commandcode".into(),
+                )],
+                _ => vec![
+                    ("gpt-6.2-sol".into(), "Sol 6.2".into(), "codex".into()),
+                    ("gpt-6.2-astra".into(), "Astra 6.2".into(), "codex".into()),
+                    ("gpt-6.1-terra".into(), "Terra 6.1".into(), "codex".into()),
+                    ("gpt-6-luna".into(), "6 Luna".into(), "codex".into()),
+                ],
+            })
+            .into_iter()
+            .map(|(slug, name, prov): (String, String, String)| {
+                let instance = prov.clone();
+                (slug, name, prov, instance)
+            })
+            .collect();
+        }
+        let query = self.model_picker_search.read(cx).value().to_lowercase();
+        if query.is_empty() {
+            rows
+        } else {
+            rows.into_iter()
+                .filter(|(_, name, _, _)| name.to_lowercase().contains(query.as_str()))
+                .collect()
+        }
+    }
+
+    /// Select a picker row — shared by the row click and the mod+1..9
+    /// shortcuts (upstream selectRow): commits provider/model, carries a
+    /// preset's saved effort, keeps the panel open in slider mode when the
+    /// model exposes an effort ladder.
+    pub(super) fn select_picker_row(
+        &mut self,
+        prov_c: String,
+        slug_c: String,
+        name_c: String,
+        inst_c: String,
+        cx: &mut Context<Self>,
+    ) {
+        if prov_c == "devin" && slug_c == "swe-2-1" {
+            self.composer_effort_idx = 4;
+        }
+        self.composer_model = (prov_c.clone(), slug_c.clone(), name_c.clone(), inst_c.clone());
+        self.composer_model_defaulted = false;
+        // A preset carries its effort: re-resolve the saved label against
+        // this model's ladder.
+        let preset_effort = get(get(&self.settings_data, "settings"), "composerModelPresets")
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|p| {
+                    p.get("modelSlug").and_then(Value::as_str) == Some(slug_c.as_str())
+                        && p.get("provider").and_then(Value::as_str) == Some(prov_c.as_str())
+                })
+            })
+            .and_then(|p| p.get("effort").and_then(Value::as_str))
+            .map(str::to_string);
+        if let Some(effort_label) = preset_effort {
+            let ladder = self.effort_ladder_for(&prov_c, &slug_c);
+            if let Some(idx) = ladder.iter().position(|(_, label)| *label == effort_label) {
+                self.composer_effort_idx = idx;
+            }
+        }
+        let keep_open = self.setting_bool("composerEffortSlider", true)
+            && !self.effort_ladder_for(&prov_c, &slug_c).is_empty();
+        if !keep_open {
+            self.model_picker_open = false;
+            self.chip_label_gen += 1;
+            self.picker_trait_menu = false;
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_model_preset(
         &mut self,
         provider: String,
