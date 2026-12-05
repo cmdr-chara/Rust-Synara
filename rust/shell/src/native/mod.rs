@@ -1727,6 +1727,9 @@ pub struct Native {
     /// Effort trait-row radio flyout open inside the model picker (upstream
     /// menu-mode footer submenu).
     picker_trait_menu: bool,
+    /// Horizontal scroll of the picker's provider tab strip (upstream
+    /// SurfaceTabStrip scrolls; the add-providers button stays outside it).
+    picker_tabs_scroll: ScrollHandle,
     /// Search input inside the model picker panel.
     model_picker_search: Entity<InputState>,
     /// Catalog rows (slug, display name, provider) from provider.listModels,
@@ -4058,6 +4061,7 @@ impl Native {
                 model_picker_open: false,
                 model_chip_origin: Default::default(),
                 picker_trait_menu: false,
+                picker_tabs_scroll: ScrollHandle::new(),
                 model_picker_search: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Search models...")),
                 model_catalog: Vec::new(),

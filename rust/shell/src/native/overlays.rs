@@ -2226,6 +2226,21 @@ impl Native {
                         .gap(px(4.))
                         .border_b_1()
                         .border_color(theme.border.opacity(0.5))
+                        .child(
+                            // Upstream SurfaceTabStrip scrolls horizontally; the
+                            // add-providers button stays outside the strip.
+                            div()
+                                .id("mp-tab-strip")
+                                .flex_1()
+                                .min_w_0()
+                                .track_scroll(&self.picker_tabs_scroll)
+                                .overflow_x_scroll()
+                                .child(
+                                    crate::rtl::h_flex_dir()
+                                        .w(px(300.))
+                                        .h_full()
+                                        .items_center()
+                                        .gap(px(4.))
                         .child({
                             let starred_active = active_prov == "__starred";
                             let mut star_tab = div()
@@ -2330,9 +2345,34 @@ impl Native {
                                 tab
                             })
                             .collect::<Vec<_>>(),
+                        ),
+                                ),
                         )
-                        .child(div().flex_1())
-                        .child(svg_icon(icons::PLUS).size(px(16.)).text_color(muted_fg)),
+                        // Upstream "+": add-providers tab button outside the
+                        // strip — opens the providers settings section.
+                        .child(
+                            div()
+                                .id("picker-add-providers")
+                                .cursor_pointer()
+                                .rounded(px(8.))
+                                .px(px(6.))
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .child(svg_icon(icons::PLUS).size(px(16.)).text_color(muted_fg))
+                                .on_click(cx.listener(|this, _ev: &gpui::ClickEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.model_picker_open = false;
+                                    this.picker_trait_menu = false;
+                                    this.clear_views();
+                                    this.view_settings = true;
+                                    this.settings_section = "providers";
+                                    if this.settings_data.is_null() {
+                                        this.fetch_settings(cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 // search row
                 .child(
