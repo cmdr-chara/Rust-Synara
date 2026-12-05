@@ -1603,24 +1603,60 @@ impl Native {
                                                                 )
                                                             })
                                                             .await;
-                                                        let state = match out {
+                                                        match out {
                                                             Some(v) => {
-                                                                crate::visual_embed::VisualFetch::Loaded(
-                                                                    str_at(&v, "html").to_string(),
-                                                                )
+                                                                let state =
+                                                                    crate::visual_embed::VisualFetch::Loaded(
+                                                                        str_at(&v, "html").to_string(),
+                                                                    );
+                                                                let _ = this.update(
+                                                                    cx,
+                                                                    |this: &mut Self, cx| {
+                                                                        this.visual_cache
+                                                                            .insert(cache_id, state);
+                                                                        cx.notify();
+                                                                    },
+                                                                );
                                                             }
                                                             None => {
-                                                                crate::visual_embed::VisualFetch::Failed
+                                                                // A failed fetch is often the
+                                                                // client not being connected yet at
+                                                                // startup, so retry a few times
+                                                                // with a pause instead of caching
+                                                                // the failure forever.
+                                                                let mut retry = false;
+                                                                let _ = this.update(
+                                                                    cx,
+                                                                    |this: &mut Self, _cx| {
+                                                                        let attempts = this
+                                                                            .visual_fetch_attempts
+                                                                            .entry(cache_id.clone())
+                                                                            .or_insert(0);
+                                                                        *attempts += 1;
+                                                                        if *attempts >= 3 {
+                                                                            this.visual_cache.insert(
+                                                                                cache_id.clone(),
+                                                                                crate::visual_embed::VisualFetch::Failed,
+                                                                            );
+                                                                        } else {
+                                                                            retry = true;
+                                                                        }
+                                                                    },
+                                                                );
+                                                                if retry {
+                                                                    cx.background_executor()
+                                                                        .timer(std::time::Duration::from_secs(2))
+                                                                        .await;
+                                                                    let _ = this.update(
+                                                                        cx,
+                                                                        |this: &mut Self, cx| {
+                                                                            this.visual_cache.remove(&cache_id);
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                }
                                                             }
-                                                        };
-                                                        let _ = this.update(
-                                                            cx,
-                                                            |this: &mut Self, cx| {
-                                                                this.visual_cache
-                                                                    .insert(cache_id, state);
-                                                                cx.notify();
-                                                            },
-                                                        );
+                                                        }
                                                     },
                                                 )
                                                 .detach();
