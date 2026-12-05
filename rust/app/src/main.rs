@@ -75,6 +75,7 @@ mod hosts;
 mod http_security;
 mod hub_outputs;
 mod hub_work;
+mod inline_visual;
 mod input_monitor;
 mod journal_validation;
 mod list_worktrees;
