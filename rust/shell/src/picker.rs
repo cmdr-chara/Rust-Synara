@@ -1,0 +1,169 @@
+//! Model picker popover, 1:1 with upstream ComposerModelPicker: a 296px panel
+//! anchored to the composer chip (side top, align start), search input, model
+//! rows with star toggles and keyboard hints, and the effort footer.
+
+use crate::state::ShellState;
+use crate::theme::Synara;
+use rune::tok::type_;
+use rune::{Color, El, col, el, row, text, text_input};
+use rune_kit::Kit;
+
+pub const PICKER_W: f32 = 296.0;
+const ROW_H: f32 = 28.0;
+
+fn star_icon(filled: bool, t: &Synara) -> El {
+    text(if filled { "★".to_string() } else { "☆".to_string() })
+        .font(type_::LABEL)
+        .color(if filled { t.accent_blue } else { t.muted_foreground })
+}
+
+fn model_rows(s: &ShellState, t: &Synara) -> El {
+    let query = s.picker_search.text.trim().to_lowercase();
+    let mut rows = col().key("picker-rows").w_full().gap(1.0).px(6.0);
+    let mut idx = 0usize;
+    for m in &s.models {
+        if !query.is_empty() && !m.name.to_lowercase().contains(&query) && !m.slug.to_lowercase().contains(&query) {
+            continue;
+        }
+        idx += 1;
+        if idx > 12 {
+            break;
+        }
+        let slug = m.slug.clone();
+        let name = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
+        let selected = s.model_slug == m.slug;
+        let starred = s.starred.contains(&m.slug);
+        let hint = if idx < 10 { format!("⌘{idx}") } else { String::new() };
+        rows = rows.child(
+            row().key(format!("row-{slug}"))
+                .role("button")
+                .label(format!("model {name}"))
+                .w_full()
+                .h(ROW_H)
+                .px(6.0)
+                .gap(6.0)
+                .items_center()
+                .radius(6.0)
+                .fill(if selected { t.chip_fill } else { Color::TRANSPARENT })
+                .child(
+                    el().key(format!("txt-{slug}"))
+                        .grow(1.0)
+                        .shrink()
+                        .child(text(name.clone()).font(type_::BODY).color(t.foreground).truncate()),
+                )
+                .child(
+                    text(hint).font(type_::LABEL).color(t.muted_foreground),
+                )
+                .child(
+                    el().key(format!("star-{slug}"))
+                        .role("button")
+                        .label(format!("star {name}"))
+                        .size(20.0, 20.0)
+                        .center()
+                        .child(star_icon(starred, t))
+                        .on_press({
+                            let slug2 = slug.clone();
+                            move |s: &mut ShellState| {
+                                if let Some(pos) = s.starred.iter().position(|x| x == &slug2) {
+                                    s.starred.remove(pos);
+                                } else {
+                                    s.starred.push(slug2.clone());
+                                }
+                            }
+                        }),
+                )
+                .on_press({
+                    let slug3 = slug.clone();
+                    let display = name.clone();
+                    move |s: &mut ShellState| {
+                        s.model_slug = slug3.clone();
+                        s.model_name = display.clone();
+                        s.picker_open = false;
+                    }
+                }),
+        );
+    }
+    rows
+}
+
+fn effort_footer(s: &ShellState, t: &Synara) -> El {
+    // upstream slider card: label + stepped control; simplified to five tappable steps
+    let mut steps = row().key("effort-steps").gap(4.0).items_center();
+    for (i, label) in crate::composer::EFFORTS.iter().enumerate() {
+        let active = s.effort == i;
+        steps = steps.child(
+            el().key(format!("effort-{i}"))
+                .role("button")
+                .label(format!("effort {label}"))
+                .h(20.0)
+                .px(6.0)
+                .center()
+                .radius(5.0)
+                .fill(if active { t.chip_fill } else { Color::TRANSPARENT })
+                .child(
+                    text(label.to_string())
+                        .font(type_::LABEL)
+                        .color(if active { t.accent_blue } else { t.muted_foreground }),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    s.effort = i;
+                }),
+        );
+    }
+    col().key("picker-effort")
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(4.0)
+        .child(
+            row().key("effort-head")
+                .items_center()
+                .gap(6.0)
+                .child(text("Effort".to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .child(el().key("effort-sp").grow(1.0)),
+        )
+        .child(steps)
+}
+
+pub fn picker_panel(s: &ShellState, t: &Synara) -> El {
+    col().key("picker-panel")
+        .w(PICKER_W)
+        .fill(t.card)
+        .border(1.0, t.border)
+        .radius(12.0)
+        .py(6.0)
+        .gap(4.0)
+        .child(
+            row().key("picker-search")
+                .px(10.0)
+                .py(2.0)
+                .child(
+                    text_input(&s.picker_search, type_::BODY)
+                        .key("picker-search-input")
+                        .w_full()
+                        .placeholder("Search models", t.muted_foreground),
+                ),
+        )
+        .child(model_rows(s, t))
+        .child(
+            el().key("picker-divider")
+                .w_full()
+                .h(1.0)
+                .fill(t.border),
+        )
+        .child(effort_footer(s, t))
+}
+
+/// Anchored overlay: upstream uses side="top" align="start" against the chip.
+pub fn picker_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
+    if !s.picker_open {
+        return el().key("picker-none");
+    }
+    rune_kit::popover::anchored(
+        k,
+        picker_panel(s, t),
+        "model-chip",
+        rune_kit::Placement::TopStart,
+        4.0,
+    )
+}

@@ -27,6 +27,48 @@ pub fn start(handle: AppHandle<ShellState>) {
             handle.update(|s, _tx| {
                 s.status = "connected".into();
             });
+            {
+                // Model catalog for the picker (upstream provider.listModels per driver).
+                let mut options = Vec::new();
+                for prov in ["commandcode", "codex", "devin", "claudeAgent"] {
+                    if let Some(v) = client.call(
+                        "provider.listModels",
+                        json!({"provider": prov, "instanceId": prov, "cwd": null}),
+                    ) {
+                        let rows = v
+                            .get("models")
+                            .or_else(|| v.get("values"))
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        for m in rows {
+                            let slug = m.get("slug").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let name = m.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+                            if !slug.is_empty() {
+                                options.push(crate::state::ModelOption {
+                                    provider: prov.to_string(),
+                                    slug: slug.to_string(),
+                                    name: if name.is_empty() { slug.to_string() } else { name.to_string() },
+                                });
+                            }
+                        }
+                    }
+                }
+                if !options.is_empty() {
+                    handle.update(move |s, _tx| {
+                        s.models = options;
+                        if s.model_slug.is_empty() {
+                            if let Some(first) = s.models.iter().find(|m| m.slug == "deepseek/deepseek-v4.1-flash")
+                                .or_else(|| s.models.iter().find(|m| m.provider == "commandcode" && m.slug.contains("flash")))
+                                .or_else(|| s.models.iter().find(|m| m.provider == "commandcode"))
+                                .or_else(|| s.models.first()) {
+                                s.model_slug = first.slug.clone();
+                                s.model_name = first.name.clone();
+                            }
+                        }
+                    });
+                }
+            }
             if let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) {
                 let first_thread = snap
                     .get("threads")

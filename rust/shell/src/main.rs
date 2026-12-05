@@ -3,6 +3,7 @@
 
 mod appsnap;
 mod composer;
+mod picker;
 mod theme;
 mod commands;
 mod backend;
@@ -27,8 +28,18 @@ mod state {
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
         pub model_name: String,
+        pub model_slug: String,
         pub effort: usize,
         pub picker_open: bool,
+        pub picker_search: TextEdit,
+        pub models: Vec<ModelOption>,
+        pub starred: Vec<String>,
+    }
+
+    pub struct ModelOption {
+        pub provider: String,
+        pub slug: String,
+        pub name: String,
     }
 
     pub struct ThreadRow {
@@ -57,7 +68,11 @@ mod state {
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 effort: 2,
-                picker_open: false,
+                picker_open: std::env::var("SYNARA_PICKER_OPEN").is_ok(),
+                picker_search: TextEdit::new(""),
+                models: Vec::new(),
+                starred: Vec::new(),
+                model_slug: String::new(),
             }
         }
     }
@@ -212,6 +227,11 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
+    let overlay = picker::picker_overlay(s, &crate::theme::dark(), &k);
+    return rune_kit::root(app_shell(s, &k), [overlay]);
+}
+
+fn app_shell(s: &ShellState, k: &Kit) -> El {
     col().key("root")
         .fill(k.c.bg_base)
         .child(
