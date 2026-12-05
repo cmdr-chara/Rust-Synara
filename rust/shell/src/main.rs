@@ -13,7 +13,7 @@ mod reliability;
 mod ws_client;
 
 use rune::tok::{space, type_};
-use rune::{App, AppSpec, Color, Cx, El, col, row, text, text_input};
+use rune::{App, AppSpec, Color, Cx, El, col, el, row, text, text_input};
 use rune_kit::Kit;
 
 mod state {
@@ -45,6 +45,7 @@ mod state {
     pub struct ThreadRow {
         pub id: String,
         pub title: String,
+        pub project_id: String,
     }
 
     pub struct ProjectRow {
@@ -143,6 +144,11 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("Untitled")
                                 .to_string(),
+                            project_id: r
+                                .get("projectId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
                         })
                     })
                     .collect()
@@ -154,16 +160,74 @@ mod state {
 use state::ShellState;
 
 fn sidebar(s: &ShellState, k: &Kit) -> El {
-    let mut list = col().key("sidebar-list").gap(2.0).padding(space::S2);
-    for t in &s.threads {
+    // upstream: threads grouped under their project header rows.
+    let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
+    for p in &s.projects {
+        list = list.child(
+            row().key(format!("project-{}", p.id))
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    el().key(format!("pt-{}", p.id)).shrink().child(
+                        text(p.name.clone())
+                            .font(type_::LABEL)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+                ),
+        );
+        for t in s.threads.iter().filter(|t| t.project_id == p.id) {
+            let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
+            let tid = t.id.clone();
+            list = list.child(
+                row().key(format!("thread-{}", t.id))
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+                    .child(
+                        el().key(format!("tt-{}", t.id)).shrink().child(
+                            text(t.title.clone())
+                                .font(type_::BODY)
+                                .color(if selected { k.c.text_base } else { k.c.text_muted })
+                                .truncate(),
+                        ),
+                    )
+                    .on_press(move |_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+                    }),
+            );
+        }
+    }
+    // threads without a matching project still show, ungrouped
+    let orphan: Vec<_> = s
+        .threads
+        .iter()
+        .filter(|t| !s.projects.iter().any(|p| p.id == t.project_id))
+        .collect();
+    for t in orphan {
         let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
         let tid = t.id.clone();
         list = list.child(
             row().key(format!("thread-{}", t.id))
-                .padding(space::S2)
+                .px(8.0)
+                .py(5.0)
                 .radius(6.0)
                 .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(text(t.title.clone()).font(type_::BODY).color(k.c.text_base))
+                .child(
+                    el().key(format!("tt-{}", t.id)).shrink().child(
+                        text(t.title.clone())
+                            .font(type_::BODY)
+                            .color(if selected { k.c.text_base } else { k.c.text_muted })
+                            .truncate(),
+                    ),
+                )
                 .on_press(move |_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
                 }),

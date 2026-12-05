@@ -84,6 +84,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                     crate::commands::send(crate::commands::ShellCommand::OpenThread(tid));
                 }
             }
+            if let Ok(test_msg) = std::env::var("SYNARA_TEST_SEND") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    crate::commands::send(crate::commands::ShellCommand::SendMessage(test_msg));
+                });
+            }
             let (tx, rx) = channel::<()>();
             let streamer = client.clone();
             std::thread::spawn(move || {
