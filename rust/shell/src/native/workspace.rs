@@ -4258,6 +4258,11 @@ impl Native {
                             this.model_picker_open = !this.model_picker_open;
                             if !this.model_picker_open {
                                 this.chip_label_gen += 1;
+                            } else {
+                                // Upstream: the search input is focused as the
+                                // picker opens, so typing filters immediately.
+                                let focus = this.model_picker_search.read(cx).focus_handle(cx);
+                                window.focus(&focus, cx);
                             }
                             if !this.model_picker_open {
                                 this.picker_trait_menu = false;
