@@ -4108,6 +4108,37 @@ impl Native {
                             }
                         })
                         .children(chip_effort.clone().map(|(idx, effort_value)| {
+                            // Upstream ComposerModelMenuTrigger: the effort label
+                            // is sized to the widest ladder label (invisible copies
+                            // stacked in the same grid cell) so the bars stay put
+                            // when wheel-stepping changes the text. Here: widest
+                            // label renders invisible in flow, the real one overlays
+                            // it absolutely.
+                            let widest_effort = chip_ladder
+                                .iter()
+                                .map(|(_, l)| l.clone())
+                                .max_by_key(|l| l.chars().count())
+                                .unwrap_or_default();
+                            let stabilized = |text: String| {
+                                div()
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(eff_muted)
+                                            .opacity(0.0)
+                                            .child(widest_effort.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_0()
+                                            .text_size(px(12.))
+                                            .text_color(eff_muted)
+                                            .child(text),
+                                    )
+                            };
                             if effort_bars_enabled && chip_ladder.len() >= 2 {
                                 let count = chip_ladder.len();
                                 let mut bars = crate::rtl::h_flex_dir()
@@ -4186,12 +4217,7 @@ impl Native {
                                     )
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(eff_muted)
-                                            .child(effort_label(&effort_value)),
-                                    )
+                                    .child(stabilized(effort_label(&effort_value)))
                                     .child(bars)
                                     .into_any_element()
                             } else {
@@ -4202,9 +4228,7 @@ impl Native {
                                             && chip_effort.is_some(),
                                         |d| d.opacity(0.0),
                                     )
-                                    .text_size(px(12.))
-                                    .text_color(eff_muted)
-                                    .child(effort_label(&effort_value))
+                                    .child(stabilized(effort_label(&effort_value)))
                                     .into_any_element()
                             }
                         }))
