@@ -2201,135 +2201,153 @@ impl Native {
                 })
                 .shadow_lg()
                 .overflow_hidden()
-                // Provider rows (upstream ProviderModelMenuItems): one row
-                // per provider opening the model flyout — no tab strip, no
-                // search field in the root menu.
-                .child({
-                    let mut provs = v_flex().w_full().py(px(4.));
-                    for (prov, label, icon) in [
-                        ("codex", "Codex", icons::CODEX),
-                        ("devin", "Devin", icons::P_DEVIN),
-                        ("devinCloud", "Devin Cloud", icons::P_DEVIN),
-                        ("claudeAgent", "Claude", icons::P_CLAUDE),
-                        ("pi", "Pi", icons::P_PI),
-                        ("copilot", "Copilot", icons::P_COPILOT),
-                        ("commandcode", "CommandCode", icons::ZAP),
-                        ("acp", "ACP", icons::S_PLUGIN),
-                    ] {
-                        let is_open = prov == active_prov;
-                        let prov_c = prov.to_string();
-                        let row = crate::rtl::h_flex_dir()
-                            .id(ElementId::Name(format!("mp-prov-{prov}").into()))
-                            .role(gpui::Role::Button)
-                            .aria_label(format!("{label} models"))
-                            .w_full()
-                            .h(px(32.))
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.muted.opacity(0.5)))
-                            .on_click(cx.listener(
-                                move |this, _ev: &gpui::ClickEvent, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.model_picker_provider =
-                                        if this.model_picker_provider == prov_c {
-                                            String::new()
+                // tab row: starred tab + provider tab + add
+                .child(
+                    // Upstream SurfaceTabStrip: 40px strip, h-7 min-w-7
+                    // rounded-lg tab buttons, active marker a 2px bar 4px
+                    // below the button inset 6px from its sides.
+                    crate::rtl::h_flex_dir()
+                        .w_full()
+                        .px(px(8.))
+                        .h(px(40.))
+                        .items_center()
+                        .gap(px(4.))
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .child({
+                            let starred_active = active_prov == "__starred";
+                            let mut star_tab = div()
+                                .id(ElementId::Name("mp-tab-starred".into()))
+                                .h(px(28.))
+                                .min_w(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(8.))
+                                .px(px(6.))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(
+                                        move |this, _ev: &gpui::MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.model_picker_provider = "__starred".to_string();
+                                            cx.notify();
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    svg_icon(icons::STAR_FILLED)
+                                        .size(px(16.))
+                                        .text_color(if starred_active {
+                                            accent_orange
                                         } else {
-                                            prov_c.clone()
-                                        };
-                                    cx.notify();
-                                },
-                            ))
-                            .child(svg_icon(icon).size(px(12.)).text_color(if is_open {
-                                theme.foreground
-                            } else {
-                                muted_fg
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.))
-                                    .text_color(theme.foreground)
-                                    .child(label),
-                            )
-                            .child(
-                                svg_icon(icons::CHEVRON_RIGHT)
-                                    .size(px(12.))
-                                    .text_color(muted_fg),
-                            );
-                        provs = provs.child(row);
-                    }
-                    provs
-                });
+                                            theme.foreground
+                                        }),
+                                );
+                            if starred_active {
+                                star_tab = star_tab.child(
+                                    div()
+                                        .absolute()
+                                        .inset_sd(px(6.))
+                                        .top(px(32.))
+                                        .inset_ed(px(6.))
+                                        .h(px(2.))
+                                        .rounded(px(1.))
+                                        .bg(accent_orange),
+                                );
+                            }
+                            star_tab
+                        })
+                        .children(
+                            // One icon tab per provider account (upstream
+                            // ComposerModelPickerTabs); the open tab carries
+                            // the accent marker.
+                            [
+                                ("codex", icons::CODEX),
+                                ("devin", icons::P_DEVIN),
+                                ("devinCloud", icons::P_DEVIN),
+                                ("claudeAgent", icons::P_CLAUDE),
+                                ("pi", icons::P_PI),
+                                ("copilot", icons::P_COPILOT),
+                                ("commandcode", icons::ZAP),
+                                ("acp", icons::S_PLUGIN),
+                            ]
+                            .into_iter()
+                            .map(|(prov, icon)| {
+                                let is_active = prov == active_prov;
+                                let prov_c = prov.to_string();
+                                let mut tab = div()
+                                    .id(ElementId::Name(format!("mp-tab-{prov}").into()))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("{prov} models"))
+                                    .h(px(28.))
+                                    .min_w(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.))
+                                    .px(px(6.))
+                                    .cursor_pointer()
+                                    .on_click(
+                                        cx.listener(
+                                            move |this, _ev: &gpui::ClickEvent, _w, cx| {
+                                                cx.stop_propagation();
+                                                this.model_picker_provider = prov_c.clone();
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
+                                    .child(svg_icon(icon).size(px(16.)).text_color(if is_active {
+                                        theme.foreground
+                                    } else {
+                                        muted_fg
+                                    }));
+                                if is_active {
+                                    tab = tab.child(
+                                        div()
+                                            .absolute()
+                                            .inset_sd(px(6.))
+                                            .top(px(32.))
+                                            .inset_ed(px(6.))
+                                            .h(px(2.))
+                                            .rounded(px(1.))
+                                            .bg(accent_orange),
+                                    );
+                                }
+                                tab
+                            })
+                            .collect::<Vec<_>>(),
+                        )
+                        .child(div().flex_1())
+                        .child(svg_icon(icons::PLUS).size(px(16.)).text_color(muted_fg)),
+                )
+                // search row
+                .child(
+                    crate::rtl::h_flex_dir()
+                        .w_full()
+                        .px(px(10.))
+                        .h(px(34.))
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .child(svg_icon(icons::SEARCH).size(px(13.)).text_color(muted_fg))
+                        .child(div().flex_1().child(search_input)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_h(px(260.))
+                        .overflow_y_scrollbar()
+                        .child(list),
+                );
             let panel = panel.on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|_this, _ev: &gpui::MouseDownEvent, _w, cx| {
                     cx.stop_propagation();
                 }),
             );
-
-            // Model flyout (upstream ComposerPickerMenuSubPopup): search
-            // header plus the scrollable model rows, opening beside the
-            // provider row — horizontally flipped left when the right side
-            // would leave the window.
-            let sub_open = !active_prov.is_empty() && active_prov != "__starred";
-            let mut flyout: Option<gpui::AnyElement> = None;
-            let mut flyout_idx = 0usize;
-            if sub_open {
-                let order = [
-                    "codex", "devin", "devinCloud", "claudeAgent", "pi", "copilot",
-                    "commandcode", "acp",
-                ];
-                flyout_idx = order.iter().position(|p| *p == active_prov).unwrap_or(0);
-                let sub_bg = if dark_ui {
-                    gpui::linear_gradient(
-                        180.,
-                        gpui::linear_color_stop(hsla(0.062, 0.44, 0.118, 1.0), 0.),
-                        gpui::linear_color_stop(hsla(0.059, 0.18, 0.0865, 1.0), 0.45),
-                    )
-                } else {
-                    gpui::linear_gradient(
-                        180.,
-                        gpui::linear_color_stop(gpui::hsla(0.0, 0.0, 1.0, 1.0), 0.),
-                        gpui::linear_color_stop(gpui::hsla(0.0, 0.0, 1.0, 1.0), 1.),
-                    )
-                };
-                let sub = v_flex()
-                    .w(px(232.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .bg(sub_bg)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .child(
-                        crate::rtl::h_flex_dir()
-                            .w_full()
-                            .px(px(10.))
-                            .h(px(34.))
-                            .items_center()
-                            .gap_2()
-                            .border_b_1()
-                            .border_color(theme.border.opacity(0.5))
-                            .child(svg_icon(icons::SEARCH).size(px(13.)).text_color(muted_fg))
-                            .child(div().flex_1().child(search_input)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .max_h(px(260.))
-                            .overflow_y_scrollbar()
-                            .child(list),
-                    )
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|_this, _ev: &gpui::MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                        }),
-                    );
-                flyout = Some(sub.into_any_element());
-            }
             // Anchor 1:1 with upstream: the popup positions against the
             // trigger chip (base-ui Positioner, align=start, side flips up,
             // sideOffset=4) — panel left edge at the chip's left edge, panel
@@ -2371,30 +2389,7 @@ impl Native {
                     .justify_flex_end()
                     .pl(px(pad_start))
                     .pb(px(pad_bottom))
-                    .child({
-                        // The flyout top-aligns with its provider row: panel
-                        // py-4 plus 32px rows. Flip it to the panel's left
-                        // when the right side would leave the window.
-                        let row_top = 4.0 + flyout_idx as f32 * 32.0;
-                        let flip_left = pad_start + 232.0 + 6.0 + 232.0 > vw;
-                        let mut row = crate::rtl::h_flex_dir().items_start();
-                        if flip_left {
-                            if let Some(sub) = flyout {
-                                row = row.child(
-                                    div().mt(px(row_top)).mr(px(6.)).child(sub),
-                                );
-                            }
-                            row = row.child(panel);
-                        } else {
-                            row = row.child(panel);
-                            if let Some(sub) = flyout {
-                                row = row.child(
-                                    div().mt(px(row_top)).ml(px(6.)).child(sub),
-                                );
-                            }
-                        }
-                        row
-                    }),
+                    .child(panel),
             );
         }
 
