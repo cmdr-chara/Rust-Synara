@@ -534,6 +534,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
     }
     col().key("transcript")
         .grow(1.0)
+        .fill(k.c.bg_base)
         .min_h(0.0)
         .w_full()
         .items_center()
@@ -542,7 +543,10 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
-    let k = rune_theme_opencode::kit(cx.system_dark());
+    // TODO: light theme — upstream supports it, the port is dark-only for now.
+    // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
+    let _ = cx;
+    let k = rune_theme_opencode::kit(true);
     let overlay = picker::picker_overlay(s, &crate::theme::dark(), &k);
     return rune_kit::root(app_shell(s, &k), [overlay]);
 }
@@ -558,6 +562,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                 .child(
                     col().key("main")
                         .grow(1.0)
+                        .fill(k.c.bg_base)
                         .child(tab_bar(s, &k))
                         .child(if s.selected_thread.is_some() {
                             transcript(s, &k)
