@@ -4115,6 +4115,14 @@ impl Native {
                     let home = std::env::var("HOME").unwrap_or_else(|_| "~".into());
                     let root = format!("{home}/Documents/Synara/scratch");
                     let _ = std::fs::create_dir_all(&root);
+                    // A plain folder leaves every git surface erroring
+                    // ("not a git repository") and worktree handoff dead; a
+                    // scratch git init costs nothing and stays invisible.
+                    if !std::path::Path::new(&format!("{root}/.git")).exists() {
+                        let _ = std::process::Command::new("git")
+                            .args(["init", "-q", &root])
+                            .status();
+                    }
                     let pid = format!("scratch-{}", &uuid()[..8]);
                     cmds.push(json!({
                         "type": "project.create",
