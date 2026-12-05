@@ -2118,7 +2118,15 @@ impl Native {
                                 this.composer_effort_idx = idx;
                             }
                         }
-                        this.model_picker_open = false;
+                        // Upstream slider mode: picking a model that exposes an
+                        // effort ladder keeps the panel open so the footer
+                        // slider can tune it; menu mode always closes.
+                        let keep_open = this.setting_bool("composerEffortSlider", true)
+                            && !this.effort_ladder_for(&prov_c, &slug_c).is_empty();
+                        if !keep_open {
+                            this.model_picker_open = false;
+                            this.picker_trait_menu = false;
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -2175,7 +2183,10 @@ impl Native {
                 .get(picker_effort_idx)
                 .map(|(_, label)| label.clone())
                 .unwrap_or_default();
-            let uses_effort_slider = self.setting_bool("composerEffortSlider", false);
+            // Upstream default: composerEffortSlider defaults to true — the
+            // footer is the stepped slider card; the menu-mode trait rows are
+            // the opt-out legacy layout.
+            let uses_effort_slider = self.setting_bool("composerEffortSlider", true);
             let _ = panel_bg;
             let panel = v_flex()
                 .w(px(296.))
@@ -2427,9 +2438,45 @@ impl Native {
                                         .text_color(accent_orange)
                                         .child(picker_effort_label.clone()),
                                 )
-                                .child(div().w(px(24.)).flex().justify_flex_end().child(
-                                    svg_icon(icons::UNDO).size(px(13.)).text_color(muted_fg),
-                                )),
+                                .child(
+                                    div()
+                                        .w(px(24.))
+                                        .flex()
+                                        .justify_flex_end()
+                                        .child(
+                                            div()
+                                                .id("effort-reset")
+                                                .cursor_pointer()
+                                                .child(
+                                                    svg_icon(icons::UNDO)
+                                                        .size(px(13.))
+                                                        .text_color(muted_fg),
+                                                )
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(
+                                                        |this,
+                                                         _ev: &gpui::MouseDownEvent,
+                                                         _w,
+                                                         cx| {
+                                                            cx.stop_propagation();
+                                                            // Upstream resets to the
+                                                            // model's default effort; the
+                                                            // shell has no per-model
+                                                            // default, so the initial
+                                                            // ladder position (2, clamped)
+                                                            // stands in for it.
+                                                            let ladder = this
+                                                                .effort_ladder_for_current();
+                                                            let idx = 2usize.min(
+                                                                ladder.len().saturating_sub(1),
+                                                            );
+                                                            this.commit_effort_index(idx, cx);
+                                                        },
+                                                    ),
+                                                ),
+                                        ),
+                                ),
                         )
                         // Upstream Slider size="large": track 24px rounded-full
                         // fg 14%, accent fill edge-aligned under a 28px white

@@ -1092,6 +1092,19 @@ impl Native {
     /// Ordered effort ladder for one provider model. A catalog entry wins even
     /// when it is empty (the provider exposes no ordered effort); before the
     /// lazy catalog lands, the established five-step ladder is the fallback.
+    pub(super) fn effort_ladder_for_current(&self) -> Vec<(String, String)> {
+        if self.selected_thread.is_some() {
+            let detail = self.detail.clone().unwrap_or(Value::Null);
+            let selection = get(get(&detail, "thread"), "modelSelection");
+            let provider = str_at(selection, "provider").to_string();
+            let model = str_at(selection, "model").to_string();
+            if !provider.is_empty() && !model.is_empty() {
+                return self.effort_ladder_for(&provider, &model);
+            }
+        }
+        self.effort_ladder_for(&self.composer_model.0, &self.composer_model.1)
+    }
+
     pub(super) fn effort_ladder_for(
         &self,
         provider: &str,
