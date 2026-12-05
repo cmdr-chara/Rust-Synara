@@ -2511,8 +2511,25 @@ impl Native {
                     cx.stop_propagation();
                 }),
             );
-            // Anchor: bottom-right above the composer — composer bottom edge
-            // sits ~10px over the window bottom padding, panel rises over it.
+            // Anchor: above the composer, right-aligned with the composer
+            // column — not the window edge. The column is centered in the
+            // content area (after rail, sidebar card, changes dock) with max
+            // width chat_max_w, and in split mode it lives in the left pane.
+            let vw = f32::from(mp_vs.width);
+            let mut x0 = 51.0_f32;
+            if !self.sidebar_collapsed && !self.view_inbox && !self.view_tasks && !self.view_kanban {
+                x0 += self.side_panel_w();
+            }
+            let right_dock = if self.view_changes { 300.0_f32 } else { 0.0 };
+            let avail = (vw - x0 - right_dock).max(1.0);
+            let col_area = if self.split_open {
+                avail * self.split_ratio.clamp(0.25, 0.75)
+            } else {
+                avail
+            };
+            let chat_mw = f32::from(self.chat_max_w());
+            let centering = ((col_area - chat_mw) / 2.0).max(0.0);
+            let mp_pad_end = right_dock + (avail - col_area) + centering + 8.0;
             mp_overlay = mp_overlay.child(
                 div()
                     .absolute()
@@ -2524,7 +2541,7 @@ impl Native {
                     .flex_col()
                     .items_end()
                     .justify_flex_end()
-                    .ped(px(16.))
+                    .ped(px(mp_pad_end))
                     .pb(px(148.))
                     .child(panel),
             );
