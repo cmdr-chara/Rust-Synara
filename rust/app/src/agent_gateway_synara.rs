@@ -5,6 +5,16 @@
 
 use serde_json::{Value, json};
 
+use crate::inline_visual::{
+    INLINE_VISUAL_ACTIVITY_KIND, INLINE_VISUAL_BLOCK_TYPES, INLINE_VISUAL_DEFAULT_HEIGHT,
+    INLINE_VISUAL_EMBED_FENCE, INLINE_VISUAL_MAX_HEIGHT, INLINE_VISUAL_MAX_HTML_BYTES,
+    INLINE_VISUAL_MAX_SPEC_BYTES, INLINE_VISUAL_MAX_TITLE_LENGTH, INLINE_VISUAL_MIN_HEIGHT,
+    INLINE_VISUAL_TOOL_NAME, INLINE_VISUALS_PER_TURN_LIMIT, InlineVisualActivityPayload,
+    InlineVisualFormat, parse_inline_visual_spec, resolve_inline_visual_height,
+    validate_inline_visual_activity_payload, validate_inline_visual_title,
+    validate_visuals_per_turn,
+};
+
 const MAX_LISTED_TODOS: usize = 200;
 const LISTED_NOTES_PREVIEW_CHARS: usize = 500;
 const MAX_LISTED_THREADS: usize = 100;
@@ -27,8 +37,55 @@ fn def(name: &str, description: &str, input_schema: Value) -> Value {
     })
 }
 
+const INLINE_VISUAL_TOOL_DESCRIPTION: &str = r#"Show a finished visual - stats, a chart, a table, a comparison, a checklist, a small calculator, or follow-up choices - inside your reply, as part of the answer. Use it only when a visual reads faster than text. Call it before writing the reply. The result gives a short ```synara-visual fenced block: write that block in your reply on its own lines exactly where the visual belongs, like a paragraph, with your text before and after it. A visual you do not place shows above the reply. The reader sees the visual, so keep the text around it brief: state the key finding in words and do not describe the visual or say where it is. Send blocks: a list of components the app draws with its own design system, in its theme and font size. Use blocks for everything they can express; the title is not shown. Block types (field? is optional): markdown {text} short prose, lists, links, or a code fence. stats {items:[{label, value, detail?, trend?: up|down|flat, tone?}]} 1-6 headline numbers as tiles. bar-chart {title?, unit?, items:[{label, value, baseline?, highlight?}], sort?: none|value, baselineLabel?, valueLabel?, better?: lower|higher} horizontal bars; highlight the one that matters. For before/after, give each item its old value as baseline and its new value as value instead of separate before and after bars; name them with baselineLabel and valueLabel, and set better so changes are colored. line-chart {title?, unit?, labels:[x labels], series:[{name, values:[number|null, one per label]}]} trends over time. table {title?, columns:[{label, format?: text|number|percent}], rows:[[cell per column]], highlightRow?} cells are strings, numbers, or null. list {title?, style?: bullets|numbered|checklist|steps, items:[{title, detail?, status?: done|current|pending|failed, tone?}]} a checklist the reader can tick, or steps on a progress rail. callout {tone?: info|success|warning|danger, title?, text} one important note. compare {options:[{title, subtitle?, highlight?, points:[{label, value}]}]} 2-4 options side by side; use the same point labels in each and highlight the recommended one. calculator {title?, inputs:[{id, label, value, min?, max?, step?, unit?}], outputs:[{id?, label, formula, prefix?, unit?, decimals?, emphasis?}]} live results as the reader edits inputs; formulas use input ids and the ids of outputs above them, + - * / % ^, parentheses, and min max round floor ceil abs sqrt. choices {prompt?, options:[{label, description?, message?}]} 1-6 next steps; a click sends message (default label) as the reader's next message. tabs {tabs:[{label, blocks:[...]}]} 2-6 views of the same subject; tabs hold any block except tabs. tone is neutral, accent, success, warning, or danger: accent marks the one thing that matters, the rest are statuses. Keep labels short, put units in unit instead of every value, and order blocks as the reader should read them: the answer first, then detail. Send html instead of blocks only for what blocks cannot draw, such as a diagram, a map, or a custom interactive view: one complete, self-contained HTML document with inline <style> and <script>. Network loads are blocked: fetch, remote URLs, external scripts, fonts, and images do not load. Draw with inline SVG, canvas, or HTML, and embed images as data: URIs. Link clicks open http(s) URLs in the reader's browser. Navigating the frame stops the visual; the page cannot open windows or show dialogs, and storage is in-memory only. Placement: borderless on the chat background, left-aligned with your reply text, as wide as the reply column (728px on desktop, about 360px on phones). Start the page with a short h3 when it needs a heading. No outer card, border, padding, banner, or page background. Base styles already match the app: text at --font-size, h1-h4, p, small, hr, tables, and buttons, inputs, selects, checkboxes, and ranges with a visible focus ring. Helpers: class num right-aligns numbers; muted is secondary text; a .segmented group of buttons with aria-pressed is a segmented control; .tag with data-tone accent, success, warning, or danger is a status tag. Theme variables on :root follow the app's theme live: --background --foreground --muted-foreground --secondary --border --rule (hairlines) --surface (a faint panel fill) --primary --primary-foreground --success --warning --destructive --ring --radius --font-sans --font-mono --font-size, and for data --chart-accent --chart-muted --chart-grid --series-1 to --series-6. Use one accent (--chart-accent) for what matters and --chart-muted for the rest. Size by content, not the column: draw inline SVG at its viewBox size (max-width:100%;height:auto) and never use preserveAspectRatio="none". Keep text at the inherited size and never under 11px. Diagrams: nodes are rounded boxes with --surface fill and a --rule outline, edges in --muted-foreground with arrowheads, at most one highlighted node in --chart-accent; lay them out left to right and stack them below about 560px. Let content set the page's height: no 100vh; the frame grows to fit. Respect prefers-reduced-motion."#;
+
 pub(crate) fn synara_tool_definitions() -> Vec<Value> {
     let mut tools = vec![
+        def(
+            INLINE_VISUAL_TOOL_NAME,
+            INLINE_VISUAL_TOOL_DESCRIPTION,
+            schema(
+                json!({
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": INLINE_VISUAL_MAX_TITLE_LENGTH,
+                        "description": "Short name for the visual; also its accessible name.",
+                    },
+                    "blocks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": format!(
+                            "Components to draw, in reading order (see the tool description). At most {} KiB as JSON. Send this or html.",
+                            INLINE_VISUAL_MAX_SPEC_BYTES / 1024
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {"type": {"type": "string", "enum": INLINE_VISUAL_BLOCK_TYPES}},
+                            "required": ["type"],
+                        },
+                    },
+                    "html": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": format!(
+                            "Only when blocks cannot express the visual: one complete, self-contained HTML document, at most {} KiB.",
+                            INLINE_VISUAL_MAX_HTML_BYTES / 1024
+                        ),
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": INLINE_VISUAL_MIN_HEIGHT,
+                        "maximum": INLINE_VISUAL_MAX_HEIGHT,
+                        "description": format!(
+                            "html only: expected height in CSS pixels at the 728px column. Space is reserved at this height until the page reports its own. Defaults to {}.",
+                            INLINE_VISUAL_DEFAULT_HEIGHT
+                        ),
+                    },
+                }),
+                &["title"],
+            ),
+        ),
         def(
             "synara_request_secret",
             "Ask the user for a password, token, or other secret in a private card in this chat, instead of asking them to paste it into the conversation. Use it whenever a command needs a secret, such as a sudo password when passwordless sudo is unavailable. The call waits until the user answers. On save it returns `file`: an owner-only file holding exactly the value, with no trailing newline. Read it only inside the command that needs it and never print, echo, or copy it. Examples: `sudo -S -p '' <command> < <file>`; `TOKEN=\"$(cat <file>)\" <command>`. The file is deleted after 24 hours. A declined request means the user chose not to share it: do not ask again in chat or another way; say what is blocked. After cancelled or timed_out, ask again only if the secret is still needed.",
@@ -4614,6 +4671,194 @@ fn call_mind_tool(name: &str, args: &Value, caller_thread: Option<&str>) -> Resu
     result.map_err(|e| e.0)
 }
 
+#[derive(Debug)]
+struct InlineVisualDraft {
+    title: String,
+    format: InlineVisualFormat,
+    /// What is stored: the normalized spec JSON, or the HTML document.
+    source: String,
+    height: i64,
+    byte_length: i64,
+}
+
+fn read_inline_visual_draft(args: &Value) -> Result<InlineVisualDraft, String> {
+    let raw_title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or("Argument \"title\" must be a non-empty string.")?;
+    // Control characters would render as junk in the transcript label.
+    let title: String = raw_title
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err("Argument \"title\" must be a non-empty string.".into());
+    }
+    validate_inline_visual_title(&title).map_err(|_| {
+        format!("Argument \"title\" must be at most {INLINE_VISUAL_MAX_TITLE_LENGTH} characters.")
+    })?;
+    let has_blocks = args.get("blocks").is_some_and(|value| !value.is_null());
+    let has_html = args.get("html").is_some_and(|value| !value.is_null());
+    if has_blocks == has_html {
+        return Err("Send exactly one of \"blocks\" or \"html\".".into());
+    }
+    if has_blocks {
+        let blocks = args.get("blocks").cloned().unwrap_or(Value::Null);
+        let raw = json!({"blocks": blocks});
+        let encoded =
+            serde_json::to_string(&raw).map_err(|error| format!("Invalid blocks: {error}"))?;
+        let spec = parse_inline_visual_spec(&encoded).map_err(|error| {
+            format!(
+                "Invalid blocks: {error}\nBlock types: {}.",
+                INLINE_VISUAL_BLOCK_TYPES.join(", ")
+            )
+        })?;
+        let source =
+            serde_json::to_string(&spec).map_err(|error| format!("Invalid blocks: {error}"))?;
+        return Ok(InlineVisualDraft {
+            title,
+            format: InlineVisualFormat::Components,
+            byte_length: source.len() as i64,
+            source,
+            height: INLINE_VISUAL_DEFAULT_HEIGHT,
+        });
+    }
+    let html = args
+        .get("html")
+        .and_then(Value::as_str)
+        .filter(|html| !html.trim().is_empty())
+        .ok_or("Argument \"html\" must be a non-empty HTML document.")?;
+    let byte_length = html.len();
+    if byte_length > INLINE_VISUAL_MAX_HTML_BYTES {
+        return Err(format!(
+            "The page is {} KiB; the limit is {} KiB. Remove embedded data or simplify the page.",
+            (byte_length + 1023) / 1024,
+            INLINE_VISUAL_MAX_HTML_BYTES / 1024
+        ));
+    }
+    let height = match args.get("height") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|height| height.round() as i64))
+                .ok_or("Argument \"height\" must be a number.")?,
+        ),
+    };
+    let height = resolve_inline_visual_height(height)
+        .map_err(|error| format!("Argument \"height\": {error}"))?;
+    Ok(InlineVisualDraft {
+        title,
+        format: InlineVisualFormat::Html,
+        source: html.to_string(),
+        height,
+        byte_length: byte_length as i64,
+    })
+}
+
+fn show_visual_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let Some(thread_id) = caller_thread else {
+        return Err("Visuals can only be shown from a thread-scoped caller.".into());
+    };
+    let draft = read_inline_visual_draft(args)?;
+    let Some(turn_id) = active_caller_turn(thread_id) else {
+        return Err("Visuals can only be shown during an active turn.".into());
+    };
+    use sha2::Digest;
+    let visual_id = format!(
+        "vis_{}",
+        crate::orchestration_engine::uuid_v4().replace('-', "")
+    );
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(draft.source.as_bytes());
+    let sha256 = format!("{:x}", hasher.finalize());
+    let payload = InlineVisualActivityPayload {
+        visual_id: visual_id.clone(),
+        format: Some(draft.format),
+        title: draft.title.clone(),
+        height: draft.height,
+        byte_length: draft.byte_length,
+        sha256,
+    };
+    validate_inline_visual_activity_payload(&payload)
+        .map_err(|error| format!("The visual could not be shown: {error}"))?;
+    let payload_json = serde_json::to_value(&payload)
+        .map_err(|error| format!("The visual could not be shown: {error}"))?;
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| error.to_string())?;
+    let existing: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_thread_activities \
+             WHERE thread_id = ?1 AND turn_id = ?2 AND kind = ?3",
+            rusqlite::params![thread_id, turn_id, INLINE_VISUAL_ACTIVITY_KIND],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("The visual could not be shown: {error}"))?;
+    validate_visuals_per_turn(existing.max(0) as usize + 1).map_err(|_| {
+        format!(
+            "This turn already shows {INLINE_VISUALS_PER_TURN_LIMIT} visuals. Combine them into one visual instead."
+        )
+    })?;
+    let mut thread_hasher = sha2::Sha256::new();
+    thread_hasher.update(thread_id.as_bytes());
+    let thread_digest = format!("{:x}", thread_hasher.finalize());
+    let directory = std::path::PathBuf::from(crate::todo::state_dir())
+        .join("attachments/visuals")
+        .join(thread_digest);
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("The visual could not be saved: {error}"))?;
+    let file_path = directory.join(format!("{visual_id}.html"));
+    let existed = file_path.is_file();
+    let temporary_path = directory.join(format!(
+        "{visual_id}.{}.tmp",
+        crate::orchestration_engine::uuid_v4()
+    ));
+    std::fs::write(&temporary_path, draft.source.as_bytes())
+        .map_err(|error| format!("The visual could not be saved: {error}"))?;
+    if let Err(error) = std::fs::rename(&temporary_path, &file_path) {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(format!("The visual could not be saved: {error}"));
+    }
+    // Only a file this call created is removed on failure: an identical
+    // retry would share the id, and its earlier success must keep its page.
+    let discard_new_file = || {
+        if !existed {
+            let _ = std::fs::remove_file(&file_path);
+        }
+    };
+    // Stop may have ended the turn while the page was written; a stopped
+    // turn must not gain a row.
+    if active_caller_turn(thread_id).as_deref() != Some(turn_id.as_str()) {
+        discard_new_file();
+        return Err("Visuals can only be shown during an active turn.".into());
+    }
+    if let Err(error) = crate::acp_runner::append_activity(
+        &conn,
+        thread_id,
+        &turn_id,
+        "neutral",
+        INLINE_VISUAL_ACTIVITY_KIND,
+        &draft.title,
+        &payload_json,
+    ) {
+        discard_new_file();
+        return Err(format!("The visual could not be shown: {}", error.0));
+    }
+    let embed = format!("```{}\n{}\n```", INLINE_VISUAL_EMBED_FENCE, visual_id);
+    let message = format!(
+        "Place the visual in your reply by writing this block on its own lines where it belongs:\n{embed}\nState the key finding in words around it; do not describe the visual or say where it is."
+    );
+    Ok(json!({
+        "visualId": visual_id,
+        "title": draft.title,
+        "embed": embed,
+        "message": message,
+    }))
+}
+
 fn active_caller_turn(thread_id: &str) -> Option<String> {
     let conn = crate::orchestration_engine::open_state_rw().ok()?;
     conn.query_row(
@@ -4639,6 +4884,7 @@ pub(crate) fn call_synara_tool(
         }
         "synara_remember" | "synara_recall_memories" | "synara_confirm_memory" | "synara_forget_memory" | "synara_memory_status" => call_mind_tool(name, args, caller_thread),
         "synara_list_todos" => list_todos(args, caller_thread),
+        "synara_show_visual" => show_visual_tool(args, caller_thread),
         "synara_create_todo" => create_todo(args, caller_thread),
         "synara_update_todo" => update_todo(args, caller_thread),
         "synara_list_threads" => list_threads(args, caller_thread),
@@ -4751,6 +4997,76 @@ mod tests {
             "release-schedule"
         );
         assert_eq!(sanitize_memory_title("a\n\tb"), "a b");
+    }
+
+    #[test]
+    fn inline_visual_rejects_bad_spec() {
+        let unknown_block = json!({"title": "Bad", "blocks": [{"type": "gauge"}]});
+        let error =
+            read_inline_visual_draft(&unknown_block).expect_err("unknown block is rejected");
+        assert!(error.contains("Invalid blocks"), "unexpected error: {error}");
+
+        let empty_blocks = json!({"title": "Bad", "blocks": []});
+        assert!(read_inline_visual_draft(&empty_blocks).is_err());
+
+        let both_sources = json!({
+            "title": "Bad",
+            "blocks": [{"type": "markdown", "text": "x"}],
+            "html": "<p>x</p>",
+        });
+        let error = read_inline_visual_draft(&both_sources).expect_err("both sources are rejected");
+        assert!(
+            error.contains("exactly one"),
+            "unexpected error: {error}"
+        );
+
+        let empty_title = json!({"title": "  ", "html": "<p>x</p>"});
+        let error = read_inline_visual_draft(&empty_title).expect_err("empty title is rejected");
+        assert!(
+            error.contains("non-empty"),
+            "unexpected error: {error}"
+        );
+
+        let valid = json!({
+            "title": "Latency",
+            "blocks": [{"type": "markdown", "text": "Hello"}],
+        });
+        let draft = read_inline_visual_draft(&valid).expect("spec draft is valid");
+        assert_eq!(draft.format, InlineVisualFormat::Components);
+        assert_eq!(draft.height, INLINE_VISUAL_DEFAULT_HEIGHT);
+        assert_eq!(draft.title, "Latency");
+    }
+
+    #[test]
+    fn inline_visual_rejects_oversized_html() {
+        let oversized = json!({
+            "title": "Huge",
+            "html": format!("<html>{}</html>", "x".repeat(INLINE_VISUAL_MAX_HTML_BYTES)),
+        });
+        let error = read_inline_visual_draft(&oversized).expect_err("oversized html is rejected");
+        assert!(error.contains("KiB"), "unexpected error: {error}");
+
+        let out_of_bounds = json!({"title": "Tall", "html": "<p>x</p>", "height": 5_000});
+        let error =
+            read_inline_visual_draft(&out_of_bounds).expect_err("out-of-bounds height is rejected");
+        assert!(error.contains("height"), "unexpected error: {error}");
+
+        let valid = json!({"title": "Ok", "html": "<p>hello</p>"});
+        let draft = read_inline_visual_draft(&valid).expect("html draft is valid");
+        assert_eq!(draft.format, InlineVisualFormat::Html);
+        assert_eq!(draft.height, INLINE_VISUAL_DEFAULT_HEIGHT);
+        assert_eq!(draft.byte_length, "<p>hello</p>".len() as i64);
+    }
+
+    #[test]
+    fn inline_visual_requires_caller_thread() {
+        let args = json!({"title": "Ok", "html": "<p>hello</p>"});
+        let error =
+            show_visual_tool(&args, None).expect_err("a caller thread is required");
+        assert!(
+            error.contains("thread-scoped caller"),
+            "unexpected error: {error}"
+        );
     }
 }
 
