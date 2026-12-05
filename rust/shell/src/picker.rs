@@ -225,6 +225,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
                     text_input(&s.picker_search, type_::BODY)
                         .key("picker-search-input")
                         .w_full()
+                        .on_edit(|s: &mut ShellState| &mut s.picker_search)
                         .placeholder("Search models", t.muted_foreground),
                 ),
         )

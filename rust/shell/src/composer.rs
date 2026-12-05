@@ -105,6 +105,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
         .key("prompt")
         .w_full()
         .placeholder(placeholder, t.muted_foreground)
+        .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() {
