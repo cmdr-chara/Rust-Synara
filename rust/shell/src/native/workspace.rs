@@ -4114,7 +4114,19 @@ impl Native {
                                             ),
                                     );
                                 }
-                                bars.into_any_element()
+                                // Upstream chip: the effort word in muted text
+                                // precedes the bars ("SWE 2.1 Medium ▪▪▪").
+                                crate::rtl::h_flex_dir()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(eff_muted)
+                                            .child(effort_label(&effort_value)),
+                                    )
+                                    .child(bars)
+                                    .into_any_element()
                             } else {
                                 div()
                                     .text_size(px(12.))
