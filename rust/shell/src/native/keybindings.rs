@@ -405,6 +405,9 @@ impl Native {
         // Upstream ComposerModelPicker: mod+1..9 picks the nth *visible* row
         // while the picker is open (capture-phase; the sidebar's thread-jump
         // chord yields to it).
+        if self.model_picker_open {
+            eprintln!("CHORD-DEBUG key={} plat={} ctrl={} alt={} shift={}", event.keystroke.key, m.platform, m.control, m.alt, m.shift);
+        }
         // Upstream: Tab walks the provider tabs instead of leaving (and
         // closing) the menu; shift+Tab cycles backwards.
         if self.model_picker_open && event.keystroke.key.as_str() == "tab" && !m.platform && !m.control && !m.alt && !m.function {
