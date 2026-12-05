@@ -48,6 +48,7 @@ mod state {
         pub id: String,
         pub title: String,
         pub project_id: String,
+        pub preview: String,
     }
 
     pub struct ProjectRow {
@@ -165,6 +166,11 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            preview: r
+                                .get("latestReplyPreview")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
                         })
                     })
                     .collect()
@@ -178,7 +184,13 @@ use state::ShellState;
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
 fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: String, k: &Kit) -> El {
-    let subtitle = if project.is_empty() { String::new() } else { project };
+    let subtitle = if project.is_empty() {
+        t.preview.clone()
+    } else if t.preview.is_empty() {
+        project.clone()
+    } else {
+        format!("{}  ·  {}", t.preview, project)
+    };
     let mut card = col().key(format!("thread-{}", t.id))
         .px(8.0)
         .py(6.0)
