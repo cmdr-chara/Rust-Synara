@@ -2177,7 +2177,7 @@ impl Native {
                 .unwrap_or_default();
             let _ = panel_bg;
             let panel = v_flex()
-                .w(px(300.))
+                .w(px(296.))
                 .rounded(px(14.))
                 .border_1()
                 .border_color(theme.border.opacity(0.6))
