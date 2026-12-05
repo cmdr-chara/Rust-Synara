@@ -2510,11 +2510,36 @@ impl Native {
                             crate::rtl::h_flex_dir()
                                 .w_full()
                                 .items_center()
-                                .child(
-                                    div().w(px(24.)).child(
-                                        svg_icon(icons::ZAP).size(px(14.)).text_color(muted_fg),
-                                    ),
-                                )
+                                .child({
+                                    // Upstream FastModeToggle in the slider card's left
+                                    // cell: a zap toggle when the provider supports fast
+                                    // mode, a spacer otherwise. Fast mode is a devin-family
+                                    // (SWE) capability in the shell's provider set.
+                                    let fast_capable =
+                                        picker_provider == "devin" || picker_provider == "devinCloud";
+                                    if fast_capable {
+                                        let fast_on = self.fast_mode;
+                                        let weak_ft = cx.weak_entity();
+                                        div()
+                                            .w(px(24.))
+                                            .id("picker-fast-toggle")
+                                            .cursor_pointer()
+                                            .child(
+                                                svg_icon(icons::ZAP).size(px(14.)).text_color(
+                                                    if fast_on { accent_orange } else { muted_fg },
+                                                ),
+                                            )
+                                            .on_click(move |_, _w, cx| {
+                                                let _ = weak_ft.update(cx, |this, cx| {
+                                                    let next = !this.fast_mode;
+                                                    this.commit_fast_mode(next, cx);
+                                                });
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        div().w(px(24.)).into_any_element()
+                                    }
+                                })
                                 .child(
                                     div()
                                         .flex_1()
