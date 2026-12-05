@@ -127,21 +127,26 @@ impl Client {
             })
             .unwrap_or_else(|| "rectoken".to_string());
         let bootstrap_body = json!({"credential": credential}).to_string();
-        let cookie = agent
+        let bootstrap_resp = agent
             .post(&format!("{base}/api/auth/bootstrap"))
             .set("Origin", base)
             .set("Content-Type", "application/json")
-            .send_string(&bootstrap_body)
+            .send_string(&bootstrap_body);
+        eprintln!("ws_client: bootstrap resp err={:?}", bootstrap_resp.as_ref().err().map(|e| e.to_string()));
+        let cookie = bootstrap_resp
             .ok()
             .and_then(|r| {
-                r.all("set-cookie")
-                    .into_iter()
+                let all = r.all("set-cookie");
+                eprintln!("ws_client: set-cookie count={}", all.len());
+                all.into_iter()
                     .next()
                     .map(|c| c.split(';').next().unwrap_or("").to_string())
             });
+        eprintln!("ws_client: cookie present={}", cookie.is_some());
         let token = cookie
             .as_ref()
             .and_then(|cookie| Self::websocket_token_for_cookie(&agent, base, cookie));
+        eprintln!("ws_client: token present={}", token.is_some());
         (cookie, token.unwrap_or_else(|| "rectoken".to_string()))
     }
 
