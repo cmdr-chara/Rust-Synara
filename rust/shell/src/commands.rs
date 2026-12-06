@@ -604,6 +604,8 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             s.selected_thread = Some(tid);
             s.messages.clear();
             s.status = "loading thread…".into();
+            // upstream navigates to the thread route regardless of origin surface
+            s.surface = "chat".into();
             // upstream reveals the active thread in the sidebar list
             s.sidebar_chats_open = true;
         }
