@@ -3338,11 +3338,112 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "archive" => col().key("sb-archive")
             .gap(4.0)
-            .child(set_subhead("Archive", k))
-            .child(set_card("sb-archive-main", k, vec![
-                settings_row("No archived threads", "", k),
-                settings_caption("Archived threads are hidden from the sidebar but keep their chat history. Unarchive them any time.", k),
+            .child(
+                col().key("sb-archive-empty")
+                    .w_full()
+                    .py(28.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        el().key("sb-archive-icon")
+                            .w(28.0).h(28.0).center()
+                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 15.0).color(k.c.text_faint)),
+                    )
+                    .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
+            )
+            .child(set_subhead("Automatic archiving", k))
+            .child(set_card("sb-archive-auto", k, vec![
+                set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, toggles),
             ]))
+            .into(),
+        "profile" => col().key("sb-profile")
+            .gap(4.0)
+            .child(set_subhead("Synara account", k))
+            .child(set_card("sb-profile-account", k, vec![
+                settings_row("Account", "Not signed in", k),
+                settings_caption("Sign in to sync your profile and share your stats.", k),
+            ]))
+            .child(set_subhead("Activity insights", k))
+            .child(set_card("sb-profile-stats", k, vec![
+                settings_row("Lifetime tokens", "\u{2014}", k),
+                settings_row("Total prompts", "\u{2014}", k),
+                settings_row("Current streak", "\u{2014}", k),
+                settings_row("Longest streak", "\u{2014}", k),
+                settings_row("Peak day", "\u{2014}", k),
+                settings_row("Most used provider", "\u{2014}", k),
+                settings_row("Total threads", "\u{2014}", k),
+                settings_row("Total skills used", "\u{2014}", k),
+                settings_caption("Claude token totals use verifiable records. Older history and other providers are estimates.", k),
+            ]))
+            .into(),
+        "accounts" => col().key("sb-accounts")
+            .gap(4.0)
+            .child(set_subhead("Accounts", k))
+            .child(set_card("sb-accounts-main", k, vec![
+                settings_row("Command Code", "Connected", k),
+                settings_row("Codex", "Not installed", k),
+                settings_row("Claude", "Not installed", k),
+                settings_caption("Enable an agent under Providers to add its accounts. Not installed agents can be installed under Providers to add their accounts.", k),
+            ]))
+            .child(set_card("sb-accounts-footnote", k, vec![
+                settings_caption("A chat stays on the account it started with. Pick the account for a new chat in the model picker.", k),
+            ]))
+            .into(),
+        "models" => {
+            let mut rows: Vec<El> = Vec::new();
+            for m in s_models.iter().take(20) {
+                rows.push(settings_row(&m.slug, &m.provider, k));
+            }
+            if s_models.is_empty() {
+                rows.push(settings_row("No models", "Connect a provider", k));
+            }
+            col().key("sb-models-wrap")
+                .gap(4.0)
+                .child(set_subhead("Generation defaults", k))
+                .child(set_card("sb-models-gen", k, vec![
+                    set_row_control("Source control writing style", "In each project, matches recent change descriptions and change request titles.", "Repository conventions", k),
+                    set_tog("models-attribution", "Add Synara attribution", "Adds a \"Created with Synara\" link to the end of pull request descriptions that Synara creates. Commits and branch names are never changed.", k, toggles),
+                    set_row_control("Git writing model", "Used for generated commit messages, PR titles, and branch names.", "GPT-6 Luna", k),
+                ]))
+                .child(set_subhead("Custom models", k))
+                .child(set_card("sb-models-custom", k, vec![
+                    set_row_control("Saved model slugs", "Add custom model slugs for supported providers.", "+ Add", k),
+                ]))
+                .child(set_subhead("Available models", k))
+                .child(set_card("sb-models-card", k, rows))
+                .into()
+        }
+        "skills" => col().key("sb-skills")
+            .gap(4.0)
+            .child(set_subhead("Portable skills", k))
+            .child(set_card("sb-skills-folder", k, vec![
+                settings_row("Synara skills folder", "0 of 0 skills enabled", k),
+                settings_caption("Skills placed here are available on every provider. When a provider already ships its own copy of a skill, that copy is used, otherwise Synara's copy is the fallback.", k),
+                settings_row("~/.synara/skills", "", k),
+            ]))
+            .child(set_subhead("Skills", k))
+            .child(set_card("sb-skills-list", k, vec![
+                settings_row("No skills found", "", k),
+                settings_caption("Add a skill folder containing a SKILL.md to the Synara skills folder above, or install skills for any supported provider.", k),
+            ]))
+            .into(),
+        "archive" => col().key("sb-archive")
+            .gap(4.0)
+            .child(
+                col().key("sb-archive-empty")
+                    .w_full()
+                    .py(28.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        el().key("sb-archive-icon")
+                            .w(28.0).h(28.0).center()
+                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 15.0).color(k.c.text_faint)),
+                    )
+                    .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
+            )
             .child(set_subhead("Automatic archiving", k))
             .child(set_card("sb-archive-auto", k, vec![
                 set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, toggles),
