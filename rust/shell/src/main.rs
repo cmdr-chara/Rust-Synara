@@ -3993,6 +3993,10 @@ fn main() {
                 return true;
             }
         }
+        if ev.is_command('m') {
+            s.picker_open = !s.picker_open;
+            return true;
+        }
         if ev.is_command(',') {
             s.surface = if s.surface == "settings" { "chat".into() } else { "settings".into() };
             return true;
