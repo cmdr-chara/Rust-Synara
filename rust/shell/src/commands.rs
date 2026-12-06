@@ -7,6 +7,7 @@ use crate::ws_client::Client;
 use rune::AppHandle;
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub enum ShellCommand {
@@ -81,6 +82,47 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             if s.selected_thread.as_deref() == Some(tid2.as_str()) {
                 crate::state::apply_thread_detail(s, &detail);
                 s.status = "connected".into();
+            }
+        });
+    }
+    // Safety net: upstream subscription events can be missed entirely when the
+    // turn starts and finishes before subscribeThread is live, leaving the
+    // transcript frozen at the pre-stream state. Poll the detail snapshot while
+    // the turn is active so the transcript always converges.
+    {
+        let client = client.clone();
+        let handle = handle.clone();
+        let payload = payload.clone();
+        std::thread::spawn(move || {
+            for iter in 0..120 {
+                std::thread::sleep(Duration::from_millis(1500));
+                let still_selected = {
+                    let (tx, rx) = channel();
+                    handle.update(move |s, _tx| {
+                        let sel = s.selected_thread.clone();
+                        let working = s.working;
+                        let _ = tx.send((sel, working));
+                    });
+                    rx.recv().unwrap_or((None, false))
+                };
+                let tid = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+                if still_selected.0.as_deref() != Some(tid) {
+                    break;
+                }
+                if let Some(detail) =
+                    client.call("orchestration.getThreadDetailSnapshot", payload.clone())
+                {
+                    let tid4 = tid.to_string();
+                    handle.update(move |s, _tx| {
+                        if s.selected_thread.as_deref() == Some(tid4.as_str()) {
+                            crate::state::apply_thread_detail(s, &detail);
+                        }
+                    });
+                }
+                if !still_selected.1 && iter >= 4 {
+                    // turn settled (after the startup grace window); stop polling
+                    break;
+                }
             }
         });
     }
