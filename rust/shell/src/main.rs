@@ -40,6 +40,7 @@ mod state {
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
         pub surface: String,
+        pub settings_section: String,
     }
 
     pub struct ToastRow {
@@ -93,6 +94,7 @@ mod state {
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
                 surface: "chat".into(),
+                settings_section: "general".into(),
             }
         }
     }
@@ -415,6 +417,11 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .size(32.0, 32.0)
                 .center()
                 .radius(8.0)
+                .on_press(move |s: &mut ShellState| {
+                    if i == 1 {
+                        s.surface = "settings".into();
+                    }
+                })
                 .child(rune::icon(*ic, 15.0).color(k.c.text_faint)),
         );
     }
@@ -1165,6 +1172,181 @@ fn synbot_surface(k: &Kit) -> El {
         .into()
 }
 
+fn settings_surface(s: &ShellState, k: &Kit) -> El {
+    // upstream settings: full-screen surface with its own nav sidebar (pinned
+    // group then titled groups) and a centered content column per section.
+    let groups: &[(&str, &[(&str, &str, &str)])] = &[
+        ("", &[
+            ("profile", "Profile", "Your account and sign-in details."),
+            ("accounts", "Accounts", "Provider accounts connected to Synara."),
+        ]),
+        ("Synara", &[
+            ("general", "General", "Startup, updates and workspace defaults."),
+            ("appearance", "Appearance", "Theme, font size and density."),
+            ("layout", "Layout", "Sidebar, panels and chat width."),
+            ("chats", "Chats", "Transcript and composer behavior."),
+            ("notifications", "Notifications", "Alerts and sounds."),
+            ("shortcuts", "Keyboard shortcuts", "Key bindings across the app."),
+        ]),
+        ("Agents", &[
+            ("providers", "Providers", "Coding agent providers and CLIs."),
+            ("models", "Models", "Default models and effort."),
+            ("skills", "Skills", "Reusable agent instructions."),
+        ]),
+        ("Connections", &[
+            ("usage", "Usage", "Provider usage and limits."),
+            ("connectors", "Connectors", "External services and integrations."),
+            ("devices", "Devices", "Computers connected to this workspace."),
+        ]),
+        ("Workspace", &[
+            ("worktrees", "Worktrees", "Worktree defaults and cleanup."),
+            ("archive", "Archive", "Archived threads and projects."),
+        ]),
+        ("System", &[
+            ("privacy", "Privacy", "Data collection and diagnostics."),
+            ("advanced", "Advanced", "Developer and experimental options."),
+            ("about", "About", "Version and credits."),
+        ]),
+    ];
+    let mut nav = col().key("settings-nav")
+        .w(220.0)
+        .h_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .px(10.0)
+        .py(12.0)
+        .gap(2.0)
+        .child(
+            text("Settings".to_string()).font(type_::TITLE).color(k.c.text_base),
+        )
+        .child(el().key("settings-nav-gap").h(8.0));
+    for (group_label, items) in groups {
+        if !group_label.is_empty() {
+            nav = nav
+                .child(el().key(format!("sg-{group_label}-gap")).h(10.0))
+                .child(
+                    text(group_label.to_string())
+                        .font(type_::SECTION)
+                        .color(k.c.text_faint),
+                )
+                .child(el().key(format!("sg-{group_label}-gap2")).h(2.0));
+        }
+        for (id, label, _desc) in *items {
+            let idstr = id.to_string();
+            let active = s.settings_section == *id;
+            let mut rowel = el().key(format!("settings-nav-{id}"))
+                .role("button")
+                .label(*label)
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .child(
+                    text(label.to_string())
+                        .font(type_::LABEL)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                );
+            if active {
+                rowel = rowel.fill(k.c.layer_02);
+            }
+            nav = nav.child(rowel.on_press(move |s: &mut ShellState| {
+                s.settings_section = idstr.clone();
+            }));
+        }
+    }
+    // content column: find active item metadata
+    let mut title = "General";
+    let mut desc = "";
+    for (_, items) in groups {
+        for (id, label, d) in *items {
+            if s.settings_section == *id {
+                title = label;
+                desc = d;
+            }
+        }
+    }
+    col().key("settings")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            row().key("settings-row")
+                .grow(1.0)
+                .w_full()
+                .child(nav)
+                .child(
+                    col().key("settings-content-scroll")
+                        .grow(1.0)
+                        .h_full()
+                        .items_center()
+                        .child(
+                            col().key("settings-content")
+                                .w_full()
+                                .max_w(640.0)
+                                .px(24.0)
+                                .py(24.0)
+                                .gap(6.0)
+                                .child(
+                                    text(title.to_string())
+                                        .font(rune::TextStyle::new(18.0, 500.0))
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(desc.to_string())
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_muted),
+                                )
+                                .child(el().key("settings-gap").h(14.0))
+                                .child(settings_body(&s.settings_section, k)),
+                        ),
+                ),
+        )
+        .into()
+}
+
+fn settings_body(section: &str, k: &Kit) -> El {
+    // per-section content: rows rendered in upstream's label-left/control-right shape.
+    match section {
+        "appearance" => col().key("sb-appearance")
+            .gap(4.0)
+            .child(settings_row("Theme", "System", k))
+            .child(settings_row("Font size", "13", k))
+            .child(settings_row("Density", "Comfortable", k))
+            .into(),
+        "general" => col().key("sb-general")
+            .gap(4.0)
+            .child(settings_row("Open at login", "Off", k))
+            .child(settings_row("Check for updates", "Automatic", k))
+            .into(),
+        "about" => col().key("sb-about")
+            .gap(4.0)
+            .child(settings_row("Version", "0.1.0", k))
+            .into(),
+        _ => col().key(format!("sb-{section}"))
+            .child(
+                text("Nothing here yet.".to_string())
+                    .font(type_::LABEL)
+                    .color(k.c.text_faint),
+            )
+            .into(),
+    }
+}
+
+fn settings_row(label: &str, value: &str, k: &Kit) -> El {
+    row().key(format!("sr-{label}"))
+        .w_full()
+        .py(8.0)
+        .items_center()
+        .child(
+            el().key(format!("sr-{label}-l")).grow(1.0).child(
+                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+            ),
+        )
+        .child(
+            text(value.to_string()).font(type_::LABEL).color(k.c.text_muted),
+        )
+        .into()
+}
+
 fn placeholder_surface(name: &str, k: &Kit) -> El {
     col().key(format!("surface-{name}"))
         .grow(1.0)
@@ -1209,6 +1391,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         "automations" => automations_surface(&k),
                         "hubs" => hubs_surface(&k),
                         "synbot" => synbot_surface(&k),
+                        "settings" => settings_surface(s, &k),
                         other => placeholder_surface(other, &k),
                     }
                 } else {
