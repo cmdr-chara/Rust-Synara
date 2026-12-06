@@ -75,6 +75,8 @@ mod state {
         pub automation_dialog_open: bool,
         pub automation_delete_confirm: Option<String>,
         pub automation_edit_name: rune::TextEdit,
+        pub automation_schedule_kind: String,
+        pub automation_schedule_menu_open: bool,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -227,6 +229,8 @@ mod state {
             automation_dialog_open: false,
             automation_delete_confirm: None,
             automation_edit_name: rune::TextEdit::new(""),
+            automation_schedule_kind: "hourly".to_string(),
+            automation_schedule_menu_open: false,
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5175,12 +5179,28 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         .child(text(project_name).font(type_::LABEL).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
                 )
-                .child(
+                .child({
+                    let kind_label = match s.automation_schedule_kind.as_str() {
+                        "manual" => "Manual",
+                        "once" => "Once",
+                        "hourly" => "Hourly",
+                        "daily" => "Daily",
+                        "weekdays" => "Weekdays",
+                        "weekly" => "Weekly",
+                        "custom" => "Custom",
+                        "cron" => "Cron",
+                        _ => "Hourly",
+                    };
                     row().key("automation-chip-schedule")
+                        .role("button")
+                        .label("Schedule")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text("Hourly".to_string()).font(type_::LABEL).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
-                )
+                        .child(text(kind_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_schedule_menu_open = !s.automation_schedule_menu_open;
+                        })
+                })
                 .child(el().key("automation-dialog-footer-spacer").grow(1.0))
                 .child(
                     el().key("automation-dialog-cancel")
@@ -5208,13 +5228,13 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                             let prompt = s.automation_prompt_input.text.clone();
                             let project = s.projects.first().map(|p| p.id.clone()).unwrap_or_default();
                             if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt));
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone()));
                             }
                         }),
                 ),
         );
     // upstream modal: dim backdrop + centered card. default window 1200x800, card 768 wide.
-    el().key("automation-dialog-overlay")
+    let mut root = el().key("automation-dialog-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w(1200.0)
         .h(800.0)
@@ -5223,8 +5243,60 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
             el().key("automation-dialog-pos")
                 .pin(Some(216.0), Some(110.0), None, None)
                 .child(card),
-        )
-        .into()
+        );
+    if s.automation_schedule_menu_open {
+        let kinds: [(&str, &str); 8] = [
+            ("manual", "Manual"),
+            ("once", "Once"),
+            ("hourly", "Hourly"),
+            ("daily", "Daily"),
+            ("weekdays", "Weekdays"),
+            ("weekly", "Weekly"),
+            ("custom", "Custom"),
+            ("cron", "Cron"),
+        ];
+        let mut menu = col().key("automation-schedule-menu")
+            .w(160.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (value, label) in kinds {
+            let selected = s.automation_schedule_kind == value;
+            let v = value.to_string();
+            menu = menu.child(
+                row().key(format!("automation-schedule-{value}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-schedule-label-{value}")).grow(1.0).child(
+                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-schedule-no-{value}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_schedule_kind = v.clone();
+                        s.automation_schedule_menu_open = false;
+                    }),
+            );
+        }
+        // the schedule chip sits in the dialog footer; card is pinned at (216,110) and
+        // the footer row lands near y 690, so the menu opens just above it.
+        root = root.child(
+            el().key("automation-schedule-menu-pos")
+                .pin(Some(340.0), Some(420.0), None, None)
+                .child(menu),
+        );
+    }
+    root.into()
 }
 
 fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {

@@ -24,7 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
-    CreateAutomation(String, String, String),
+    CreateAutomation(String, String, String, String),
     DeleteAutomation(String),
     UpdateAutomationFields(String, String, String),
     CreateTodo(String),
@@ -285,12 +285,44 @@ fn delete_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &
     }
 }
 
-fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str) {
+fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str) {
+    // schedule shapes mirror packages/contracts/src/automation.ts upstream.
+    let mut schedule = match schedule_kind {
+        "manual" => serde_json::json!({"type": "manual"}),
+        "once" => serde_json::json!({"type": "once", "runAt": "in 15 minutes"}),
+        "daily" => serde_json::json!({"type": "daily", "timeOfDay": "09:00"}),
+        "weekdays" => serde_json::json!({"type": "weekdays", "timeOfDay": "09:00"}),
+        "weekly" => serde_json::json!({"type": "weekly", "dayOfWeek": 1, "timeOfDay": "09:00"}),
+        "custom" => serde_json::json!({"type": "interval", "everySeconds": 1800}),
+        "cron" => serde_json::json!({"type": "cron", "expression": "0 9 * * *", "timezone": "UTC"}),
+        _ => serde_json::json!({"type": "interval", "everySeconds": 3600}),
+    };
+    if schedule_kind == "once" {
+        // upstream default: 15 minutes from now, ISO.
+        let run_at = {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 900;
+            let secs = now % 60; let mins = (now / 60) % 60; let hours = (now / 3600) % 24;
+            let days = now / 86400;
+            // civil-from-days (Howard Hinnant).
+            let z = days + 719468;
+            let era = if z >= 0 { z } else { z - 146096 } / 146097;
+            let doe = z - era * 146097;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let y = yoe + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let yy = if m <= 2 { y + 1 } else { y };
+            format!("{yy:04}-{m:02}-{d:02}T{hours:02}:{mins:02}:{secs:02}Z")
+        };
+        schedule = serde_json::json!({"type": "once", "runAt": run_at});
+    }
     let payload = serde_json::json!({
         "projectId": project_id,
         "name": name.trim(),
         "prompt": prompt,
-        "schedule": {"type": "interval", "everySeconds": 3600},
+        "schedule": schedule,
         "enabled": true,
         "modelSelection": {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
         "runtimeMode": "approval-required",
@@ -483,7 +515,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
-                ShellCommand::CreateAutomation(project, name, prompt) => create_automation(&client, &handle, &project, &name, &prompt),
+                ShellCommand::CreateAutomation(project, name, prompt, kind) => create_automation(&client, &handle, &project, &name, &prompt, &kind),
                 ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
