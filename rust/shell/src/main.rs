@@ -27,6 +27,7 @@ mod state {
         pub status: String,
         pub threads: Vec<ThreadRow>,
         pub projects: Vec<ProjectRow>,
+        pub spaces: Vec<(String, String)>,
         pub more_menu_open: bool,
         pub sidebar_hidden: bool,
         pub sidebar_chats_open: bool,
@@ -120,6 +121,7 @@ mod state {
                 status: "connecting…".into(),
                 threads: Vec::new(),
                 projects: Vec::new(),
+                spaces: Vec::new(),
                 more_menu_open: false,
                 sidebar_hidden: false,
                 sidebar_chats_open: false,
@@ -363,6 +365,24 @@ mod state {
                                 .unwrap_or("")
                                 .to_string(),
                         })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        s.spaces = snap
+            .get("spaces")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        Some((
+                            r.get("id")?.as_str()?.to_string(),
+                            r.get("title")
+                                .or_else(|| r.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Void")
+                                .to_string(),
+                        ))
                     })
                     .collect()
             })
@@ -3130,11 +3150,30 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 text("Spaces in the rail").font(type_::MONO_CAPTION).color(k.c.text_faint),
             ),
         )
-        .child(
-            el().key("more-no-spaces").px(10.0).py(3.0).child(
+        .children(if s.spaces.is_empty() {
+            vec![el().key("more-no-spaces").px(10.0).py(3.0).child(
                 text("No spaces yet").font(type_::LABEL).color(k.c.text_faint),
-            ),
-        )
+            ).into()]
+        } else {
+            s.spaces.iter().map(|(sid, sname)| {
+                let key = format!("space:{sid}");
+                row().key(format!("more-space-{sid}"))
+                    .role("button")
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .child(text(sname.clone()).font(type_::LABEL).color(k.c.text_base))
+                    .on_press(move |s: &mut ShellState| {
+                        if let Some(pos) = s.rail_pins.iter().position(|x| *x == key) {
+                            s.rail_pins.remove(pos);
+                        } else {
+                            s.rail_pins.push(key.clone());
+                        }
+                    })
+                    .into()
+            }).collect::<Vec<El>>()
+        })
         .child(el().key("more-sep-2").h(1.0).w_full().fill(k.c.border_base))
         .child(
             el().key("more-projects-label").px(10.0).py(3.0).child(
@@ -3150,7 +3189,6 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     }
     for p in &s.projects {
         let key = format!("project:{}", p.id);
-        let pinned = s.rail_pins.contains(&key);
         let label = p.name.clone();
         panel = panel.child(
             row().key(format!("more-pin-{}", p.id))
@@ -3160,14 +3198,6 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .py(5.0)
                 .radius(6.0)
                 .items_center()
-                .child(
-                    el().key(format!("more-pin-box-{}", p.id))
-                        .size(10.0, 10.0)
-                        .radius(3.0)
-                        .border(1.0, k.c.border_base)
-                        .fill(if pinned { crate::theme::c("#cc7d5e") } else { Color::TRANSPARENT }),
-                )
-                .child(el().key(format!("more-pin-gap-{}", p.id)).w(8.0))
                 .child(text(label).font(type_::LABEL).color(k.c.text_base))
                 .on_press(move |s: &mut ShellState| {
                     if let Some(pos) = s.rail_pins.iter().position(|x| *x == key) {
@@ -3187,7 +3217,7 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
-                .child(text("Customize".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text("Customize…".to_string()).font(type_::LABEL).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.more_menu_open = false;
                 }),
