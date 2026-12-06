@@ -3313,15 +3313,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "devices" => col().key("sb-devices")
             .gap(4.0)
-            .child(set_subhead("This computer", k))
+            .child(set_subhead("Connections", k))
             .child(set_card("sb-devices-main", k, vec![
-                settings_row("This computer", "Active", k),
-                settings_caption("Computers connected to this workspace can run threads and share terminals.", k),
-            ]))
-            .child(set_subhead("Other computers", k))
-            .child(set_card("sb-devices-other", k, vec![
-                settings_row("Add a computer", "Pair", k),
-                settings_caption("Pair another computer to run threads on it from this workspace.", k),
+                settings_row("Unavailable in this build", "", k),
+                settings_caption("Remote connections require the Node 24 server runtime.", k),
             ]))
             .into(),
         "computer" => col().key("sb-computer")
