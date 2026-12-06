@@ -303,6 +303,24 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         usage_limit_recovery_last_reset_at, pull_requests_json, pending_approval_count, \
         pending_user_input_count, created_at, updated_at, deleted_at";
     let sql = format!("SELECT {cols} FROM projection_threads ORDER BY created_at, thread_id");
+    // Latest finished assistant text per thread for sidebar previews: the list
+    // snapshot strips heavy message rows, so the preview must be computed here.
+    let mut preview_by_thread: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT thread_id, text FROM projection_thread_messages          WHERE role = 'assistant' AND (is_streaming IS NULL OR is_streaming = 0)          ORDER BY created_at, message_id",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let (Ok(tid), Ok(text)) =
+                (row.get::<_, String>(0), row.get::<_, String>(1))
+            {
+                if !text.trim().is_empty() {
+                    preview_by_thread.insert(tid, text);
+                }
+            }
+        }
+    }
     let mut threads = query_objects(
         conn,
         &sql,
@@ -334,6 +352,9 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
             .unwrap_or(0);
         tobj.insert("hasPendingApprovals".into(), Value::Bool(approvals > 0));
         tobj.insert("hasPendingUserInput".into(), Value::Bool(user_inputs > 0));
+        if let Some(raw) = preview_by_thread.get(&tid) {
+            tobj.insert("latestReplyPreview".into(), preview_text_from_raw(raw));
+        }
 
         let session = {
             let sql = "SELECT thread_id, status, provider_name, provider_session_id, \
@@ -665,6 +686,10 @@ fn latest_reply_preview(messages: &[Value]) -> Value {
         }
     }
     let Some(raw) = best else { return Value::Null };
+    preview_text_from_raw(raw)
+}
+
+fn preview_text_from_raw(raw: &str) -> Value {
     let mut cleaned = String::with_capacity(raw.len().min(320));
     let mut in_fence = false;
     let mut last_ws = true;
@@ -721,7 +746,12 @@ fn to_thread_shell(thread: &Value) -> Value {
             shell.insert(k.clone(), v.clone());
         }
     }
-    shell.insert("latestReplyPreview".into(), preview);
+    // List snapshots carry no message rows (heavy keys are stripped), so the
+    // per-thread preview computed in load_threads must survive; only overwrite
+    // when real messages were present to compute from.
+    if !preview.is_null() || !shell.contains_key("latestReplyPreview") {
+        shell.insert("latestReplyPreview".into(), preview);
+    }
     shell.insert("pendingBackgroundTaskCount".into(), json!(0));
     Value::Object(shell)
 }
