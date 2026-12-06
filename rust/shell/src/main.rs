@@ -1355,6 +1355,19 @@ fn env_row(icon: &'static rune::Icon, label: &str, trailing: &str, k: &Kit) -> E
     r.into()
 }
 
+
+fn env_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream: the environment panel is a floating card anchored top-right
+    // below the chrome row, not a docked sidebar panel.
+    if !s.env_panel_open {
+        return el().key("env-overlay-none").w(0.0).h(0.0).into();
+    }
+    el().key("env-overlay")
+        .pin(None, Some(44.0), Some(10.0), None)
+        .child(env_panel(k))
+        .into()
+}
+
 fn env_panel(k: &Kit) -> El {
     // upstream right-hand environment panel verbatim from the live capture:
     // Automations tabs first, then Environment (local servers), Usage, Editor.
@@ -1375,13 +1388,12 @@ fn env_panel(k: &Kit) -> El {
             .into()
     };
     col().key("env-panel")
-        .w(264.0)
-        .h_full()
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-        .fill(k.c.layer_01)
+        .w(232.0)
+        .radius(12.0)
+        .border(1.0, k.c.border_base)
+        .fill(k.c.bg_base)
         .child(
             col().key("env-body")
-                .grow(1.0)
                 .px(10.0)
                 .py(10.0)
                 .gap(4.0)
@@ -3922,7 +3934,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let extras = extras_menu_overlay(s, &k);
     let account = account_popover(s, &k);
     let tour = tour_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour]);
+    let env = env_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
