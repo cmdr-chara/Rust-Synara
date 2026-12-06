@@ -2406,7 +2406,7 @@ fn codereview_surface(k: &Kit) -> El {
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(el().key("cr-spacer").grow(2.2)),
+                .child(el().key("cr-spacer").grow(3.0)),
         )
         .child(
             col().key("cr-main")
@@ -2417,7 +2417,7 @@ fn codereview_surface(k: &Kit) -> El {
                         .items_center()
                         .gap(6.0)
                         .child(rune::icon(&rune_theme_opencode::icons::BRANCH, 20.0).color(k.c.text_faint))
-                        .child(text("Select a pull request or issue").font(type_::TITLE).color(k.c.text_muted))
+                        .child(text("Select a pull request or issue").font(type_::TITLE).color(k.c.text_base))
                         .child(
                             text("Choose one from the sidebar to review it")
                                 .font(type_::LABEL)
