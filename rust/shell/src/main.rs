@@ -2071,7 +2071,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_row("Side chat expiry", "24 hours", k),
             ]))
             .into(),
-        "keyboard" => col().key("sb-keyboard")
+        "shortcuts" => col().key("sb-keyboard")
             .gap(4.0)
             .child(set_subhead("Threads", k))
             .child(set_card("sb-kb-threads", k, vec![
