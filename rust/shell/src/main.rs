@@ -2592,6 +2592,43 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
         .into()
 }
 
+fn set_row_shortcut(label: &str, caption: &str, keys: &str, k: &Kit) -> El {
+    // upstream keyboard-shortcuts row: bold label + caption, keycap capsule,
+    // then edit (pencil) and reset (trash) icon buttons.
+    row().key(format!("skc-{label}"))
+        .w_full()
+        .py(8.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col().key(format!("skc-{label}-l"))
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+        )
+        .child(
+            row().key(format!("skc-{label}-cap"))
+                .px(10.0)
+                .py(4.0)
+                .radius(7.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_01)
+                .child(text(keys.to_string()).font(type_::MONO_CAPTION).color(k.c.text_base)),
+        )
+        .child(
+            el().key(format!("skc-{label}-edit"))
+                .w(22.0).h(22.0).center()
+                .child(rune::icon(&rune_theme_opencode::icons::PENCIL_LINE, 11.0).color(k.c.text_muted)),
+        )
+        .child(
+            el().key(format!("skc-{label}-reset"))
+                .w(22.0).h(22.0).center()
+                .child(rune::icon(&rune_theme_opencode::icons::TRASH, 11.0).color(k.c.text_muted)),
+        )
+        .into()
+}
+
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
     // upstream settings row: bold label + wrapped caption left, capsule control right.
     row().key(format!("src-{label}"))
@@ -3053,23 +3090,23 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "shortcuts" => col().key("sb-keyboard")
             .gap(4.0)
             .child(set_card("sb-kb-main", k, vec![
-                set_row_control("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
-                set_row_control("Add project", "Open the Create project dialog to import a local folder.", "\u{21e7}\u{2318}O", k),
-                set_row_control("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", "\u{2318}K", k),
-                set_row_control("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", "\u{2325}\u{2318}U", k),
-                set_row_control("Import thread", "Bring an existing conversation into the current workspace.", "\u{2318}I", k),
-                set_row_control("Previous space", "Switch to the previous project space and restore its last working context.", "\u{2325}\u{2318}\u{2190}", k),
-                set_row_control("Next space", "Switch to the next project space and restore its last working context.", "\u{2325}\u{2318}\u{2192}", k),
-                set_row_control("New thread", "Start a fresh thread in the current project, or the most recent one.", "\u{2318}N", k),
-                set_row_control("New thread in latest project", "Jump back into the most recently used project with a new thread.", "\u{21e7}\u{2318}N", k),
-                set_row_control("New chat", "Open the empty chat landing view.", "\u{2325}\u{2318}N", k),
-                set_row_control("New terminal thread", "Create a thread that opens directly into terminal mode.", "\u{21e7}\u{2318}T", k),
-                set_row_control("New Claude thread", "Start a fresh thread with Claude selected.", "\u{2325}\u{2318}C", k),
-                set_row_control("New Codex thread", "Start a fresh thread with Codex selected.", "\u{2325}\u{2318}X", k),
-                set_row_control("Close tab", "Close the current thread tab.", "\u{2318}W", k),
-                set_row_control("Change model", "Open the composer model picker.", "\u{2318}M", k),
-                set_row_control("Send message", "Send the composer contents.", "\u{23ce}", k),
-                set_row_control("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
+                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
+                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", "\u{21e7}\u{2318}O", k),
+                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", "\u{2318}K", k),
+                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", "\u{2325}\u{2318}U", k),
+                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", "\u{2318}I", k),
+                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", "\u{2325}\u{2318}\u{2190}", k),
+                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", "\u{2325}\u{2318}\u{2192}", k),
+                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", "\u{2318}N", k),
+                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", "\u{21e7}\u{2318}N", k),
+                set_row_shortcut("New chat", "Open the empty chat landing view.", "\u{2325}\u{2318}N", k),
+                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", "\u{21e7}\u{2318}T", k),
+                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", "\u{2325}\u{2318}C", k),
+                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", "\u{2325}\u{2318}X", k),
+                set_row_shortcut("Close tab", "Close the current thread tab.", "\u{2318}W", k),
+                set_row_shortcut("Change model", "Open the composer model picker.", "\u{2318}M", k),
+                set_row_shortcut("Send message", "Send the composer contents.", "\u{23ce}", k),
+                set_row_shortcut("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
             ]))
             .into(),
         "usage" => col().key("sb-usage")
