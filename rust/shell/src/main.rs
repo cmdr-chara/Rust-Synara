@@ -35,6 +35,7 @@ mod state {
         pub rail_pins: Vec<String>,
         pub extras_menu_open: bool,
         pub account_popover_open: bool,
+        pub explorer_expanded: Vec<String>,
         pub extras_view: String,
         pub fast_mode: bool,
         pub settings_toggles: std::collections::HashMap<String, bool>,
@@ -92,6 +93,7 @@ mod state {
     pub struct ProjectRow {
         pub id: String,
         pub name: String,
+        pub root: String,
     }
 
     #[derive(Clone)]
@@ -126,6 +128,7 @@ mod state {
                 rail_pins: Vec::new(),
                 extras_menu_open: false,
                 account_popover_open: false,
+                explorer_expanded: Vec::new(),
             extras_view: "main".to_string(),
                 fast_mode: false,
                 settings_toggles: crate::default_layout_toggles(),
@@ -353,6 +356,11 @@ mod state {
                                 .or_else(|| r.get("name"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("Project")
+                                .to_string(),
+                            root: r
+                                .get("workspaceRoot")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
                                 .to_string(),
                         })
                     })
@@ -3690,11 +3698,100 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
             }
         }
         "browser" => dock_empty("browser", "No browser open", "Open a browser pane from a thread to preview pages here.", k),
-        "explorer" => dock_empty("explorer", "No files open", "Open the file explorer from a thread to browse its files.", k),
+        "explorer" => dock_explorer(s, k),
         "sidechat" => dock_empty("sidechat", "No side chats", "Side chats let you ask quick questions alongside a thread.", k),
         "device" => dock_empty("device", "No iOS Simulator", "Attach an iOS Simulator to preview your app here.", k),
         other => dock_empty(other, "Panel", "", k),
     }
+}
+
+fn explorer_rows(dir: &std::path::Path, depth: usize, expanded: &[String], k: &Kit, rows: &mut Vec<El>, budget: &mut usize) {
+    if depth > 4 || *budget == 0 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(|e| (e.file_type().map(|t| t.is_file()).unwrap_or(false), e.file_name()));
+    for entry in entries {
+        if *budget == 0 {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        *budget -= 1;
+        let path = entry.path();
+        let path_key = path.to_string_lossy().to_string();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let is_open = expanded.iter().any(|p| p == &path_key);
+        let indent = 8.0 + depth as f32 * 12.0;
+        let key = format!("fx-{path_key}");
+        let row = row().key(key)
+            .w_full()
+            .pl(indent)
+            .pr(8.0)
+            .py(2.5)
+            .gap(5.0)
+            .items_center()
+            .child(
+                rune::icon(
+                    if is_dir { &rune_theme_opencode::icons::CHEVRON_DOWN } else { &rune_theme_opencode::icons::FILE_DOCUMENT },
+                    if is_dir { 8.0 } else { 10.0 },
+                )
+                .color(k.c.text_faint),
+            )
+            .child(
+                el().key(format!("fxl-{path_key}")).shrink().child(
+                    text(name.clone()).font(type_::MONO_CAPTION).color(k.c.text_base).truncate(),
+                ),
+            );
+        if is_dir {
+            let pk = path_key.clone();
+            rows.push(
+                row.role("button").label(name).on_press(move |s: &mut ShellState| {
+                    if let Some(pos) = s.explorer_expanded.iter().position(|p| p == &pk) {
+                        s.explorer_expanded.remove(pos);
+                    } else {
+                        s.explorer_expanded.push(pk.clone());
+                    }
+                }).into(),
+            );
+            if is_open {
+                explorer_rows(&path, depth + 1, expanded, k, rows, budget);
+            }
+        } else {
+            rows.push(row.into());
+        }
+    }
+}
+
+fn dock_explorer(s: &ShellState, k: &Kit) -> El {
+    let root = s
+        .projects
+        .first()
+        .map(|p| p.root.clone())
+        .filter(|r| !r.is_empty());
+    let Some(root) = root else {
+        return dock_empty("explorer", "No files open", "Open the file explorer from a thread to browse its files.", k);
+    };
+    let mut rows: Vec<El> = Vec::new();
+    let mut budget = 200usize;
+    explorer_rows(std::path::Path::new(&root), 0, &s.explorer_expanded, k, &mut rows, &mut budget);
+    if rows.is_empty() {
+        return dock_empty("explorer", "No files open", "Open the file explorer from a thread to browse its files.", k);
+    }
+    let mut list = col().key("explorer-list").w_full().py(4.0);
+    for r in rows {
+        list = list.child(r);
+    }
+    col().key("explorer-scroll")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .child(list)
+        .into()
 }
 
 fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
