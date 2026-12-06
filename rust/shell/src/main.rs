@@ -2718,6 +2718,61 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         )
                         .into(),
                 )
+                .child(
+                    row().key("sr-lighttheme")
+                        .w_full()
+                        .py(8.0)
+                        .items_center()
+                        .child(
+                            el().key("sr-lt-l").grow(1.0).child(
+                                text("Light theme".to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ),
+                        )
+                        .child(
+                            el().key("sr-lt-import")
+                                .role("button")
+                                .label("Import theme")
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(9999.0)
+                                .border(1.0, k.c.border_base)
+                                .child(text("Import".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                        )
+                        .child(el().key("sr-lt-gap").w(6.0))
+                        .child(
+                            el().key("sr-lt-copy")
+                                .role("button")
+                                .label("Copy theme")
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(9999.0)
+                                .border(1.0, k.c.border_base)
+                                .child(text("Copy".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                        ),
+                )
+                .child(settings_caption("System is currently using this light slot.", k))
+                .child(
+                    row().key("sr-accent-preview")
+                        .w_full()
+                        .py(8.0)
+                        .items_center()
+                        .child(
+                            el().key("sr-ap-l").grow(1.0).child(
+                                text("Synara".to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ),
+                        )
+                        .child(
+                            el().key("sr-ap-pill")
+                                .px(10.0)
+                                .py(3.0)
+                                .radius(9999.0)
+                                .border(1.0, k.c.border_base)
+                                .child(text("Accent preview".to_string()).font(type_::MONO_CAPTION).color(crate::theme::c(if s_dark_theme { "#f2612d" } else { "#c74614" }))),
+                        ),
+                )
+                .child(color_capsule("sr-cap-accent", "Accent", if s_dark_theme { "#F2612D" } else { "#C74614" }, true, k))
+                .child(color_capsule("sr-cap-bg", "Background", if s_dark_theme { "#0E0E0E" } else { "#FFFFFF" }, false, k))
+                .child(color_capsule("sr-cap-fg", "Foreground", if s_dark_theme { "#F5F5F5" } else { "#000000" }, true, k))
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
                     seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
@@ -3263,6 +3318,36 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
     }
 }
 
+
+
+fn color_capsule(key: &str, label: &str, hex: &str, dark_fill: bool, k: &Kit) -> El {
+    // upstream appearance color row: the capsule is a swatch filled with the color
+    // itself, hex text contrasting (light text on dark swatches, dark on light).
+    let swatch = crate::theme::c(&hex.to_lowercase());
+    row().key(key)
+        .w_full()
+        .py(6.0)
+        .items_center()
+        .child(
+            el().key(format!("{key}-l")).grow(1.0).child(
+                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+            ),
+        )
+        .child(
+            el().key(format!("{key}-cap"))
+                .px(12.0)
+                .py(4.0)
+                .radius(9999.0)
+                .fill(swatch)
+                .border(1.0, k.c.border_base)
+                .child(
+                    text(hex.to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(if dark_fill { crate::theme::c("#f5f5f5") } else { crate::theme::c("#0e0e0e") }),
+                ),
+        )
+        .into()
+}
 
 fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
     let accent = crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" });
