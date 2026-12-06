@@ -1468,17 +1468,13 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
     }
     let _ = emitted;
     if s.working {
+        // upstream: plain shimmering text, text-ui-lg font-medium muted — no icon prefix
         list = list.child(
             row().key("working-row")
-                .gap(6.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_STAR, 12.0)
-                        .color(k.c.text_muted),
-                )
-                .child(
                     text("Thinking")
-                        .font(type_::BODY)
+                        .font(type_::SECTION)
                         .color(k.c.text_muted),
                 ),
         );
