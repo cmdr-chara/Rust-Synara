@@ -26,6 +26,7 @@ pub enum ShellCommand {
     RunAutomationNow(String),
     CreateAutomation(String, String, String),
     DeleteAutomation(String),
+    UpdateAutomationFields(String, String, String),
     CreateTodo(String),
     ToggleTodo(String, bool),
 }
@@ -261,6 +262,17 @@ fn run_automation_now(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: 
     }
 }
 
+fn update_automation_fields(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str, name: &str, prompt: &str) {
+    let mut payload = serde_json::json!({"id": id});
+    if !name.trim().is_empty() {
+        payload["name"] = serde_json::json!(name.trim());
+    }
+    payload["prompt"] = serde_json::json!(prompt);
+    if client.call_result("automation.update", payload).ok().flatten().is_some() {
+        fetch_automations(client, handle);
+    }
+}
+
 fn delete_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str) {
     if client.call_result("automation.delete", serde_json::json!({"id": id})).ok().flatten().is_some() {
         let id_owned = id.to_string();
@@ -473,6 +485,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
                 ShellCommand::CreateAutomation(project, name, prompt) => create_automation(&client, &handle, &project, &name, &prompt),
                 ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
+                ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {

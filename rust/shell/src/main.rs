@@ -74,6 +74,8 @@ mod state {
         pub automation_selected: Option<String>,
         pub automation_dialog_open: bool,
         pub automation_delete_confirm: Option<String>,
+        pub automation_edit_name: rune::TextEdit,
+        pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
         pub task_input: rune::TextEdit,
@@ -224,6 +226,8 @@ mod state {
             automation_selected: None,
             automation_dialog_open: false,
             automation_delete_confirm: None,
+            automation_edit_name: rune::TextEdit::new(""),
+            automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
             task_input: rune::TextEdit::new(""),
@@ -2608,6 +2612,8 @@ fn automation_status_icon<'a>(status: &str, enabled: bool) -> (&'static rune::Ic
 
 fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> El {
     let id = a.id.clone();
+    let row_name = a.name.clone();
+    let row_prompt = a.prompt.clone();
     let (icon, icon_kind) = automation_status_icon(&a.status, a.enabled);
     let icon_color = match icon_kind {
         "succeeded" => crate::theme::c("#22c55e"),
@@ -2650,6 +2656,8 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
         })
         .on_press(move |s: &mut ShellState| {
             s.automation_selected = Some(id.clone());
+            s.automation_edit_name = rune::TextEdit::new(&row_name);
+            s.automation_edit_prompt = rune::TextEdit::new(&row_prompt);
         })
         .into()
 }
@@ -2807,8 +2815,38 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                             col().key("automation-detail-heading-fields")
                                 .w(526.0)
                                 .gap(12.0)
-                                .child(text(a.name.clone()).font(rune::TextStyle::new(24.0, 400.0)).color(k.c.text_base))
-                                .child(text(a.prompt.clone()).font(rune::TextStyle::new(15.0, 400.0)).color(k.c.text_muted).w(526.0).wrap())
+                                .child(
+                                    rune::text_input(&s.automation_edit_name, rune::TextStyle::new(24.0, 400.0))
+                                        .key("automation-edit-name")
+                                        .w(526.0)
+                                        .color(k.c.text_base)
+                                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                                        .placeholder("Automation title", k.c.text_muted)
+                                        .on_edit(|s: &mut ShellState| &mut s.automation_edit_name)
+                                        .on_submit(|s: &mut ShellState, _tx| {
+                                            if let Some(id) = s.automation_selected.clone() {
+                                                let name = s.automation_edit_name.text.clone();
+                                                let prompt = s.automation_edit_prompt.text.clone();
+                                                crate::commands::send(crate::commands::ShellCommand::UpdateAutomationFields(id, name, prompt));
+                                            }
+                                        })
+                                )
+                                .child(
+                                    rune::text_input(&s.automation_edit_prompt, rune::TextStyle::new(15.0, 400.0))
+                                        .key("automation-edit-prompt")
+                                        .w(526.0)
+                                        .color(k.c.text_muted)
+                                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                                        .placeholder("Add prompt", k.c.text_muted)
+                                        .on_edit(|s: &mut ShellState| &mut s.automation_edit_prompt)
+                                        .on_submit(|s: &mut ShellState, _tx| {
+                                            if let Some(id) = s.automation_selected.clone() {
+                                                let name = s.automation_edit_name.text.clone();
+                                                let prompt = s.automation_edit_prompt.text.clone();
+                                                crate::commands::send(crate::commands::ShellCommand::UpdateAutomationFields(id, name, prompt));
+                                            }
+                                        })
+                                )
                                 .child(text("Run on this computer. Keep Synara running on that computer.".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted))
                                 .child(el().key("automation-save-status-space").h(16.0)),
                         ),
