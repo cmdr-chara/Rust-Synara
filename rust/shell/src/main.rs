@@ -1933,6 +1933,15 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         .py(12.0)
         .gap(2.0)
         .child(
+            el().key("settings-title")
+                .w_full()
+                .px(8.0)
+                .pb(6.0)
+                .child(
+                    text("Settings").font(rune::TextStyle::new(20.0, 700.0)).color(k.c.text_base),
+                ),
+        )
+        .child(
             el().key("settings-search")
                 .w_full()
                 .px(8.0)
@@ -2093,6 +2102,65 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
                 ),
         )
         .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+        .into()
+}
+
+fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
+    // upstream settings row: bold label + wrapped caption left, capsule control right.
+    row().key(format!("src-{label}"))
+        .w_full()
+        .py(8.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col().key(format!("src-{label}-l"))
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+        )
+        .child(
+            row().key(format!("src-{label}-c"))
+                .px(10.0)
+                .py(4.0)
+                .radius(7.0)
+                .border(1.0, k.c.border_base)
+                .child(text(control.to_string()).font(type_::LABEL).color(k.c.text_base)),
+        )
+        .into()
+}
+
+fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize, k: &Kit) -> El {
+    // upstream segmented-control row: label+caption left, joined segments right.
+    let mut seg = row().key(format!("srs-{label}-c"));
+    for (i, opt) in options.iter().enumerate() {
+        let on = i == active;
+        seg = seg.child(
+            el().key(format!("srs-{label}-{opt}"))
+                .px(9.0)
+                .py(4.0)
+                .border(1.0, k.c.border_base)
+                .fill(if on { k.c.layer_03 } else { k.c.layer_01 })
+                .child(
+                    text(opt.to_string())
+                        .font(type_::LABEL)
+                        .color(if on { k.c.text_base } else { k.c.text_muted }),
+                ),
+        );
+    }
+    row().key(format!("srs-{label}"))
+        .w_full()
+        .py(8.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col().key(format!("srs-{label}-l"))
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+        )
+        .child(seg)
         .into()
 }
 
@@ -2263,15 +2331,25 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         }
         "general" => col().key("sb-general")
             .gap(4.0)
-            .child(settings_group_header("New threads", k))
-            .child(settings_row("Default thread mode", "Local", k))
-            .child(settings_caption("Pick the default workspace mode for newly created draft threads.", k))
-            .child(settings_group_header("Time", k))
-            .child(settings_row("Time format", "System default", k))
-            .child(settings_caption("System default follows your browser or OS clock preference.", k))
-            .child(settings_group_header("Getting started", k))
-            .child(settings_row("Open welcome tour", "Open", k))
-            .child(settings_caption("Replay the first-run setup: agents, account, iPhone pairing, and first project.", k))
+            .child(set_subhead("New chats", k))
+            .child(set_card("sb-gen-newchats", k, vec![
+                set_row_control("Agent and account", "New chats start on this account until you pick another in the model picker. After that they reuse your most recent choice.", "Codex", k),
+                set_row_control("New threads", "Pick the default workspace mode for newly created draft threads.", "Local", k),
+            ]))
+            .child(set_subhead("Power", k))
+            .child(set_card("sb-gen-power", k, vec![
+                set_row_segmented("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", &["On", "Agent", "Off"], 2, k),
+            ]))
+            .child(settings_caption("Off · Idle", k))
+            .child(set_subhead("Time", k))
+            .child(set_card("sb-gen-time", k, vec![
+                set_row_control("Time format", "System default follows your browser or OS clock preference.", "System default", k),
+            ]))
+            .child(set_subhead("Getting started", k))
+            .child(set_card("sb-gen-start", k, vec![
+                set_row_control("Welcome tour", "Replay the first-run setup: agents, account, iPhone pairing, and first project.", "Open welcome tour", k),
+                set_row_control("App tour", "See where Activity, Tasks, Inbox, and Code review live.", "Replay tour", k),
+            ]))
             .into(),
         "notifications" => col().key("sb-notifications")
             .gap(4.0)
