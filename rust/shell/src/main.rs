@@ -38,6 +38,7 @@ mod state {
         pub appearance_density: usize,
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
+        pub attachments: Vec<String>,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -109,6 +110,7 @@ mod state {
             appearance_density: 1,
             appearance_chat_width: 0,
             appearance_bg_style: 0,
+            attachments: Vec::new(),
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -2387,9 +2389,19 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     }
     panel = panel.child(
         menu_row("files", &rune_theme_opencode::icons::FILE_DOCUMENT, "Files", k, "")
-            .on_press(|s: &mut ShellState| {
-                // platform file dialog is a framework gap; the row is wired when one lands.
+            .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
                 s.extras_menu_open = false;
+                let options = rune::FileDialogOptions::default();
+                tx.open_files(options, |s: &mut ShellState, result, _| {
+                    if let Ok(Some(paths)) = result {
+                        for p in paths {
+                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                            if !s.attachments.contains(&name) {
+                                s.attachments.push(name);
+                            }
+                        }
+                    }
+                });
             }),
     );
     panel = panel.child(

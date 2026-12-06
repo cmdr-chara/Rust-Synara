@@ -250,6 +250,36 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 )
         });
 
+    let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
+    let mut has_chips = false;
+    for (i, name) in s.attachments.iter().enumerate() {
+        has_chips = true;
+        let nm = name.clone();
+        chips = chips.child(
+            row().key(format!("composer-attach-{i}"))
+                .px(8.0)
+                .py(3.0)
+                .gap(5.0)
+                .items_center()
+                .radius(9999.0)
+                .border(1.0, t.border)
+                .fill(t.chip_fill)
+                .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
+                .child(text(nm.clone()).font(type_::LABEL).color(t.foreground))
+                .child(
+                    text("\u{00d7}".to_string())
+                        .font(type_::LABEL)
+                        .color(t.muted_foreground),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
+                        s.attachments.remove(pos);
+                    }
+                }),
+        );
+    }
+    let attach_row: El = if has_chips { chips.into() } else { el().key("composer-attachments-none").into() };
+
     let editor = row().key("composer-editor")
         .px(14.0)
         .py(8.0)
@@ -321,7 +351,8 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .border(1.0, t.border)
                 .radius(COMPOSER_RADIUS)
                 .child(header)
-                .child(editor)
+                .child(attach_row)
+        .child(editor)
                 .child(footer),
         )
 }
