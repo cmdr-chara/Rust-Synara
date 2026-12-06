@@ -3,6 +3,7 @@
 
 mod appsnap;
 mod central_icons;
+mod provider_icons;
 mod rail_icons;
 mod logo;
 mod composer;
@@ -2527,13 +2528,17 @@ fn set_subhead(label: &str, k: &Kit) -> El {
 }
 
 
-fn set_tog_slim(key: &'static str, label: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
+fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
     let on = toggles.get(key).copied().unwrap_or(false);
-    row().key(format!("sts-{key}"))
+    let mut r = row().key(format!("sts-{key}"))
         .w_full()
         .py(5.0)
-        .items_center()
-        .child(
+        .gap(8.0)
+        .items_center();
+    if let Some(ic) = crate::provider_icons::named(icon_key) {
+        r = r.child(rune::icon(ic, 13.0).color(k.c.text_muted));
+    }
+    r.child(
             el().key(format!("sts-{key}-l")).grow(1.0).child(
                 text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
             ),
@@ -2848,6 +2853,17 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .py(8.0)
                         .gap(8.0)
                         .items_center()
+                        .child({
+                            let ik = match prov {
+                                "claudeAgent" => "claude",
+                                "commandcode" => "commandcode",
+                                other => other,
+                            };
+                            match crate::provider_icons::named(ik) {
+                                Some(ic) => rune::icon(ic, 14.0).color(k.c.text_muted).into(),
+                                None => el().key(format!("prov-{prov}-noicon")).w(14.0).into(),
+                            }
+                        })
                         .child(
                             col().key(format!("prov-{prov}-text"))
                                 .grow(1.0)
@@ -2972,15 +2988,15 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             )
             .child(set_subhead("Sidebar · up to 4 accounts", k))
             .child(set_card("sb-usage-providers", k, vec![
-                set_tog_slim("usage-side-codex", "Codex", k, toggles),
-                set_tog_slim("usage-side-claude", "Claude", k, toggles),
-                set_tog_slim("usage-side-cursor", "Cursor", k, toggles),
-                set_tog_slim("usage-side-antigravity", "Antigravity", k, toggles),
-                set_tog_slim("usage-side-grok", "Grok", k, toggles),
-                set_tog_slim("usage-side-droid", "Droid", k, toggles),
-                set_tog_slim("usage-side-opencode", "OpenCode", k, toggles),
-                set_tog_slim("usage-side-pi", "Pi", k, toggles),
-                set_tog_slim("usage-side-devin", "Devin", k, toggles),
+                set_tog_slim("usage-side-codex", "Codex", "codex", k, toggles),
+                set_tog_slim("usage-side-claude", "Claude", "claude", k, toggles),
+                set_tog_slim("usage-side-cursor", "Cursor", "cursor", k, toggles),
+                set_tog_slim("usage-side-antigravity", "Antigravity", "antigravity", k, toggles),
+                set_tog_slim("usage-side-grok", "Grok", "grok", k, toggles),
+                set_tog_slim("usage-side-droid", "Droid", "droid", k, toggles),
+                set_tog_slim("usage-side-opencode", "OpenCode", "opencode", k, toggles),
+                set_tog_slim("usage-side-pi", "Pi", "pi", k, toggles),
+                set_tog_slim("usage-side-devin", "Devin", "devin", k, toggles),
             ]))
             .child(set_subhead("Usage popovers", k))
             .child(set_card("sb-usage-popovers", k, vec![
