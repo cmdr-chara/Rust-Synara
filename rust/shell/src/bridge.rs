@@ -61,7 +61,9 @@ pub fn start(handle: AppHandle<ShellState>) {
                 }
                 if !failed.is_empty() {
                     let names: Vec<String> = failed.iter().map(|p| p.to_string()).collect();
+                    let names2 = names.clone();
                     handle.update(move |s, _tx| {
+                        s.providers_failed = names2.clone();
                         for (i, p) in names.iter().enumerate() {
                             if s.toasts.iter().any(|t| t.title.contains(p)) {
                                 continue;

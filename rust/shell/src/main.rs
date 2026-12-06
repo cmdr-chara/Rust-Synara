@@ -44,6 +44,7 @@ mod state {
         pub sidebar_mode: String,
         pub dock_panes: Vec<String>,
         pub dock_active: String,
+        pub providers_failed: Vec<String>,
     }
 
     pub struct ToastRow {
@@ -101,6 +102,7 @@ mod state {
                 sidebar_mode: "home".into(),
                 dock_panes: Vec::new(),
                 dock_active: String::new(),
+                providers_failed: Vec::new(),
             }
         }
     }
@@ -1391,14 +1393,14 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k)),
+                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models)),
                         ),
                 ),
         )
         .into()
 }
 
-fn settings_body(section: &str, k: &Kit) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption]) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => col().key("sb-appearance")
@@ -1407,6 +1409,44 @@ fn settings_body(section: &str, k: &Kit) -> El {
             .child(settings_row("Font size", "13", k))
             .child(settings_row("Density", "Comfortable", k))
             .into(),
+        "providers" => {
+            let mut listc = col().key("sb-providers").gap(2.0);
+            for (prov, label) in [
+                ("commandcode", "Command Code"),
+                ("codex", "Codex"),
+                ("devin", "Devin"),
+                ("claudeAgent", "Claude Agent"),
+            ] {
+                let failed = s_providers_failed.iter().any(|p| p == prov);
+                let nmodels = s_models.iter().filter(|m| m.provider == prov).count();
+                let status = if failed {
+                    "CLI is not installed or not on PATH.".to_string()
+                } else if nmodels > 0 {
+                    format!("Connected — {nmodels} models")
+                } else {
+                    "Connected".to_string()
+                };
+                listc = listc.child(
+                    row().key(format!("prov-{prov}"))
+                        .w_full()
+                        .py(8.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            col().key(format!("prov-{prov}-text"))
+                                .grow(1.0)
+                                .gap(2.0)
+                                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                                .child(
+                                    text(status)
+                                        .font(type_::LABEL)
+                                        .color(if failed { crate::theme::c("#f59e0b") } else { k.c.text_muted }),
+                                ),
+                        ),
+                );
+            }
+            listc.into()
+        }
         "general" => col().key("sb-general")
             .gap(4.0)
             .child(settings_row("Open at login", "Off", k))
