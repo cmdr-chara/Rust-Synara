@@ -1208,39 +1208,6 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         ),
                 ),
         )
-        .child(el().key("inbox-gap-3").h(24.0))
-        .child(
-            // upstream shows faint empty recap group skeletons in the middle area
-            col().key("inbox-recap-ghosts")
-                .w_full()
-                .gap(14.0)
-                .child(
-                    el().key("inbox-ghost-1")
-                        .w_full()
-                        .h(120.0)
-                        .radius(12.0)
-                        .border(1.0, k.c.border_base.alpha(0.5)),
-                )
-                .child(
-                    row().key("inbox-ghost-row")
-                        .w_full()
-                        .gap(14.0)
-                        .child(
-                            el().key("inbox-ghost-2")
-                                .grow(1.0)
-                                .h(88.0)
-                                .radius(12.0)
-                                .border(1.0, k.c.border_base.alpha(0.5)),
-                        )
-                        .child(
-                            el().key("inbox-ghost-3")
-                                .grow(1.0)
-                                .h(88.0)
-                                .radius(12.0)
-                                .border(1.0, k.c.border_base.alpha(0.5)),
-                        ),
-                ),
-        )
         .child(el().key("inbox-gap-4").h(24.0))
         .child(
             row().key("inbox-signin")
