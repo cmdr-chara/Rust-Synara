@@ -2664,6 +2664,13 @@ fn automation_status_icon<'a>(status: &str, enabled: bool) -> (&'static rune::Ic
     }
 }
 
+fn truncate_chars(text: &str, max: usize) -> String {
+    // rune does not ellipsize; overflowing text would spill outside the sidebar
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() { format!("{collected}\u{2026}") } else { collected }
+}
+
 fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> El {
     let id = a.id.clone();
     let row_name = a.name.clone();
@@ -2698,8 +2705,8 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
             col().key(format!("automation-copy-{}", a.id))
                 .grow(1.0)
                 .gap(2.0)
-                .child(text(a.name.clone()).font(rune::TextStyle::new(13.0, 400.0)).color(title_color))
-                .child(text(a.detail.clone()).font(rune::TextStyle::new(12.0, 400.0)).color(detail_color)),
+                .child(text(truncate_chars(&a.name, 30)).font(rune::TextStyle::new(13.0, 400.0)).color(title_color))
+                .child(text(truncate_chars(&a.detail, 34)).font(rune::TextStyle::new(12.0, 400.0)).color(detail_color)),
         )
         .child(if a.unread {
             el().key(format!("automation-unread-{}", a.id))
