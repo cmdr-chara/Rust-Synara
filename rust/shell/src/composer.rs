@@ -276,14 +276,19 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground)),
         )
         .child(
-            row().key("composer-access")
+            row().key("runtime-mode-chip")
+                .role("button")
+                .label("Runtime mode")
                 .gap(5.0)
                 .items_center()
                 .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.accent_orange))
-                .child(text("Full access".to_string()).font(type_::LABEL).color(t.accent_orange))
+                .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
                 .child(
                     rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 8.0).color(t.accent_orange),
-                ),
+                )
+                .on_press(|s: &mut ShellState| {
+                    s.runtime_menu_open = !s.runtime_menu_open;
+                }),
         )
         .child(el().key("footer-spacer").grow(1.0))
         .child(model_chip(s, t))
