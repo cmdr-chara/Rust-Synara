@@ -75,7 +75,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                     handle.update(move |s, _tx| {
                         s.providers_failed = names2.clone();
                         for (i, p) in names.iter().enumerate() {
-                            if s.toasts.iter().any(|t| t.title.contains(p)) {
+                            if s.toasts.iter().any(|t| t.title.contains(provider_display(p))) {
                                 continue;
                             }
                             s.toasts.push(crate::state::ToastRow {

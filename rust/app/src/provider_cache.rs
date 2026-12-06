@@ -3102,14 +3102,18 @@ fn probe_cli_version(binary: &str) -> Option<String> {
 }
 
 fn npm_latest_version(pkg: &str) -> Option<String> {
+    // curl rather than reqwest::blocking: the refresh runs on a tokio worker,
+    // where a blocking client panics on its nested runtime.
     let encoded = pkg.replace('/', "%2F");
     let url = format!("https://registry.npmjs.org/{encoded}/latest");
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
+    let out = std::process::Command::new("curl")
+        .args(["-sf", "--max-time", "8", &url])
+        .output()
         .ok()?;
-    let body = client.get(&url).send().ok()?.text().ok()?;
-    let v: Value = serde_json::from_str(&body).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
     v.get("version").and_then(Value::as_str).map(str::to_string)
 }
 
@@ -3136,9 +3140,43 @@ fn is_newer_version(installed: &str, latest: &str) -> bool {
     false
 }
 
+/// upstream providerMaintenance.ts binary names; providers probed even when no
+/// snapshot exists yet (the rust port previously only re-probed existing files).
+fn cli_provider_seeds() -> Vec<(&'static str, &'static str, &'static str)> {
+    // (provider, displayName, default binary)
+    vec![
+        ("codex", "Codex", "codex"),
+        ("claude", "Claude", "claude"),
+        ("antigravity", "Antigravity", "agy"),
+        ("droid", "Droid", "droid"),
+        ("opencode", "OpenCode", "opencode"),
+        ("pi", "Pi", "pi"),
+        ("omp", "Oh My Pi", "omp"),
+    ]
+}
+
 fn refresh_providers() -> Result<Value, WsErr> {
     let dir = std::path::PathBuf::from(state_dir()).join("provider-status");
     std::fs::create_dir_all(&dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
+    // Seed snapshots for CLI providers that have none, so the probe below
+    // always covers the full upstream provider set.
+    for (provider, display, _bin) in cli_provider_seeds() {
+        let path = dir.join(format!("{provider}.json"));
+        if path.exists() {
+            continue;
+        }
+        let seed = json!({
+            "provider": provider,
+            "displayName": display,
+            "enabled": true,
+            "installed": false,
+            "available": false,
+            "status": "unknown",
+        });
+        if let Ok(t) = serde_json::to_string_pretty(&seed) {
+            let _ = std::fs::write(&path, t);
+        }
+    }
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Ok(json!({"providers": []}));
     };
@@ -3168,6 +3206,10 @@ fn refresh_providers() -> Result<Value, WsErr> {
         if snap.get("authType").and_then(|v| v.as_str()) == Some("apiKey") {
             continue;
         }
+        let default_binary = cli_provider_seeds()
+            .iter()
+            .find(|(p, _, _)| *p == provider)
+            .map(|(_, _, b)| b.to_string());
         let binary = settings
             .as_ref()
             .and_then(|v| v.pointer(&format!("/settings/providers/{provider}/binaryPath")))
@@ -3177,7 +3219,8 @@ fn refresh_providers() -> Result<Value, WsErr> {
                 snap.get("autoRuntimeModeBinaryPath")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-            });
+            })
+            .or(default_binary);
         let Some(binary) = binary else {
             continue;
         };

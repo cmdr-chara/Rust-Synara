@@ -904,6 +904,7 @@ pub fn get_shell_snapshot() -> Result<Value, WsErr> {
         "projects": snap.get("projects"),
         "threads": threads,
         "updatedAt": snap.get("updatedAt"),
+        "providers": crate::provider_cache::provider_statuses(),
     }))
 }
 

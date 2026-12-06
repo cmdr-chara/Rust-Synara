@@ -3117,7 +3117,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 } else {
                     "Unavailable".to_string()
                 };
-                let on = !failed && nmodels > 0;
+                let on = prow.map(|r| r.installed || r.update_available).unwrap_or(true) || !failed;
                 listc = listc.child(
                     row().key(format!("prov-{prov}"))
                         .w_full()
@@ -3186,13 +3186,36 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                             el().key(format!("prov-noupdate-{prov}")).w(0.0).h(0.0).into()
                         })
                         .child(
-                            rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_faint),
+                            rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 11.0).color(k.c.text_faint),
                         ),
                 );
             }
             col().key("sb-providers-wrap")
                 .gap(4.0)
-                .child(set_subhead("Agents", k))
+                .child(
+                    row().key("sb-prov-headrow")
+                        .w_full()
+                        .items_center()
+                        .child(set_subhead("Agents", k))
+                        .child(el().key("sb-prov-headsp").grow(1.0))
+                        .child(
+                            el().key("prov-refresh")
+                                .role("button")
+                                .label("Refresh status")
+                                .px(10.0)
+                                .py(4.0)
+                                .center()
+                                .radius(7.0)
+                                .child(
+                                    text("Refresh status".to_string())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(k.c.text_muted),
+                                )
+                                .on_press(|_s: &mut ShellState| {
+                                    crate::commands::send(crate::commands::ShellCommand::RefreshProviders);
+                                }),
+                        ),
+                )
                 .child(set_card("sb-providers-card", k, vec![listc.into()]))
                 .into()
         }
