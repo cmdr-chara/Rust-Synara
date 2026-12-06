@@ -24,7 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
-    CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String),
+    CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String, String),
     DeleteAutomation(String),
     UpdateAutomationFields(String, String, String),
     MarkAutomationRunRead(String, bool),
@@ -331,7 +331,7 @@ fn delete_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &
     }
 }
 
-fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str, worktree_mode: &str, mode: &str, runtime: &str, iterations: &str, model: &str, day_of_week: i32, interval_seconds: i64, cron_expression: &str) {
+fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str, worktree_mode: &str, mode: &str, runtime: &str, iterations: &str, model: &str, day_of_week: i32, interval_seconds: i64, cron_expression: &str, once_at: &str) {
     // schedule shapes mirror packages/contracts/src/automation.ts upstream.
     let mut schedule = match schedule_kind {
         "manual" => serde_json::json!({"type": "manual"}),
@@ -362,7 +362,21 @@ fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, proje
             let yy = if m <= 2 { y + 1 } else { y };
             format!("{yy:04}-{m:02}-{d:02}T{hours:02}:{mins:02}:{secs:02}Z")
         };
-        schedule = serde_json::json!({"type": "once", "runAt": run_at});
+        // user-typed "YYYY-MM-DD HH:MM" (treated as UTC) wins over the +15min default
+        let typed = once_at.trim();
+        let parsed = if typed.len() >= 16 {
+            let date_ok = typed.chars().nth(4) == Some('-') && typed.chars().nth(7) == Some('-');
+            if date_ok {
+                let (dpart, tpart) = typed.split_at(10);
+                let tp = tpart.trim_start();
+                format!("{dpart}T{tp}:00Z")
+            } else {
+                run_at.clone()
+            }
+        } else {
+            run_at.clone()
+        };
+        schedule = serde_json::json!({"type": "once", "runAt": parsed});
     }
     let payload = serde_json::json!({
         "projectId": project_id,
@@ -567,7 +581,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
-                ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron),
+                ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron, once_at) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron, &once_at),
                 ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
                 ShellCommand::MarkAutomationRunRead(run_id, unread) => mark_automation_run_read(&client, &handle, &run_id, unread),

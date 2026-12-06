@@ -95,6 +95,7 @@ mod state {
         pub automation_interval: i64,
         pub automation_interval_menu_open: bool,
         pub automation_cron_input: rune::TextEdit,
+        pub automation_once_input: rune::TextEdit,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -279,6 +280,7 @@ mod state {
             automation_interval: 1800,
             automation_interval_menu_open: false,
             automation_cron_input: rune::TextEdit::new("0 9 * * *"),
+            automation_once_input: rune::TextEdit::new(""),
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5298,6 +5300,23 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         .on_edit(|s: &mut ShellState| &mut s.automation_cron_input)
                 )
                 .into()
+        } else if s.automation_schedule_kind == "once" {
+            col().key("automation-once-row")
+                .w_full()
+                .px(20.0)
+                .pb(8.0)
+                .gap(4.0)
+                .child(text("Run at".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                .child(
+                    rune::text_input(&s.automation_once_input, type_::LABEL)
+                        .key("automation-once-input")
+                        .w(300.0)
+                        .color(k.c.text_base)
+                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                        .placeholder("YYYY-MM-DD HH:MM", k.c.text_muted)
+                        .on_edit(|s: &mut ShellState| &mut s.automation_once_input)
+                )
+                .into()
         } else {
             el().key("automation-cron-none").w(0.0).h(0.0).into()
         })
@@ -5539,7 +5558,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                                 s.automation_project_id.clone()
                             };
                             if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone(), s.automation_model.clone(), s.automation_day_of_week, s.automation_interval, s.automation_cron_input.text.clone()));
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone(), s.automation_model.clone(), s.automation_day_of_week, s.automation_interval, s.automation_cron_input.text.clone(), s.automation_once_input.text.clone()));
                             }
                         }),
                 ),
