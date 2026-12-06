@@ -22,6 +22,8 @@ pub enum ShellCommand {
     FetchRecap,
     FetchTodos,
     FetchAutomations,
+    SetAutomationEnabled(String, bool),
+    RunAutomationNow(String),
     CreateTodo(String),
     ToggleTodo(String, bool),
 }
@@ -245,6 +247,18 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
     }).collect()
 }
 
+fn set_automation_enabled(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str, enabled: bool) {
+    if client.call_result("automation.update", serde_json::json!({"id": id, "enabled": enabled})).ok().flatten().is_some() {
+        fetch_automations(client, handle);
+    }
+}
+
+fn run_automation_now(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str) {
+    if client.call_result("automation.runNow", serde_json::json!({"automationId": id})).ok().flatten().is_some() {
+        fetch_automations(client, handle);
+    }
+}
+
 fn fetch_automations(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     if let Ok(Some(v)) = client.call_result("automation.list", serde_json::json!({})) {
         let rows = parse_automations(v);
@@ -416,6 +430,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchRecap => fetch_recap(&client, &handle),
                 ShellCommand::FetchTodos => fetch_todos(&client, &handle),
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
+                ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
+                ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {

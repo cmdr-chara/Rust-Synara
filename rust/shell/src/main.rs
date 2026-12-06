@@ -2695,6 +2695,9 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
         .find(|p| p.id == a.project_id)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Unknown project".to_string());
+    let automation_id = a.id.clone();
+    let automation_enabled = a.enabled;
+    let run_automation_id = a.id.clone();
     let worktree = match a.worktree_mode.as_str() {
         "local" => "Local",
         "worktree" => "Worktree",
@@ -2821,7 +2824,11 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                 .size(28.0, 28.0)
                                 .center()
                                 .radius(6.0)
-                                .child(rune::icon(if a.enabled { &crate::central_icons::CI_PAUSE } else { &crate::central_icons::CI_PLAY }, 16.0).color(k.c.text_muted)),
+                                .child(rune::icon(if a.enabled { &crate::central_icons::CI_PAUSE } else { &crate::central_icons::CI_PLAY }, 16.0).color(k.c.text_muted))
+                                .on_press(move |s: &mut ShellState| {
+                                    let _ = s;
+                                    crate::commands::send(crate::commands::ShellCommand::SetAutomationEnabled(automation_id.clone(), !automation_enabled));
+                                }),
                         )
                         .child(
                             el().key("automation-delete-button")
@@ -2843,7 +2850,11 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                 .radius(7.0)
                                 .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
                                 .child(rune::icon(&crate::central_icons::CI_PLAY, 13.0).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
-                                .child(text("Run now".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" }))),
+                                .child(text("Run now".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
+                                .on_press(move |s: &mut ShellState| {
+                                    let _ = s;
+                                    crate::commands::send(crate::commands::ShellCommand::RunAutomationNow(run_automation_id.clone()));
+                                }),
                         ),
                 )
                 .child(
