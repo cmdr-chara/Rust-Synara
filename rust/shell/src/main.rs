@@ -88,6 +88,7 @@ mod state {
         pub toasts: Vec<ToastRow>,
         pub seen_provider_toast_keys: std::collections::HashSet<String>,
         pub surface: String,
+        pub tasks_view: String,
         pub model_explicit: bool,
         pub settings_section: String,
         pub sidebar_mode: String,
@@ -200,6 +201,7 @@ mod state {
                 toasts: Vec::new(),
                 seen_provider_toast_keys: std::collections::HashSet::new(),
                 surface: "chat".into(),
+                tasks_view: "list".to_string(),
                 model_explicit: false,
                 settings_section: "general".into(),
                 sidebar_mode: "home".into(),
@@ -1178,18 +1180,29 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 .items_center()
                 .child(
                     el().key("tasks-view-list")
+                        .role("button")
+                        .label("List view")
                         .px(8.0)
                         .py(3.0)
                         .radius(6.0)
-                        .fill(k.c.layer_02)
-                        .child(text("List".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        .fill(if s.tasks_view == "list" { k.c.layer_02 } else { crate::theme::c("#000000").alpha(0.0) })
+                        .child(text("List".to_string()).font(type_::LABEL).color(if s.tasks_view == "list" { k.c.text_base } else { k.c.text_muted }))
+                        .on_press(|s: &mut ShellState| {
+                            s.tasks_view = "list".to_string();
+                        }),
                 )
                 .child(
                     el().key("tasks-view-kanban")
+                        .role("button")
+                        .label("Kanban view")
                         .px(8.0)
                         .py(3.0)
                         .radius(6.0)
-                        .child(text("Kanban".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                        .fill(if s.tasks_view == "kanban" { k.c.layer_02 } else { crate::theme::c("#000000").alpha(0.0) })
+                        .child(text("Kanban".to_string()).font(type_::LABEL).color(if s.tasks_view == "kanban" { k.c.text_base } else { k.c.text_muted }))
+                        .on_press(|s: &mut ShellState| {
+                            s.tasks_view = "kanban".to_string();
+                        }),
                 ),
         );
     }
@@ -2058,9 +2071,55 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn tasks_surface(k: &Kit) -> El {
+fn tasks_kanban_surface(k: &Kit) -> El {
+    // upstream kanban board (v2 attention mode): columns In progress / Awaiting you /
+    // Draft / Done with per-column counts; empty columns render their caption only.
+    let mut board = row().key("kanban-board").grow(1.0).w_full().px(16.0).py(16.0).gap(12.0).items_start();
+    for (i, (name, _count)) in [("In progress", 0), ("Awaiting you", 0), ("Draft", 0), ("Done", 0)].iter().enumerate() {
+        board = board.child(
+            col().key(format!("kanban-col-{i}"))
+                .grow(1.0)
+                .h_full()
+                .px(8.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .child(
+                    row().key(format!("kanban-col-{i}-header"))
+                        .gap(6.0)
+                        .items_center()
+                        .child(text(name.to_string()).font(type_::TITLE).color(k.c.text_base))
+                        .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                )
+                .child(
+                    text("No tasks".to_string()).font(type_::LABEL).color(k.c.text_muted),
+                ),
+        );
+    }
+    col().key("tasks")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            col().key("kanban-head")
+                .px(16.0)
+                .pt(20.0)
+                .pb(6.0)
+                .gap(4.0)
+                .child(text("Tasks".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base))
+                .child(text("Add anything you need to do".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+        )
+        .child(board)
+        .into()
+}
+
+fn tasks_surface(s: &ShellState, k: &Kit) -> El {
     // upstream tasks: centered narrow column, title + add row with circle checkbox,
     // list/kanban toggle top-right
+    if s.tasks_view == "kanban" {
+        return tasks_kanban_surface(k);
+    }
     col().key("tasks")
         .grow(1.0)
         .w_full()
@@ -4926,7 +4985,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
-            "tasks" => tasks_surface(&k),
+            "tasks" => tasks_surface(s, &k),
             "codereview" => codereview_surface(&k),
             "automations" => automations_surface(s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
