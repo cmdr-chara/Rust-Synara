@@ -119,7 +119,7 @@ mod state {
                 projects: Vec::new(),
                 more_menu_open: false,
                 sidebar_hidden: false,
-                sidebar_chats_open: true,
+                sidebar_chats_open: false,
                 runtime_mode: "full-access".into(),
                 runtime_menu_open: false,
                 rail_pins: Vec::new(),
