@@ -3719,13 +3719,13 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
             .into()
     };
     let body: El = match kind {
-        "Light" => preview(white, light_rail, light_line, "light", 118.0),
-        "Dark" => preview(dark_bg, dark_rail, dark_line, "dark", 118.0),
+        "Light" => preview(white, light_rail, light_line, "light", 112.0),
+        "Dark" => preview(dark_bg, dark_rail, dark_line, "dark", 112.0),
         _ => row().key("tt-system")
-            .w(118.0)
+            .w(112.0)
             .h_full()
-            .child(preview(white, light_rail, light_line, "sysl", 59.0))
-            .child(preview(dark_bg, dark_rail, dark_line, "sysd", 59.0))
+            .child(preview(white, light_rail, light_line, "sysl", 56.0))
+            .child(preview(dark_bg, dark_rail, dark_line, "sysd", 56.0))
             .into(),
     };
     let kind_owned = kind.to_string();
@@ -3748,6 +3748,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
                     .size(120.0, 80.0)
                     .radius(9.0)
                     .border(2.0, if active { accent } else { k.c.border_base })
+                    .center()
                     .child(body),
             )
             .child(
