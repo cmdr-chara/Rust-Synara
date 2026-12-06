@@ -81,6 +81,7 @@ mod state {
         pub review_detail_branches: String,
         pub review_comments: Vec<ReviewComment>,
         pub review_labels: Vec<String>,
+        pub review_checks: Vec<(String, String)>,
         pub review_detail_body: String,
         pub review_detail_meta: String,
         pub automation_selected: Option<String>,
@@ -185,6 +186,7 @@ mod state {
         pub project_id: String,
         pub preview: String,
         pub needs_you: bool,
+        pub turn_status: String,
     }
 
     pub struct ProjectRow {
@@ -299,6 +301,7 @@ mod state {
             review_detail_branches: String::new(),
             review_comments: Vec::new(),
             review_labels: Vec::new(),
+            review_checks: Vec::new(),
             review_detail_body: String::new(),
             review_detail_meta: String::new(),
             automation_selected: None,
@@ -691,6 +694,11 @@ mod state {
                             needs_you: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false)
                                 || r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false)
                                 || r.get("has_actionable_proposed_plan").and_then(Value::as_bool).unwrap_or(false),
+                            turn_status: r.get("latestTurn")
+                                .and_then(|t| t.get("status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
                         })
                     })
                     .collect()
@@ -2019,6 +2027,78 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 
+pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
+    // upstream InboxTaskList groups: Needs you / In progress / Ready for review / Failed
+    let needs: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| t.needs_you).collect();
+    let working: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| !t.needs_you && matches!(t.turn_status.as_str(), "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending")).collect();
+    let failed: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| !t.needs_you && matches!(t.turn_status.as_str(), "error" | "failed")).collect();
+    let finished: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| !t.needs_you && !t.turn_status.is_empty() && !matches!(t.turn_status.as_str(), "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending" | "error" | "failed")).collect();
+    let total = needs.len() + working.len() + finished.len() + failed.len() + s.review_items.len();
+    if total == 0 {
+        return el().key("inbox-threads-empty").h(0.0).into();
+    }
+    let mut card = col().key("inbox-threads-card")
+        .w(300.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(k.c.layer_01);
+    let mut group = |card: El, label: &str, rows: Vec<&crate::state::ThreadRow>, key: &str, k: &Kit| -> El {
+        if rows.is_empty() { return card; }
+        let mut g = col().key(format!("inbox-group-{key}")).w_full().gap(2.0);
+        g = g.child(
+            row().key(format!("inbox-group-{key}-head"))
+                .items_center()
+                .gap(6.0)
+                .py(3.0)
+                .child(text(label.to_string()).font(rune::TextStyle::new(12.0, 500.0)).color(k.c.text_muted))
+                .child(text(format!("{}", rows.len())).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_faint)),
+        );
+        for t in rows.iter().take(5) {
+            let tid = t.id.clone();
+            g = g.child(
+                row().key(format!("inbox-thread-{key}-{}", t.id))
+                    .role("button")
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .py(3.0)
+                    .on_press(move |s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+                    })
+                    .child(text(truncate_chars(&t.title, 30)).font(type_::LABEL).color(k.c.text_base)),
+            );
+        }
+        // append group into the card column
+        let mut card_col = card;
+        card_col = card_col.child(g);
+        card_col
+    };
+    card = group(card, "Needs you", needs.clone(), "needs", k).into();
+    // PR review row inside needs-you group per upstream
+    if !s.review_items.is_empty() {
+        let n = s.review_items.len();
+        card = card.child(
+            row().key("inbox-pr-review-row")
+                .role("button")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .py(3.0)
+                .on_press(|s: &mut ShellState| {
+                    s.surface = "codereview".into();
+                    crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
+                })
+                .child(text(truncate_chars(&format!("{} {} to review", n, if n == 1 { "pull request" } else { "pull requests" }), 34)).font(type_::LABEL).color(k.c.text_base)),
+        );
+    }
+    card = group(card, "In progress", working, "working", k).into();
+    card = group(card, "Ready for review", finished, "finished", k).into();
+    card = group(card, "Failed", failed, "failed", k).into();
+    card.into()
+}
+
 pub fn inbox_summary_line(s: &crate::state::ShellState) -> String {
     // upstream: "{date}. N thing(s) need you.{tasks}" composite — needsYou threads
     // (approval/input/plan) + review requests + automation triage unread runs.
@@ -2078,8 +2158,12 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .gap(12.0)
                 .items_start()
                 .child(
-                    col().key("inbox-card")
+                    col().key("inbox-left-col")
                         .w(300.0)
+                        .gap(12.0)
+                        .child(inbox_threads_card(s, k))
+                        .child(
+                    col().key("inbox-card")
                         .px(14.0)
                         .py(10.0)
                         .gap(10.0)
@@ -2128,6 +2212,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     ),
                                 ),
                         ),
+                )
                 )
                 .child(
                     col().key("inbox-right-col")
@@ -2703,6 +2788,38 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             lr.into()
                         })
                         .child(rune_kit::Markdown::new(s.review_detail_body.clone()).build(k))
+                        .child({
+                            let mut ck = col().key("cr-checks").w_full().gap(0.0).pt(16.0);
+                            ck = ck.child(
+                                row().key("cr-checks-head")
+                                    .items_center()
+                                    .gap(6.0)
+                                    .pb(8.0)
+                                    .child(text("Checks").font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
+                                    .child(text(format!("{}", s.review_checks.len())).font(type_::LABEL).color(k.c.text_muted)),
+                            );
+                            if s.review_checks.is_empty() {
+                                ck = ck.child(text("No checks reported.").font(type_::LABEL).color(k.c.text_muted).pb(8.0));
+                            }
+                            for (ci2, (cname, cstatus)) in s.review_checks.iter().enumerate() {
+                                let dot = match cstatus.as_str() {
+                                    "success" => crate::theme::c("#22c55e"),
+                                    "failure" => crate::theme::c("#ef4444"),
+                                    "pending" => crate::theme::c("#eab308"),
+                                    _ => k.c.text_faint,
+                                };
+                                ck = ck.child(
+                                    row().key(format!("cr-check-{ci2}"))
+                                        .items_center()
+                                        .gap(8.0)
+                                        .py(3.0)
+                                        .child(el().key(format!("cr-check-{ci2}-dot")).w(7.0).h(7.0).radius(4.0).fill(dot))
+                                        .child(text(truncate_chars(cname, 48)).font(type_::LABEL).color(k.c.text_base))
+                                        .child(text(cstatus.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                );
+                            }
+                            ck
+                        })
                         .child({
                             let mut cs = col().key("cr-comments").w_full().gap(0.0).pt(16.0);
                             cs = cs.child(

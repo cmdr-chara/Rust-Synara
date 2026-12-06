@@ -463,8 +463,10 @@ fn graphql(query: &str, vars: &[String], cwd: &str, fallback: &str) -> Result<Va
 
 fn normalize_checks(rollup: &Value) -> Vec<Value> {
     let mut checks = Vec::new();
-    for node in nodes(rollup, "nodes") {
-        let typename = str_at(node, "__typename");
+    // upstream: gh emits a flat array mixing CheckRun and StatusContext items,
+    // told apart by which fields are populated — there is no `nodes` wrapper.
+    for node in rollup.as_array().into_iter().flatten() {
+        let typename = if get(node, "context").as_str().is_some() { "StatusContext" } else { "CheckRun" };
         if typename == "CheckRun" {
             let name = {
                 let n = str_at(node, "name");
