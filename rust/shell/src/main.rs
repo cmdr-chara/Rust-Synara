@@ -25,6 +25,8 @@ mod state {
         pub status: String,
         pub threads: Vec<ThreadRow>,
         pub projects: Vec<ProjectRow>,
+        pub more_menu_open: bool,
+        pub rail_pins: Vec<String>,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -85,6 +87,8 @@ mod state {
                 status: "connecting…".into(),
                 threads: Vec::new(),
                 projects: Vec::new(),
+                more_menu_open: false,
+                rail_pins: Vec::new(),
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -603,9 +607,14 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         // chat surface stays while the sidebar groups by space.
                         s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
                         s.surface = "chat".into();
+                    } else if surface == "more" {
+                        // upstream: the rail "…" opens a popover menu (studio entry,
+                        // space/project pin toggles, customize) — not a surface.
+                        s.more_menu_open = !s.more_menu_open;
                     } else {
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
+                        s.more_menu_open = false;
                     }
                 }),
         );
@@ -1861,6 +1870,112 @@ fn placeholder_surface(name: &str, k: &Kit) -> El {
         .into()
 }
 
+fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream AppRailMoreMenu: side right of the rail "…" button, 256px panel —
+    // Hubs (studio) row, "Spaces in the rail" checkboxes, "Projects in the rail"
+    // checkboxes, Customize.
+    if !s.more_menu_open {
+        return el().key("more-menu-none");
+    }
+    let mut panel = col().key("more-menu")
+        .w(256.0)
+        .py(6.0)
+        .gap(2.0)
+        .px(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            row().key("more-hubs")
+                .role("button")
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .child(text("Hubs".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    s.more_menu_open = false;
+                    s.sidebar_mode = "home".into();
+                    s.surface = "hubs".into();
+                }),
+        )
+        .child(el().key("more-sep-1").h(1.0).w_full().fill(k.c.border_base))
+        .child(
+            el().key("more-spaces-label").px(10.0).py(3.0).child(
+                text("Spaces in the rail").font(type_::MONO_CAPTION).color(k.c.text_faint),
+            ),
+        )
+        .child(
+            el().key("more-no-spaces").px(10.0).py(3.0).child(
+                text("No spaces yet").font(type_::LABEL).color(k.c.text_faint),
+            ),
+        )
+        .child(el().key("more-sep-2").h(1.0).w_full().fill(k.c.border_base))
+        .child(
+            el().key("more-projects-label").px(10.0).py(3.0).child(
+                text("Projects in the rail").font(type_::MONO_CAPTION).color(k.c.text_faint),
+            ),
+        );
+    if s.projects.is_empty() {
+        panel = panel.child(
+            el().key("more-no-projects").px(10.0).py(3.0).child(
+                text("No projects yet").font(type_::LABEL).color(k.c.text_faint),
+            ),
+        );
+    }
+    for p in &s.projects {
+        let key = format!("project:{}", p.id);
+        let pinned = s.rail_pins.contains(&key);
+        let label = p.name.clone();
+        panel = panel.child(
+            row().key(format!("more-pin-{}", p.id))
+                .role("button")
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .items_center()
+                .child(
+                    el().key(format!("more-pin-box-{}", p.id))
+                        .size(10.0, 10.0)
+                        .radius(3.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(if pinned { crate::theme::c("#cc7d5e") } else { Color::TRANSPARENT }),
+                )
+                .child(el().key(format!("more-pin-gap-{}", p.id)).w(8.0))
+                .child(text(label).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    if let Some(pos) = s.rail_pins.iter().position(|x| *x == key) {
+                        s.rail_pins.remove(pos);
+                    } else {
+                        s.rail_pins.push(key.clone());
+                    }
+                }),
+        );
+    }
+    panel = panel
+        .child(el().key("more-sep-3").h(1.0).w_full().fill(k.c.border_base))
+        .child(
+            row().key("more-customize")
+                .role("button")
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .child(text("Customize".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    s.more_menu_open = false;
+                }),
+        );
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "rail-9",
+        rune_kit::Placement::RightStart,
+        4.0,
+    )
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -1868,7 +1983,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let k = rune_theme_opencode::kit(s.dark_theme);
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts]);
+    let more = more_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
