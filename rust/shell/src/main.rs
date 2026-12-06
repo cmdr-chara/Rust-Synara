@@ -736,7 +736,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         .color(k.c.text_muted),
                 )
                 .child(
-                    text("Working…")
+                    text("Thinking")
                         .font(type_::BODY)
                         .color(k.c.text_muted),
                 ),
