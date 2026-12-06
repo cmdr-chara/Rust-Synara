@@ -5400,7 +5400,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         // the footer row lands near y 690, so the menu opens just above it.
         root = root.child(
             el().key("automation-schedule-menu-pos")
-                .pin(Some(340.0), Some(420.0), None, None)
+                .pin(Some(420.0), Some(266.0), None, None)
                 .child(menu),
         );
     }
@@ -5440,7 +5440,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-worktree-menu-pos")
-                .pin(Some(232.0), Some(560.0), None, None)
+                .pin(Some(232.0), Some(392.0), None, None)
                 .child(menu),
         );
     }
@@ -5482,7 +5482,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-project-menu-pos")
-                .pin(Some(310.0), Some(540.0), None, None)
+                .pin(Some(310.0), Some(392.0), None, None)
                 .child(menu),
         );
     }
@@ -5522,7 +5522,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-mode-menu-pos")
-                .pin(Some(560.0), Some(560.0), None, None)
+                .pin(Some(520.0), Some(392.0), None, None)
                 .child(menu),
         );
     }
@@ -5562,7 +5562,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-runtime-menu-pos")
-                .pin(Some(660.0), Some(585.0), None, None)
+                .pin(Some(610.0), Some(418.0), None, None)
                 .child(menu),
         );
     }
@@ -5603,7 +5603,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-iterations-menu-pos")
-                .pin(Some(800.0), Some(500.0), None, None)
+                .pin(Some(760.0), Some(314.0), None, None)
                 .child(menu),
         );
     }
