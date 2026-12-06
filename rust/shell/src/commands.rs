@@ -20,6 +20,9 @@ pub enum ShellCommand {
     UpdateProvider(String),
     RefreshProviders,
     FetchRecap,
+    FetchTodos,
+    CreateTodo(String),
+    ToggleTodo(String, bool),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -52,6 +55,61 @@ fn uuid() -> String {
 
 /// stats.getRecap wiring for the inbox "Your day so far" card: today's window
 /// and yesterday's window in local time, real prompt/token totals.
+fn parse_todos(v: serde_json::Value) -> Vec<(String, String, bool)> {
+    let arr = if let Some(a) = v.as_array() {
+        a.clone()
+    } else if let Some(a) = v.get("todos").and_then(|t| t.as_array()) {
+        a.clone()
+    } else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|t| {
+            let id = t.get("id")?.as_str()?.to_string();
+            let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let done = t.get("completedAt").map(|x| !x.is_null()).unwrap_or(false);
+            Some((id, title, done))
+        })
+        .collect()
+}
+
+fn fetch_todos(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(v)) = client.call_result("todo.list", serde_json::Value::Null) {
+        let rows = parse_todos(v);
+        handle.update(|s, _tx| {
+            s.todos = rows;
+        });
+    }
+}
+
+fn toggle_todo(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str, currently_done: bool) {
+    let payload = serde_json::json!({
+        "id": id,
+        "completed": !currently_done,
+    });
+    if client.call_result("todo.update", payload).ok().flatten().is_some() {
+        fetch_todos(client, handle);
+    }
+}
+
+fn create_todo(client: &Arc<Client>, handle: &AppHandle<ShellState>, title: &str) {
+    let title = title.trim();
+    if title.is_empty() {
+        return;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let payload = serde_json::json!({
+        "id": id,
+        "title": title,
+    });
+    if client.call_result("todo.create", payload).ok().flatten().is_some() {
+        handle.update(|s, _tx| {
+            s.task_input = rune::TextEdit::new("");
+        });
+        fetch_todos(client, handle);
+    }
+}
+
 fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let now = chrono::Local::now();
     // upstream inboxDay: the working day starts at 4am local
@@ -173,6 +231,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     client.call("server.updateProvider", json!({"provider": provider}));
                 }
                 ShellCommand::FetchRecap => fetch_recap(&client, &handle),
+                ShellCommand::FetchTodos => fetch_todos(&client, &handle),
+                ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
+                ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {
                     client.call("server.refreshProviders", json!({}));
                 }

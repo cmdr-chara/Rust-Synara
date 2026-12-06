@@ -68,6 +68,8 @@ mod state {
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
+        pub todos: Vec<(String, String, bool)>,
+        pub task_input: rune::TextEdit,
         pub recap_top_model: String,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_today_prompts: i64,
@@ -187,6 +189,8 @@ mod state {
             appearance_chat_width: 0,
             appearance_bg_style: 0,
             attachments: Vec::new(),
+            todos: Vec::new(),
+            task_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
             recap_hour_tokens: Vec::new(),
             recap_today_prompts: 0,
@@ -893,6 +897,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         s.surface = surface.clone();
                         if surface == "inbox" {
                             crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+                        }
+                        if surface == "tasks" {
+                            crate::commands::send(crate::commands::ShellCommand::FetchTodos);
                         }
                         s.more_menu_open = false;
                     }
@@ -2181,12 +2188,125 @@ fn tasks_kanban_surface(k: &Kit) -> El {
         .into()
 }
 
+fn task_circle_glyph(done: bool, k: &Kit) -> El {
+    // upstream size-4.5 (18px); todo = outline circle, done = filled foreground circle
+    let mut e = el()
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .border(1.5, if done { k.c.text_base } else { k.c.text_muted });
+    if done {
+        e = e.fill(k.c.text_base).child(
+            col().key("task-check").grow(1.0).items_center().justify_center().child(
+                text("\u{2713}").font(rune::TextStyle::new(10.0, 700.0)).color(k.c.bg_base),
+            ),
+        );
+    }
+    e.into()
+}
+
+fn todo_rows(s: &ShellState, k: &Kit) -> El {
+    // upstream: rows gap-0.5, min-h-10.5 rounded-xl px-3, then quick-add with dashed circle below
+    let mut list = col().key("task-rows").gap(2.0);
+    let open: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| !d).collect();
+    let done: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| *d).collect();
+    for (id, title, d) in open.iter() {
+        let idc = id.to_string();
+        let dc = *d;
+        list = list.child(
+            row().key(format!("todo-{}", &id[..8.min(id.len())]))
+                .role("button")
+                .label(format!("Complete {}", title))
+                .min_h(42.0)
+                .radius(12.0)
+                .px(12.0)
+                .gap(12.0)
+                .items_center()
+                .on_press(move |_s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::ToggleTodo(idc.clone(), dc));
+                })
+                .child(task_circle_glyph(*d, k))
+                .child(
+                    text(title.clone())
+                        .font(type_::LABEL)
+                        .color(k.c.text_base),
+                ),
+        );
+    }
+    // quick add row sits below the list upstream, with a dashed circle
+    list = list.child(
+        row().key("tasks-add")
+            .min_h(42.0)
+            .radius(12.0)
+            .px(12.0)
+            .gap(12.0)
+            .items_center()
+            .child(
+                el().key("tasks-add-circle")
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .border(1.5, k.c.border_base),
+            )
+            .child(
+                rune::text_input(&s.task_input, type_::LABEL)
+                    .key("task-input")
+                    .grow(1.0)
+                    .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_muted)
+                    .on_edit(|s: &mut ShellState| &mut s.task_input)
+                    .on_submit(|s: &mut ShellState, _tx| {
+                        let t = s.task_input.text.clone();
+                        if !t.trim().is_empty() {
+                            s.task_input = rune::TextEdit::new("");
+                            crate::commands::send(crate::commands::ShellCommand::CreateTodo(t));
+                        }
+                    })
+                    .into(),
+            ),
+    );
+    let mut outer = col().key("task-lists").gap(2.0).child(list);
+    if !done.is_empty() {
+        let mut donecol = col().key("task-done-rows").gap(2.0);
+        for (id, title, d) in done.iter() {
+            let idc = id.to_string();
+            let dc = *d;
+            donecol = donecol.child(
+                row().key(format!("todo-done-{}", &id[..8.min(id.len())]))
+                    .role("button")
+                    .label(format!("Reopen {}", title))
+                    .min_h(42.0)
+                    .radius(12.0)
+                    .px(12.0)
+                    .gap(12.0)
+                    .items_center()
+                    .on_press(move |_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::ToggleTodo(idc.clone(), dc));
+                    })
+                    .child(task_circle_glyph(true, k))
+                    .child(
+                        text(title.clone())
+                            .font(type_::LABEL)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        outer = outer.child(donecol);
+    }
+    outer.into()
+}
+
 fn tasks_surface(s: &ShellState, k: &Kit) -> El {
-    // upstream tasks: centered narrow column, title + add row with circle checkbox,
-    // list/kanban toggle top-right
+    // upstream tasks: centered max-w-[36rem] column, title 2xl + dynamic summary caption,
+    // open rows then quick-add below, completed section at the bottom; list/kanban toggle in chrome
     if s.tasks_view == "kanban" {
         return tasks_kanban_surface(k);
     }
+    let open_count = s.todos.iter().filter(|(_, _, d)| !d).count();
+    let caption = if s.todos.is_empty() {
+        "Add anything you need to do".to_string()
+    } else if open_count == 0 {
+        "All done".to_string()
+    } else {
+        format!("{} to do", open_count)
+    };
     col().key("tasks")
         .grow(1.0)
         .w_full()
@@ -2199,32 +2319,22 @@ fn tasks_surface(s: &ShellState, k: &Kit) -> El {
                 .child(
                     col().key("tasks-inner")
                         .w_full()
-                        .max_w(640.0)
-                        .pt(24.0)
-                        .gap(4.0)
-                        .child(text("Tasks").font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base))
+                        .max_w(576.0)
+                        .px(24.0)
+                        .pt(40.0)
+                        .gap(28.0)
                         .child(
-                            text("Add anything you need to do")
-                                .font(type_::LABEL)
-                                .color(k.c.text_muted),
-                        )
-                        .child(el().key("tasks-gap").h(14.0))
-                        .child(
-                            row().key("tasks-add")
-                                .gap(8.0)
-                                .items_center()
+                            col().key("tasks-header")
+                                .px(12.0)
+                                .gap(4.0)
+                                .child(text("Tasks").font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base))
                                 .child(
-                                    el().key("tasks-add-circle")
-                                        .size(14.0, 14.0)
-                                        .radius(7.0)
-                                        .border(1.0, k.c.border_base),
-                                )
-                                .child(
-                                    text("Add a task, or press Tab to hand it to an agent")
+                                    text(caption)
                                         .font(type_::LABEL)
                                         .color(k.c.text_muted),
                                 ),
-                        ),
+                        )
+                        .child(todo_rows(s, k)),
                 ),
         )
         .into()
