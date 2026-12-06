@@ -5096,6 +5096,10 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
 /// macOS system appearance: `defaults read -g AppleInterfaceStyle` yields
 /// "Dark" only when dark mode is on; anything else means light.
 pub fn system_dark_mode() -> bool {
+    // test override: SYNARA_FORCE_DARK=1/0 wins over the system appearance
+    if let Ok(v) = std::env::var("SYNARA_FORCE_DARK") {
+        return v != "0";
+    }
     std::process::Command::new("defaults")
         .args(["read", "-g", "AppleInterfaceStyle"])
         .output()
