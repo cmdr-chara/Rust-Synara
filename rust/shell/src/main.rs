@@ -84,6 +84,11 @@ mod state {
         pub review_comments: Vec<ReviewComment>,
         pub review_labels: Vec<String>,
         pub review_checks: Vec<(String, String)>,
+        pub review_detail_mergeable: String,
+        pub review_detail_is_draft: bool,
+        pub review_detail_base: String,
+        pub review_detail_reviewers: Vec<String>,
+        pub review_checks_expanded: bool,
         pub review_detail_body: String,
         pub review_detail_meta: String,
         pub automation_selected: Option<String>,
@@ -308,6 +313,11 @@ mod state {
             review_comments: Vec::new(),
             review_labels: Vec::new(),
             review_checks: Vec::new(),
+                review_detail_mergeable: String::new(),
+                review_detail_is_draft: false,
+                review_detail_base: String::new(),
+                review_detail_reviewers: Vec::new(),
+                review_checks_expanded: false,
             review_detail_body: String::new(),
             review_detail_meta: String::new(),
             automation_selected: None,
@@ -2818,6 +2828,9 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .pt(28.0)
                         .items_center()
                         .child(
+                    row().key("cr-detail-split")
+                        .gap(28.0)
+                        .child(
                     col().key("cr-detail")
                         .w(520.0)
                         .gap(12.0)
@@ -2867,38 +2880,6 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         })
                         .child(rune_kit::Markdown::new(s.review_detail_body.clone()).build(k))
                         .child({
-                            let mut ck = col().key("cr-checks").w_full().gap(0.0).pt(16.0);
-                            ck = ck.child(
-                                row().key("cr-checks-head")
-                                    .items_center()
-                                    .gap(6.0)
-                                    .pb(8.0)
-                                    .child(text("Checks").font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
-                                    .child(text(format!("{}", s.review_checks.len())).font(type_::LABEL).color(k.c.text_muted)),
-                            );
-                            if s.review_checks.is_empty() {
-                                ck = ck.child(text("No checks reported.").font(type_::LABEL).color(k.c.text_muted).pb(8.0));
-                            }
-                            for (ci2, (cname, cstatus)) in s.review_checks.iter().enumerate() {
-                                let dot = match cstatus.as_str() {
-                                    "success" => crate::theme::c("#22c55e"),
-                                    "failure" => crate::theme::c("#ef4444"),
-                                    "pending" => crate::theme::c("#eab308"),
-                                    _ => k.c.text_faint,
-                                };
-                                ck = ck.child(
-                                    row().key(format!("cr-check-{ci2}"))
-                                        .items_center()
-                                        .gap(8.0)
-                                        .py(3.0)
-                                        .child(el().key(format!("cr-check-{ci2}-dot")).w(7.0).h(7.0).radius(4.0).fill(dot))
-                                        .child(text(truncate_chars(cname, 48)).font(type_::LABEL).color(k.c.text_base))
-                                        .child(text(cstatus.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
-                                );
-                            }
-                            ck
-                        })
-                        .child({
                             let mut cs = col().key("cr-comments").w_full().gap(0.0).pt(16.0);
                             cs = cs.child(
                                 row().key("cr-comments-head")
@@ -2929,6 +2910,98 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             }
                             cs
                         })
+                        )
+                        .child({
+                            // upstream GitHubItemPageBody aside: Merge status / Comments / Reviews / Checks
+                            let mut asi = col().key("cr-aside")
+                                .w(200.0)
+                                .gap(16.0)
+                                .pt(4.0);
+                            let merge_line = if s.review_detail_state == "merged" {
+                                "Merged".to_string()
+                            } else if s.review_detail_state == "closed" {
+                                "Closed".to_string()
+                            } else if s.review_detail_is_draft {
+                                "Draft".to_string()
+                            } else if s.review_detail_mergeable.to_uppercase().contains("CONFLICT") {
+                                format!("Conflicts with {}", s.review_detail_base)
+                            } else if s.review_detail_mergeable.to_uppercase().contains("MERGEABLE") {
+                                "Can merge without conflicts".to_string()
+                            } else {
+                                "Merge status unknown".to_string()
+                            };
+                            let merge_color = if merge_line == "Merged" || merge_line.starts_with("Can merge") {
+                                crate::theme::c("#22c55e")
+                            } else if merge_line.starts_with("Conflicts") {
+                                crate::theme::c("#ef4444")
+                            } else {
+                                k.c.text_muted
+                            };
+                            let mut sec = col().key("cr-aside-merge").gap(4.0);
+                            sec = sec.child(text("Merge status").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
+                            sec = sec.child(
+                                row().key("cr-aside-merge-line")
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(el().key("cr-aside-merge-dot").w(7.0).h(7.0).radius(4.0).fill(merge_color))
+                                    .child(text(merge_line).font(type_::LABEL).color(k.c.text_base).w(170.0).wrap()),
+                            );
+                            asi = asi.child(sec);
+                            let mut sec = col().key("cr-aside-comments").gap(4.0);
+                            sec = sec.child(text("Comments").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
+                            let n = s.review_comments.len();
+                            sec = sec.child(text(if n == 0 { "No comments".to_string() } else if n == 1 { "1 comment".to_string() } else { format!("{n} comments") }).font(type_::LABEL).color(k.c.text_base));
+                            asi = asi.child(sec);
+                            let mut sec = col().key("cr-aside-reviews").gap(4.0);
+                            sec = sec.child(text("Reviews").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
+                            if s.review_detail_reviewers.is_empty() {
+                                sec = sec.child(text("No reviews").font(type_::LABEL).color(k.c.text_base));
+                            } else {
+                                for rv in s.review_detail_reviewers.iter() {
+                                    sec = sec.child(text(rv.clone()).font(type_::LABEL).color(k.c.text_base));
+                                }
+                            }
+                            asi = asi.child(sec);
+                            let mut sec = col().key("cr-aside-checks").gap(4.0);
+                            sec = sec.child(text("Checks").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_faint));
+                            if s.review_checks.is_empty() {
+                                sec = sec.child(text("No checks").font(type_::LABEL).color(k.c.text_base));
+                            }
+                            let total_checks = s.review_checks.len();
+                            let mut shown = 0usize;
+                            for (ci3, (cname, cstatus)) in s.review_checks.iter().enumerate() {
+                                let collapsed = !s.review_checks_expanded && shown >= 6;
+                                if collapsed { break; }
+                                shown += 1;
+                                let dot = match cstatus.as_str() {
+                                    "success" => crate::theme::c("#22c55e"),
+                                    "failure" => crate::theme::c("#ef4444"),
+                                    "pending" => crate::theme::c("#eab308"),
+                                    _ => k.c.text_faint,
+                                };
+                                sec = sec.child(
+                                    row().key(format!("cr-aside-check-{ci3}"))
+                                        .items_center()
+                                        .gap(6.0)
+                                        .py(1.0)
+                                        .child(el().key(format!("cr-aside-check-{ci3}-dot")).w(6.0).h(6.0).radius(3.0).fill(dot))
+                                        .child(text(truncate_chars(cname, 26)).font(type_::LABEL).color(k.c.text_base)),
+                                );
+                            }
+                            if total_checks > 6 {
+                                let more_label = if s.review_checks_expanded { "Show fewer".to_string() } else { format!("View more ({})", total_checks - 6) };
+                                sec = sec.child(
+                                    el().key("cr-aside-checks-more")
+                                        .role("button")
+                                        .label(more_label.clone())
+                                        .py(2.0)
+                                        .on_press(|s: &mut ShellState| { s.review_checks_expanded = !s.review_checks_expanded; })
+                                        .child(text(more_label).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                );
+                            }
+                            asi = asi.child(sec);
+                            asi
+                        }),
                         )
                         .into()
                 } else {

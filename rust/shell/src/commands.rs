@@ -493,7 +493,26 @@ fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, pro
                 });
             }
         }
+        let mergeable = v.get("mergeable").map(|m| {
+            if let Some(b) = m.as_bool() { if b { "MERGEABLE".to_string() } else { "CONFLICTING".to_string() } }
+            else { m.as_str().unwrap_or("").to_string() }
+        }).unwrap_or_default();
+        let is_draft = v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false);
+        let base_branch = base.to_string();
+        let mut reviewers: Vec<String> = Vec::new();
+        if let Some(rarr) = v.get("reviewers").and_then(|x| x.as_array()) {
+            for r in rarr.iter().take(8) {
+                let login = r.get("login").and_then(|x| x.as_str())
+                    .or_else(|| r.as_str())
+                    .unwrap_or("");
+                if !login.is_empty() { reviewers.push(login.to_string()); }
+            }
+        }
         handle.update(move |s, _tx| {
+            s.review_detail_mergeable = mergeable.clone();
+            s.review_detail_is_draft = is_draft;
+            s.review_detail_base = base_branch.clone();
+            s.review_detail_reviewers = reviewers.clone();
             s.review_comments = comments.clone();
             s.review_labels = labels.clone();
             s.review_checks = checks.clone();
