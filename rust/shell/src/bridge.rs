@@ -70,20 +70,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                     }
                 }
                 if !failed.is_empty() {
+                    // upstream never toasts about unavailable CLIs: the state is
+                    // visible on the providers settings rows only.
                     let names: Vec<String> = failed.iter().map(|p| p.to_string()).collect();
                     let names2 = names.clone();
                     handle.update(move |s, _tx| {
                         s.providers_failed = names2.clone();
-                        for (i, p) in names.iter().enumerate() {
-                            if s.toasts.iter().any(|t| t.title.contains(provider_display(p))) {
-                                continue;
-                            }
-                            s.toasts.push(crate::state::ToastRow {
-                                id: 100 + i as u64,
-                                title: format!("{} provider status", provider_display(p)),
-                                body: format!("{} CLI is not installed or not on PATH.", provider_display(p)),
-                            });
-                        }
                     });
                 }
                 if !options.is_empty() {

@@ -86,6 +86,7 @@ mod state {
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
+        pub seen_provider_toast_keys: std::collections::HashSet<String>,
         pub surface: String,
         pub settings_section: String,
         pub sidebar_mode: String,
@@ -103,6 +104,9 @@ mod state {
         pub id: u64,
         pub title: String,
         pub body: String,
+        /// upstream actionProps/secondaryActionProps: provider-update toasts
+        /// carry "Review updates" + "Update all".
+        pub provider_actions: bool,
     }
 
     pub struct ProviderRow {
@@ -193,6 +197,7 @@ mod state {
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
+                seen_provider_toast_keys: std::collections::HashSet::new(),
                 surface: "chat".into(),
                 settings_section: "general".into(),
                 sidebar_mode: "home".into(),
@@ -421,19 +426,39 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
-        // upstream toast: "N provider updates available" while updates are pending.
+        // upstream: keyed by the complete provider/version set so a dismissed
+        // prompt never reappears until a genuinely new update set arrives.
         let updates: Vec<&ProviderRow> = s.provider_rows.iter().filter(|p| p.update_available).collect();
         if !updates.is_empty() {
-            let n = updates.len();
-            let title = format!("{n} provider update{} available", if n == 1 { "" } else { "s" });
-            let first = updates[0].display.clone();
-            let body = if n == 1 {
-                format!("{first} has a newer version available.")
-            } else {
-                format!("{} and {} more provider{} have newer versions available.", first, n - 1, if n == 2 { "" } else { "s" })
-            };
-            if !s.toasts.iter().any(|t| t.title.contains("provider update")) {
-                s.toasts.push(ToastRow { id: 900, title, body });
+            let mut key_parts: Vec<String> = updates
+                .iter()
+                .map(|p| format!("{}@{}", p.provider, p.latest_version))
+                .collect();
+            key_parts.sort();
+            let notification_key = key_parts.join(",");
+            if !s.seen_provider_toast_keys.contains(&notification_key)
+                && !s.toasts.iter().any(|t| t.provider_actions)
+            {
+                s.seen_provider_toast_keys.insert(notification_key);
+                let n = updates.len();
+                let first = updates[0].display.clone();
+                let (title, body) = if n == 1 {
+                    (
+                        format!("{first} update available"),
+                        format!("{first} has a newer version available."),
+                    )
+                } else {
+                    (
+                        format!("{n} provider updates available"),
+                        format!(
+                            "{} and {} more provider{} have newer versions available.",
+                            first,
+                            n - 1,
+                            if n == 2 { "" } else { "s" }
+                        ),
+                    )
+                };
+                s.toasts.push(ToastRow { id: 900, title, body, provider_actions: true });
             }
         }
         s.projects = snap
@@ -1674,34 +1699,84 @@ fn tour_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 fn toast_overlay(s: &ShellState, k: &Kit) -> El {
-    // upstream: top-centered notification cards (provider status etc.)
+    // upstream ui/toast.tsx non-compact: items-start, icon top-left, title
+    // font-normal, description 72%, inline ghost action buttons, close top-right.
     if s.toasts.is_empty() {
         return el().key("toasts-empty").h(0.0);
     }
     let mut stack = col().key("toast-stack").gap(8.0).items_center();
     for t in s.toasts.iter().take(3) {
         let id = t.id;
+        let provider_actions = t.provider_actions;
+        let mut text_col = col().key(format!("toast-text-{id}"))
+            .grow(1.0)
+            .gap(2.0)
+            .child(text(t.title.clone()).font(type_::LABEL).color(k.c.text_base))
+            .child(text(t.body.clone()).font(type_::LABEL).color(k.c.text_muted).wrap());
+        if provider_actions {
+            // upstream: "Review updates" navigates to settings/providers;
+            // "Update all" runs every one-click update.
+            text_col = text_col.child(
+                row().key(format!("toast-actions-{id}"))
+                    .gap(2.0)
+                    .mt(6.0)
+                    .child(
+                        el().key(format!("toast-review-{id}"))
+                            .role("button")
+                            .label("Review updates")
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(6.0)
+                            .child(text("Review updates".to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .on_press(move |s: &mut ShellState| {
+                                s.toasts.retain(|x| x.id != id);
+                                s.surface = "settings".into();
+                                s.settings_section = "providers".into();
+                            }),
+                    )
+                    .child(
+                        el().key(format!("toast-updateall-{id}"))
+                            .role("button")
+                            .label("Update all")
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(6.0)
+                            .child(text("Update all".to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .on_press(move |s: &mut ShellState| {
+                                let providers: Vec<String> = s
+                                    .provider_rows
+                                    .iter()
+                                    .filter(|p| p.update_available)
+                                    .map(|p| p.provider.clone())
+                                    .collect();
+                                for p in providers {
+                                    crate::commands::send(crate::commands::ShellCommand::UpdateProvider(p));
+                                }
+                                s.toasts.retain(|x| x.id != id);
+                            }),
+                    ),
+            );
+        }
         stack = stack.child(
             row().key(format!("toast-{id}"))
-                .max_w(460.0)
+                .w(420.0)
                 .px(14.0)
-                .py(10.0)
-                .gap(10.0)
-                .items_center()
+                .py(12.0)
+                .gap(8.0)
+                .items_start()
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_base)
                 .radius(10.0)
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::WARNING, 14.0)
-                        .color(crate::theme::c("#f59e0b")),
+                    el().key(format!("toast-icon-{id}"))
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::WARNING, 14.0)
+                                .color(k.c.text_muted),
+                        ),
                 )
-                .child(
-                    col().key(format!("toast-text-{id}"))
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(text(t.title.clone()).font(type_::LABEL).color(k.c.text_base))
-                        .child(text(t.body.clone()).font(type_::LABEL).color(k.c.text_muted)),
-                )
+                .child(text_col)
                 .child(
                     el().key(format!("toast-close-{id}"))
                         .role("button")
@@ -2591,7 +2666,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                                 .color(k.c.text_base),
                                         )
                                         .child(el().key("settings-title-spacer").grow(1.0))
-                                        .child(if s.settings_section == "general" {
+                                        .child({
                                             el().key("settings-restore")
                                                 .role("button")
                                                 .label("Restore defaults".to_string())
@@ -2607,8 +2682,6 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                                         .child(text("Restore defaults".to_string()).font(type_::LABEL).color(k.c.text_base)),
                                                 )
                                                 .into()
-                                        } else {
-                                            el().key("settings-restore-none").w(0.0).into()
                                         }),
                                 )
                                 .child(
@@ -3179,6 +3252,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                         id: 950,
                                         title: "Provider update started".into(),
                                         body: "The CLI updates in the background.".into(),
+                                        provider_actions: false,
                                     });
                                 })
                                 .into()
@@ -3584,8 +3658,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .gap(6.0)
                     .child(
                         el().key("sb-archive-icon")
-                            .w(28.0).h(28.0).center()
-                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 15.0).color(k.c.text_faint)),
+                            .w(36.0).h(36.0).center()
+                            .radius(18.0)
+                            .border(1.0, k.c.border_base)
+                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 14.0).color(k.c.text_muted)),
                     )
                     .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
                     .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),

@@ -3324,6 +3324,41 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
         "message": Value::Null,
         "output": output.chars().take(10_000).collect::<String>(),
     });
+    // upstream: a successful update invalidates the version advisory, so
+    // re-probe the binary and recompute rather than leaving the stale
+    // pre-update installedVersion in place.
+    if status == "succeeded" {
+        let settings = std::fs::read_to_string(
+            std::path::PathBuf::from(state_dir()).join("settings.json"),
+        )
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let default_binary = cli_provider_seeds()
+            .iter()
+            .find(|(p, _, _)| *p == provider)
+            .map(|(_, _, b)| b.to_string());
+        let binary = settings
+            .as_ref()
+            .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/binaryPath")))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+            .or(default_binary);
+        if let Some(binary) = binary {
+            if let Some(version) = probe_cli_version(&binary) {
+                snap["installedVersion"] = json!(version);
+                if let Some(latest) = snap
+                    .pointer("/versionAdvisory/latestVersion")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                {
+                    let installed = snap["installedVersion"].as_str().unwrap_or_default();
+                    snap["versionAdvisory"]["updateAvailable"] =
+                        json!(is_newer_version(installed, &latest));
+                }
+            }
+        }
+    }
     if let Ok(t) = serde_json::to_string_pretty(&snap) {
         let _ = std::fs::write(&path, t);
     }
