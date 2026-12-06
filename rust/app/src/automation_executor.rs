@@ -604,8 +604,10 @@ fn reconcile_pass() -> Result<(), WsErr> {
                 |r| r.get(0),
             )
             .ok();
+        // contract vocabulary (packages/contracts AutomationRunStatus) uses
+        // "succeeded"; projection turn state says "completed".
         let terminal = match state.as_deref() {
-            Some("completed") => Some("completed"),
+            Some("completed") => Some("succeeded"),
             Some("failed") | Some("error") => Some("failed"),
             Some("interrupted") => Some("interrupted"),
             _ => None,
@@ -679,7 +681,7 @@ fn settle_run(conn: &rusqlite::Connection, run_id: &str, status: &str, now: &str
     };
 
     let new_iterations = iterations + 1;
-    let new_failures = if status == "completed" {
+    let new_failures = if status == "succeeded" {
         0
     } else {
         failures + 1
@@ -709,7 +711,7 @@ fn settle_run(conn: &rusqlite::Connection, run_id: &str, status: &str, now: &str
     }
 
     // Layer 5: ai-evaluated completion policy, only meaningful for completed runs.
-    if status != "completed" {
+    if status != "succeeded" {
         return;
     }
     let policy: Value = serde_json::from_str(&policy_json).unwrap_or(json!({"type":"none"}));
