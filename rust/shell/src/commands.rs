@@ -69,7 +69,20 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let yesterday_from = utc(yesterday_start);
 
     let mk = |from: &str, to: &str| serde_json::json!({"from": from, "to": to, "slotBoundaries": []});
-    let today_r = client.call_result("stats.getRecap", mk(&today_from, &tomorrow_from));
+    // hourly boundaries across the working day for the sparkline dashes
+    let mut hour_edges: Vec<String> = Vec::new();
+    {
+        let mut h = today_start;
+        loop {
+            h = h + chrono::Duration::hours(1);
+            let iso = utc(h);
+            if iso >= tomorrow_from { break; }
+            hour_edges.push(iso);
+            if hour_edges.len() > 20 { break; }
+        }
+    }
+    let mk_hourly = |from: &str, to: &str, edges: &[String]| serde_json::json!({"from": from, "to": to, "slotBoundaries": edges});
+    let today_r = client.call_result("stats.getRecap", mk_hourly(&today_from, &tomorrow_from, &hour_edges));
     let yesterday_r = client.call_result("stats.getRecap", mk(&yesterday_from, &today_from));
     let _ = std::fs::write("/tmp/recap-debug.json", serde_json::json!({
         "today_arg": mk(&today_from, &tomorrow_from),
@@ -95,6 +108,21 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     };
     let (tp, tt) = extract(today.clone());
     let (yp, yt) = extract(yesterday);
+    // per-hour token totals for the sparkline dashes
+    let hour_tokens: Vec<i64> = today
+        .as_ref()
+        .and_then(|v| v.get("slots"))
+        .and_then(serde_json::Value::as_array)
+        .map(|slots| {
+            slots.iter().map(|sl| {
+                sl.get("tokens").map(|tk| {
+                    tk.get("user").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                        + tk.get("automation").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                        + tk.get("agent").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                }).unwrap_or(0)
+            }).collect()
+        })
+        .unwrap_or_default();
     // dominant model across the day, for "mostly with <model>" upstream copy
     let top_model = today
         .as_ref()
@@ -111,6 +139,7 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         s.recap_yesterday_prompts = yp;
         s.recap_yesterday_tokens = yt;
         s.recap_top_model = top_model;
+        s.recap_hour_tokens = hour_tokens;
     });
 }
 

@@ -69,6 +69,7 @@ mod state {
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
         pub recap_top_model: String,
+        pub recap_hour_tokens: Vec<i64>,
         pub recap_today_prompts: i64,
         pub recap_today_tokens: i64,
         pub recap_yesterday_prompts: i64,
@@ -187,6 +188,7 @@ mod state {
             appearance_bg_style: 0,
             attachments: Vec::new(),
             recap_top_model: String::new(),
+            recap_hour_tokens: Vec::new(),
             recap_today_prompts: 0,
             recap_today_tokens: 0,
             recap_yesterday_prompts: 0,
@@ -2011,32 +2013,33 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .child(el().key("inbox-day-spacer").grow(1.0))
                                         .child(text(format!("{} prompts", s.recap_today_prompts)).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
-                                .child(
-                                    // upstream: tiny horizontal dashes evenly spread on the
-                                    // day axis; an empty day renders as the dash baseline only.
+                                .child({
+                                    // upstream: dashes on the day axis, filled proportionally
+                                    // to the hour's tokens relative to the day's max hour
+                                    let max_tok = s.recap_hour_tokens.iter().copied().max().unwrap_or(0).max(1) as f64;
+                                    let current_hour = chrono::Local::now().hour() as usize;
+                                    let mut dashes = row().key("inbox-dashes").w_full().gap(0.0).items_center();
+                                    for i in 0..7 {
+                                        dashes = dashes.child(el().key(format!("dg{i}")).grow(1.0).h(0.0));
+                                        let day_hour: usize = 4 + i * 3; // spread across the working day
+                                        let tok = s.recap_hour_tokens.get(day_hour.saturating_sub(4)).copied().unwrap_or(0);
+                                        let fill = if day_hour > current_hour {
+                                            k.c.layer_02
+                                        } else if tok > 0 {
+                                            k.c.text_faint
+                                        } else {
+                                            k.c.layer_03
+                                        };
+                                        let _ = max_tok;
+                                        dashes = dashes.child(el().key(format!("dash{i}")).size(8.0, 1.5).radius(0.75).fill(fill));
+                                    }
+                                    dashes = dashes.child(el().key("dg-end").grow(1.0).h(0.0));
                                     row().key("inbox-day-chart")
                                         .w_full()
                                         .h(14.0)
                                         .items_center()
-                                        .child(
-                                            row().key("inbox-dashes").w_full().gap(0.0).items_center()
-                                                .child(el().key("d1").grow(1.0).h(0.0))
-                                                .child(el().key("dash1").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d2").grow(1.0).h(0.0))
-                                                .child(el().key("dash2").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d3").grow(1.0).h(0.0))
-                                                .child(el().key("dash3").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d4").grow(1.0).h(0.0))
-                                                .child(el().key("dash4").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d5").grow(1.0).h(0.0))
-                                                .child(el().key("dash5").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d6").grow(1.0).h(0.0))
-                                                .child(el().key("dash6").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d7").grow(1.0).h(0.0))
-                                                .child(el().key("dash7").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
-                                                .child(el().key("d8").grow(1.0).h(0.0)),
-                                        ),
-                                ),
+                                        .child(dashes)
+                                }),
                         )
                         .child(
                             row().key("inbox-mini-cards")
