@@ -12,6 +12,13 @@ pub static PI_DEVIN: &Icon = &Icon { name: "devin", view: 24.0, body: r##"<path 
 
 pub static PI_ANTIGRAVITY: &Icon = &Icon { name: "antigravity", view: 16.0, body: r##"<path d="M14.08 13.98C14.95 14.63 16.25 14.2 15.05 13.01C11.48 9.54 12.23 0 7.79 0C3.35 0 4.1 9.54 0.53 13.01C-0.77 14.31 0.64 14.63 1.5 13.98C4.86 11.71 4.65 7.7 7.79 7.7C10.93 7.7 10.72 11.71 14.08 13.98Z" fill="currentColor"/>"## };
 
+
+pub static PI_OMP: &Icon = &Icon {
+    name: "omp",
+    view: 64.0,
+    body: r##"<defs><linearGradient id="synara-omp-logo" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ed4abf"/><stop offset=".5" stop-color="#9b4dff"/><stop offset="1" stop-color="#5ad8e6"/></linearGradient></defs><path fill="url(#synara-omp-logo)" d="M14 16h36v8H40v32h-8V24h-6v22h-8V24h-4z"/>"##,
+};
+
 pub fn named(id: &str) -> Option<&'static Icon> {
     match id {
         "antigravity" => Some(PI_ANTIGRAVITY),
@@ -20,6 +27,7 @@ pub fn named(id: &str) -> Option<&'static Icon> {
         "cursor" => Some(PI_CURSOR),
         "grok" => Some(PI_GROK),
         "pi" => Some(PI_PI),
+        "omp" => Some(PI_OMP),
         "opencode" => Some(PI_OPENCODE),
         "droid" => Some(PI_DROID),
         "devin" => Some(PI_DEVIN),

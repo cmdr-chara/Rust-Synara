@@ -2993,6 +2993,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 ("pi", "Pi", "prov-tog-pi"),
                 ("commandcode", "Command Code", "prov-tog-commandcode"),
                 ("devin", "Devin", "prov-tog-devin"),
+                ("omp", "Oh My Pi", "prov-tog-omp"),
             ] {
                 let failed = s_providers_failed.iter().any(|p| p == prov);
                 let nmodels = s_models.iter().filter(|m| m.provider == prov).count();
