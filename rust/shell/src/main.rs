@@ -70,6 +70,7 @@ mod state {
         pub attachments: Vec<String>,
         pub todos: Vec<(String, String, bool)>,
         pub task_input: rune::TextEdit,
+        pub inbox_input: rune::TextEdit,
         pub recap_top_model: String,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_today_prompts: i64,
@@ -191,6 +192,7 @@ mod state {
             attachments: Vec::new(),
             todos: Vec::new(),
             task_input: rune::TextEdit::new(""),
+            inbox_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
             recap_hour_tokens: Vec::new(),
             recap_today_prompts: 0,
@@ -898,7 +900,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         if surface == "inbox" {
                             crate::commands::send(crate::commands::ShellCommand::FetchRecap);
                         }
-                        if surface == "tasks" {
+                        if surface == "tasks" || surface == "inbox" {
                             crate::commands::send(crate::commands::ShellCommand::FetchTodos);
                         }
                         s.more_menu_open = false;
@@ -1918,7 +1920,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     row().key("inbox-tab-today")
                                         .gap(6.0)
                                         .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
-                                        .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                                        .child(text(format!("{}", s.todos.iter().filter(|(_, _, d)| !d).count())).font(type_::LABEL).color(k.c.text_muted)),
                                 )
                                 .child(el().key("inbox-tabs-spacer").grow(1.0))
                                 .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
@@ -1936,11 +1938,20 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .border(1.0, k.c.border_base),
                                 )
                                 .child(
-                                    el().key("inbox-add-text").shrink().child(
-                                        text("Add a task for today, or press Tab to hand it to an agent")
-                                            .font(type_::LABEL)
-                                            .color(k.c.text_muted)
-                                            .truncate(),
+                                    el().key("inbox-add-text").shrink().grow(1.0).child(
+                                        rune::text_input(&s.inbox_input, type_::LABEL)
+                                            .key("inbox-task-input")
+                                            .grow(1.0)
+                                            .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_muted)
+                                            .on_edit(|s: &mut ShellState| &mut s.inbox_input)
+                                            .on_submit(|s: &mut ShellState, _tx| {
+                                                let t = s.inbox_input.text.clone();
+                                                if !t.trim().is_empty() {
+                                                    s.inbox_input = rune::TextEdit::new("");
+                                                    crate::commands::send(crate::commands::ShellCommand::CreateTodo(t));
+                                                }
+                                            })
+                                            .into(),
                                     ),
                                 ),
                         ),
