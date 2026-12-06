@@ -2127,7 +2127,7 @@ fn settings_caption(label: &str, k: &Kit) -> El {
         .w_full()
         .pb(6.0)
         .child(
-            text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
+            text(label.to_string()).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted),
         )
         .into()
 }
