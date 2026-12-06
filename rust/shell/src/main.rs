@@ -79,6 +79,8 @@ mod state {
         pub review_detail_author: String,
         pub review_detail_created: String,
         pub review_detail_branches: String,
+        pub review_comments: Vec<ReviewComment>,
+        pub review_labels: Vec<String>,
         pub review_detail_body: String,
         pub review_detail_meta: String,
         pub automation_selected: Option<String>,
@@ -224,6 +226,12 @@ mod state {
     }
 
     #[derive(Clone)]
+    pub struct ReviewComment {
+        pub author: String,
+        pub reltime: String,
+        pub body: String,
+    }
+
     pub struct ReviewRow {
         pub repository: String,
         pub project_id: String,
@@ -288,6 +296,8 @@ mod state {
             review_detail_author: String::new(),
             review_detail_created: String::new(),
             review_detail_branches: String::new(),
+            review_comments: Vec::new(),
+            review_labels: Vec::new(),
             review_detail_body: String::new(),
             review_detail_meta: String::new(),
             automation_selected: None,
@@ -2573,6 +2583,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     s.review_selected = Some(key);
                                     s.review_detail_body = String::new();
                                     s.review_detail_meta = String::new();
+                                    s.review_comments = Vec::new();
                                     crate::commands::send(crate::commands::ShellCommand::FetchReviewDetail(sel_project.clone(), sel_repo.clone(), sel_number, sel_kind.clone()));
                                 })
                                 .role("button")
@@ -2609,6 +2620,8 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                 .child(if s.review_selected.is_some() {
                     col().key("cr-detail-wrap")
                         .grow(1.0)
+                        .h_full()
+                        .scroll(rune::ScrollSpec { stick_bottom: false })
                         .pt(28.0)
                         .items_center()
                         .child(
@@ -2641,7 +2654,56 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         )
                         .child(text(s.review_detail_title.clone()).font(rune::TextStyle::new(22.0, 600.0)).color(k.c.text_base).w(520.0).wrap())
                         .child(text(truncate_chars(&format!("{} · {} · {}", s.review_detail_author, s.review_detail_created, s.review_detail_branches), 110)).font(type_::LABEL).color(k.c.text_muted).w(520.0).wrap())
+                        .child(if s.review_labels.is_empty() {
+                            el().key("cr-labels-empty").h(0.0).into()
+                        } else {
+                            let mut lr = row().key("cr-labels").items_center().gap(6.0);
+                            for (li, label) in s.review_labels.iter().enumerate() {
+                                lr = lr.child(
+                                    row().key(format!("cr-label-{li}"))
+                                        .items_center()
+                                        .gap(5.0)
+                                        .px(8.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .border(1.0, k.c.layer_02)
+                                        .child(text(label.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                );
+                            }
+                            lr.into()
+                        })
                         .child(rune_kit::Markdown::new(s.review_detail_body.clone()).build(k))
+                        .child({
+                            let mut cs = col().key("cr-comments").w_full().gap(0.0).pt(16.0);
+                            cs = cs.child(
+                                row().key("cr-comments-head")
+                                    .items_center()
+                                    .gap(6.0)
+                                    .pb(8.0)
+                                    .child(text("Comments").font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
+                                    .child(text(format!("{}", s.review_comments.len())).font(type_::LABEL).color(k.c.text_muted)),
+                            );
+                            if s.review_comments.is_empty() {
+                                cs = cs.child(text("No comments").font(type_::LABEL).color(k.c.text_muted).pb(8.0));
+                            }
+                            for (ci, cm) in s.review_comments.iter().enumerate() {
+                                cs = cs.child(
+                                    col().key(format!("cr-comment-{ci}"))
+                                        .w_full()
+                                        .gap(4.0)
+                                        .py(8.0)
+                                        .child(
+                                            row().key(format!("cr-comment-{ci}-meta"))
+                                                .items_center()
+                                                .gap(6.0)
+                                                .child(text(cm.author.clone()).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base))
+                                                .child(text(cm.reltime.clone()).font(type_::LABEL).color(k.c.text_muted)),
+                                        )
+                                        .child(rune_kit::Markdown::new(cm.body.clone()).build(k)),
+                                );
+                            }
+                            cs
+                        })
                         )
                         .into()
                 } else {

@@ -462,7 +462,31 @@ fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, pro
 
         let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let body = if body.trim().is_empty() { "No description provided.".to_string() } else { body };
+        let mut labels: Vec<String> = Vec::new();
+        if let Some(larr) = v.get("labels").and_then(|x| x.as_array()) {
+            for l in larr.iter().take(8) {
+                if let Some(name) = l.get("name").and_then(|x| x.as_str()) {
+                    labels.push(name.to_string());
+                }
+            }
+        }
+        let mut comments: Vec<crate::state::ReviewComment> = Vec::new();
+        if let Some(arr) = v.get("comments").and_then(|x| x.as_array()) {
+            for c in arr.iter().take(30) {
+                let author = c.get("author").and_then(|a| a.get("login")).and_then(|x| x.as_str()).unwrap_or("ghost").to_string();
+                let created = c.get("createdAt").and_then(|x| x.as_str()).unwrap_or("");
+                let body = c.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if body.trim().is_empty() { continue; }
+                comments.push(crate::state::ReviewComment {
+                    author,
+                    reltime: if created.is_empty() { String::new() } else { relative_time(created) },
+                    body,
+                });
+            }
+        }
         handle.update(move |s, _tx| {
+            s.review_comments = comments.clone();
+            s.review_labels = labels.clone();
             s.review_detail_title = title.clone();
             s.review_detail_meta = meta;
             s.review_detail_state = state_word.clone();
