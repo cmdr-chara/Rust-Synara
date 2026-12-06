@@ -119,8 +119,8 @@ fn model_selection(handle: &AppHandle<ShellState>) -> Value {
             .find(|m| m.slug == s.model_slug)
             .or_else(|| s.models.first());
         let v = match found {
-            Some(m) => json!({"provider": m.provider, "model": m.slug}),
-            None => json!({"provider": "commandcode", "model": s.model_slug}),
+            Some(m) if !m.slug.is_empty() => json!({"provider": m.provider, "model": m.slug}),
+            _ => json!({"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
         };
         let _ = tx.send(v);
     });
