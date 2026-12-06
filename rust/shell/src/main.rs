@@ -2254,7 +2254,7 @@ fn codereview_surface(k: &Kit) -> El {
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(el().key("cr-spacer").grow(1.0)),
+                .child(el().key("cr-spacer").grow(2.2)),
         )
         .child(
             col().key("cr-main")
