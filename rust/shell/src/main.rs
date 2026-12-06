@@ -35,6 +35,9 @@ mod state {
         pub extras_menu_open: bool,
         pub fast_mode: bool,
         pub settings_toggles: std::collections::HashMap<String, bool>,
+        pub appearance_density: usize,
+        pub appearance_chat_width: usize,
+        pub appearance_bg_style: usize,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -103,6 +106,9 @@ mod state {
                 extras_menu_open: false,
                 fast_mode: false,
                 settings_toggles: crate::default_layout_toggles(),
+            appearance_density: 1,
+            appearance_chat_width: 0,
+            appearance_bg_style: 0,
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -1767,8 +1773,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(
                             col().key("settings-content")
-                                .w_full()
-                                .max_w(640.0)
+                                .w(640.0)
                                 .px(24.0)
                                 .py(24.0)
                                 .gap(6.0)
@@ -1783,39 +1788,140 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles)),
+                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style)),
                         ),
                 ),
         )
         .into()
 }
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
-        "appearance" => col().key("sb-appearance")
-            .gap(4.0)
-            .child(
-                row().key("sr-theme-row")
+        "appearance" => {
+            let card = |key: &str, children: Vec<El>| -> El {
+                let mut c = col().key(key.to_string())
                     .w_full()
-                    .py(8.0)
-                    .items_center()
+                    .mb(14.0)
+                    .px(18.0)
+                    .py(14.0)
+                    .gap(6.0)
+                    .radius(12.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base);
+                for ch in children {
+                    c = c.child(ch);
+                }
+                c.into()
+            };
+            let subhead = |label: &str| -> El {
+                text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).into()
+            };
+            let seg = |key: &str, label: &str, caption: &str, options: &[&str], sel: usize, group: &str| -> El {
+                let mut btns = row().key(format!("{key}-seg")).gap(4.0);
+                for (i, o) in options.iter().enumerate() {
+                    let active = i == sel;
+                    let kk = k.clone();
+                    let g = group.to_string();
+                    btns = btns.child(
+                        row().key(format!("{key}-seg-{i}"))
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(9999.0)
+                            .border(1.0, if active { k.c.bg_accent } else { k.c.border_base })
+                            .fill(if active { k.c.surface_weak } else { k.c.layer_01 })
+                            .child(text(o.to_string()).font(type_::LABEL).color(if active { k.c.text_accent } else { k.c.text_muted }))
+                            .on_press(move |s: &mut ShellState| {
+                                match g.as_str() {
+                                    "density" => s.appearance_density = i,
+                                    "chatwidth" => s.appearance_chat_width = i,
+                                    "bgstyle" => s.appearance_bg_style = i,
+                                    _ => {}
+                                }
+                            }),
+                    );
+                    let _ = kk;
+                }
+                col().key(key.to_string())
+                    .w_full()
+                    .py(6.0)
+                    .gap(4.0)
                     .child(
-                        el().key("sr-theme-l").grow(1.0).child(
-                            text("Theme".to_string()).font(type_::LABEL).color(k.c.text_base),
-                        ),
+                        row().key(format!("{key}-row"))
+                            .w_full()
+                            .items_center()
+                            .child(el().key(format!("{key}-l")).grow(1.0).child(
+                                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ))
+                            .child(btns),
                     )
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .into()
+            };
+            let tog = |key: &str, label: &str, caption: &str| -> El {
+                let on = toggles.get(key).copied().unwrap_or(false);
+                let kk = key.to_string();
+                col().key(format!("at-{key}"))
+                    .w_full()
+                    .py(6.0)
+                    .gap(4.0)
                     .child(
-                        row().key("sr-theme-choices")
-                            .gap(4.0)
-                            .child(theme_choice("Dark", true, k))
-                            .child(theme_choice("Light", false, k)),
+                        row().key(format!("at-{key}-row"))
+                            .w_full()
+                            .items_center()
+                            .child(el().key(format!("at-{key}-l")).grow(1.0).child(
+                                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ))
+                            .child(
+                                rune_kit::Switch::new(on).hide_label()
+                                    .on_toggle(move |s: &mut ShellState| {
+                                        let cur = s.settings_toggles.get(&kk).copied().unwrap_or(false);
+                                        s.settings_toggles.insert(kk.clone(), !cur);
+                                    })
+                                    .build(k),
+                            ),
                     )
-                    .into(),
-            )
-            .child(settings_row("Font size", "13", k))
-            .child(settings_row("Density", "Comfortable", k))
-            .into(),
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .into()
+            };
+            col().key("sb-appearance")
+                .gap(4.0)
+                .child(
+                    row().key("sr-theme-row")
+                        .w_full()
+                        .py(8.0)
+                        .items_center()
+                        .child(
+                            el().key("sr-theme-l").grow(1.0).child(
+                                text("Theme".to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ),
+                        )
+                        .child(
+                            row().key("sr-theme-choices")
+                                .gap(4.0)
+                                .child(theme_choice("Dark", true, k))
+                                .child(theme_choice("Light", false, k)),
+                        )
+                        .into(),
+                )
+                .child(subhead("Appearance effects"))
+                .child(card("sb-ae-card", vec![
+                    seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
+                    tog("bg-intensity-on", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
+                    tog("trail-sound", "Message trail sound", "Make the message marks on the left of long threads play a soft tick as they pass."),
+                ]))
+                .child(subhead("Typography and spacing"))
+                .child(card("sb-ts-card", vec![
+                    tog("system-ui-font", "Use system UI font", "Ignore the theme's custom UI font and render interface text in the platform default."),
+                    seg("sb-density", "UI density", "Control spacing in the sidebar, composer, chat gutters and lists.", &["Compact", "Comfortable", "Spacious"], s_appearance_density, "density"),
+                    seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Default", "Wide", "Full"], s_appearance_chat_width, "chatwidth"),
+                    settings_row("Base font size", "13 px", k),
+                    settings_row("Terminal font size", "12 px", k),
+                    settings_row("Terminal font family", "Default (JetBrains Mono)", k),
+                    tog("font-smoothing", "Font smoothing", "Use macOS-style antialiasing for lighter, crisper text rendering."),
+                ]))
+                .into()
+        },
         "providers" => {
             let mut listc = col().key("sb-providers").gap(2.0);
             for (prov, label) in [
