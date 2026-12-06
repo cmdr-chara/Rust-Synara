@@ -1355,62 +1355,116 @@ fn env_row(icon: &'static rune::Icon, label: &str, trailing: &str, k: &Kit) -> E
 }
 
 fn env_panel(k: &Kit) -> El {
-    // upstream right-hand Environment surface: server/env controls, usage and
-    // editor sections. Static structure first — live data wiring follows.
+    // upstream right-hand environment panel verbatim from the live capture:
+    // Automations tabs first, then Environment (local servers), Usage, Editor.
+    let eyebrow = |key: &str, label: &str| -> El {
+        row().key(format!("env-eb-{key}"))
+            .w_full()
+            .px(4.0)
+            .py(4.0)
+            .items_center()
+            .child(
+                el().key(format!("env-eb-{key}-l")).grow(1.0).child(
+                    text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+                ),
+            )
+            .child(
+                rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_faint),
+            )
+            .into()
+    };
     col().key("env-panel")
         .w(264.0)
         .h_full()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .fill(k.c.layer_01)
         .child(
-            row().key("env-header")
-                .w_full()
-                .h(36.0)
-                .px(12.0)
-                .items_center()
-                .child(
-                    el().key("env-title").grow(1.0).child(
-                        text("Environment").font(type_::TITLE).color(k.c.text_base),
-                    ),
-                )
-                .child(
-                    el().key("env-gear")
-                        .role("button")
-                        .label("Environment settings")
-                        .size(20.0, 20.0)
-                        .center()
-                        .child(rune::icon(&rune_kit::glyphs::INFO, 12.0).color(k.c.text_muted)),
-                ),
-        )
-        .child(
             col().key("env-body")
                 .grow(1.0)
-                .px(8.0)
+                .px(10.0)
+                .py(10.0)
                 .gap(4.0)
-                .child(env_row(&rune_kit::glyphs::SPARKLE, "Pinned", "⌄", k))
-                .child(env_row(&rune_theme_opencode::icons::PROMPT, "Notes", "⌄", k))
-                .child(env_row(&rune_theme_opencode::icons::BRANCH, "Pull request", "⌄", k))
-                .child(env_row(&rune_kit::glyphs::ARROW_RIGHT, "Subagents", "⌄", k))
-                .child(env_row(&rune_kit::glyphs::INFO, "Background tasks", "⌄", k))
-                .child(el().key("env-gap-1").h(8.0))
-                .child(env_section_header("Local servers", k))
-                .child(env_row(&rune_theme_opencode::icons::TERMINAL, "No servers running", "⌄", k))
-                .child(el().key("env-gap-2").h(8.0))
-                .child(env_section_header("Usage", k))
-                .child(env_row(&rune_kit::glyphs::SPARKLE, "Devin", "Daily  100%  ⌄", k))
-                .child(el().key("env-gap-3").h(8.0))
-                .child(env_section_header("Editor", k))
+                .child(eyebrow("automations", "Automations"))
+                .child(
+                    row().key("env-auto-tabs")
+                        .w_full()
+                        .gap(4.0)
+                        .px(2.0)
+                        .child(
+                            el().key("env-auto-synbot")
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(6.0)
+                                .fill(k.c.layer_02)
+                                .child(text("SynBot events".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        )
+                        .child(
+                            el().key("env-auto-project")
+                                .px(8.0)
+                                .py(4.0)
+                                .child(text("On project events".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                        ),
+                )
+                .child(el().key("env-gap-0").h(6.0))
+                .child(eyebrow("environment", "Environment"))
+                .child(
+                    row().key("env-localservers")
+                        .w_full()
+                        .px(4.0)
+                        .py(5.0)
+                        .gap(7.0)
+                        .items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::TERMINAL, 12.0).color(k.c.text_muted))
+                        .child(
+                            el().key("env-ls-label").grow(1.0).child(
+                                text("Local Servers".to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ),
+                        )
+                        .child(
+                            el().key("env-ls-dot")
+                                .size(6.0, 6.0)
+                                .radius(3.0)
+                                .fill(crate::theme::c("#22c55e")),
+                        )
+                        .child(text("1".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_faint)),
+                )
+                .child(el().key("env-gap-1").h(6.0))
+                .child(eyebrow("usage", "Usage"))
+                .child(
+                    row().key("env-usage-devin")
+                        .w_full()
+                        .px(4.0)
+                        .py(5.0)
+                        .gap(7.0)
+                        .items_center()
+                        .child(rune::icon(&rune_kit::glyphs::SPARKLE, 12.0).color(k.c.text_muted))
+                        .child(
+                            el().key("env-usage-label").grow(1.0).child(
+                                text("Devin".to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ),
+                        )
+                        .child(
+                            col().key("env-usage-nums")
+                                .gap(1.0)
+                                .child(text("Daily  67%".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                .child(text("Weekly  83%".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                        ),
+                )
+                .child(el().key("env-gap-2").h(6.0))
+                .child(eyebrow("editor", "Editor"))
                 .child(env_row(&rune_theme_opencode::icons::PROMPT, "Editor view", "", k))
-                .child(env_row(&rune_kit::glyphs::ARROW_RIGHT, "Open in Antigravity", "⌄", k)),
+                .child(env_row(&rune_kit::glyphs::ARROW_RIGHT, "Open in Antigravity", "", k)),
         )
         .into()
 }
 
 
 
+
 fn tour_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream app tour: 5-step anchored walkthrough (newThread/activity/tasks/inbox/pullRequests).
-    if s.tour_step < 0 || s.tour_step > 4 {
+    if s.tour_step < 0 || s.tour_step > 4 || (s.surface != "chat" && s.surface != "" && s.surface != "home") {
         return el().key("tour-none").w(0.0).h(0.0).into();
     }
     let steps: [(&str, &str, &str, f32, f32); 5] = [
@@ -2975,8 +3029,22 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .color(k.c.text_muted),
                 ),
             ]);
+            let org_card = set_card("sb-layout-org", k, vec![
+                set_row_control("Project order", "Controls how projects are arranged in the main sidebar.", "Manual order", k),
+                set_row_control("Thread order", "Controls how threads are arranged inside each project in the main sidebar.", "Recently active", k),
+                set_tog("layout-working-top", "Working and unread on top", "With Recently active order, move working and unread threads above the rest. The list holds still while your pointer is over it.", k, toggles),
+            ]);
+            let sect_card = set_card("sb-layout-sect", k, vec![
+                set_tog("layout-sect-chats", "Chats", "Show the standalone Chats list in the sidebar footer (chats not tied to a project).", k, toggles),
+                set_tog("layout-sect-hubs", "Hubs", "Show the Hubs tab in the sidebar switcher.", k, toggles),
+                set_tog("layout-sect-automation", "Automation runs", "Show the thread each standalone automation run creates. Runs stay listed on the automation's page either way; threads owned by dedicated or heartbeat automations always stay visible.", k, toggles),
+            ]);
             col().key("sb-layout")
                 .gap(4.0)
+                .child(eyebrow("Sidebar organization", "org"))
+                .child(org_card)
+                .child(eyebrow("Sidebar sections", "sect"))
+                .child(sect_card)
                 .child(eyebrow("Environment panel", "env"))
                 .child(env_card)
                 .child(eyebrow("Chat top bar", "topbar"))
