@@ -29,6 +29,7 @@ mod state {
         pub projects: Vec<ProjectRow>,
         pub more_menu_open: bool,
         pub sidebar_hidden: bool,
+        pub sidebar_chats_open: bool,
         pub runtime_mode: String,
         pub runtime_menu_open: bool,
         pub rail_pins: Vec<String>,
@@ -118,6 +119,7 @@ mod state {
                 projects: Vec::new(),
                 more_menu_open: false,
                 sidebar_hidden: false,
+                sidebar_chats_open: true,
                 runtime_mode: "full-access".into(),
                 runtime_menu_open: false,
                 rail_pins: Vec::new(),
@@ -548,89 +550,115 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         return spaces_sidebar(s, k);
     }
     let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
+    // upstream: "Projects" caption row with sort+add icons, then project rows or
+    // the centered muted empty line; then the collapsible "Chats ›" section with
+    // a flat thread list.
     list = list.child(
-        row().key("all-activity")
+        row().key("projects-header")
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .items_center()
+            .child(
+                text("Projects")
+                    .font(type_::LABEL)
+                    .color(k.c.text_muted),
+            )
+            .child(el().key("proj-h-spacer").grow(1.0))
+            .child(
+                rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 11.0)
+                    .color(k.c.text_faint),
+            )
+            .child(el().key("proj-h-gap").w(8.0))
+            .child(
+                rune::icon(&rune_theme_opencode::icons::PLUS, 11.0)
+                    .color(k.c.text_faint),
+            ),
+    );
+    if s.projects.is_empty() {
+        list = list.child(
+            row().key("projects-empty")
+                .w_full()
+                .py(10.0)
+                .justify_center()
+                .child(
+                    text("No projects yet")
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else {
+        for p in &s.projects {
+            list = list.child(
+                row().key(format!("proj-row-{}", p.id))
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(p.name.clone())
+                            .font(type_::LABEL)
+                            .color(k.c.text_base),
+                    ),
+            );
+        }
+    }
+    let chats_open = s.sidebar_chats_open;
+    list = list.child(
+        row().key("chats-header")
+            .role("button")
+            .label("Chats")
             .w_full()
             .px(8.0)
             .py(5.0)
             .gap(4.0)
             .items_center()
             .child(
-                text("All activity")
+                text("Chats")
                     .font(type_::LABEL)
                     .color(k.c.text_muted),
             )
             .child(
-                text("›".to_string())
+                text(if chats_open { "\u{2304}" } else { "›" }.to_string())
                     .font(type_::LABEL)
                     .color(k.c.text_faint),
             )
-            .child(el().key("aa-spacer").grow(1.0))
-            .child(
-                rune::icon(&rune_theme_opencode::icons::BULLET_LIST, 11.0)
-                    .color(k.c.text_faint),
-            ),
-    );
-    list = list.child(
-        row().key("priority-label")
-            .w_full()
-            .px(8.0)
-            .py(4.0)
-            .child(
-                text("Priority")
-                    .font(type_::LABEL)
-                    .color(k.c.text_faint),
-            )
-            .child(el().key("prio-spacer").grow(1.0))
-            .child(
-                rune::icon(&rune_kit::glyphs::STAR, 10.0)
-                    .color(k.c.text_faint),
-            ),
+            .on_press(|s: &mut ShellState| {
+                s.sidebar_chats_open = !s.sidebar_chats_open;
+            }),
     );
     let mut kbd_index = 0usize;
-    for p in &s.projects {
-        let mut cards = Vec::new();
-        for t in s.threads.iter().filter(|t| t.project_id == p.id) {
+    if chats_open {
+        if s.threads.is_empty() {
+            list = list.child(
+                row().key("chats-empty")
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .child(
+                        text("No chats yet")
+                            .font(type_::LABEL)
+                            .color(k.c.text_faint),
+                    ),
+            );
+        }
+        for t in &s.threads {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
-            let proj = p.name.clone();
+            let proj = s
+                .projects
+                .iter()
+                .find(|p| p.id == t.project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
             kbd_index += 1;
-            cards.push(thread_card(t, proj, selected, tid, k, kbd_index));
+            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index));
         }
-        if cards.is_empty() {
-            continue;
-        }
-        // upstream: project name as a small header row above its threads —
-        // only when multiple projects exist; with one the card line suffices
-        if s.projects.len() > 1 {
-        list = list.child(
-            row().key(format!("proj-header-{}", p.id))
-                .w_full()
-                .px(10.0)
-                .pt(8.0)
-                .pb(2.0)
-                .child(
-                    text(p.name.clone())
-                        .font(type_::SECTION)
-                        .color(k.c.text_faint),
-                ),
-        );
-        }
-        for c in cards {
-            list = list.child(c);
-        }
-    }
-    // threads without a matching project still show, ungrouped
-    let orphan: Vec<_> = s
-        .threads
-        .iter()
-        .filter(|t| !s.projects.iter().any(|p| p.id == t.project_id))
-        .collect();
-    for t in orphan {
-        let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
-        let tid = t.id.clone();
-        kbd_index += 1;
-        list = list.child(thread_card(t, String::new(), selected, tid, k, kbd_index));
     }
     col().key("sidebar")
         .w(240.0)
