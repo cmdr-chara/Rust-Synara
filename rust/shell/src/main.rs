@@ -1257,9 +1257,14 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     bar
 }
 
-fn user_bubble_fill() -> Color {
-    // upstream: --app-user-message-background = chatCodeSurface (dark ≈ white 7% on bg)
-    crate::theme::c("#ffffff").alpha(0.07)
+fn user_bubble_fill(dark: bool) -> Color {
+    // upstream: --app-user-message-background = chatCodeSurface — white 7% in dark,
+    // ≈ #f7f7f7 in light (measured on the upstream light-thread capture).
+    if dark {
+        crate::theme::c("#ffffff").alpha(0.07)
+    } else {
+        crate::theme::c("#000000").alpha(0.035)
+    }
 }
 
 fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState) -> El {
@@ -1383,7 +1388,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .max_w(448.0)
-                .fill(user_bubble_fill())
+                .fill(user_bubble_fill(s.dark_theme))
                 .radius(16.0)
                 .px(14.0)
                 .py(10.0)
