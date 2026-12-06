@@ -67,6 +67,10 @@ mod state {
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
+        pub recap_today_prompts: i64,
+        pub recap_today_tokens: i64,
+        pub recap_yesterday_prompts: i64,
+        pub recap_yesterday_tokens: i64,
         pub terminal_output: String,
         pub terminal_active: bool,
         pub terminal_input: TextEdit,
@@ -180,6 +184,10 @@ mod state {
             appearance_chat_width: 0,
             appearance_bg_style: 0,
             attachments: Vec::new(),
+            recap_today_prompts: 0,
+            recap_today_tokens: 0,
+            recap_yesterday_prompts: 0,
+            recap_yesterday_tokens: 0,
             terminal_output: String::new(),
             terminal_active: false,
             terminal_input: TextEdit::new(""),
@@ -793,6 +801,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         )
                         .on_press(|s: &mut ShellState| {
                             s.surface = "inbox".into();
+                            crate::commands::send(crate::commands::ShellCommand::FetchRecap);
                         }),
                 ),
         )
@@ -877,6 +886,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                     } else {
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
+                        if surface == "inbox" {
+                            crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+                        }
                         s.more_menu_open = false;
                     }
                 }),
@@ -1945,7 +1957,28 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .fill(k.c.layer_01)
                                 .child(
                                     el().key("inbox-recap-text").child(
-                                        text("Nothing ran yet today.".to_string())
+                                        text({
+                                            let fmt_tokens = |n: i64| -> String {
+                                                if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
+                                            };
+                                            if s.recap_today_prompts == 0 && s.recap_yesterday_prompts == 0 {
+                                                "Nothing ran yet today.".to_string()
+                                            } else if s.recap_today_prompts == 0 {
+                                                format!(
+                                                    "Nothing ran yet today. Yesterday you sent {} {} and used {} tokens.",
+                                                    s.recap_yesterday_prompts,
+                                                    if s.recap_yesterday_prompts == 1 { "prompt" } else { "prompts" },
+                                                    fmt_tokens(s.recap_yesterday_tokens),
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Today you sent {} {} and used {} tokens.",
+                                                    s.recap_today_prompts,
+                                                    if s.recap_today_prompts == 1 { "prompt" } else { "prompts" },
+                                                    fmt_tokens(s.recap_today_tokens),
+                                                )
+                                            }
+                                        })
                                             .font(type_::BODY)
                                             .color(k.c.text_base)
                                             .w(440.0)
@@ -1959,7 +1992,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .items_center()
                                         .child(text("Morning, now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
                                         .child(el().key("inbox-day-spacer").grow(1.0))
-                                        .child(text("0 prompts".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                        .child(text(format!("{} prompts", s.recap_today_prompts)).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
                                 .child(
                                     // upstream: tiny horizontal dashes evenly spread on the
@@ -2004,9 +2037,9 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .child(
                                             row().key("inbox-yesterday-tokens").gap(5.0).items_center()
                                                 .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
-                                                .child(text("0 tokens".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                                .child(text(format!("{} tokens", if s.recap_yesterday_tokens >= 1000 { format!("{}k", s.recap_yesterday_tokens / 1000) } else { s.recap_yesterday_tokens.to_string() })).font(type_::LABEL).color(k.c.text_base)),
                                         )
-                                        .child(text("No prompts yet".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                        .child(text(if s.recap_yesterday_prompts == 0 { "No prompts yet".to_string() } else { format!("{} prompts", s.recap_yesterday_prompts) }).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
                                 .child(
             col().key("inbox-usage-card")

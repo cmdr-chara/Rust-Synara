@@ -19,6 +19,7 @@ pub enum ShellCommand {
     TerminalWrite(String),
     UpdateProvider(String),
     RefreshProviders,
+    FetchRecap,
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -46,6 +47,43 @@ fn now_iso() -> String {
 
 fn uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+
+/// stats.getRecap wiring for the inbox "Your day so far" card: today's window
+/// and yesterday's window in local time, real prompt/token totals.
+fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let now = chrono::Local::now();
+    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
+    let today_from = today_start.and_local_timezone(chrono::Local).unwrap().to_rfc3339();
+    let tomorrow_from = (today_start + chrono::Duration::days(1)).and_local_timezone(chrono::Local).unwrap().to_rfc3339();
+    let yesterday_start = (now.date_naive() - chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
+    let yesterday_from = yesterday_start.and_local_timezone(chrono::Local).unwrap().to_rfc3339();
+
+    let mk = |from: &str, to: &str| serde_json::json!({"from": from, "to": to, "slotBoundaries": []});
+    let today = client.call("stats.getRecap", mk(&today_from, &tomorrow_from));
+    let yesterday = client.call("stats.getRecap", mk(&yesterday_from, &today_from));
+
+    let extract = |r: Option<serde_json::Value>| -> (i64, i64) {
+        r.map(|v| {
+            let t = v.get("totals").cloned().unwrap_or(serde_json::Value::Null);
+            let prompts = t.get("prompts").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let tokens = t.get("tokens").map(|tk| {
+                tk.get("user").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                    + tk.get("automation").and_then(serde_json::Value::as_i64).unwrap_or(0)
+                    + tk.get("agent").and_then(serde_json::Value::as_i64).unwrap_or(0)
+            }).unwrap_or(0);
+            (prompts, tokens)
+        }).unwrap_or((0, 0))
+    };
+    let (tp, tt) = extract(today);
+    let (yp, yt) = extract(yesterday);
+    handle.update(move |s, _tx| {
+        s.recap_today_prompts = tp;
+        s.recap_today_tokens = tt;
+        s.recap_yesterday_prompts = yp;
+        s.recap_yesterday_tokens = yt;
+    });
 }
 
 pub fn start_executor(handle: AppHandle<ShellState>) {
@@ -77,6 +115,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::UpdateProvider(provider) => {
                     client.call("server.updateProvider", json!({"provider": provider}));
                 }
+                ShellCommand::FetchRecap => fetch_recap(&client, &handle),
                 ShellCommand::RefreshProviders => {
                     client.call("server.refreshProviders", json!({}));
                 }
