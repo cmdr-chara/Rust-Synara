@@ -152,6 +152,14 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
     });
 }
 
+fn runtime_mode(handle: &AppHandle<ShellState>) -> String {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx.send(s.runtime_mode.clone());
+    });
+    rx.recv().unwrap_or_else(|_| "full-access".into())
+}
+
 fn model_selection(handle: &AppHandle<ShellState>) -> Value {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
@@ -188,7 +196,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             "text": text,
             "attachments": [],
         },
-        "runtimeMode": "full-access",
+        "runtimeMode": runtime_mode(handle),
         "interactionMode": "default",
         "modelSelection": model_selection(handle),
         "createdAt": now_iso(),
@@ -256,7 +264,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
         "threadId": tid,
         "projectId": pid,
         "title": title,
-        "runtimeMode": "full-access",
+        "runtimeMode": runtime_mode(handle),
         "interactionMode": "default",
         "envMode": "local",
         "createdAt": now_iso(),

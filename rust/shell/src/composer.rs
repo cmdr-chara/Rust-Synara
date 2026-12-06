@@ -164,8 +164,11 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .gap(4.0)
                 .items_center()
                 .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.accent_orange))
-                .child(text("Full access".to_string()).font(type_::LABEL).color(t.accent_orange))
-                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
+                .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
+                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange))
+                .on_press(|s: &mut ShellState| {
+                    s.runtime_menu_open = !s.runtime_menu_open;
+                }),
         )
         .child(el().key("strip-spacer").grow(1.0))
         .child(model_chip(s, t));

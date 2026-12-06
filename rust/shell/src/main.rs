@@ -27,6 +27,8 @@ mod state {
         pub projects: Vec<ProjectRow>,
         pub more_menu_open: bool,
         pub sidebar_hidden: bool,
+        pub runtime_mode: String,
+        pub runtime_menu_open: bool,
         pub rail_pins: Vec<String>,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
@@ -90,6 +92,8 @@ mod state {
                 projects: Vec::new(),
                 more_menu_open: false,
                 sidebar_hidden: false,
+                runtime_mode: "full-access".into(),
+                runtime_menu_open: false,
                 rail_pins: Vec::new(),
                 selected_thread: None,
                 messages: Vec::new(),
@@ -2001,6 +2005,58 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream composer permission picker: rows for the two runtime modes.
+    if !s.runtime_menu_open {
+        return el().key("runtime-menu-none");
+    }
+    let mut panel = col().key("runtime-menu")
+        .w(220.0)
+        .py(4.0)
+        .px(4.0)
+        .gap(1.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    for (mode, label, desc) in [
+        ("full-access", "Full access", "Agent acts without asking"),
+        ("approval-required", "Approval required", "Ask before sensitive actions"),
+    ] {
+        let selected = s.runtime_mode == mode;
+        panel = panel.child(
+            row().key(format!("runtime-{mode}"))
+                .role("button")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .items_center()
+                .child(
+                    col().key(format!("runtime-text-{mode}"))
+                        .grow(1.0)
+                        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(desc.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                )
+                .child(if selected {
+                    text("\u{2713}".to_string()).font(type_::LABEL).color(k.c.text_base)
+                } else {
+                    text("".to_string()).font(type_::LABEL).color(k.c.text_base)
+                })
+                .on_press(move |s: &mut ShellState| {
+                    s.runtime_mode = mode.into();
+                    s.runtime_menu_open = false;
+                }),
+        );
+    }
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "runtime-mode-chip",
+        rune_kit::Placement::TopStart,
+        4.0,
+    )
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -2009,7 +2065,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
     let more = more_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more]);
+    let runtime = runtime_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
