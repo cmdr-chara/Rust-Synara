@@ -392,85 +392,35 @@ use state::ShellState;
 
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
-fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: String, k: &Kit, kbd: usize) -> El {
-    let subtitle = if project.is_empty() {
-        t.preview.clone()
-    } else if t.preview.is_empty() {
-        String::new()
-    } else {
-        t.preview.clone()
-    };
-    let projline = project.clone();
-    let mut card = col().key(format!("thread-{}", t.id))
+fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize) -> El {
+    // upstream row: single line — provider/chat glyph + truncated title, no
+    // preview or project subtitles; status meta chips only when present.
+    row().key(format!("thread-{}", t.id))
+        .role("button")
+        .label(t.title.clone())
+        .w_full()
         .px(8.0)
-        .py(6.0)
-        .gap(2.0)
-        .radius(8.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(7.0)
         .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
         .child(
-            row().key(format!("tc-title-{}", t.id))
-                .gap(6.0)
-                .items_center()
-                .child(
-                    rune::icon(&rune_kit::glyphs::SPARKLE, 11.0)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    el().key(format!("tt-{}", t.id)).shrink().child(
-                        text(t.title.clone())
-                            .font(type_::LABEL)
-                            .color(k.c.text_base)
-                            .truncate(),
-                    ),
-                )
-                .child(el().key(format!("tc-spacer-{}", t.id)).grow(1.0))
-                .child(if kbd <= 9 {
-                    el().key(format!("tc-kbd-{}", t.id))
-                        .px(5.0)
-                        .py(1.0)
-                        .radius(5.0)
-                        .fill(k.c.layer_02)
-                        .child(
-                            text(format!("⌘{kbd}"))
-                                .font(type_::MONO_CAPTION)
-                                .color(k.c.text_muted),
-                        )
-                        .into()
-                } else {
-                    el().key(format!("tc-kbd-{}", t.id)).h(0.0).into()
-                }),
-        );
-    if !subtitle.is_empty() {
-        card = card.child(
-            row().key(format!("tc-sub-{}", t.id))
-                .pl(17.0)
-                .child(
-                    el().key(format!("ts-{}", t.id)).shrink().child(
-                        text(subtitle)
-                            .font(type_::LABEL)
-                            .color(k.c.text_faint)
-                            .truncate(),
-                    ),
-                ),
-        );
-    }
-    if !projline.is_empty() {
-        card = card.child(
-            row().key(format!("tc-proj-{}", t.id))
-                .pl(17.0)
-                .child(
-                    el().key(format!("tp-{}", t.id)).shrink().child(
-                        text(projline)
-                            .font(type_::LABEL)
-                            .color(k.c.text_faint)
-                            .truncate(),
-                    ),
-                ),
-        );
-    }
-    card.on_press(move |_s: &mut ShellState| {
-        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
-    })
+            rune::icon(&rune_kit::glyphs::SPARKLE, 11.0)
+                .color(k.c.text_muted),
+        )
+        .child(
+            el().key(format!("tt-{}", t.id)).shrink().child(
+                text(t.title.clone())
+                    .font(type_::LABEL)
+                    .color(if selected { k.c.text_base } else { k.c.text_muted })
+                    .truncate(),
+            ),
+        )
+        .on_press(move |_s: &mut ShellState| {
+            crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+        })
+        .into()
 }
 
 fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
