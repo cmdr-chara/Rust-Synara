@@ -3072,11 +3072,11 @@ fn theme_choice(label: &str, dark: bool, current_dark: bool, k: &Kit) -> El {
         .px(10.0)
         .py(4.0)
         .radius(6.0)
-        .border(1.0, if active { crate::theme::c("#F07848") } else { k.c.border_base })
+        .border(1.0, if active { crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" }) } else { k.c.border_base })
         .child(
             text(label.to_string())
                 .font(type_::LABEL)
-                .color(if active { crate::theme::c("#F07848") } else { k.c.text_muted }),
+                .color(if active { crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" }) } else { k.c.text_muted }),
         )
         .on_press(move |s: &mut ShellState| {
             s.dark_theme = dark;

@@ -39,8 +39,8 @@ pub fn dark() -> Synara {
         // white 5%
         input_border: c("#ffffff0d"),
         // info-foreground dark: #6073cc
-        accent_blue: c("#6073cc"),
-        accent_orange: c("#f59e0b"),
+        accent_blue: c("#f2612d"),
+        accent_orange: c("#f2612d"),
         button_secondary_hover: c("#ffffff0e"),
         chip_fill: c("#ffffff08"),
     }
@@ -57,8 +57,8 @@ pub fn light() -> Synara {
         faint: c("#a3a3a3"),
         border: c("#00000014"),
         input_border: c("#0000001a"),
-        accent_blue: c("#0169cc"),
-        accent_orange: c("#d97706"),
+        accent_blue: c("#c74614"),
+        accent_orange: c("#c74614"),
         button_secondary_hover: c("#0000000a"),
         chip_fill: c("#00000008"),
     }
