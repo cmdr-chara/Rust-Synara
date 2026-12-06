@@ -2750,6 +2750,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 .items_center()
                                                 .child(rune::icon(glyph, 12.0).color(color))
                                                 .child(text(r.author.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                                                .child(text("·").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint))
                                                 .child(text(r.time_display.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
                                                 .child(el().key(format!("cr-meta-flex-{}", r.number)).grow(1.0))
                                                 .child(text(format!("#{}", r.number)).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
@@ -2769,7 +2770,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             let _ = s;
                                             crate::commands::send(crate::commands::ShellCommand::PinReview(pin_project.clone(), pin_repo.clone(), pin_number, pin_target));
                                         })
-                                        .child(text(if r.pinned { "●" } else { "○" }).font(rune::TextStyle::new(9.0, 400.0)).color(if r.pinned { k.c.text_base } else { k.c.text_faint }))
+                                        .child(rune::icon(if r.pinned { &crate::central_icons::CI_PIN_FILLED } else { &crate::central_icons::CI_PIN }, 14.0).color(if r.pinned { k.c.text_base } else { k.c.text_faint }))
                                 }),
                         );
                     }
