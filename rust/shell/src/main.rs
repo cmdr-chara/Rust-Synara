@@ -191,6 +191,7 @@ mod state {
         pub worktree_mode: String,
         pub status: String,
         pub unread: bool,
+        pub run_id: String,
     }
 
     #[derive(Clone)]
@@ -2640,6 +2641,8 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
     let id = a.id.clone();
     let row_name = a.name.clone();
     let row_prompt = a.prompt.clone();
+    let row_unread = a.unread;
+    let row_run_id = a.run_id.clone();
     let (icon, icon_kind) = automation_status_icon(&a.status, a.enabled);
     let icon_color = match icon_kind {
         "succeeded" => crate::theme::c("#22c55e"),
@@ -2684,6 +2687,9 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
             s.automation_selected = Some(id.clone());
             s.automation_edit_name = rune::TextEdit::new(&row_name);
             s.automation_edit_prompt = rune::TextEdit::new(&row_prompt);
+            if row_unread && !row_run_id.is_empty() {
+                crate::commands::send(crate::commands::ShellCommand::MarkAutomationRunRead(row_run_id.clone()));
+            }
         })
         .into()
 }
