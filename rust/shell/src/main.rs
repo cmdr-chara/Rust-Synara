@@ -3097,8 +3097,25 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         );
         return rune_kit::popover::anchored(k, panel, "composer-plus", rune_kit::Placement::TopStart, 4.0);
     }
+    fn menu_hint_row(key: &str, icon: &'static rune::Icon, label: &str, hint: &str, k: &Kit) -> El {
+        row().key(format!("extras-{key}"))
+            .role("button")
+            .label(label.to_string())
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .radius(6.0)
+            .gap(8.0)
+            .items_center()
+            .child(rune::icon(icon, 13.0).color(k.c.text_muted))
+            .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+            .child(text(hint.to_string()).font(type_::LABEL).color(k.c.text_faint))
+    }
     panel = panel.child(
-        menu_row("files", &rune_theme_opencode::icons::FILE_DOCUMENT, "Files", k, "")
+        text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+    );
+    panel = panel.child(
+        menu_hint_row("files", &rune_theme_opencode::icons::FILE_DOCUMENT, "Files and folders", "", k)
             .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
                 s.extras_menu_open = false;
                 let options = rune::FileDialogOptions::default();
@@ -3115,13 +3132,7 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             }),
     );
     panel = panel.child(
-        menu_row("window", &rune_theme_opencode::icons::WORKSPACE, "Capture window", k, "\u{203a}")
-            .on_press(|s: &mut ShellState| {
-                s.extras_view = "windows".to_string();
-            }),
-    );
-    panel = panel.child(
-        menu_row("goal", &rune_theme_opencode::icons::DOT_GRID, "Goal", k, "")
+        menu_hint_row("goal", &rune_theme_opencode::icons::DOT_GRID, "Goal", "Set a goal to keep pursuing", k)
             .on_press(|s: &mut ShellState| {
                 if s.prompt.text.is_empty() {
                     s.prompt = rune::TextEdit::new("/goal ");
@@ -3132,13 +3143,14 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             }),
     );
     panel = panel.child(
-        el().key("extras-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base),
+        menu_hint_row("plan", &rune_theme_opencode::icons::FILE_DOCUMENT, "Plan mode", "Turn plan mode on", k)
+            .on_press(|s: &mut ShellState| {
+                s.extras_menu_open = false;
+            }),
     );
-    let fast_on = s.fast_mode;
     panel = panel.child(
-        menu_row("fast", &rail_icons::FAST_ZAP, "Fast mode", k, if fast_on { "\u{2713}" } else { "" })
-            .on_press(move |s: &mut ShellState| {
-                s.fast_mode = !fast_on;
+        menu_hint_row("debug", &rune_theme_opencode::icons::OUTLINE_DOTS, "Debug mode", "Turn debug mode on", k)
+            .on_press(|s: &mut ShellState| {
                 s.extras_menu_open = false;
             }),
     );
