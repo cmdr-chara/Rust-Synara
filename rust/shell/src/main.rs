@@ -184,6 +184,7 @@ mod state {
         pub title: String,
         pub project_id: String,
         pub preview: String,
+        pub needs_you: bool,
     }
 
     pub struct ProjectRow {
@@ -687,6 +688,9 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            needs_you: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false)
+                                || r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false)
+                                || r.get("has_actionable_proposed_plan").and_then(Value::as_bool).unwrap_or(false),
                         })
                     })
                     .collect()
@@ -1043,8 +1047,11 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         if surface == "automations" {
                             crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
                         }
-                        if surface == "codereview" {
+                        if surface == "codereview" || surface == "inbox" {
                             crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
+                        }
+                        if surface == "inbox" {
+                            crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
                         }
                         s.more_menu_open = false;
                     }
@@ -2012,6 +2019,29 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 
+pub fn inbox_summary_line(s: &crate::state::ShellState) -> String {
+    // upstream: "{date}. N thing(s) need you.{tasks}" composite — needsYou threads
+    // (approval/input/plan) + review requests + automation triage unread runs.
+    let base = inbox_greeting();
+    let threads_n = s.threads.iter().filter(|t| t.needs_you).count();
+    let reviews_n = s.review_items.len();
+    let automation_n: usize = s.automations.iter()
+        .map(|a| a.runs.iter().filter(|r| r.unread).count())
+        .sum();
+    let needs = threads_n + reviews_n + automation_n;
+    let open_tasks = s.todos.iter().filter(|(_, _, d)| !d).count();
+    let task_summary = if open_tasks > 0 {
+        format!(" {} {} to do.", open_tasks, if open_tasks == 1 { "task" } else { "tasks" })
+    } else { String::new() };
+    if needs > 0 {
+        format!("{}. {} {} you.{}", base, needs, if needs == 1 { "thing needs" } else { "things need" }, task_summary)
+    } else if open_tasks > 0 {
+        format!("{}.{}", base, task_summary)
+    } else {
+        format!("{}. You're all caught up.", base)
+    }
+}
+
 pub fn inbox_greeting() -> String {
     // upstream: "Good morning/afternoon/evening, weekday, month day."
     let now = chrono::Local::now();
@@ -2036,7 +2066,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .items_end()
                 .child(text("Inbox").font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base))
                 .child(
-                    text(truncate_chars(&format!("{}. You're all caught up.", crate::inbox_greeting()), 52))
+                    text(truncate_chars(&inbox_summary_line(s), 110))
                         .font(type_::LABEL)
                         .color(k.c.text_muted),
                 ),
