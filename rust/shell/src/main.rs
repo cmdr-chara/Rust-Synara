@@ -39,6 +39,7 @@ mod state {
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
+        pub surface: String,
     }
 
     pub struct ToastRow {
@@ -91,6 +92,7 @@ mod state {
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
+                surface: "chat".into(),
             }
         }
     }
@@ -341,7 +343,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .child(list)
 }
 
-fn rail(k: &Kit) -> El {
+fn rail(s: &ShellState, k: &Kit) -> El {
     // upstream far-left narrow icon rail
     let mut strip = col().key("rail")
         .w(48.0)
@@ -363,14 +365,22 @@ fn rail(k: &Kit) -> El {
         &rune_kit::glyphs::SPARKLE,
         &rune_theme_opencode::icons::OUTLINE_DOTS,
     ];
+    let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "synbot", "more"];
     for (i, ic) in top.iter().enumerate() {
+        let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
+        let active = s.surface == surface;
         strip = strip.child(
             el().key(format!("rail-{i}"))
                 .role("button")
+                .label(surface.clone())
                 .size(32.0, 32.0)
                 .center()
                 .radius(8.0)
-                .child(rune::icon(*ic, 16.0).color(if i == 0 { k.c.text_base } else { k.c.text_muted })),
+                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                .child(rune::icon(*ic, 16.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .on_press(move |s: &mut ShellState| {
+                    s.surface = surface.clone();
+                }),
         );
     }
     strip = strip.child(el().key("rail-spacer").grow(1.0));
@@ -769,6 +779,83 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+
+pub fn inbox_greeting() -> String {
+    // upstream: "Good morning/afternoon/evening, weekday, month day."
+    let now = chrono::Local::now();
+    let hour = now.format("%H").to_string().parse::<u32>().unwrap_or(12);
+    let part = if hour < 12 { "Good morning" } else if hour < 18 { "Good afternoon" } else { "Good evening" };
+    format!("{}, {}", part, now.format("%A, %B %-d"))
+}
+
+fn inbox_surface(s: &ShellState, k: &Kit) -> El {
+    // upstream inbox: greeting header, task tabs, add-task row, sign-in banner
+    let _ = s;
+    col().key("inbox")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .px(28.0)
+        .py(20.0)
+        .gap(6.0)
+        .child(
+            row().key("inbox-header")
+                .gap(10.0)
+                .items_end()
+                .child(text("Inbox").font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base))
+                .child(
+                    text(format!("{}. You're all caught up.", crate::inbox_greeting()))
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(el().key("inbox-gap").h(14.0))
+        .child(
+            row().key("inbox-tabs")
+                .gap(18.0)
+                .child(
+                    row().key("inbox-tab-today")
+                        .gap(6.0)
+                        .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
+                        .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                )
+                .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
+        )
+        .child(el().key("inbox-gap-2").h(8.0))
+        .child(
+            row().key("inbox-add")
+                .w_full()
+                .max_w(560.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .items_center()
+                .radius(10.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_01)
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
+                .child(
+                    text("Add a task for today, or press Tab to hand it to an agent")
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        )
+        .into()
+}
+
+fn placeholder_surface(name: &str, k: &Kit) -> El {
+    col().key(format!("surface-{name}"))
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .px(28.0)
+        .py(20.0)
+        .child(
+            text(name.to_string()).font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base),
+        )
+        .into()
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -780,14 +867,24 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
 }
 
 fn app_shell(s: &ShellState, k: &Kit) -> El {
+    let chat_surface = s.surface == "chat";
     col().key("root")
         .fill(k.c.bg_base)
         .child(
             row().key("body")
                 .grow(1.0)
-                .child(rail(&k))
-                .child(sidebar(s, &k))
-                .child(
+                .child(rail(s, &k))
+                .child(if chat_surface {
+                    sidebar(s, &k)
+                } else {
+                    el().key("sidebar-hidden").w(0.0)
+                })
+                .child(if !chat_surface {
+                    match s.surface.as_str() {
+                        "inbox" => inbox_surface(s, &k),
+                        other => placeholder_surface(other, &k),
+                    }
+                } else {
                     col().key("main")
                         .grow(1.0)
                         .fill(k.c.bg_base)
@@ -814,8 +911,8 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
                         })
-                        .child(composer::composer_wrap(s, &crate::theme::dark())),
-                )
+                        .child(composer::composer_wrap(s, &crate::theme::dark()))
+                })
                 .child(if s.env_panel_open {
                     env_panel(&k)
                 } else {
