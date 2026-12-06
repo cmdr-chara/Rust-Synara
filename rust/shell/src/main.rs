@@ -2074,7 +2074,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style)),
+                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme)),
                         ),
                 ),
         )
@@ -2188,7 +2188,7 @@ fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize
         .into()
 }
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -2292,8 +2292,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .child(
                             row().key("sr-theme-choices")
                                 .gap(4.0)
-                                .child(theme_choice("Dark", true, k))
-                                .child(theme_choice("Light", false, k)),
+                                .child(theme_choice("Dark", true, s_dark_theme, k))
+                                .child(theme_choice("Light", false, s_dark_theme, k)),
                         )
                         .into(),
                 )
@@ -2795,15 +2795,20 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
     }
 }
 
-fn theme_choice(label: &str, dark: bool, k: &Kit) -> El {
+fn theme_choice(label: &str, dark: bool, current_dark: bool, k: &Kit) -> El {
+    let active = dark == current_dark;
     el().key(format!("theme-choice-{label}"))
         .role("button")
         .label(label)
         .px(10.0)
         .py(4.0)
         .radius(6.0)
-        .border(1.0, k.c.border_base)
-        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .border(1.0, if active { crate::theme::c("#F07848") } else { k.c.border_base })
+        .child(
+            text(label.to_string())
+                .font(type_::LABEL)
+                .color(if active { crate::theme::c("#F07848") } else { k.c.text_muted }),
+        )
         .on_press(move |s: &mut ShellState| {
             s.dark_theme = dark;
         })
