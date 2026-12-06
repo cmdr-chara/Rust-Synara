@@ -2747,7 +2747,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
             "cancelled" => "Cancelled",
             "interrupted" => "Interrupted",
             "running" => "Running",
-            "pending" => "Queued",
+            "pending" | "queued" => "Queued",
             "claimed" => "Starting",
             "waiting-for-approval" => "Waiting for approval",
             _ => "Skipped",
