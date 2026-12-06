@@ -395,7 +395,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
     }
     col().key("sidebar")
         .w(240.0)
-        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" }))
+        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" }))
         .child(
             row().key("sidebar-header-spaces")
                 .padding(space::S3)
@@ -504,7 +504,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     }
     col().key("sidebar")
         .w(240.0)
-        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" }))
+        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" }))
         .child(
             row().key("sidebar-header")
                 .padding(space::S3)
@@ -1927,9 +1927,9 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
     // sidebar is #151515 and every content surface lives inside a rounded-top
     // card #111111 with a 1px #262626 border, flush with the window bottom.
-    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#ececec" });
-    let sidebar_fill = crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" });
-    let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#fafafa" });
+    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    let sidebar_fill = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
     let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
