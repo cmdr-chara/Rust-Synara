@@ -1010,6 +1010,161 @@ fn codereview_surface(k: &Kit) -> El {
         .into()
 }
 
+fn list_section_surface(
+    key: &str,
+    title: &str,
+    new_label: &str,
+    empty_sidebar: &str,
+    main_icon: &'static rune::Icon,
+    main_title: &str,
+    main_body: &str,
+    main_button: Option<&str>,
+    k: &Kit,
+) -> El {
+    // shared upstream shape: narrow sub-sidebar (title, new-action row, empty list)
+    // plus a centered main pane prompting the first action.
+    let mut main_col = col().key(format!("{key}-main-inner"))
+        .items_center()
+        .gap(6.0)
+        .child(rune::icon(main_icon, 20.0).color(k.c.text_faint))
+        .child(text(main_title.to_string()).font(type_::TITLE).color(k.c.text_muted))
+        .child(
+            text(main_body.to_string()).font(type_::LABEL).color(k.c.text_faint),
+        );
+    if let Some(btn) = main_button {
+        main_col = main_col
+            .child(el().key(format!("{key}-btn-gap")).h(6.0))
+            .child(
+                el().key(format!("{key}-main-btn"))
+                    .role("button")
+                    .label(btn)
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .fill(crate::theme::c("#f5f5f5"))
+                    .child(
+                        text(btn.to_string())
+                            .font(type_::LABEL)
+                            .color(crate::theme::c("#0e0e0e")),
+                    ),
+            );
+    }
+    row().key(key)
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            col().key(format!("{key}-sidebar"))
+                .w(240.0)
+                .h_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .px(10.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(
+                    text(title.to_string()).font(type_::TITLE).color(k.c.text_base),
+                )
+                .child(
+                    row().key(format!("{key}-new"))
+                        .role("button")
+                        .gap(6.0)
+                        .items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_base))
+                        .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                )
+                .child(el().key(format!("{key}-gap")).h(6.0))
+                .child(
+                    text(empty_sidebar.to_string()).font(type_::LABEL).color(k.c.text_faint),
+                ),
+        )
+        .child(
+            col().key(format!("{key}-main"))
+                .grow(1.0)
+                .center()
+                .child(main_col),
+        )
+        .into()
+}
+
+fn automations_surface(k: &Kit) -> El {
+    list_section_surface(
+        "automations",
+        "Automations",
+        "New automation",
+        "No automations yet",
+        &rune_kit::glyphs::CLOCK,
+        "Automations",
+        "Pick an automation in the panel to see its runs, or\nschedule a new one.",
+        Some("New automation"),
+        k,
+    )
+}
+
+fn hubs_surface(k: &Kit) -> El {
+    list_section_surface(
+        "hubs",
+        "Hubs",
+        "New hub",
+        "No hubs yet",
+        &rune_theme_opencode::icons::DOT_GRID,
+        "No hubs yet",
+        "Create one from the sidebar to coordinate work across repos.",
+        None,
+        k,
+    )
+}
+
+fn synbot_surface(k: &Kit) -> El {
+    // upstream synbot: title + beta badge in the sub-sidebar, chat-style main
+    row().key("synbot")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            col().key("synbot-sidebar")
+                .w(240.0)
+                .h_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .px(10.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(
+                    row().key("synbot-header")
+                        .gap(8.0)
+                        .items_center()
+                        .child(text("SynBot".to_string()).font(type_::TITLE).color(k.c.text_base))
+                        .child(
+                            el().key("synbot-beta")
+                                .px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(k.c.layer_02)
+                                .child(
+                                    text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            col().key("synbot-main")
+                .grow(1.0)
+                .center()
+                .child(
+                    col().key("synbot-main-inner")
+                        .items_center()
+                        .gap(6.0)
+                        .child(rune::icon(&rune_kit::glyphs::SPARKLE, 20.0).color(k.c.text_faint))
+                        .child(text("SynBot".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                        .child(
+                            text("Your embedded coding agent")
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint),
+                        ),
+                ),
+        )
+        .into()
+}
+
 fn placeholder_surface(name: &str, k: &Kit) -> El {
     col().key(format!("surface-{name}"))
         .grow(1.0)
@@ -1051,6 +1206,9 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         "inbox" => inbox_surface(s, &k),
                         "tasks" => tasks_surface(&k),
                         "codereview" => codereview_surface(&k),
+                        "automations" => automations_surface(&k),
+                        "hubs" => hubs_surface(&k),
+                        "synbot" => synbot_surface(&k),
                         other => placeholder_surface(other, &k),
                     }
                 } else {
