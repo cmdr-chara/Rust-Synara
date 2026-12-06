@@ -39,6 +39,8 @@ mod state {
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
+        pub terminal_output: String,
+        pub terminal_active: bool,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -111,6 +113,8 @@ mod state {
             appearance_chat_width: 0,
             appearance_bg_style: 0,
             attachments: Vec::new(),
+            terminal_output: String::new(),
+            terminal_active: false,
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -2728,9 +2732,33 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         }
         tabs = tabs.child(tab.on_press(move |s: &mut ShellState| {
             s.dock_active = pname.clone();
+            if pname == "terminal" && !s.terminal_active {
+                crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+            }
         }));
     }
     tabs = tabs.child(el().key("dock-tabs-spacer").grow(1.0)).child(
+        el().key("dock-add")
+            .role("button")
+            .label("Add panel")
+            .px(6.0)
+            .py(3.0)
+            .radius(5.0)
+            .child(text("+".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .on_press(|s: &mut ShellState| {
+                // cycle through panes not yet open, matching upstream add-panel order.
+                for cand in ["terminal", "browser", "explorer", "sidechat", "device"] {
+                    if !s.dock_panes.iter().any(|p| p == cand) {
+                        s.dock_panes.push(cand.to_string());
+                        s.dock_active = cand.to_string();
+                        if cand == "terminal" && !s.terminal_active {
+                            crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                        }
+                        break;
+                    }
+                }
+            }),
+    ).child(
         el().key("dock-close")
             .role("button")
             .label("Close panel")
@@ -2750,7 +2778,62 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
-        .child(dock_pane_body(&s.dock_active, k))
+        .child(dock_pane_body(&s.dock_active, k, s.terminal_active, &s.terminal_output))
+        .into()
+}
+
+fn strip_ansi(input: &str) -> String {
+    // drop CSI/OSC escape sequences so the scrollback renders as plain text.
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for c2 in chars.by_ref() {
+                        if c2.is_ascii_alphabetic() || c2 == '@' || c2 == '`' {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for c2 in chars.by_ref() {
+                        if c2 == '\u{7}' || (prev == '\u{1b}' && c2 == '\\') {
+                            break;
+                        }
+                        prev = c2;
+                    }
+                }
+                _ => {}
+            }
+        } else if c != '\u{7}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn dock_terminal(output: &str, k: &Kit) -> El {
+    let stripped = strip_ansi(output);
+    let lines: Vec<&str> = stripped.lines().collect();
+    let start = lines.len().saturating_sub(200);
+    let mut view = col().key("dock-terminal-lines").px(10.0).py(8.0).grow(1.0);
+    if output.is_empty() {
+        view = view.child(text("$ ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
+    } else {
+        for (i, line) in lines[start..].iter().enumerate() {
+            view = view.child(
+                text(line.to_string()).wrap().font(type_::MONO_CAPTION).color(k.c.text_base).key(format!("term-line-{i}")),
+            );
+        }
+    }
+    col().key("dock-terminal")
+        .grow(1.0)
+        .fill(crate::theme::c("#0d0d0d"))
+        .child(view)
         .into()
 }
 
@@ -2766,7 +2849,7 @@ fn dock_pane_label(kind: &str) -> &'static str {
     }
 }
 
-fn dock_pane_body(kind: &str, k: &Kit) -> El {
+fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str) -> El {
     match kind {
         "canvas" => col().key("dock-canvas")
             .grow(1.0)
@@ -2803,7 +2886,13 @@ fn dock_pane_body(kind: &str, k: &Kit) -> El {
                     ),
             )
             .into(),
-        "terminal" => dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k),
+        "terminal" => {
+            if !active {
+                dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k)
+            } else {
+                dock_terminal(output, k)
+            }
+        }
         "browser" => dock_empty("browser", "No browser open", "Open a browser pane from a thread to preview pages here.", k),
         "explorer" => dock_empty("explorer", "No files open", "Open the file explorer from a thread to browse its files.", k),
         "sidechat" => dock_empty("sidechat", "No side chats", "Side chats let you ask quick questions alongside a thread.", k),

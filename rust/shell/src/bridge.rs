@@ -129,6 +129,49 @@ pub fn start(handle: AppHandle<ShellState>) {
                     let _ = tx.send(());
                 });
             });
+            {
+                // Terminal output events stream the live scrollback into the dock pane.
+                let term_streamer = client.clone();
+                let term_handle = handle.clone();
+                std::thread::spawn(move || {
+                    term_streamer.call_stream("terminal.subscribeEvents", json!({}), move |values| {
+                        for ev in &values {
+                            let kind = ev.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                            if kind == "output" {
+                                let data = ev
+                                    .get("data")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                term_handle.update(move |s, _tx| {
+                                    s.terminal_output.push_str(&data);
+                                    if s.terminal_output.len() > 200_000 {
+                                        let cut = s.terminal_output.len() - 200_000;
+                                        s.terminal_output.drain(..cut);
+                                    }
+                                });
+                            } else if kind == "started" || kind == "restarted" {
+                                let history = ev
+                                    .get("snapshot")
+                                    .and_then(|sn| sn.get("history"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                term_handle.update(move |s, _tx| {
+                                    s.terminal_output = history.clone();
+                                });
+                            } else if kind == "cleared" {
+                                term_handle.update(|s, _tx| {
+                                    s.terminal_output.clear();
+                                });
+                            }
+                        }
+                    });
+                });
+            }
             while rx.recv().is_ok() {
                 let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) else {
                     continue;

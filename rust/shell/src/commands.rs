@@ -14,6 +14,8 @@ pub enum ShellCommand {
     OpenThread(String),
     SendMessage(String),
     NewThread,
+    TerminalOpen,
+    TerminalWrite(String),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -60,6 +62,14 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                 }
                 ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
+                ShellCommand::TerminalOpen => terminal_open(&client, &handle),
+                ShellCommand::TerminalWrite(data) => {
+                    let (tid, term) = current_terminal_key(&handle);
+                    client.call(
+                        "terminal.write",
+                        json!({"threadId": tid, "terminalId": term, "data": data}),
+                    );
+                }
             }
         }
     });
@@ -296,5 +306,58 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
             });
             None
         }
+    }
+}
+
+fn current_terminal_key(handle: &AppHandle<ShellState>) -> (String, String) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let tid = s.selected_thread.clone().unwrap_or_else(|| "shell".to_string());
+        let _ = tx.send(tid);
+    });
+    let tid = rx.recv().unwrap_or_else(|_| "shell".to_string());
+    (tid, "main".to_string())
+}
+
+fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let (tid, term) = current_terminal_key(handle);
+    let cwd = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let cwd = s
+                .projects
+                .first()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "/tmp".to_string());
+            let _ = tx.send(cwd);
+        });
+        rx.recv().unwrap_or_else(|_| "/tmp".to_string())
+    };
+    let result = client.call(
+        "terminal.open",
+        json!({
+            "threadId": tid,
+            "terminalId": term,
+            "cwd": cwd,
+            "cols": 100,
+            "rows": 30,
+            "streamOutput": true,
+        }),
+    );
+    if let Some(snap) = result {
+        let history = snap
+            .get("history")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        handle.update(move |s, _tx| {
+            s.terminal_active = true;
+            s.terminal_output = history.clone();
+        });
+    } else {
+        // already open or error: mark active anyway so output events render.
+        handle.update(move |s, _tx| {
+            s.terminal_active = true;
+        });
     }
 }
