@@ -2075,7 +2075,19 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
         card_col = card_col.child(g);
         card_col
     };
-    card = group(card, "Needs you", needs.clone(), "needs", k).into();
+    if needs.is_empty() && !s.review_items.is_empty() {
+        // upstream: the Needs-you heading count includes PR review items
+        card = card.child(
+            row().key("inbox-group-needs-head")
+                .items_center()
+                .gap(6.0)
+                .py(3.0)
+                .child(text("Needs you".to_string()).font(rune::TextStyle::new(12.0, 500.0)).color(k.c.text_muted))
+                .child(text(format!("{}", s.review_items.len())).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_faint)),
+        );
+    } else {
+        card = group(card, "Needs you", needs.clone(), "needs", k).into();
+    }
     // PR review row inside needs-you group per upstream
     if !s.review_items.is_empty() {
         let n = s.review_items.len();
