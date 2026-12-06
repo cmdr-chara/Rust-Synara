@@ -1386,38 +1386,93 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         )
         .child(el().key("inbox-gap").h(14.0))
         .child(
-            col().key("inbox-card")
+            row().key("inbox-grid")
                 .w_full()
-                .max_w(640.0)
-                .px(14.0)
-                .py(10.0)
-                .gap(10.0)
-                .radius(10.0)
-                .fill(k.c.layer_01)
+                .gap(12.0)
+                .items_start()
                 .child(
-                    row().key("inbox-tabs")
-                        .w_full()
-                        .items_center()
+                    col().key("inbox-card")
+                        .grow(1.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(10.0)
+                        .radius(10.0)
+                        .fill(k.c.layer_01)
                         .child(
-                            row().key("inbox-tab-today")
-                                .gap(6.0)
-                                .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
-                                .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                            row().key("inbox-tabs")
+                                .w_full()
+                                .items_center()
+                                .child(
+                                    row().key("inbox-tab-today")
+                                        .gap(6.0)
+                                        .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
+                                        .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                                )
+                                .child(el().key("inbox-tabs-spacer").grow(1.0))
+                                .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
                         )
-                        .child(el().key("inbox-tabs-spacer").grow(1.0))
-                        .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
+                        .child(
+                            row().key("inbox-add")
+                                .w_full()
+                                .py(6.0)
+                                .gap(8.0)
+                                .items_center()
+                                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
+                                .child(
+                                    text("Add a task for today, or press Tab to hand it to an agent")
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_muted),
+                                ),
+                        ),
                 )
                 .child(
-                    row().key("inbox-add")
-                        .w_full()
-                        .py(6.0)
-                        .gap(8.0)
-                        .items_center()
-                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
+                    col().key("inbox-right-col")
+                        .grow(1.0)
+                        .gap(12.0)
                         .child(
-                            text("Add a task for today, or press Tab to hand it to an agent")
-                                .font(type_::LABEL)
-                                .color(k.c.text_muted),
+                            col().key("inbox-recap-card")
+                                .w_full()
+                                .px(14.0)
+                                .py(12.0)
+                                .radius(10.0)
+                                .fill(k.c.layer_01)
+                                .child(
+                                    text("Nothing ran yet today. This fills in as your agents work.")
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_muted),
+                                ),
+                        )
+                        .child(
+                            col().key("inbox-usage-card")
+                                .w_full()
+                                .px(14.0)
+                                .py(12.0)
+                                .gap(6.0)
+                                .radius(10.0)
+                                .fill(k.c.layer_01)
+                                .child(
+                                    text("Left on Devin, daily").font(type_::LABEL).color(k.c.text_muted),
+                                )
+                                .child(
+                                    text("67%").font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base),
+                                )
+                                .child(
+                                    row().key("inbox-usage-bar")
+                                        .w_full()
+                                        .h(4.0)
+                                        .radius(2.0)
+                                        .fill(k.c.layer_03)
+                                        .child(
+                                            el().key("inbox-usage-fill")
+                                                .w(120.0)
+                                                .h(4.0)
+                                                .radius(2.0)
+                                                .fill(crate::theme::c("#22c55e")),
+                                        ),
+                                )
+                                .child(
+                                    text("Resets in 20h 16m").font(type_::LABEL).color(k.c.text_muted),
+                                ),
                         ),
                 ),
         )
@@ -3483,9 +3538,9 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         .child(
                             row().key("below-tabs")
                                 .grow(1.0)
-                                .child(if s.surface != "settings" && !s.sidebar_hidden {
-                                    // upstream: inbox/automations/hubs/etc are _chat layout routes —
-                                    // the thread sidebar stays mounted on every one of them.
+                                .child(if s.surface == "chat" && !s.sidebar_hidden {
+                                    // upstream: the thread sidebar only mounts on chat thread routes;
+                                    // inbox/tasks are full-width, other surfaces render their own sub-panels.
                                     sidebar(s, &k)
                                 } else {
                                     el().key("sidebar-hidden").w(0.0)
