@@ -938,7 +938,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         .size(16.0, 16.0)
                         .center()
                         .child(
-                            rune::icon(&rune_theme_opencode::icons::FORK, 12.0)
+                            rune::icon(&crate::central_icons::CI_FORK, 12.0)
                                 .color(k.c.text_muted),
                         ),
                 )
@@ -949,7 +949,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         .size(16.0, 16.0)
                         .center()
                         .child(
-                            rune::icon(&rune_kit::glyphs::SPARKLE, 12.0)
+                            rune::icon(&crate::central_icons::CI_STAR, 12.0)
                                 .color(k.c.text_muted),
                         ),
                 )
@@ -971,7 +971,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .gap(6.0)
                 .items_center()
                 .child(
-                    rune::icon(&rune_kit::glyphs::SPARKLE, 12.0)
+                    rune::icon(&crate::central_icons::CI_STAR, 12.0)
                         .color(k.c.text_muted),
                 )
                 .child(
