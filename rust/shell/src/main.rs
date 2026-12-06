@@ -2851,6 +2851,127 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+// Minimal SGR parser: sequential ANSI color/state parsing for line-oriented
+// terminal output. Handles the common cases (color/bold/reset, 256-color, rgb)
+// that shell tools emit; full-screen cursor-addressed apps still degrade to
+// plain order, which is correct for scrollback-style output.
+fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
+    fn idx_color(i: u8) -> [u8; 3] {
+        const BASIC: [[u8; 3]; 16] = [
+            [0, 0, 0], [205, 49, 49], [13, 188, 121], [229, 229, 16],
+            [36, 114, 200], [188, 63, 188], [17, 168, 205], [229, 229, 229],
+            [102, 102, 102], [241, 76, 76], [35, 209, 139], [245, 245, 67],
+            [59, 142, 234], [214, 112, 214], [41, 184, 219], [255, 255, 255],
+        ];
+        if i < 16 {
+            BASIC[i as usize]
+        } else if i >= 232 {
+            let v = 8 + (i - 232) * 10;
+            [v, v, v]
+        } else {
+            let c = i - 16;
+            let r = c / 36;
+            let g = (c % 36) / 6;
+            let b = c % 6;
+            let lv = |x: u8| if x == 0 { 0 } else { 55 + x * 40 };
+            [lv(r), lv(g), lv(b)]
+        }
+    }
+    let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = vec![vec![]];
+    let mut fg: Option<[u8; 3]> = None;
+    let mut bold = false;
+    let mut cur = String::new();
+    let bytes: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    let flush = |cur: &mut String, lines: &mut Vec<Vec<(String, [u8; 3], bool)>>, fg: Option<[u8; 3]>, bold: bool| {
+        if !cur.is_empty() {
+            let color = fg.unwrap_or([229, 229, 229]);
+            lines.last_mut().unwrap().push((std::mem::take(cur), color, bold));
+        }
+    };
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == '\u{1b}' && i + 1 < bytes.len() && bytes[i + 1] == '[' {
+            // CSI: consume until final byte in @..~
+            let mut j = i + 2;
+            let mut params = String::new();
+            while j < bytes.len() {
+                let fc = bytes[j];
+                if ('@'..='~').contains(&fc) && fc != '[' && fc != ';' && !fc.is_ascii_digit() && fc != '?' {
+                    break;
+                }
+                if fc.is_ascii_digit() || fc == ';' {
+                    params.push(fc);
+                }
+                if fc.is_ascii_alphabetic() {
+                    break;
+                }
+                j += 1;
+            }
+            let fin = bytes.get(j).copied().unwrap_or(' ');
+            if fin == 'm' {
+                flush(&mut cur, &mut lines, fg, bold);
+                let codes: Vec<u32> = params
+                    .split(';')
+                    .filter(|p| !p.is_empty())
+                    .filter_map(|p| p.parse().ok())
+                    .collect();
+                if codes.is_empty() {
+                    fg = None;
+                    bold = false;
+                }
+                let mut k = 0usize;
+                while k < codes.len() {
+                    match codes[k] {
+                        0 => { fg = None; bold = false; }
+                        1 => bold = true,
+                        22 => bold = false,
+                        30..=37 => fg = Some(idx_color((codes[k] - 30) as u8)),
+                        90..=97 => fg = Some(idx_color((codes[k] - 90 + 8) as u8)),
+                        39 => fg = None,
+                        38 => {
+                            if codes.get(k + 1) == Some(&5) {
+                                if let Some(&n) = codes.get(k + 2) {
+                                    fg = Some(idx_color(n as u8));
+                                    k += 2;
+                                }
+                            } else if codes.get(k + 1) == Some(&2) {
+                                if let (Some(&r), Some(&g), Some(&b)) = (codes.get(k + 2), codes.get(k + 3), codes.get(k + 4)) {
+                                    fg = Some([r as u8, g as u8, b as u8]);
+                                    k += 4;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        if c == '\u{1b}' {
+            // non-CSI escape: skip introducer + one payload byte
+            i += 2;
+            continue;
+        }
+        if c == '\n' {
+            flush(&mut cur, &mut lines, fg, bold);
+            lines.push(vec![]);
+            i += 1;
+            continue;
+        }
+        if c == '\r' || c == '\u{7}' {
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    flush(&mut cur, &mut lines, fg, bold);
+    lines
+}
+
 fn strip_ansi(input: &str) -> String {
     // drop CSI/OSC escape sequences so the scrollback renders as plain text.
     let mut out = String::with_capacity(input.len());
@@ -2886,17 +3007,31 @@ fn strip_ansi(input: &str) -> String {
 }
 
 fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
-    let stripped = strip_ansi(output);
-    let lines: Vec<&str> = stripped.lines().collect();
-    let start = lines.len().saturating_sub(200);
     let mut view = col().key("dock-terminal-lines").px(10.0).py(8.0).grow(1.0);
     if output.is_empty() {
         view = view.child(text("$ ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
     } else {
-        for (i, line) in lines[start..].iter().enumerate() {
-            view = view.child(
-                text(line.to_string()).wrap().font(type_::MONO_CAPTION).color(k.c.text_base).key(format!("term-line-{i}")),
-            );
+        let parsed = ansi_segments(output);
+        let pstart = parsed.len().saturating_sub(200);
+        for (i, line) in parsed[pstart..].iter().enumerate() {
+            let mut segrow = row().key(format!("term-line-{i}"));
+            if line.is_empty() {
+                segrow = segrow.child(
+                    text(" ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_base),
+                );
+            }
+            for (j, (seg, rgb, bold)) in line.iter().enumerate() {
+                let color = crate::theme::c(&format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
+                let style = if *bold {
+                    rune::TextStyle::new(type_::MONO_CAPTION.size, 700.0)
+                } else {
+                    type_::MONO_CAPTION
+                };
+                segrow = segrow.child(
+                    text(seg.clone()).font(style).color(color).key(format!("term-seg-{i}-{j}")),
+                );
+            }
+            view = view.child(segrow);
         }
     }
     col().key("dock-terminal")
