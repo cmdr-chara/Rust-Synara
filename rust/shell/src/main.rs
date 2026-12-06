@@ -20,6 +20,27 @@ use rune::tok::{space, type_};
 use rune::{App, AppSpec, Color, Cx, El, col, el, row, text, text_input, TextEdit};
 use rune_kit::Kit;
 
+fn tour_marker_path() -> std::path::PathBuf {
+    let home = std::env::var("SYNARA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".synara")
+        });
+    home.join("tour-seen")
+}
+
+fn tour_seen() -> bool {
+    tour_marker_path().exists()
+}
+
+fn mark_tour_seen() {
+    let p = tour_marker_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(p, b"1");
+}
+
 mod state {
     use rune::TextEdit;
     use serde_json::Value;
@@ -73,6 +94,7 @@ mod state {
         pub dark_theme: bool,
         pub tour_step: i32,
     }
+
 
     pub struct ToastRow {
         pub id: u64,
@@ -166,7 +188,7 @@ mod state {
                 dock_active: String::new(),
                 providers_failed: Vec::new(),
                 dark_theme: crate::system_dark_mode(),
-                tour_step: 0,
+                tour_step: if crate::tour_seen() { -1 } else { 0 },
             }
         }
     }
@@ -1516,6 +1538,7 @@ fn tour_overlay(s: &ShellState, k: &Kit) -> El {
                         .child(text("\u{00d7}".to_string()).font(type_::LABEL).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.tour_step = -1;
+                            mark_tour_seen();
                         }),
                 ),
         )
@@ -1535,6 +1558,7 @@ fn tour_overlay(s: &ShellState, k: &Kit) -> El {
                         .child(text("Skip".to_string()).font(type_::LABEL).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.tour_step = -1;
+                            mark_tour_seen();
                         }),
                 )
                 .child(el().key("tour-spacer").grow(1.0))
@@ -1554,6 +1578,7 @@ fn tour_overlay(s: &ShellState, k: &Kit) -> El {
                         .on_press(move |s: &mut ShellState| {
                             if s.tour_step >= 4 {
                                 s.tour_step = -1;
+                            mark_tour_seen();
                             } else {
                                 s.tour_step += 1;
                             }
