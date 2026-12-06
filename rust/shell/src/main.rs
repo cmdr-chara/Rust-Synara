@@ -1078,11 +1078,60 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         ),
                 ),
         )
-        .child(el().key("inbox-gap-3").h(32.0))
+        .child(el().key("inbox-gap-3").h(24.0))
         .child(
-            text("Sign in to automatically save private recaps across your devices.")
-                .font(type_::LABEL)
-                .color(k.c.text_muted),
+            // upstream shows faint empty recap group skeletons in the middle area
+            col().key("inbox-recap-ghosts")
+                .w_full()
+                .gap(14.0)
+                .child(
+                    el().key("inbox-ghost-1")
+                        .w_full()
+                        .h(120.0)
+                        .radius(12.0)
+                        .border(1.0, k.c.border_base.alpha(0.5)),
+                )
+                .child(
+                    row().key("inbox-ghost-row")
+                        .w_full()
+                        .gap(14.0)
+                        .child(
+                            el().key("inbox-ghost-2")
+                                .grow(1.0)
+                                .h(88.0)
+                                .radius(12.0)
+                                .border(1.0, k.c.border_base.alpha(0.5)),
+                        )
+                        .child(
+                            el().key("inbox-ghost-3")
+                                .grow(1.0)
+                                .h(88.0)
+                                .radius(12.0)
+                                .border(1.0, k.c.border_base.alpha(0.5)),
+                        ),
+                ),
+        )
+        .child(el().key("inbox-gap-4").h(24.0))
+        .child(
+            row().key("inbox-signin")
+                .w_full()
+                .items_center()
+                .child(
+                    el().key("inbox-signin-text").grow(1.0).child(
+                        text("Sign in to automatically save private recaps across your devices.")
+                            .font(type_::LABEL)
+                            .color(k.c.text_muted),
+                    ),
+                )
+                .child(
+                    row().key("inbox-signin-btn")
+                        .role("button")
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Sign in").font(type_::LABEL).color(k.c.text_base)),
+                ),
         )
         .into()
 }
@@ -1395,9 +1444,27 @@ fn synbot_surface(k: &Kit) -> El {
                                     text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
                                 ),
                         ),
+                )
+                .child(el().key("synbot-sgap").h(6.0))
+                .child(
+                    text("SynBot could not load.")
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    row().key("synbot-retry-side")
+                        .role("button")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(5.0)
+                        .fill(k.c.layer_02)
+                        .child(text("Retry".to_string()).font(type_::LABEL).color(k.c.text_base)),
                 ),
         )
         .child(
+            // upstream reference renders this recovery-exhausted state when the
+            // embedded agent connection drops; the rust backend has no synbot
+            // endpoint yet, so the honest surface is the same state.
             col().key("synbot-main")
                 .grow(1.0)
                 .center()
@@ -1405,12 +1472,22 @@ fn synbot_surface(k: &Kit) -> El {
                     col().key("synbot-main-inner")
                         .items_center()
                         .gap(6.0)
-                        .child(rune::icon(&rune_kit::glyphs::SPARKLE, 20.0).color(k.c.text_faint))
-                        .child(text("SynBot".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                        .child(text("SynBot could not load.").font(type_::TITLE).color(k.c.text_base))
                         .child(
-                            text("Your embedded coding agent")
+                            text("Connection recovery stopped. Reload the app and
+check the operation's status. (ref: sock-0002)")
                                 .font(type_::LABEL)
                                 .color(k.c.text_faint),
+                        )
+                        .child(el().key("synbot-mgap").h(6.0))
+                        .child(
+                            row().key("synbot-retry-main")
+                                .role("button")
+                                .px(12.0)
+                                .py(5.0)
+                                .radius(7.0)
+                                .fill(k.c.layer_02)
+                                .child(text("Retry".to_string()).font(type_::LABEL).color(k.c.text_base)),
                         ),
                 ),
         )
