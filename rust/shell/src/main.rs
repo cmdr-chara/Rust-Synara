@@ -156,7 +156,7 @@ mod state {
                 dock_panes: Vec::new(),
                 dock_active: String::new(),
                 providers_failed: Vec::new(),
-                dark_theme: true,
+                dark_theme: crate::system_dark_mode(),
             }
         }
     }
@@ -3746,7 +3746,19 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
 
 }
 
+
+/// macOS system appearance: `defaults read -g AppleInterfaceStyle` yields
+/// "Dark" only when dark mode is on; anything else means light.
+pub fn system_dark_mode() -> bool {
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
+        .unwrap_or(true)
+}
+
 fn main() {
+
     let spec = AppSpec::<ShellState> {
         scenes: &[("default", |_| {})],
         ..AppSpec::new("Synara", (1200.0, 800.0), ShellState::default, view)
