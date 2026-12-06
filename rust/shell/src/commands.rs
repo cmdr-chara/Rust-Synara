@@ -531,10 +531,11 @@ fn fetch_code_review(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                     kind: it.get("kind").and_then(|x| x.as_str()).unwrap_or("pullRequest").to_string(),
                     is_draft: it.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
                     pinned: it.get("isPinned").and_then(|x| x.as_bool()).unwrap_or(false),
+                    created_iso: it.get("createdAt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    updated_iso: it.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 });
             }
         }
-        rows.sort_by(|a, b| b.number.cmp(&a.number));
         handle.update(move |s, _tx| {
             s.review_items = rows;
         });
@@ -1065,4 +1066,13 @@ fn capture_window(handle: &AppHandle<ShellState>) {
             });
         }
     });
+}
+
+// upstream sort-aware rendering hooks: expose the ISO helpers to the view layer.
+pub(crate) fn parse_iso_seconds_pub(iso: &str) -> Option<i64> {
+    parse_iso_seconds(iso)
+}
+
+pub(crate) fn relative_time_pub(iso: &str) -> String {
+    relative_time(iso)
 }

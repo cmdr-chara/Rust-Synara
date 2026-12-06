@@ -54,6 +54,8 @@ mod state {
         pub projects: Vec<ProjectRow>,
         pub spaces: Vec<(String, String)>,
         pub more_menu_open: bool,
+        pub cr_sort_menu_open: bool,
+        pub review_sort: String,
         pub sidebar_hidden: bool,
         pub sidebar_chats_open: bool,
         pub runtime_mode: String,
@@ -246,6 +248,8 @@ mod state {
         pub kind: String,
         pub is_draft: bool,
         pub pinned: bool,
+        pub created_iso: String,
+        pub updated_iso: String,
     }
 
     #[derive(Clone)]
@@ -274,6 +278,8 @@ mod state {
                 projects: Vec::new(),
                 spaces: Vec::new(),
                 more_menu_open: false,
+                cr_sort_menu_open: false,
+                review_sort: "newest".into(),
                 sidebar_hidden: false,
                 sidebar_chats_open: false,
                 runtime_mode: "full-access".into(),
@@ -2635,7 +2641,16 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 text("Code review").font(type_::TITLE).color(k.c.text_base),
                             ),
                         )
-                        .child(rune::icon(&crate::central_icons::CI_SORT, 12.0).color(k.c.text_muted))
+                        .child(
+                            el().key("cr-sort-btn")
+                                .role("button")
+                                .label(if s.review_sort == "newest" { "Sort: Newest".to_string() } else { "Sort: Recently updated".to_string() })
+                                .size(20.0, 20.0)
+                                .center()
+                                .radius(5.0)
+                                .on_press(|s: &mut ShellState| { s.cr_sort_menu_open = !s.cr_sort_menu_open; })
+                                .child(rune::icon(&crate::central_icons::CI_SORT, 12.0).color(if s.cr_sort_menu_open { k.c.text_base } else { k.c.text_muted })),
+                        )
                         .child(el().key("cr-hgap0").w(8.0))
                         .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 12.0).color(k.c.text_muted))
                         .child(el().key("cr-hgap").w(8.0))
@@ -2694,8 +2709,14 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .into()
                 } else {
                     let mut list = col().key("cr-list").w_full().grow(1.0).gap(2.0);
-                    let pinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| r.pinned).collect();
-                    let unpinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| !r.pinned).collect();
+                    let sort_epoch = |r: &crate::state::ReviewRow| -> i64 {
+                        let iso = if s.review_sort == "updated" { r.updated_iso.as_str() } else { r.created_iso.as_str() };
+                        crate::commands::parse_iso_seconds_pub(iso).unwrap_or(0)
+                    };
+                    let mut pinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| r.pinned).collect();
+                    let mut unpinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| !r.pinned).collect();
+                    pinned_rows.sort_by(|a, b| sort_epoch(b).cmp(&sort_epoch(a)));
+                    unpinned_rows.sort_by(|a, b| sort_epoch(b).cmp(&sort_epoch(a)));
                     if !pinned_rows.is_empty() {
                         list = list.child(
                             el().key("cr-sec-pinned").px(8.0).pt(2.0).pb(2.0).child(
@@ -2749,9 +2770,17 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 .gap(6.0)
                                                 .items_center()
                                                 .child(rune::icon(glyph, 12.0).color(color))
+                                                .child({
+                                                    let initials: String = r.author.chars().filter(|c| c.is_alphabetic()).take(2).collect::<String>().to_uppercase();
+                                                    el().key(format!("cr-avatar-{}", r.number))
+                                                        .w(16.0).h(16.0).radius(8.0)
+                                                        .fill(k.c.layer_02)
+                                                        .center()
+                                                        .child(text(initials).font(rune::TextStyle::new(8.0, 600.0)).color(k.c.text_muted))
+                                                })
                                                 .child(text(r.author.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
                                                 .child(text("·").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint))
-                                                .child(text(r.time_display.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                                                .child(text(crate::commands::relative_time_pub(if s.review_sort == "updated" { &r.updated_iso } else { &r.created_iso })).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
                                                 .child(el().key(format!("cr-meta-flex-{}", r.number)).grow(1.0))
                                                 .child(text(format!("#{}", r.number)).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
                                         ),
@@ -5314,6 +5343,60 @@ fn placeholder_surface(name: &str, k: &Kit) -> El {
         .into()
 }
 
+fn cr_sort_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream GitHubInboxFilterBar sort menu: min-w-44, group "Sort by",
+    // radios Newest / Recently updated.
+    if !s.cr_sort_menu_open {
+        return el().key("cr-sort-menu-none");
+    }
+    let mut panel = col().key("cr-sort-menu")
+        .w(176.0)
+        .py(6.0)
+        .gap(2.0)
+        .px(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            el().key("cr-sort-label").px(10.0).py(3.0).child(
+                text("Sort by").font(type_::MONO_CAPTION).color(k.c.text_faint),
+            ),
+        );
+    for (value, label) in [("newest", "Newest"), ("updated", "Recently updated")] {
+        let active = s.review_sort == value;
+        let v = value.to_string();
+        panel = panel.child(
+            row().key(format!("cr-sort-{value}"))
+                .role("button")
+                .label(label.to_string())
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .items_center()
+                .child(el().key(format!("cr-sort-spacer-{value}")).w(14.0).child(
+                    if active {
+                        text("✓").font(type_::LABEL).color(k.c.text_base)
+                    } else {
+                        text("").font(type_::LABEL).color(k.c.text_base)
+                    },
+                ))
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.review_sort = v.clone();
+                    s.cr_sort_menu_open = false;
+                }),
+        );
+    }
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "cr-sort-btn",
+        rune_kit::Placement::BottomEnd,
+        4.0,
+    )
+}
+
 fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream AppRailMoreMenu: side right of the rail "…" button, 256px panel —
     // Hubs (studio) row, "Spaces in the rail" checkboxes, "Projects in the rail"
@@ -6485,7 +6568,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let env = env_overlay(s, &k);
     let automation_dialog = automation_dialog_overlay(s, &k);
     let automation_delete = automation_delete_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete]);
+    let cr_sort = cr_sort_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
