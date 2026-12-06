@@ -723,9 +723,10 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     let mut strip = col().key("rail")
         .w(48.0)
         .py(8.0)
-        .gap(10.0)
+        .gap(6.0)
         .items_center()
-        .fill(k.c.bg_base);
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
     // upstream rail: home, threads, folder, pin, branch, kanban, activity;
     // bottom cluster: settings, help, account. Best-match glyphs from the kit.
     let top: [&'static rune::Icon; 10] = [
@@ -753,6 +754,19 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .radius(8.0)
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                 .child(rune::icon(*ic, 16.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .child(if surface == "automations" {
+                    // upstream: the automations rail glyph carries a small coral
+                    // activity dot at its top-right corner.
+                    el().key("rail-auto-dot")
+                        .pin(None, Some(5.0), Some(5.0), None)
+                        .w(5.0)
+                        .h(5.0)
+                        .radius(9999.0)
+                        .fill(crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" }))
+                        .into()
+                } else {
+                    el().key("rail-no-dot").w(0.0).h(0.0).into()
+                })
                 .on_press(move |s: &mut ShellState| {
                     if surface == "spaces" {
                         // upstream: spaces is a sidebar lens, not a surface — the
