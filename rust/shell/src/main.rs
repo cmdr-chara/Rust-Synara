@@ -2589,22 +2589,33 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .into()
         },
         "providers" => {
+            // upstream: all providers listed with icon + name + status caption + toggle + chevron
             let mut listc = col().key("sb-providers").gap(2.0);
-            for (prov, label) in [
-                ("commandcode", "Command Code"),
-                ("codex", "Codex"),
-                ("devin", "Devin"),
-                ("claudeAgent", "Claude Agent"),
+            for (prov, label, key) in [
+                ("codex", "Codex", "prov-tog-codex"),
+                ("claudeAgent", "Claude", "prov-tog-claude"),
+                ("cursor", "Cursor", "prov-tog-cursor"),
+                ("antigravity", "Antigravity", "prov-tog-antigravity"),
+                ("grok", "Grok", "prov-tog-grok"),
+                ("droid", "Droid", "prov-tog-droid"),
+                ("opencode", "OpenCode", "prov-tog-opencode"),
+                ("pi", "Pi", "prov-tog-pi"),
+                ("commandcode", "Command Code", "prov-tog-commandcode"),
+                ("devin", "Devin", "prov-tog-devin"),
             ] {
                 let failed = s_providers_failed.iter().any(|p| p == prov);
                 let nmodels = s_models.iter().filter(|m| m.provider == prov).count();
+                let known = nmodels > 0 || failed || prov == "codex" || prov == "claudeAgent";
                 let status = if failed {
                     "CLI is not installed or not on PATH.".to_string()
                 } else if nmodels > 0 {
                     format!("Connected — {nmodels} models")
-                } else {
+                } else if known {
                     "Connected".to_string()
+                } else {
+                    "Unavailable".to_string()
                 };
+                let on = !failed && nmodels > 0;
                 listc = listc.child(
                     row().key(format!("prov-{prov}"))
                         .w_full()
@@ -2617,14 +2628,27 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 .gap(2.0)
                                 .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
                                 .child(
-                                    text(status)
-                                        .font(type_::LABEL)
-                                        .color(if failed { crate::theme::c("#f59e0b") } else { k.c.text_muted }),
+                                    text(status).font(type_::MONO_CAPTION).color(if failed { k.c.text_faint } else { k.c.text_muted }),
                                 ),
+                        )
+                        .child(
+                            rune_kit::Switch::new(on).hide_label()
+                                .on_toggle(move |s: &mut ShellState| {
+                                    let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
+                                    s.settings_toggles.insert(key.to_string(), !cur);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_faint),
                         ),
                 );
             }
-            listc.into()
+            col().key("sb-providers-wrap")
+                .gap(4.0)
+                .child(set_subhead("Agents", k))
+                .child(set_card("sb-providers-card", k, vec![listc.into()]))
+                .into()
         }
         "general" => col().key("sb-general")
             .gap(4.0)
@@ -3000,6 +3024,16 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             }
             col().key("sb-models-wrap")
                 .gap(4.0)
+                .child(set_subhead("Generation defaults", k))
+                .child(set_card("sb-models-gen", k, vec![
+                    set_row_control("Source control writing style", "In each project, matches recent change descriptions and change request titles.", "Repository conventions", k),
+                    set_tog("models-attribution", "Add Synara attribution", "Adds a \"Created with Synara\" link to the end of pull request descriptions that Synara creates. Commits and branch names are never changed.", k, toggles),
+                    set_row_control("Git writing model", "Used for generated commit messages, PR titles, and branch names.", "GPT-6 Luna", k),
+                ]))
+                .child(set_subhead("Custom models", k))
+                .child(set_card("sb-models-custom", k, vec![
+                    set_row_control("Saved model slugs", "Add custom model slugs for supported providers.", "+ Add", k),
+                ]))
                 .child(set_subhead("Available models", k))
                 .child(set_card("sb-models-card", k, rows))
                 .into()
