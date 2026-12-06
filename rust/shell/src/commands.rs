@@ -23,6 +23,7 @@ pub enum ShellCommand {
     FetchTodos,
     FetchAutomations,
     FetchCodeReview,
+    FetchReviewDetail(String, String, i64, String),
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
     CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String, String),
@@ -439,6 +440,28 @@ fn relative_time(iso: &str) -> String {
     else { format!("{}w", delta / (86400 * 7)) }
 }
 
+fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, repository: &str, number: i64, kind: &str) {
+    let tag = if kind == "issue" { "githubInbox.issueDetail" } else { "pullRequests.detail" };
+    let payload = serde_json::json!({"projectId": project_id, "repository": repository, "number": number});
+    if let Ok(Some(v)) = client.call_result(tag, payload) {
+        let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let author = v.get("author").and_then(|a| a.get("login")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let head = v.get("headRefName").and_then(|x| x.as_str()).unwrap_or("");
+        let base = v.get("baseRefName").and_then(|x| x.as_str()).unwrap_or("");
+        let adds = v.get("additions").and_then(|x| x.as_i64()).unwrap_or(0);
+        let dels = v.get("deletions").and_then(|x| x.as_i64()).unwrap_or(0);
+        let meta = format!("#{} {} · {} · {} -> {} · +{} -{}", number, state, author, head, base, adds, dels);
+        let _ = title;
+        let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let body = if body.trim().is_empty() { "No description provided.".to_string() } else { body };
+        handle.update(move |s, _tx| {
+            s.review_detail_meta = meta;
+            s.review_detail_body = body;
+        });
+    }
+}
+
 fn fetch_code_review(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     if let Ok(Some(v)) = client.call_result("githubInbox.list", serde_json::json!({})) {
         let mut rows = Vec::new();
@@ -451,6 +474,8 @@ fn fetch_code_review(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                     .or_else(|| it.get("createdAt").and_then(|x| x.as_str()))
                     .unwrap_or("");
                 rows.push(crate::state::ReviewRow {
+                    repository: it.get("repository").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    project_id: it.get("projectId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     number: it.get("number").and_then(|x| x.as_i64()).unwrap_or(0),
                     title: it.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     author,
@@ -641,6 +666,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchTodos => fetch_todos(&client, &handle),
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
+                ShellCommand::FetchReviewDetail(p, r, n, k) => fetch_review_detail(&client, &handle, &p, &r, n, &k),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
                 ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron, once_at) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron, &once_at),

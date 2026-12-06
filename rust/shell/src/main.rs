@@ -72,6 +72,9 @@ mod state {
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
         pub review_items: Vec<ReviewRow>,
+        pub review_selected: Option<String>,
+        pub review_detail_body: String,
+        pub review_detail_meta: String,
         pub automation_selected: Option<String>,
         pub automation_dialog_open: bool,
         pub automation_delete_confirm: Option<String>,
@@ -216,6 +219,8 @@ mod state {
 
     #[derive(Clone)]
     pub struct ReviewRow {
+        pub repository: String,
+        pub project_id: String,
         pub number: i64,
         pub title: String,
         pub author: String,
@@ -270,6 +275,9 @@ mod state {
             todos: Vec::new(),
             automations: Vec::new(),
             review_items: Vec::new(),
+            review_selected: None,
+            review_detail_body: String::new(),
+            review_detail_meta: String::new(),
             automation_selected: None,
             automation_dialog_open: false,
             automation_delete_confirm: None,
@@ -2539,8 +2547,22 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     let mut list = col().key("cr-list").w_full().grow(1.0).gap(2.0);
                     for r in &s.review_items {
                         let (glyph, color) = review_row_glyph(r);
+                        let row_key = format!("{}:{}:{}", r.project_id, r.repository, r.number);
+                        let selected = s.review_selected.as_deref() == Some(row_key.as_str());
+                        let sel_project = r.project_id.clone();
+                        let sel_repo = r.repository.clone();
+                        let sel_number = r.number;
+                        let sel_kind = r.kind.clone();
                         list = list.child(
                             row().key(format!("cr-row-{}-{}", r.kind, r.number))
+                                .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+                                .on_press(move |s: &mut ShellState| {
+                                    let key = format!("{}:{}:{}", sel_project, sel_repo, sel_number);
+                                    s.review_selected = Some(key);
+                                    s.review_detail_body = String::new();
+                                    s.review_detail_meta = String::new();
+                                    crate::commands::send(crate::commands::ShellCommand::FetchReviewDetail(sel_project.clone(), sel_repo.clone(), sel_number, sel_kind.clone()));
+                                })
                                 .role("button")
                                 .label(format!("#{} {}", r.number, r.title))
                                 .w_full()
@@ -2572,7 +2594,14 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
             col().key("cr-main")
                 .grow(1.0)
                 .center()
-                .child(
+                .child(if s.review_selected.is_some() {
+                    col().key("cr-detail")
+                        .w(520.0)
+                        .gap(10.0)
+                        .child(text(truncate_chars(&s.review_detail_meta, 120)).font(rune::TextStyle::new(13.0, 400.0)).color(k.c.text_muted).w(520.0).wrap())
+                        .child(text(s.review_detail_body.clone()).font(type_::LABEL).color(k.c.text_base).w(520.0).wrap())
+                        .into()
+                } else {
                     col().key("cr-main-inner")
                         .items_center()
                         .gap(6.0)
@@ -2582,8 +2611,9 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             text("Choose one from the sidebar to review it")
                                 .font(type_::LABEL)
                                 .color(k.c.text_faint),
-                        ),
-                ),
+                        )
+                        .into()
+                }),
         )
         .into()
 }
