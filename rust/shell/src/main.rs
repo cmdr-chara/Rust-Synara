@@ -236,7 +236,7 @@ use state::ShellState;
 
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
-fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: String, k: &Kit) -> El {
+fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: String, k: &Kit, kbd: usize) -> El {
     let subtitle = if project.is_empty() {
         t.preview.clone()
     } else if t.preview.is_empty() {
@@ -265,7 +265,23 @@ fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: Strin
                             .color(k.c.text_base)
                             .truncate(),
                     ),
-                ),
+                )
+                .child(el().key(format!("tc-spacer-{}", t.id)).grow(1.0))
+                .child(if kbd <= 9 {
+                    el().key(format!("tc-kbd-{}", t.id))
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(5.0)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(format!("⌘{kbd}"))
+                                .font(type_::MONO_CAPTION)
+                                .color(k.c.text_muted),
+                        )
+                        .into()
+                } else {
+                    el().key(format!("tc-kbd-{}", t.id)).h(0.0).into()
+                }),
         );
     if !subtitle.is_empty() {
         card = card.child(
@@ -332,7 +348,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
             sub = sub.child(
                 el().key(format!("space-thread-pad-{tid}"))
                     .pl(14.0)
-                    .child(thread_card(t, proj, selected, tid.clone(), k)),
+                    .child(thread_card(t, proj, selected, tid.clone(), k, 10)),
             );
             let _ = pid.clone();
         }
@@ -402,13 +418,15 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     .color(k.c.text_faint),
             ),
     );
+    let mut kbd_index = 0usize;
     for p in &s.projects {
         let mut cards = Vec::new();
         for t in s.threads.iter().filter(|t| t.project_id == p.id) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = p.name.clone();
-            cards.push(thread_card(t, proj, selected, tid, k));
+            kbd_index += 1;
+            cards.push(thread_card(t, proj, selected, tid, k, kbd_index));
         }
         if cards.is_empty() {
             continue;
@@ -439,7 +457,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     for t in orphan {
         let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
         let tid = t.id.clone();
-        list = list.child(thread_card(t, String::new(), selected, tid, k));
+        kbd_index += 1;
+        list = list.child(thread_card(t, String::new(), selected, tid, k, kbd_index));
     }
     col().key("sidebar")
         .w(240.0)
