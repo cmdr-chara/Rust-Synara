@@ -55,14 +55,24 @@ fn uuid() -> String {
 fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let now = chrono::Local::now();
     let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
-    let today_from = today_start.and_local_timezone(chrono::Local).unwrap().to_rfc3339();
-    let tomorrow_from = (today_start + chrono::Duration::days(1)).and_local_timezone(chrono::Local).unwrap().to_rfc3339();
+    // windows must be UTC RFC3339: projections store "...Z" and the backend
+    // compares them as strings — mixed offsets break the comparison
+    let utc = |ndt: chrono::NaiveDateTime| -> String {
+        ndt.and_local_timezone(chrono::Local).unwrap().with_timezone(&chrono::Utc).to_rfc3339()
+    };
+    let today_from = utc(today_start);
+    let tomorrow_from = utc(today_start + chrono::Duration::days(1));
     let yesterday_start = (now.date_naive() - chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
-    let yesterday_from = yesterday_start.and_local_timezone(chrono::Local).unwrap().to_rfc3339();
+    let yesterday_from = utc(yesterday_start);
 
     let mk = |from: &str, to: &str| serde_json::json!({"from": from, "to": to, "slotBoundaries": []});
     let today = client.call("stats.getRecap", mk(&today_from, &tomorrow_from));
     let yesterday = client.call("stats.getRecap", mk(&yesterday_from, &today_from));
+    let _ = std::fs::write("/tmp/recap-debug.json", serde_json::json!({
+        "today_arg": mk(&today_from, &tomorrow_from),
+        "today": today,
+        "yesterday": yesterday,
+    }).to_string());
 
     let extract = |r: Option<serde_json::Value>| -> (i64, i64) {
         r.map(|v| {
