@@ -2743,7 +2743,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     col().key(format!("cr-copy-{}", r.number))
                                         .grow(1.0)
                                         .gap(3.0)
-                                        .child(text(truncate_chars(&r.title, 64)).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base))
+                                        .child(text(truncate_chars(&r.title, 90)).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base).w_full().wrap())
                                         .child(
                                             row().key(format!("cr-meta-{}", r.number))
                                                 .gap(6.0)
