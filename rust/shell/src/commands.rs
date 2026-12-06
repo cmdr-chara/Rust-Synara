@@ -29,6 +29,7 @@ pub enum ShellCommand {
     UpdateAutomationFields(String, String, String),
     MarkAutomationRunRead(String),
     CancelAutomationRun(String),
+    ArchiveAutomationRun(String),
     CreateTodo(String),
     ToggleTodo(String, bool),
 }
@@ -266,6 +267,7 @@ fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
                             summary,
                             time_display: run_timestamp_label(r.get("finishedAt").and_then(|x| x.as_str()).or_else(|| r.get("createdAt").and_then(|x| x.as_str()))),
                             unread: res.get("unread").and_then(|x| x.as_bool()).unwrap_or(false),
+                            thread_id: r.get("threadId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         }
                     })
                     .collect();
@@ -284,6 +286,12 @@ fn set_automation_enabled(client: &Arc<Client>, handle: &AppHandle<ShellState>, 
 
 fn run_automation_now(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &str) {
     if client.call_result("automation.runNow", serde_json::json!({"automationId": id})).ok().flatten().is_some() {
+        fetch_automations(client, handle);
+    }
+}
+
+fn archive_automation_run(client: &Arc<Client>, handle: &AppHandle<ShellState>, run_id: &str) {
+    if client.call_result("automation.archiveRun", serde_json::json!({"runId": run_id, "archived": true})).ok().flatten().is_some() {
         fetch_automations(client, handle);
     }
 }
@@ -564,6 +572,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
                 ShellCommand::MarkAutomationRunRead(run_id) => mark_automation_run_read(&client, &handle, &run_id),
                 ShellCommand::CancelAutomationRun(run_id) => cancel_automation_run(&client, &handle, &run_id),
+                ShellCommand::ArchiveAutomationRun(run_id) => archive_automation_run(&client, &handle, &run_id),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {

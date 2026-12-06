@@ -186,6 +186,7 @@ mod state {
         pub summary: String,
         pub time_display: String,
         pub unread: bool,
+        pub thread_id: String,
     }
 
     #[derive(Clone)]
@@ -2830,8 +2831,10 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
     } else {
         for r in &a.runs {
             let mut summary = if r.summary.is_empty() { r.time_display.clone() } else { format!("{} · {}", r.summary, r.time_display) };
-            if summary.chars().count() > 38 {
-                summary = summary.chars().take(35).collect::<String>() + "…";
+            // rune text does not ellipsize; the right panel fits roughly 30 chars at
+            // label size once the status prefix and action button are accounted for.
+            if summary.chars().count() > 20 {
+                summary = summary.chars().take(17).collect::<String>() + "…";
             }
             let live = matches!(r.status.as_str(), "pending" | "queued" | "claimed" | "running" | "waiting-for-approval");
             let rid = r.id.clone();
@@ -2870,6 +2873,28 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                             crate::commands::send(crate::commands::ShellCommand::CancelAutomationRun(rid.clone()));
                         }),
                 );
+            } else {
+                let archive_rid = r.id.clone();
+                row_el = row_el.child(
+                    el().key(format!("automation-run-archive-{}", r.id))
+                        .role("button")
+                        .label("Archive run")
+                        .size(20.0, 20.0)
+                        .center()
+                        .radius(4.0)
+                        .child(rune::icon(&crate::central_icons::CI_ARCHIVE, 13.0).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            let _ = s;
+                            crate::commands::send(crate::commands::ShellCommand::ArchiveAutomationRun(archive_rid.clone()));
+                        }),
+                );
+            }
+            let thread_id = r.thread_id.clone();
+            if !thread_id.is_empty() {
+                row_el = row_el.on_press(move |s: &mut ShellState| {
+                    let _ = s;
+                    crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id.clone()));
+                });
             }
             run_rows.push(row_el.into());
         }
