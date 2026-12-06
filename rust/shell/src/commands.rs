@@ -24,7 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
-    CreateAutomation(String, String, String, String),
+    CreateAutomation(String, String, String, String, String),
     DeleteAutomation(String),
     UpdateAutomationFields(String, String, String),
     CreateTodo(String),
@@ -285,7 +285,7 @@ fn delete_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &
     }
 }
 
-fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str) {
+fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str, worktree_mode: &str) {
     // schedule shapes mirror packages/contracts/src/automation.ts upstream.
     let mut schedule = match schedule_kind {
         "manual" => serde_json::json!({"type": "manual"}),
@@ -327,7 +327,7 @@ fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, proje
         "modelSelection": {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
         "runtimeMode": "approval-required",
         "interactionMode": "default",
-        "worktreeMode": "auto",
+        "worktreeMode": worktree_mode,
         "mode": "standalone",
         "stopAfterConsecutiveFailures": 3,
         "acknowledgedRisks": [],
@@ -515,7 +515,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
-                ShellCommand::CreateAutomation(project, name, prompt, kind) => create_automation(&client, &handle, &project, &name, &prompt, &kind),
+                ShellCommand::CreateAutomation(project, name, prompt, kind, worktree) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree),
                 ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),

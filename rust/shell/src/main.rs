@@ -77,6 +77,10 @@ mod state {
         pub automation_edit_name: rune::TextEdit,
         pub automation_schedule_kind: String,
         pub automation_schedule_menu_open: bool,
+        pub automation_worktree_mode: String,
+        pub automation_worktree_menu_open: bool,
+        pub automation_project_menu_open: bool,
+        pub automation_project_id: String,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -231,6 +235,10 @@ mod state {
             automation_edit_name: rune::TextEdit::new(""),
             automation_schedule_kind: "hourly".to_string(),
             automation_schedule_menu_open: false,
+            automation_worktree_mode: "auto".to_string(),
+            automation_worktree_menu_open: false,
+            automation_project_menu_open: false,
+            automation_project_id: String::new(),
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5075,7 +5083,11 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         return el().key("automation-dialog-none").w(0.0).h(0.0).into();
     }
     let dark = s.dark_theme;
-    let project_name = s.projects.first().map(|p| p.name.clone()).unwrap_or_else(|| "Project".into());
+    let project_name = s.projects.iter()
+        .find(|p| p.id == s.automation_project_id)
+        .or_else(|| s.projects.first())
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Project".into());
     let card = col().key("automation-dialog-card")
         .w(768.0)
         .radius(14.0)
@@ -5169,15 +5181,29 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                 .gap(6.0)
                 .child(
                     row().key("automation-chip-worktree")
+                        .role("button")
+                        .label("Worktree mode")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text("Auto".to_string()).font(type_::LABEL).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                        .child(text(s.automation_worktree_mode.clone()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_worktree_menu_open = !s.automation_worktree_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_project_menu_open = false;
+                        }),
                 )
                 .child(
                     row().key("automation-chip-project")
+                        .role("button")
+                        .label("Project")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
                         .child(text(project_name).font(type_::LABEL).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_project_menu_open = !s.automation_project_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                        }),
                 )
                 .child({
                     let kind_label = match s.automation_schedule_kind.as_str() {
@@ -5199,6 +5225,8 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_schedule_menu_open = !s.automation_schedule_menu_open;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
                         })
                 })
                 .child(el().key("automation-dialog-footer-spacer").grow(1.0))
@@ -5226,9 +5254,13 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         .on_press(|s: &mut ShellState| {
                             let name = s.automation_name_input.text.clone();
                             let prompt = s.automation_prompt_input.text.clone();
-                            let project = s.projects.first().map(|p| p.id.clone()).unwrap_or_default();
+                            let project = if s.automation_project_id.is_empty() {
+                                s.projects.first().map(|p| p.id.clone()).unwrap_or_default()
+                            } else {
+                                s.automation_project_id.clone()
+                            };
                             if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone()));
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone()));
                             }
                         }),
                 ),
@@ -5293,6 +5325,88 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         root = root.child(
             el().key("automation-schedule-menu-pos")
                 .pin(Some(340.0), Some(420.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_worktree_menu_open {
+        let mut menu = col().key("automation-worktree-menu")
+            .w(160.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for value in ["auto", "worktree", "local"] {
+            let selected = s.automation_worktree_mode == value;
+            let v = value.to_string();
+            menu = menu.child(
+                row().key(format!("automation-worktree-{value}"))
+                    .role("button")
+                    .label(value)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-worktree-label-{value}")).grow(1.0).child(
+                            text(value.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-worktree-no-{value}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_worktree_mode = v.clone();
+                        s.automation_worktree_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-worktree-menu-pos")
+                .pin(Some(232.0), Some(560.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_project_menu_open {
+        let mut menu = col().key("automation-project-menu")
+            .w(220.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for proj in &s.projects {
+            let selected = s.automation_project_id == proj.id
+                || (s.automation_project_id.is_empty() && s.projects.first().map(|p| p.id.clone()) == Some(proj.id.clone()));
+            let pid = proj.id.clone();
+            let pname = proj.name.clone();
+            menu = menu.child(
+                row().key(format!("automation-project-{}", proj.id))
+                    .role("button")
+                    .label(&proj.name)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-project-label-{}", proj.id)).grow(1.0).child(
+                            text(pname).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-project-no-{}", proj.id)).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_project_id = pid.clone();
+                        s.automation_project_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-project-menu-pos")
+                .pin(Some(310.0), Some(540.0), None, None)
                 .child(menu),
         );
     }
