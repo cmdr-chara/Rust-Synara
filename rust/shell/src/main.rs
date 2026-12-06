@@ -42,6 +42,8 @@ mod state {
         pub surface: String,
         pub settings_section: String,
         pub sidebar_mode: String,
+        pub dock_panes: Vec<String>,
+        pub dock_active: String,
     }
 
     pub struct ToastRow {
@@ -97,6 +99,8 @@ mod state {
                 surface: "chat".into(),
                 settings_section: "general".into(),
                 sidebar_mode: "home".into(),
+                dock_panes: Vec::new(),
+                dock_active: String::new(),
             }
         }
     }
@@ -477,7 +481,14 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                 .child(rune::icon(*ic, 16.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
-                    if surface == "spaces" {
+                    if surface == "design" {
+                        // upstream: synara design is the canvas right-dock pane.
+                        if !s.dock_panes.iter().any(|p| p == "canvas") {
+                            s.dock_panes.push("canvas".into());
+                        }
+                        s.dock_active = "canvas".into();
+                        s.surface = "chat".into();
+                    } else if surface == "spaces" {
                         // upstream: spaces is a sidebar lens, not a surface — the
                         // chat surface stays while the sidebar groups by space.
                         s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
@@ -1454,6 +1465,133 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     return rune_kit::root(app_shell(s, &k), [overlay, toasts]);
 }
 
+fn dock_panel(s: &ShellState, k: &Kit) -> El {
+    // upstream right dock: a tab strip of open panes over the active pane body.
+    let mut tabs = row().key("dock-tabs")
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(2.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+    for pane in &s.dock_panes {
+        let active = s.dock_active == *pane;
+        let pname = pane.clone();
+        let label = dock_pane_label(pane);
+        let mut tab = el().key(format!("dock-tab-{pane}"))
+            .role("button")
+            .label(label)
+            .px(8.0)
+            .py(4.0)
+            .radius(6.0)
+            .child(
+                text(label.to_string())
+                    .font(type_::LABEL)
+                    .color(if active { k.c.text_base } else { k.c.text_muted }),
+            );
+        if active {
+            tab = tab.fill(k.c.layer_02);
+        }
+        tabs = tabs.child(tab.on_press(move |s: &mut ShellState| {
+            s.dock_active = pname.clone();
+        }));
+    }
+    tabs = tabs.child(el().key("dock-tabs-spacer").grow(1.0)).child(
+        el().key("dock-close")
+            .role("button")
+            .label("Close panel")
+            .px(6.0)
+            .py(3.0)
+            .radius(5.0)
+            .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 10.0).color(k.c.text_muted))
+            .on_press(|s: &mut ShellState| {
+                let active = s.dock_active.clone();
+                s.dock_panes.retain(|p| p != &active);
+                s.dock_active = s.dock_panes.last().cloned().unwrap_or_default();
+            }),
+    );
+    col().key("dock")
+        .w(420.0)
+        .h_full()
+        .fill(k.c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .child(tabs)
+        .child(dock_pane_body(&s.dock_active, k))
+        .into()
+}
+
+fn dock_pane_label(kind: &str) -> &'static str {
+    match kind {
+        "canvas" => "Synara Design",
+        "terminal" => "Terminal",
+        "browser" => "Browser",
+        "explorer" => "Files",
+        "sidechat" => "Side chats",
+        "device" => "iOS Simulator",
+        _ => "Panel",
+    }
+}
+
+fn dock_pane_body(kind: &str, k: &Kit) -> El {
+    match kind {
+        "canvas" => col().key("dock-canvas")
+            .grow(1.0)
+            .center()
+            .child(
+                col().key("dock-canvas-inner")
+                    .items_center()
+                    .gap(6.0)
+                    .max_w(300.0)
+                    .child(
+                        text("Synara Design is part of Synara Alto (Pro)")
+                            .font(type_::TITLE)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text("Upgrade to create design pages and visual documents in your workspace.")
+                            .font(type_::LABEL)
+                            .color(k.c.text_muted),
+                    )
+                    .child(el().key("dock-canvas-gap").h(6.0))
+                    .child(
+                        el().key("dock-canvas-upgrade")
+                            .role("button")
+                            .label("Upgrade to Alto (Pro)")
+                            .px(12.0)
+                            .py(5.0)
+                            .radius(7.0)
+                            .fill(crate::theme::c("#f5f5f5"))
+                            .child(
+                                text("Upgrade to Alto (Pro)".to_string())
+                                    .font(type_::LABEL)
+                                    .color(crate::theme::c("#0e0e0e")),
+                            ),
+                    ),
+            )
+            .into(),
+        "terminal" => dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k),
+        "browser" => dock_empty("browser", "No browser open", "Open a browser pane from a thread to preview pages here.", k),
+        "explorer" => dock_empty("explorer", "No files open", "Open the file explorer from a thread to browse its files.", k),
+        "sidechat" => dock_empty("sidechat", "No side chats", "Side chats let you ask quick questions alongside a thread.", k),
+        "device" => dock_empty("device", "No iOS Simulator", "Attach an iOS Simulator to preview your app here.", k),
+        other => dock_empty(other, "Panel", "", k),
+    }
+}
+
+fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
+    col().key(format!("dock-empty-{kind}"))
+        .grow(1.0)
+        .center()
+        .child(
+            col().key(format!("dock-empty-{kind}-inner"))
+                .items_center()
+                .gap(5.0)
+                .child(text(title.to_string()).font(type_::TITLE).color(k.c.text_muted))
+                .child(text(body.to_string()).font(type_::LABEL).color(k.c.text_faint)),
+        )
+        .into()
+}
+
 fn app_shell(s: &ShellState, k: &Kit) -> El {
     let chat_surface = s.surface == "chat";
     col().key("root")
@@ -1506,6 +1644,11 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 .into()
                         })
                         .child(composer::composer_wrap(s, &crate::theme::dark()))
+                })
+                .child(if s.dock_panes.is_empty() {
+                    el().key("dock-closed").w(0.0)
+                } else {
+                    dock_panel(s, &k)
                 })
                 .child(if s.env_panel_open {
                     env_panel(&k)
