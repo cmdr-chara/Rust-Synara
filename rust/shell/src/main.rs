@@ -2654,10 +2654,9 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("Activity alerts", k))
             .child(set_card("sb-notif-activity", k, vec![
-                set_tog("notif-desktop", "Desktop activity notifications", "Show an OS notification when a chat or managed terminal agent finishes or needs input while Synara is in the background.", k, toggles),
-                set_tog("notif-toast", "Activity toast notifications", "Show an in-app toast when a chat or managed terminal agent finishes or needs input.", k, toggles),
-                set_tog("notif-subagents", "Wait for subagents before alerting", "Alert once the agent and all of its background subagents have finished. Turn this off to be notified as soon as the main agent completes.", k, toggles),
-                settings_row("Test notification", "Send", k),
+                set_tog("notif-toast", "Activity toasts", "Show an in-app toast when a chat or managed terminal agent finishes or needs input.", k, toggles),
+                set_tog("notif-desktop", "Desktop notifications", "Show an OS notification when a chat or managed terminal agent finishes or needs input while the app is in the background. Allow browser notifications to get alerts when chats or terminal agents finish or need input in the background.", k, toggles),
+                set_tog("notif-subagents", "Wait for subagents", "Alert once the agent and all of its background subagents have finished. Turn this off to be alerted each time the agent or one of its subagents stops.", k, toggles),
             ]))
             .child(set_subhead("Sounds", k))
             .child(set_card("sb-notif-sounds", k, vec![
