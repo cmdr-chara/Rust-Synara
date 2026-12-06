@@ -34,6 +34,7 @@ mod state {
         pub runtime_menu_open: bool,
         pub rail_pins: Vec<String>,
         pub extras_menu_open: bool,
+        pub account_popover_open: bool,
         pub extras_view: String,
         pub fast_mode: bool,
         pub settings_toggles: std::collections::HashMap<String, bool>,
@@ -124,6 +125,7 @@ mod state {
                 runtime_menu_open: false,
                 rail_pins: Vec::new(),
                 extras_menu_open: false,
+                account_popover_open: false,
             extras_view: "main".to_string(),
                 fast_mode: false,
                 settings_toggles: crate::default_layout_toggles(),
@@ -767,13 +769,57 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .radius(8.0)
                 .on_press(move |s: &mut ShellState| {
                     if i == 1 {
-                        s.surface = "settings".into();
+                        s.account_popover_open = !s.account_popover_open;
+                        s.more_menu_open = false;
                     }
                 })
                 .child(rune::icon(*ic, 15.0).color(k.c.text_faint)),
         );
     }
     strip
+}
+
+fn account_popover(s: &ShellState, k: &Kit) -> El {
+    if !s.account_popover_open {
+        return el().key("account-popover-none");
+    }
+    let panel = col().key("account-popover")
+        .w(280.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            col().key("account-popover-head").px(14.0).pt(14.0).pb(10.0).gap(4.0)
+                .child(text("You're in local mode".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(
+                    text("Sign in to sync your profile and workspace across devices.".to_string())
+                        .w(250.0)
+                        .wrap()
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    el().key("account-signin").role("button").label("Sign in").w_full().mt(8.0).py(7.0).center().radius(8.0)
+                        .fill(k.c.text_base)
+                        .child(text("Sign in".to_string()).font(type_::LABEL).color(k.c.bg_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.account_popover_open = false;
+                        }),
+                ),
+        )
+        .child(el().key("account-popover-sep").w_full().h(1.0).fill(k.c.border_base))
+        .child(
+            row().key("account-settings-row").role("button").label("Settings").w_full().px(14.0).py(9.0).gap(8.0).items_center()
+                .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
+                .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(el().key("account-settings-spacer").grow(1.0))
+                .child(text("\u{2318},".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                .on_press(|s: &mut ShellState| {
+                    s.account_popover_open = false;
+                    s.surface = "settings".into();
+                }),
+        );
+    rune_kit::popover::anchored(k, panel, "rail-bottom-1", rune_kit::Placement::TopStart, 6.0)
 }
 
 fn hero_pixels(dark: bool) -> &'static rune::Pixels {
@@ -3225,7 +3271,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let more = more_menu_overlay(s, &k);
     let runtime = runtime_menu_overlay(s, &k);
     let extras = extras_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras]);
+    let account = account_popover(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
