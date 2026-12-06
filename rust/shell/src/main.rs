@@ -2145,45 +2145,57 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn tasks_kanban_surface(k: &Kit) -> El {
-    // upstream kanban board (v2 attention mode): columns In progress / Awaiting you /
-    // Draft / Done with per-column counts; empty columns render their caption only.
+fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
+    // upstream kanban board: columns In progress / Awaiting you / Draft / Done.
+    // simple non-delegated todos land in Draft (open) or Done (completed);
+    // delegation-driven columns stay empty until tasks are handed to agents.
+    let draft: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| !d).collect();
+    let done: Vec<&(String, String, bool)> = s.todos.iter().filter(|(_, _, d)| *d).collect();
     let mut board = row().key("kanban-board").grow(1.0).w_full().px(16.0).py(16.0).gap(12.0).items_start();
-    for (i, (name, _count)) in [("In progress", 0), ("Awaiting you", 0), ("Draft", 0), ("Done", 0)].iter().enumerate() {
-        board = board.child(
-            col().key(format!("kanban-col-{i}"))
-                .grow(1.0)
-                .h_full()
-                .px(8.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(10.0)
-                .fill(k.c.layer_01)
-                .child(
-                    row().key(format!("kanban-col-{i}-header"))
-                        .gap(6.0)
-                        .items_center()
-                        .child(text(name.to_string()).font(type_::TITLE).color(k.c.text_base))
-                        .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
-                )
-                .child(
-                    text("No tasks".to_string()).font(type_::LABEL).color(k.c.text_muted),
-                ),
-        );
+    let columns: [(&str, Vec<&(String, String, bool)>); 4] = [
+        ("In progress", Vec::new()),
+        ("Awaiting you", Vec::new()),
+        ("Draft", draft),
+        ("Done", done),
+    ];
+    for (i, (name, cards)) in columns.iter().enumerate() {
+        let mut c = col().key(format!("kanban-col-{i}"))
+            .grow(1.0)
+            .h_full()
+            .px(8.0)
+            .py(8.0)
+            .gap(8.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .child(
+                row().key(format!("kanban-col-{i}-header"))
+                    .gap(6.0)
+                    .items_center()
+                    .child(text(name.to_string()).font(type_::TITLE).color(k.c.text_base))
+                    .child(text(format!("{}", cards.len())).font(type_::LABEL).color(k.c.text_muted)),
+            );
+        if cards.is_empty() {
+            c = c.child(text("No tasks".to_string()).font(type_::LABEL).color(k.c.text_muted));
+        } else {
+            for (id, title, _) in cards.iter() {
+                c = c.child(
+                    col().key(format!("kanban-card-{}", &id[..8.min(id.len())]))
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(k.c.bg_base)
+                        .border(1.0, k.c.border_base)
+                        .child(text(title.clone()).font(type_::LABEL).color(k.c.text_base)),
+                );
+            }
+        }
+        board = board.child(c);
     }
     col().key("tasks")
         .grow(1.0)
         .w_full()
         .fill(k.c.bg_base)
-        .child(
-            col().key("kanban-head")
-                .px(16.0)
-                .pt(20.0)
-                .pb(6.0)
-                .gap(4.0)
-                .child(text("Tasks".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base))
-                .child(text("Add anything you need to do".to_string()).font(type_::LABEL).color(k.c.text_muted)),
-        )
         .child(board)
         .into()
 }
@@ -2297,7 +2309,7 @@ fn tasks_surface(s: &ShellState, k: &Kit) -> El {
     // upstream tasks: centered max-w-[36rem] column, title 2xl + dynamic summary caption,
     // open rows then quick-add below, completed section at the bottom; list/kanban toggle in chrome
     if s.tasks_view == "kanban" {
-        return tasks_kanban_surface(k);
+        return tasks_kanban_surface(s, k);
     }
     let open_count = s.todos.iter().filter(|(_, _, d)| !d).count();
     let caption = if s.todos.is_empty() {
