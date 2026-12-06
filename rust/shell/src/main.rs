@@ -41,6 +41,7 @@ mod state {
         pub toasts: Vec<ToastRow>,
         pub surface: String,
         pub settings_section: String,
+        pub sidebar_mode: String,
     }
 
     pub struct ToastRow {
@@ -95,6 +96,7 @@ mod state {
                 toasts: Vec::new(),
                 surface: "chat".into(),
                 settings_section: "general".into(),
+                sidebar_mode: "home".into(),
             }
         }
     }
@@ -248,8 +250,82 @@ fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: Strin
     })
 }
 
+fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
+    // upstream rail spaces panel: every project grouped under its space (level 1),
+    // drilling into a project lists its threads (level 2). all projects live in
+    // the void space until spaces land in the backend model.
+    let mut list = col().key("sidebar-spaces-list").gap(1.0).px(8.0).py(4.0);
+    list = list.child(
+        row().key("spaces-void-header")
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .gap(6.0)
+            .items_center()
+            .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.0).color(k.c.text_muted))
+            .child(
+                text("Void".to_string()).font(type_::LABEL).color(k.c.text_base),
+            ),
+    );
+    for p in &s.projects {
+        let pid = p.id.clone();
+        let pname = p.name.clone();
+        let mut sub = col().key(format!("space-proj-{}", p.id)).gap(1.0);
+        sub = sub.child(
+            row().key(format!("space-proj-row-{}", p.id))
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    el().key(format!("space-proj-ind-{}", p.id)).w(12.0).child(
+                        text("›".to_string()).font(type_::LABEL).color(k.c.text_faint),
+                    ),
+                )
+                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 11.0).color(k.c.text_faint))
+                .child(
+                    text(pname).font(type_::LABEL).color(k.c.text_muted),
+                ),
+        );
+        // drill-in: threads straight under the project row
+        for t in s.threads.iter().filter(|t| t.project_id == p.id) {
+            let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
+            let tid = t.id.clone();
+            let proj = p.name.clone();
+            sub = sub.child(
+                el().key(format!("space-thread-pad-{tid}"))
+                    .pl(14.0)
+                    .child(thread_card(t, proj, selected, tid.clone(), k)),
+            );
+            let _ = pid.clone();
+        }
+        list = list.child(sub);
+    }
+    col().key("sidebar")
+        .w(240.0)
+        .fill(k.c.layer_01)
+        .child(
+            row().key("sidebar-header-spaces")
+                .padding(space::S3)
+                .gap(4.0)
+                .items_center()
+                .child(
+                    text("Spaces".to_string()).font(type_::TITLE).color(k.c.text_base),
+                ),
+        )
+        .child(
+            el().key("sidebar-spaces-scroll").grow(1.0).child(list),
+        )
+        .into()
+}
+
 fn sidebar(s: &ShellState, k: &Kit) -> El {
-    // upstream: threads grouped under their project header rows.
+    // upstream: threads grouped under their project header rows — unless the
+    // spaces rail lens is active, which groups projects under space headers.
+    if s.sidebar_mode == "spaces" {
+        return spaces_sidebar(s, k);
+    }
     let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
     list = list.child(
         row().key("all-activity")
@@ -401,7 +477,15 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                 .child(rune::icon(*ic, 16.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
-                    s.surface = surface.clone();
+                    if surface == "spaces" {
+                        // upstream: spaces is a sidebar lens, not a surface — the
+                        // chat surface stays while the sidebar groups by space.
+                        s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
+                        s.surface = "chat".into();
+                    } else {
+                        s.sidebar_mode = "home".into();
+                        s.surface = surface.clone();
+                    }
                 }),
         );
     }
