@@ -1614,44 +1614,18 @@ fn codereview_surface(k: &Kit) -> El {
                 .child(
                     col().key("cr-empty")
                         .w_full()
-                        .items_center()
-                        .gap(4.0)
+                        .gap(6.0)
                         .child(
-                            text("No pull requests\nand issues found")
-                                .font(type_::TITLE)
+                            text("No projects yet")
+                                .font(type_::LABEL)
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Nothing here in the repositories of your projects.")
-                                .font(type_::LABEL)
+                            text("Code review lists pull requests and issues from the GitHub repositories of your projects.")
+                                .w(240.0)
+                                .wrap()
+                                .font(type_::MONO_CAPTION)
                                 .color(k.c.text_muted),
-                        ),
-                )
-                .child(el().key("cr-gap2").h(10.0))
-                .child(
-                    col().key("cr-warning")
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .border(1.0, crate::theme::c("#f59e0b").alpha(0.4))
-                        .child(
-                            text("1 project repository was unavailable. Healthy repositories are still shown.")
-                                .font(type_::LABEL)
-                                .color(crate::theme::c("#f59e0b")),
-                        ),
-                )
-                .child(
-                    col().key("cr-warning2")
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .border(1.0, crate::theme::c("#f59e0b").alpha(0.4))
-                        .child(
-                            text("The latest background refresh failed. Showing the last loaded items.")
-                                .font(type_::LABEL)
-                                .color(crate::theme::c("#f59e0b")),
                         ),
                 )
                 .child(el().key("cr-spacer").grow(1.0)),
