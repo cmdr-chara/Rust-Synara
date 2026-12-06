@@ -33,6 +33,7 @@ mod state {
         pub runtime_menu_open: bool,
         pub rail_pins: Vec<String>,
         pub extras_menu_open: bool,
+        pub extras_view: String,
         pub fast_mode: bool,
         pub settings_toggles: std::collections::HashMap<String, bool>,
         pub appearance_density: usize,
@@ -108,6 +109,7 @@ mod state {
                 runtime_menu_open: false,
                 rail_pins: Vec::new(),
                 extras_menu_open: false,
+            extras_view: "main".to_string(),
                 fast_mode: false,
                 settings_toggles: crate::default_layout_toggles(),
             appearance_density: 1,
@@ -2110,7 +2112,19 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_subhead("Usage popovers", k))
             .child(set_card("sb-usage-popovers", k, vec![
                 set_tog("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", k, toggles),
-                set_tog("usage-sidebar-ring", "Sidebar usage rings", "Show a usage ring around provider icons in the sidebar.", k, toggles),
+                set_tog("usage-details-default", "Show details by default", "Open the details below the limits. When off, they stay behind a disclosure.", k, toggles),
+                set_tog("usage-banked-resets", "Show banked resets in usage popovers", "Include Codex banked resets in the details.", k, toggles),
+                set_tog("usage-credits-totals", "Show credits and token totals in usage popovers", "Include credit balances and recent token totals (24h, 7d, 30d) in the details.", k, toggles),
+            ]))
+            .child(set_subhead("Sidebar usage", k))
+            .child(set_card("sb-usage-sidebar", k, vec![
+                set_tog("usage-sidebar-ring", "Sidebar usage ring", "Show both limits as two rings, or a single ring for one of them, around provider icons in the sidebar.", k, toggles),
+                set_tog("usage-sidebar-bottom", "Show usage at the bottom of the sidebar", "Show usage at the bottom of the sidebar.", k, toggles),
+            ]))
+            .child(set_subhead("When you hit a limit", k))
+            .child(set_card("sb-usage-limits", k, vec![
+                set_tog("usage-rate-warnings", "Rate limit warnings", "Warn when a provider reports that you are close to a rate limit.", k, toggles),
+                settings_caption("No usage data reported yet.", k),
             ]))
             .into(),
         "layout" => {
@@ -2244,11 +2258,20 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         }
         "connectors" => col().key("sb-connectors")
             .gap(4.0)
-            .child(set_subhead("MCP connections", k))
+            .child(set_subhead("Connectors", k))
             .child(set_card("sb-conn-main", k, vec![
-                settings_row("Add a custom connector", "Add", k),
-                settings_caption("Connect local or remote Model Context Protocol servers. Connect Codex, Claude, or another local MCP agent to create and follow Synara tasks.", k),
-                settings_row("MCP configuration (JSON)", "Open", k),
+                settings_row("Search connectors", "", k),
+                settings_row("Add custom", "Add", k),
+                settings_caption("Agents in new chats can use the services you connect here. Popular connectors are suggested below; use Add custom for any MCP server URL.", k),
+            ]))
+            .child(set_subhead("Popular connectors", k))
+            .child(set_card("sb-conn-popular", k, vec![
+                settings_row("GitHub", "Connect", k),
+                settings_row("Linear", "Connect", k),
+                settings_row("Notion", "Connect", k),
+                settings_row("Slack", "Connect", k),
+                settings_row("Figma", "Connect", k),
+                settings_caption("No connectors match? Use Add custom to connect any MCP server.", k),
             ]))
             .into(),
         "devices" => col().key("sb-devices")
@@ -2268,19 +2291,36 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("Computer control", k))
             .child(set_card("sb-computer-main", k, vec![
-                set_tog("computer-enabled", "Computer use", "Let agents control this computer's desktop: mouse, keyboard, windows and apps. Actions are audited.", k, toggles),
-                set_tog("computer-confirm", "Confirm sensitive actions", "Ask before the agent clicks, types, or opens apps that could change files or accounts.", k, toggles),
+                set_tog("computer-preview", "Live preview", "Show the live preview the first time an agent acts on the desktop.", k, toggles),
+                settings_row("Cursor colors", "#rrggbb", k),
+                settings_caption("The agent pointer follows your theme accent by default. Custom colors override it per cursor role.", k),
                 settings_row("Audit history", "View", k),
-                settings_caption("Every computer action the agent takes is logged here with a screenshot.", k),
+                settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
+            ]))
+            .child(set_subhead("Desktop abilities", k))
+            .child(set_card("sb-computer-abilities", k, vec![
+                settings_row("Screen capture", "Checking\u{2026}", k),
+                settings_row("Accessibility", "Checking\u{2026}", k),
+                settings_caption("The agent can act on the desktop but cannot see it until screen capture is allowed in System Settings.", k),
             ]))
             .into(),
         "integrations" => col().key("sb-integrations")
             .gap(4.0)
-            .child(set_subhead("External MCP integrations", k))
+            .child(set_subhead("Connect a coding agent", k))
             .child(set_card("sb-int-main", k, vec![
-                settings_row("Connect an agent", "Add", k),
-                settings_caption("Connect Codex, Claude, or another local MCP agent to create and follow Synara tasks.", k),
-                settings_row("Configuration", "Open", k),
+                settings_row("Access all of Synara", "", k),
+                settings_caption("The agent can discover and work in every project, including creating and following Synara tasks.", k),
+                settings_row("1. Give your agent this prompt", "Copy", k),
+                settings_caption("Copy the prompt and paste it into the agent you want to connect.", k),
+                settings_row("2. Try it", "", k),
+                settings_caption("Open a new chat in the agent you just connected and send it a task.", k),
+                settings_row("Create connection", "Create", k),
+                settings_caption("The connection lasts 30 days and can be revoked at any time.", k),
+            ]))
+            .child(set_subhead("Connected agents", k))
+            .child(set_card("sb-int-agents", k, vec![
+                settings_row("No connected agents", "", k),
+                settings_caption("Agents you connect appear here with their connection status and expiry.", k),
             ]))
             .into(),
         "appsnap" => col().key("sb-appsnap")
@@ -2303,8 +2343,23 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "profile" => col().key("sb-profile")
             .gap(4.0)
-            .child(settings_row("Account", "Not signed in", k))
-            .child(settings_row("Sign in", "Sign in", k))
+            .child(set_subhead("Synara account", k))
+            .child(set_card("sb-profile-account", k, vec![
+                settings_row("Account", "Not signed in", k),
+                settings_caption("Sign in to sync your profile and share your stats.", k),
+            ]))
+            .child(set_subhead("Activity insights", k))
+            .child(set_card("sb-profile-stats", k, vec![
+                settings_row("Lifetime tokens", "\u{2014}", k),
+                settings_row("Total prompts", "\u{2014}", k),
+                settings_row("Current streak", "\u{2014}", k),
+                settings_row("Longest streak", "\u{2014}", k),
+                settings_row("Peak day", "\u{2014}", k),
+                settings_row("Most used provider", "\u{2014}", k),
+                settings_row("Total threads", "\u{2014}", k),
+                settings_row("Total skills used", "\u{2014}", k),
+                settings_caption("Claude token totals use verifiable records. Older history and other providers are estimates.", k),
+            ]))
             .into(),
         "accounts" => col().key("sb-accounts")
             .gap(4.0)
@@ -2586,6 +2641,35 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .child(el().key(format!("extras-spacer-{key}")).grow(1.0))
             .child(text(trailing.to_string()).font(type_::LABEL).color(k.c.text_muted))
     }
+    if s.extras_view == "windows" {
+        panel = panel.child(
+            menu_row("back", &rune_theme_opencode::icons::CHEVRON_DOWN, "Back", k, "")
+                .on_press(|s: &mut ShellState| {
+                    s.extras_view = "main".to_string();
+                }),
+        );
+        panel = panel.child(
+            el().key("extras-win-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base),
+        );
+        panel = panel.child(
+            menu_row("win-choose", &rune_theme_opencode::icons::WORKSPACE, "Choose a window\u{2026}", k, "")
+                .on_press(|s: &mut ShellState| {
+                    s.extras_menu_open = false;
+                    s.extras_view = "main".to_string();
+                    crate::commands::send(crate::commands::ShellCommand::CaptureWindow);
+                }),
+        );
+        panel = panel.child(
+            el().key("extras-win-caption").px(8.0).py(5.0).child(
+                text("Click the window you want to capture; it is attached to the composer.".to_string())
+                    .w(200.0)
+                    .wrap()
+                    .font(type_::MONO_CAPTION)
+                    .color(k.c.text_faint),
+            ),
+        );
+        return rune_kit::popover::anchored(k, panel, "composer-plus", rune_kit::Placement::TopStart, 4.0);
+    }
     panel = panel.child(
         menu_row("files", &rune_theme_opencode::icons::FILE_DOCUMENT, "Files", k, "")
             .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
@@ -2606,7 +2690,7 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     panel = panel.child(
         menu_row("window", &rune_theme_opencode::icons::WORKSPACE, "Capture window", k, "\u{203a}")
             .on_press(|s: &mut ShellState| {
-                s.extras_menu_open = false;
+                s.extras_view = "windows".to_string();
             }),
     );
     panel = panel.child(

@@ -15,6 +15,7 @@ pub enum ShellCommand {
     SendMessage(String),
     NewThread,
     TerminalOpen,
+    CaptureWindow,
     TerminalWrite(String),
 }
 
@@ -63,6 +64,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
                 ShellCommand::TerminalOpen => terminal_open(&client, &handle),
+                ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data) => {
                     let (tid, term) = current_terminal_key(&handle);
                     client.call(
@@ -360,4 +362,25 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             s.terminal_active = true;
         });
     }
+}
+
+fn capture_window(handle: &AppHandle<ShellState>) {
+    // interactive macOS window picker: the user clicks a window and the shot lands
+    // as a composer attachment, matching upstream AppSnap capture behavior.
+    let path = "/tmp/synara-appsnap.png".to_string();
+    let p = path.clone();
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("screencapture")
+            .args(["-w", "-o", &p])
+            .status();
+        if std::path::Path::new(&p).exists() {
+            handle.update(move |s, _tx| {
+                let name = "appsnap.png".to_string();
+                if !s.attachments.contains(&name) {
+                    s.attachments.push(name);
+                }
+            });
+        }
+    });
 }
