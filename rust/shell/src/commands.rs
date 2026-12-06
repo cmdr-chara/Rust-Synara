@@ -24,6 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     FetchCodeReview,
     FetchReviewDetail(String, String, i64, String),
+    FetchReviewDiff(String, String, i64),
     PinReview(String, String, i64, bool),
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
@@ -734,7 +735,23 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
                 ShellCommand::FetchReviewDetail(p, r, n, k) => fetch_review_detail(&client, &handle, &p, &r, n, &k),
-                ShellCommand::PinReview(p, r, n, pin) => {
+                ShellCommand::FetchReviewDiff(p, r, n) => {
+        let payload = serde_json::json!({"projectId": p, "repository": r, "number": n});
+        let mut patch = String::new();
+        let mut truncated = false;
+        let mut available = false;
+        if let Ok(Some(v)) = client.call_result("pullRequests.diff", payload) {
+            patch = v.get("patch").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            truncated = v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false);
+            available = true;
+        }
+        handle.update(move |s, _tx| {
+            s.review_diff = patch;
+            s.review_diff_truncated = truncated;
+            s.review_diff_state = if available { "ready".into() } else { "unavailable".into() };
+        });
+    },
+    ShellCommand::PinReview(p, r, n, pin) => {
                     let payload = serde_json::json!({"projectId": p, "repository": r, "number": n, "isPinned": pin});
                     if client.call_result("pullRequests.setPinned", payload).is_ok() {
                         fetch_code_review(&client, &handle);

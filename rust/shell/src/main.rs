@@ -89,6 +89,10 @@ mod state {
         pub review_detail_base: String,
         pub review_detail_reviewers: Vec<String>,
         pub review_checks_expanded: bool,
+        pub review_tab: String,
+        pub review_diff: String,
+        pub review_diff_truncated: bool,
+        pub review_diff_state: String,
         pub review_detail_body: String,
         pub review_detail_meta: String,
         pub automation_selected: Option<String>,
@@ -318,6 +322,10 @@ mod state {
                 review_detail_base: String::new(),
                 review_detail_reviewers: Vec::new(),
                 review_checks_expanded: false,
+                review_tab: "summary".into(),
+                review_diff: String::new(),
+                review_diff_truncated: false,
+                review_diff_state: "idle".into(),
             review_detail_body: String::new(),
             review_detail_meta: String::new(),
             automation_selected: None,
@@ -2762,6 +2770,9 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     s.review_detail_body = String::new();
                                     s.review_detail_meta = String::new();
                                     s.review_comments = Vec::new();
+                                    s.review_tab = "summary".into();
+                                    s.review_diff = String::new();
+                                    s.review_diff_state = "idle".into();
                                     crate::commands::send(crate::commands::ShellCommand::FetchReviewDetail(sel_project.clone(), sel_repo.clone(), sel_number, sel_kind.clone()));
                                 })
                                 .role("button")
@@ -2878,8 +2889,54 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                             }
                             lr.into()
                         })
-                        .child(rune_kit::Markdown::new(s.review_detail_body.clone()).build(k))
                         .child({
+                            // upstream GitHubItemTabs (page order): Summary / Changes / Timeline
+                            let mut tr = row().key("cr-detail-tabs").items_center().gap(2.0).pt(4.0);
+                            let diffstat = format!(" +{} -{}", 0, 0);
+                            let _ = diffstat;
+                            for tab in ["summary", "changes", "timeline"] {
+                                let label = match tab {
+                                    "summary" => "Summary",
+                                    "changes" => "Changes",
+                                    _ => "Timeline",
+                                };
+                                let active = s.review_tab == tab;
+                                let tname = tab.to_string();
+                                let tproj = s.review_selected.clone().unwrap_or_default();
+                                tr = tr.child(
+                                    el().key(format!("cr-tab-page-{tab}"))
+                                        .role("button")
+                                        .label(label.to_string())
+                                        .px(10.0)
+                                        .py(4.0)
+                                        .radius(6.0)
+                                        .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                                        .on_press(move |s: &mut ShellState| {
+                                            s.review_tab = tname.clone();
+                                            if tname == "changes" && s.review_diff_state == "idle" {
+                                                let parts: Vec<&str> = tproj.splitn(3, ':').collect();
+                                                if parts.len() == 3 {
+                                                    if let Ok(num) = parts[2].parse::<i64>() {
+                                                        s.review_diff_state = "loading".into();
+                                                        crate::commands::send(crate::commands::ShellCommand::FetchReviewDiff(parts[0].to_string(), parts[1].to_string(), num));
+                                                    }
+                                                }
+                                            }
+                                        })
+                                        .child(text(label.to_string()).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted })),
+                                );
+                            }
+                            tr
+                        })
+                        .child(if s.review_tab != "summary" {
+                            el().key("cr-summary-hidden").h(0.0).into()
+                        } else {
+                            rune_kit::Markdown::new(s.review_detail_body.clone()).build(k).into()
+                        })
+                        .child(if s.review_tab != "summary" {
+                            el().key("cr-comments-hidden").h(0.0).into()
+                        } else {
+                        {
                             let mut cs = col().key("cr-comments").w_full().gap(0.0).pt(16.0);
                             cs = cs.child(
                                 row().key("cr-comments-head")
@@ -2909,6 +2966,67 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 );
                             }
                             cs
+                        }
+                        })
+                        .child(if s.review_tab == "changes" {
+                            // upstream PullRequestCodeTab: banner when truncated, meta line, split diff
+                            let mut dv = col().key("cr-diff").w_full().gap(4.0).pt(8.0);
+                            if s.review_diff_state == "loading" || s.review_diff_state == "idle" {
+                                dv = dv.child(text("Loading pull request diff…").font(type_::LABEL).color(k.c.text_muted));
+                            } else if s.review_diff_state == "unavailable" {
+                                dv = dv.child(text("The pull request diff is unavailable.").font(type_::LABEL).color(k.c.text_muted));
+                            } else if s.review_diff.trim().is_empty() {
+                                dv = dv.child(text("This pull request has no file changes.").font(type_::LABEL).color(k.c.text_muted));
+                            } else {
+                                if s.review_diff_truncated {
+                                    dv = dv.child(text("Diff exceeded 8 MiB and was truncated.").font(type_::LABEL).color(crate::theme::c("#eab308")));
+                                }
+                                for (li, line) in s.review_diff.lines().take(4000).enumerate() {
+                                    let (color, bold) = if line.starts_with("diff --git") {
+                                        (k.c.text_base, 600.0)
+                                    } else if line.starts_with("@@") {
+                                        (crate::theme::c("#6366f1"), 400.0)
+                                    } else if line.starts_with('+') {
+                                        (crate::theme::c("#22c55e"), 400.0)
+                                    } else if line.starts_with('-') {
+                                        (crate::theme::c("#ef4444"), 400.0)
+                                    } else {
+                                        (k.c.text_muted, 400.0)
+                                    };
+                                    dv = dv.child(
+                                        el().key(format!("cr-diff-line-{li}"))
+                                            .w_full()
+                                            .child(text(truncate_chars(line, 180)).font(rune::TextStyle::new(11.0, bold)).color(color)),
+                                    );
+                                }
+                            }
+                            dv.into()
+                        } else if s.review_tab == "timeline" {
+                            // upstream PullRequestTimelineTab: vertical rail of events
+                            let mut tl = col().key("cr-timeline").w_full().gap(10.0).pt(8.0);
+                            let mut events: Vec<(String, String)> = Vec::new();
+                            events.push((format!("{} opened this pull request", s.review_detail_author), s.review_detail_created.clone()));
+                            for cm in s.review_comments.iter() {
+                                events.push((format!("{} commented", cm.author), cm.reltime.clone()));
+                            }
+                            if s.review_detail_state == "merged" {
+                                events.push(("Pull request merged".to_string(), String::new()));
+                            } else if s.review_detail_state == "closed" {
+                                events.push(("Pull request closed".to_string(), String::new()));
+                            }
+                            for (ei, (title, rel)) in events.iter().enumerate() {
+                                tl = tl.child(
+                                    row().key(format!("cr-tl-{ei}"))
+                                        .items_center()
+                                        .gap(8.0)
+                                        .child(el().key(format!("cr-tl-{ei}-dot")).w(7.0).h(7.0).radius(4.0).fill(k.c.layer_02).border(1.0, k.c.border_base))
+                                        .child(text(title.clone()).font(type_::LABEL).color(k.c.text_base))
+                                        .child(text(rel.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
+                                );
+                            }
+                            tl.into()
+                        } else {
+                            el().key("cr-tab-empty").h(0.0).into()
                         })
                         )
                         .child({
