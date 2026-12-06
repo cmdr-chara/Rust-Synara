@@ -2073,9 +2073,25 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "keyboard" => col().key("sb-keyboard")
             .gap(4.0)
-            .child(settings_row("New thread", "⌘N", k))
-            .child(settings_row("Change model", "⌘M", k))
-            .child(settings_row("Toggle sidebar", "⌘B", k))
+            .child(set_subhead("Threads", k))
+            .child(set_card("sb-kb-threads", k, vec![
+                settings_row("New thread", "\u{2318}N", k),
+                settings_row("Close tab", "\u{2318}W", k),
+                settings_row("Toggle sidebar", "\u{2318}B", k),
+                settings_row("Change model", "\u{2318}M", k),
+            ]))
+            .child(set_subhead("Composer", k))
+            .child(set_card("sb-kb-composer", k, vec![
+                settings_row("Send message", "\u{23ce}", k),
+                settings_row("Newline", "\u{21e7}\u{23ce}", k),
+                settings_row("Model picker rows", "\u{2318}1\u{2026}9", k),
+                settings_row("Insert suggestion", "Tab", k),
+            ]))
+            .child(set_subhead("Keybindings file", k))
+            .child(set_card("sb-kb-file", k, vec![
+                settings_row("Open keybindings.json", "Open", k),
+                settings_caption("Open the persisted keybindings.json file to edit advanced bindings directly.", k),
+            ]))
             .into(),
         "usage" => col().key("sb-usage")
             .gap(4.0)
@@ -2246,18 +2262,42 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "privacy" => col().key("sb-privacy")
             .gap(4.0)
-            .child(settings_row("Diagnostics", "Off", k))
-            .child(settings_caption("Diagnostics are Beta-only and redacted before sending.", k))
+            .child(set_subhead("Privacy", k))
+            .child(set_card("sb-privacy-main", k, vec![
+                set_tog("privacy-error-reports", "Share error reports", "Send anonymized crash and error reports to help fix bugs. Never includes chat content, prompts, file contents or credentials.", k, toggles),
+                set_tog("privacy-usage-stats", "Share usage statistics", "Send anonymized product usage statistics. Never includes chat content, prompts, file contents or credentials.", k, toggles),
+            ]))
             .into(),
         "advanced" => col().key("sb-advanced")
             .gap(4.0)
-            .child(settings_row("Server data directory", "~/.synara", k))
-            .child(settings_row("Protocol", "epoch 1 rev 3", k))
+            .child(set_subhead("Developer tools", k))
+            .child(set_card("sb-adv-dev", k, vec![
+                settings_row("Keybindings file", "Open", k),
+                settings_caption("Open the persisted keybindings.json file to edit advanced bindings directly. Opens in your preferred editor.", k),
+                settings_row("Version", "View release history", k),
+                settings_caption("A running log of every update, newest first.", k),
+            ]))
+            .child(set_subhead("Recovery tools", k))
+            .child(set_card("sb-adv-recovery", k, vec![
+                settings_row("Repair local state", "Repair", k),
+                settings_caption("Rebuild local project indexes without clearing existing chats when the local state looks inconsistent.", k),
+                settings_row("Restore defaults", "Restore", k),
+            ]))
+            .child(set_subhead("Session", k))
+            .child(set_card("sb-adv-session", k, vec![
+                settings_row("Sign out", "Sign out", k),
+                settings_caption("Revoke this browser session and close every live Synara connection it owns.", k),
+            ]))
             .into(),
         "worktrees" => col().key("sb-worktrees")
             .gap(4.0)
-            .child(settings_row("Default mode", "Local", k))
-            .child(settings_row("Copy ignored files", "On", k))
+            .child(set_subhead("Conversations", k))
+            .child(set_card("sb-wt-conv", k, vec![
+                set_tog("wt-delete-on-archive", "Delete worktree on archive", "Remove the managed worktree from disk when its thread is archived.", k, toggles),
+                set_tog("wt-shared-checkout", "Use the shared local checkout", "Share dependencies and build outputs across worktrees of the same project instead of copying them into each one.", k, toggles),
+                settings_row("Shared credential directory", "Optional", k),
+                settings_caption("Optional shared credential directory copied into new worktrees.", k),
+            ]))
             .into(),
         "about" => col().key("sb-about")
             .gap(4.0)
