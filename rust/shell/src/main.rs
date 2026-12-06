@@ -3101,7 +3101,9 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         .child(
                             row().key("below-tabs")
                                 .grow(1.0)
-                                .child(if chat_surface && !s.sidebar_hidden {
+                                .child(if s.surface != "settings" && !s.sidebar_hidden {
+                                    // upstream: inbox/automations/hubs/etc are _chat layout routes —
+                                    // the thread sidebar stays mounted on every one of them.
                                     sidebar(s, &k)
                                 } else {
                                     el().key("sidebar-hidden").w(0.0)
