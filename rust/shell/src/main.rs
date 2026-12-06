@@ -88,6 +88,8 @@ mod state {
         pub automation_iterations: String,
         pub automation_iterations_menu_open: bool,
         pub automation_template_menu_open: bool,
+        pub automation_model: String,
+        pub automation_model_menu_open: bool,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -264,6 +266,8 @@ mod state {
             automation_iterations: String::new(),
             automation_iterations_menu_open: false,
             automation_template_menu_open: false,
+            automation_model: "deepseek/deepseek-v4.1-flash".to_string(),
+            automation_model_menu_open: false,
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5307,6 +5311,24 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         })
                 })
                 .child({
+                    let model_label = s.automation_model.rsplit('/').next().unwrap_or(&s.automation_model).to_string();
+                    row().key("automation-chip-model")
+                        .role("button")
+                        .label("Model")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(model_label).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_model_menu_open = !s.automation_model_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
+                        })
+                })
+                .child({
                     let mode_label = match s.automation_mode.as_str() {
                         "heartbeat" => "Heartbeat",
                         "dedicated" => "Dedicated",
@@ -5392,7 +5414,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                                 s.automation_project_id.clone()
                             };
                             if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone()));
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone(), s.automation_model.clone()));
                             }
                         }),
                 ),
@@ -5662,6 +5684,47 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         root = root.child(
             el().key("automation-template-menu-pos")
                 .pin(Some(730.0), Some(190.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_model_menu_open {
+        let mut menu = col().key("automation-model-menu")
+            .w(240.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for m in s.models.iter().take(12) {
+            let selected = s.automation_model == m.slug;
+            let slug = m.slug.clone();
+            let label = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
+            menu = menu.child(
+                row().key(format!("automation-model-{}", m.slug.replace('/', "-")))
+                    .role("button")
+                    .label(&label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-model-label-{}", m.slug.replace('/', "-"))).grow(1.0).child(
+                            text(label.clone()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-model-no-{}", m.slug.replace('/', "-"))).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_model = slug.clone();
+                        s.automation_model_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-model-menu-pos")
+                .pin(Some(460.0), Some(170.0), None, None)
                 .child(menu),
         );
     }
