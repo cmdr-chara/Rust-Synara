@@ -24,6 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     FetchCodeReview,
     FetchReviewDetail(String, String, i64, String),
+    PinReview(String, String, i64, bool),
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
     CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String, String),
@@ -462,6 +463,14 @@ fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, pro
 
         let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let body = if body.trim().is_empty() { "No description provided.".to_string() } else { body };
+        let mut checks: Vec<(String, String)> = Vec::new();
+        if let Some(carr) = v.get("checks").and_then(|x| x.as_array()) {
+            for c in carr.iter().take(12) {
+                let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let status = c.get("status").and_then(|x| x.as_str()).unwrap_or("pending").to_string();
+                if !name.is_empty() { checks.push((name, status)); }
+            }
+        }
         let mut labels: Vec<String> = Vec::new();
         if let Some(larr) = v.get("labels").and_then(|x| x.as_array()) {
             for l in larr.iter().take(8) {
@@ -487,6 +496,7 @@ fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, pro
         handle.update(move |s, _tx| {
             s.review_comments = comments.clone();
             s.review_labels = labels.clone();
+            s.review_checks = checks.clone();
             s.review_detail_title = title.clone();
             s.review_detail_meta = meta;
             s.review_detail_state = state_word.clone();
@@ -704,6 +714,12 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
                 ShellCommand::FetchReviewDetail(p, r, n, k) => fetch_review_detail(&client, &handle, &p, &r, n, &k),
+                ShellCommand::PinReview(p, r, n, pin) => {
+                    let payload = serde_json::json!({"projectId": p, "repository": r, "number": n, "isPinned": pin});
+                    if client.call_result("pullRequests.setPinned", payload).is_ok() {
+                        fetch_code_review(&client, &handle);
+                    }
+                },
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
                 ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron, once_at) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron, &once_at),

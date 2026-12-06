@@ -2694,7 +2694,27 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .into()
                 } else {
                     let mut list = col().key("cr-list").w_full().grow(1.0).gap(2.0);
-                    for r in &s.review_items {
+                    let pinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| r.pinned).collect();
+                    let unpinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| !r.pinned).collect();
+                    if !pinned_rows.is_empty() {
+                        list = list.child(
+                            el().key("cr-sec-pinned").px(8.0).pt(2.0).pb(2.0).child(
+                                text("Pinned").font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted),
+                            ),
+                        );
+                    }
+                    let ordered: Vec<&&crate::state::ReviewRow> = pinned_rows.iter().chain(unpinned_rows.iter()).collect();
+                    let mut after_pins = false;
+                    for r in ordered {
+                        if !after_pins && !r.pinned && !pinned_rows.is_empty() {
+                            after_pins = true;
+                            list = list.child(
+                                el().key("cr-sec-all").px(8.0).pt(6.0).pb(2.0).child(
+                                    text("All").font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted),
+                                ),
+                            );
+                        }
+                        let r = *r;
                         let (glyph, color) = review_row_glyph(r);
                         let row_key = format!("{}:{}:{}", r.project_id, r.repository, r.number);
                         let selected = s.review_selected.as_deref() == Some(row_key.as_str());
@@ -2734,7 +2754,23 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 .child(el().key(format!("cr-meta-flex-{}", r.number)).grow(1.0))
                                                 .child(text(format!("#{}", r.number)).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
                                         ),
-                                ),
+                                )
+                                .child({
+                                    let pin_project = r.project_id.clone();
+                                    let pin_repo = r.repository.clone();
+                                    let pin_number = r.number;
+                                    let pin_target = !r.pinned;
+                                    el().key(format!("cr-pin-{}-{}", r.kind, r.number))
+                                        .role("button")
+                                        .label(if r.pinned { format!("Unpin #{}", r.number) } else { format!("Pin #{}", r.number) })
+                                        .px(4.0)
+                                        .py(2.0)
+                                        .on_press(move |s: &mut ShellState| {
+                                            let _ = s;
+                                            crate::commands::send(crate::commands::ShellCommand::PinReview(pin_project.clone(), pin_repo.clone(), pin_number, pin_target));
+                                        })
+                                        .child(text(if r.pinned { "●" } else { "○" }).font(rune::TextStyle::new(9.0, 400.0)).color(if r.pinned { k.c.text_base } else { k.c.text_faint }))
+                                }),
                         );
                     }
                     list.into()
