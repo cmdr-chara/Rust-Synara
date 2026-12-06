@@ -447,8 +447,8 @@ fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, pro
         let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let author = v.get("author").and_then(|a| a.get("login")).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let head = v.get("headRefName").and_then(|x| x.as_str()).unwrap_or("");
-        let base = v.get("baseRefName").and_then(|x| x.as_str()).unwrap_or("");
+        let head = v.get("headBranch").and_then(|x| x.as_str()).unwrap_or("");
+        let base = v.get("baseBranch").and_then(|x| x.as_str()).unwrap_or("");
         let adds = v.get("additions").and_then(|x| x.as_i64()).unwrap_or(0);
         let dels = v.get("deletions").and_then(|x| x.as_i64()).unwrap_or(0);
         let meta = format!("#{} {} · {} · {} -> {} · +{} -{}", number, state, author, head, base, adds, dels);
