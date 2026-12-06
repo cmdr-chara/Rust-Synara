@@ -1503,12 +1503,41 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         }
         "general" => col().key("sb-general")
             .gap(4.0)
-            .child(settings_row("Open at login", "Off", k))
-            .child(settings_row("Check for updates", "Automatic", k))
+            .child(settings_group_header("New threads", k))
+            .child(settings_row("Default thread mode", "Local", k))
+            .child(settings_caption("Pick the default workspace mode for newly created draft threads.", k))
+            .child(settings_group_header("Time", k))
+            .child(settings_row("Time format", "System default", k))
+            .child(settings_caption("System default follows your browser or OS clock preference.", k))
+            .child(settings_group_header("Getting started", k))
+            .child(settings_row("Open welcome tour", "Open", k))
+            .child(settings_caption("Replay the first-run setup: agents, account, iPhone pairing, and first project.", k))
+            .into(),
+        "notifications" => col().key("sb-notifications")
+            .gap(4.0)
+            .child(settings_row("System notifications", "On", k))
+            .child(settings_row("Thread updates", "On", k))
+            .child(settings_row("Sounds", "Off", k))
+            .into(),
+        "chats" => col().key("sb-chats")
+            .gap(4.0)
+            .child(settings_row("Default provider", "Command Code", k))
+            .child(settings_row("Default effort", "Medium", k))
+            .into(),
+        "keyboard" => col().key("sb-keyboard")
+            .gap(4.0)
+            .child(settings_row("New thread", "⌘N", k))
+            .child(settings_row("Change model", "⌘M", k))
+            .child(settings_row("Toggle sidebar", "⌘B", k))
+            .into(),
+        "usage" => col().key("sb-usage")
+            .gap(4.0)
+            .child(settings_row("Command Code", "Connected", k))
             .into(),
         "about" => col().key("sb-about")
             .gap(4.0)
             .child(settings_row("Version", "0.1.0", k))
+            .child(settings_row("Channel", "Stable", k))
             .into(),
         _ => col().key(format!("sb-{section}"))
             .child(
@@ -1547,6 +1576,27 @@ fn settings_row(label: &str, value: &str, k: &Kit) -> El {
         )
         .child(
             text(value.to_string()).font(type_::LABEL).color(k.c.text_muted),
+        )
+        .into()
+}
+
+fn settings_group_header(label: &str, k: &Kit) -> El {
+    el().key(format!("sgh-{label}"))
+        .w_full()
+        .pt(14.0)
+        .pb(4.0)
+        .child(
+            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+        )
+        .into()
+}
+
+fn settings_caption(label: &str, k: &Kit) -> El {
+    el().key(format!("sgc-{label}"))
+        .w_full()
+        .pb(6.0)
+        .child(
+            text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
         )
         .into()
 }
