@@ -3339,7 +3339,27 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let runtime = runtime_menu_overlay(s, &k);
     let extras = extras_menu_overlay(s, &k);
     let account = account_popover(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account]);
+    let shell = app_shell(s, &k).on_key_preview(|s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+        use rune::Chord;
+        let _ = tx;
+        if Chord::parse("cmd+n").map(|c| c.matches(ev)).unwrap_or(false) {
+            crate::commands::send(crate::commands::ShellCommand::NewThread);
+            return true;
+        }
+        if Chord::parse("cmd+,").map(|c| c.matches(ev)).unwrap_or(false) {
+            s.surface = if s.surface == "settings" { "chat".into() } else { "settings".into() };
+            return true;
+        }
+        if Chord::parse("cmd+w").map(|c| c.matches(ev)).unwrap_or(false) {
+            if s.selected_thread.is_some() {
+                s.selected_thread = None;
+                s.messages.clear();
+                return true;
+            }
+        }
+        false
+    });
+    return rune_kit::root(shell, [overlay, toasts, more, runtime, extras, account]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
