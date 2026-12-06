@@ -709,14 +709,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
                 .child(rune::icon(*ic, 16.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .on_press(move |s: &mut ShellState| {
-                    if surface == "design" {
-                        // upstream: synara design is the canvas right-dock pane.
-                        if !s.dock_panes.iter().any(|p| p == "canvas") {
-                            s.dock_panes.push("canvas".into());
-                        }
-                        s.dock_active = "canvas".into();
-                        s.surface = "chat".into();
-                    } else if surface == "spaces" {
+                    if surface == "spaces" {
                         // upstream: spaces is a sidebar lens, not a surface — the
                         // chat surface stays while the sidebar groups by space.
                         s.sidebar_mode = if s.sidebar_mode == "spaces" { "home".into() } else { "spaces".into() };
@@ -941,6 +934,31 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     s.sidebar_hidden = !s.sidebar_hidden;
                 }),
         );
+    if s.surface == "design" {
+        // upstream /canvas: the chrome row carries the palette glyph + bold title
+        bar = bar.child(
+            row().key("design-chrome-title")
+                .gap(7.0)
+                .items_center()
+                .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 13.0).color(k.c.text_base))
+                .child(text("Synara Design".to_string()).font(type_::TITLE).color(k.c.text_base)),
+        );
+    }
+    if s.surface == "synbot" {
+        // upstream: SynBot renders as a chat tab with the bot avatar + name
+        bar = bar.child(
+            row().key("synbot-tab")
+                .h(26.0)
+                .px(8.0)
+                .gap(6.0)
+                .items_center()
+                .radius(7.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_01)
+                .child(rune::icon(&crate::central_icons::CI_ROBOT, 12.0).color(k.c.text_muted))
+                .child(text("SynBot".to_string()).font(type_::LABEL).color(k.c.text_base)),
+        );
+    }
     if s.surface == "chat" { if let Some(sel) = s.selected_thread.as_deref() {
         if let Some(t) = s.threads.iter().find(|t| t.id == sel) {
             bar = bar.child(
@@ -1797,17 +1815,31 @@ fn list_section_surface(
     main_title: &str,
     main_body: &str,
     main_button: Option<&str>,
+    with_sidebar: bool,
+    dark: bool,
     k: &Kit,
 ) -> El {
     // shared upstream shape: narrow sub-sidebar (title, new-action row, empty list)
     // plus a centered main pane prompting the first action.
+    // upstream empty state: glyph inside a thin circle outline, bold title in the
+    // base text color, centered wrapping caption, black-pill action button.
+    let dark_btn = if dark { "#f5f5f5" } else { "#0e0e0e" };
+    let light_btn_text = if dark { "#0e0e0e" } else { "#f5f5f5" };
     let mut main_col = col().key(format!("{key}-main-inner"))
         .items_center()
         .gap(6.0)
-        .child(rune::icon(main_icon, 20.0).color(k.c.text_faint))
-        .child(text(main_title.to_string()).font(type_::TITLE).color(k.c.text_muted))
         .child(
-            text(main_body.to_string()).font(type_::LABEL).color(k.c.text_faint),
+            el().key(format!("{key}-icon-circle"))
+                .size(34.0, 34.0)
+                .radius(17.0)
+                .border(1.0, k.c.border_base)
+                .center()
+                .child(rune::icon(main_icon, 16.0).color(k.c.text_muted)),
+        )
+        .child(el().key(format!("{key}-icon-gap")).h(4.0))
+        .child(text(main_title.to_string()).font(type_::TITLE).color(k.c.text_base))
+        .child(
+            text(main_body.to_string()).font(type_::LABEL).color(k.c.text_muted).w(340.0).wrap().align(rune::Align::Center),
         );
     if let Some(btn) = main_button {
         main_col = main_col
@@ -1819,11 +1851,11 @@ fn list_section_surface(
                     .px(12.0)
                     .py(5.0)
                     .radius(7.0)
-                    .fill(crate::theme::c("#f5f5f5"))
+                    .fill(crate::theme::c(dark_btn))
                     .child(
                         text(btn.to_string())
                             .font(type_::LABEL)
-                            .color(crate::theme::c("#0e0e0e")),
+                            .color(crate::theme::c(light_btn_text)),
                     ),
             );
     }
@@ -1831,7 +1863,9 @@ fn list_section_surface(
         .grow(1.0)
         .w_full()
         .fill(k.c.bg_base)
-        .child(
+        .child(if !with_sidebar {
+            el().key(format!("{key}-sidebar-none")).w(0.0).into()
+        } else {
             col().key(format!("{key}-sidebar"))
                 .w(240.0)
                 .h_full()
@@ -1889,8 +1923,8 @@ fn list_section_surface(
                             text(sec.to_string()).font(type_::LABEL).color(k.c.text_muted),
                         )
                         .into()
-                })),
-        )
+                })).into()
+        })
         .child(
             col().key(format!("{key}-main"))
                 .grow(1.0)
@@ -1900,7 +1934,7 @@ fn list_section_surface(
         .into()
 }
 
-fn automations_surface(k: &Kit) -> El {
+fn automations_surface(dark: bool, k: &Kit) -> El {
     list_section_surface(
         "automations",
         "Automations",
@@ -1911,11 +1945,75 @@ fn automations_surface(k: &Kit) -> El {
         "Automations",
         "Pick an automation in the panel to see its runs, or\nschedule a new one.",
         Some("New automation"),
+        false,
+        dark,
         k,
     )
 }
 
-fn hubs_surface(k: &Kit) -> El {
+
+fn design_surface(dark: bool, k: &Kit) -> El {
+    // upstream /canvas: empty state bottom-centered — palette glyph in a rounded
+    // square, bold Alto (Pro) line, caption, black upgrade button. no sidebar.
+    col().key("design")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(el().key("design-flex").grow(1.0))
+        .child(
+            row().key("design-center-row")
+                .w_full()
+                .center()
+                .child(
+                    col().key("design-empty")
+                        .w(460.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            el().key("design-icon")
+                                .size(40.0, 40.0)
+                                .radius(10.0)
+                                .border(1.0, k.c.border_base)
+                                .fill(k.c.layer_01)
+                                .center()
+                                .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 18.0).color(k.c.text_base)),
+                        )
+                        .child(el().key("design-gap").h(4.0))
+                        .child(
+                            text("Synara Design is part of Synara Alto (Pro)".to_string())
+                                .font(type_::TITLE)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("Design with your agents beside the chat. Your designs stay saved and come back when Alto (Pro) is active on this computer's account.".to_string())
+                                .font(type_::LABEL)
+                                .color(k.c.text_muted)
+                                .w(420.0)
+                                .wrap()
+                                .align(rune::Align::Center),
+                        )
+                        .child(el().key("design-gap2").h(4.0))
+                        .child(
+                            el().key("design-upgrade")
+                                .role("button")
+                                .label("Upgrade to Alto (Pro)".to_string())
+                                .px(12.0)
+                                .py(5.0)
+                                .radius(7.0)
+                                .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
+                                .child(
+                                    text("Upgrade to Alto (Pro)".to_string())
+                                        .font(type_::LABEL)
+                                        .color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
+                                ),
+                        ),
+                ),
+        )
+        .child(el().key("design-flex2").grow(1.0))
+        .into()
+}
+
+fn hubs_surface(dark: bool, k: &Kit) -> El {
     list_section_surface(
         "hubs",
         "Hubs",
@@ -1926,140 +2024,81 @@ fn hubs_surface(k: &Kit) -> El {
         "No hubs yet",
         "Create one from the sidebar to coordinate work across repos.",
         None,
+        false,
+        dark,
         k,
     )
 }
 
 fn synbot_surface(k: &Kit) -> El {
-    // upstream synbot: title + beta badge in the sub-sidebar, chat-style main
-    row().key("synbot")
+    // upstream: SynBot is a chat-like view, not a sidebar surface — the rail entry
+    // opens what renders as a conversation with the SynBot. intro is a gray bubble
+    // left-aligned in the centered transcript column; composer at the bottom.
+    col().key("synbot")
         .grow(1.0)
         .w_full()
         .fill(k.c.bg_base)
+        .child(el().key("synbot-topgap").h(18.0))
         .child(
-            col().key("synbot-sidebar")
-                .w(240.0)
-                .h_full()
-                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .px(10.0)
-                .py(10.0)
-                .gap(6.0)
+            row().key("synbot-transcript-row")
+                .w_full()
+                .center()
                 .child(
-                    row().key("synbot-header")
-                        .gap(8.0)
-                        .items_center()
-                        .child(text("SynBot".to_string()).font(type_::TITLE).color(k.c.text_base))
-                        .child(
-                            el().key("synbot-beta")
-                                .px(5.0)
-                                .py(1.0)
-                                .radius(4.0)
-                                .fill(k.c.layer_02)
-                                .child(
-                                    text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
-                                ),
-                        ),
-                )
-                .child(el().key("synbot-sgap").h(6.0))
-                .child(
-                    text("My bots")
-                        .font(type_::LABEL)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    text("No bots yet. Create one, or start with a ready-made team of bots.")
-                        .w(210.0)
-                        .wrap()
-                        .font(type_::MONO_CAPTION)
-                        .color(k.c.text_faint),
-                )
-                .child(
-                    row().key("synbot-create-team")
-                        .role("button")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(6.0)
-                        .fill(k.c.layer_02)
-                        .child(text("Create a team of bots".to_string()).font(type_::LABEL).color(k.c.text_base)),
-                )
-                .child(
-                    row().key("synbot-new-bot")
-                        .role("button")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(6.0)
-                        .border(1.0, k.c.border_base)
-                        .child(text("New bot".to_string()).font(type_::LABEL).color(k.c.text_base)),
-                ),
-        )
-        .child(
-            // upstream default: synbot is itself a chat — header chips, the intro
-            // assistant message and a composer. the intro copy is verbatim.
-            col().key("synbot-main")
-                .grow(1.0)
-                .h_full()
-                .child(
-                    row().key("synbot-chat-header")
-                        .w_full()
-                        .px(16.0)
-                        .py(10.0)
-                        .gap(8.0)
-                        .items_center()
-                        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
-                        .child(text("SynBot".to_string()).font(type_::TITLE).color(k.c.text_base))
-                        .child(
-                            el().key("synbot-approval-chip")
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(9999.0)
-                                .border(1.0, k.c.border_base)
-                                .child(text("Ask for approval".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
-                        )
-                        .child(
-                            el().key("synbot-model-chip")
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(9999.0)
-                                .border(1.0, k.c.border_base)
-                                .child(text("Adaptive".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
-                        ),
-                )
-                .child(
-                    col().key("synbot-transcript")
-                        .grow(1.0)
-                        .w_full()
+                    col().key("synbot-col")
+                        .w(736.0)
                         .px(20.0)
-                        .py(16.0)
                         .child(
                             el().key("synbot-intro")
-                                .w(560.0)
+                                .max_w(470.0)
+                                .px(13.0)
+                                .py(9.0)
+                                .radius(14.0)
+                                .fill(k.c.layer_02)
                                 .child(
-                                    text("I'm SynBot. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.")
-                                        .w(560.0)
-                                        .wrap()
+                                    text("I'm SynBot. Ask me for anything. I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.".to_string())
                                         .font(type_::LABEL)
-                                        .color(k.c.text_base),
+                                        .color(k.c.text_base)
+                                        .w(440.0)
+                                        .wrap(),
                                 ),
                         ),
-                )
+                ),
+        )
+        .child(el().key("synbot-flex2").grow(1.0))
+        .child(
+            row().key("synbot-composer-row")
+                .w_full()
+                .center()
+                .pb(14.0)
                 .child(
                     row().key("synbot-composer")
-                        .w_full()
-                        .px(16.0)
+                        .w(696.0)
+                        .px(12.0)
                         .py(10.0)
+                        .radius(19.2)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .items_center()
+                        .gap(10.0)
                         .child(
-                            el().key("synbot-input")
-                                .grow(1.0)
-                                .px(12.0)
-                                .py(8.0)
-                                .radius(10.0)
-                                .fill(k.c.layer_01)
-                                .border(1.0, k.c.border_base)
-                                .child(
-                                    text("Message SynBot".to_string())
-                                        .font(type_::LABEL)
-                                        .color(k.c.text_faint),
-                                ),
+                            el().key("synbot-plus")
+                                .role("button")
+                                .label("Add".to_string())
+                                .size(24.0, 24.0)
+                                .center()
+                                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted)),
+                        )
+                        .child(
+                            text("Message SynBot".to_string()).font(type_::LABEL).color(k.c.text_faint),
+                        )
+                        .child(el().key("synbot-cspacer").grow(1.0))
+                        .child(
+                            el().key("synbot-send")
+                                .size(28.0, 28.0)
+                                .radius(14.0)
+                                .fill(k.c.layer_02)
+                                .center()
+                                .child(rune::icon(&rune_theme_opencode::icons::ARROW_UP, 12.0).color(k.c.text_muted)),
                         ),
                 ),
         )
@@ -3883,8 +3922,9 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
             "inbox" => inbox_surface(s, &k),
             "tasks" => tasks_surface(&k),
             "codereview" => codereview_surface(&k),
-            "automations" => automations_surface(&k),
-            "hubs" => hubs_surface(&k),
+            "automations" => automations_surface(s.dark_theme, &k),
+            "hubs" => hubs_surface(s.dark_theme, &k),
+            "design" => design_surface(s.dark_theme, &k),
             "synbot" => synbot_surface(&k),
             "settings" => settings_surface(s, &k),
             other => placeholder_surface(other, &k),
