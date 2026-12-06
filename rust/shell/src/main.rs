@@ -636,7 +636,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     strip = strip.child(el().key("rail-spacer").grow(1.0));
     let bottom: [&'static rune::Icon; 2] = [
         &rune_theme_opencode::icons::HELP,
-        &rune_theme_opencode::icons::SETTINGS_GEAR,
+        &crate::central_icons::CI_USER,
     ];
     for (i, ic) in bottom.iter().enumerate() {
         strip = strip.child(
@@ -690,6 +690,44 @@ fn hero(s: &ShellState, k: &Kit) -> El {
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
+        )
+        .child(
+            // upstream SponsorLandingBanner: star + support copy, dismissible.
+            row().key("sponsor-banner-row")
+                .w_full()
+                .pt(10.0)
+                .justify_center()
+                .child(
+                    row().key("sponsor-banner")
+                        .role("button")
+                        .label("Support Synara")
+                        .w(360.0)
+                        .px(16.0)
+                        .py(10.0)
+                        .gap(14.0)
+                        .radius(16.0)
+                        .items_center()
+                        .child(
+                            el().key("sponsor-star")
+                                .size(32.0, 32.0)
+                                .center()
+                                .child(rune::icon(&crate::central_icons::CI_STAR, 18.0).color(crate::theme::c("#f07848"))),
+                        )
+                        .child(
+                            col().key("sponsor-text")
+                                .gap(2.0)
+                                .child(
+                                    text("Support Synara".to_string())
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text("Explore sponsorships and help fund development".to_string())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(k.c.text_muted),
+                                ),
+                        ),
+                ),
         )
         .child(
             col().key("hero-inner")
