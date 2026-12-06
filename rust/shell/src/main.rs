@@ -395,7 +395,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
     }
     col().key("sidebar")
         .w(240.0)
-        .fill(k.c.layer_01)
+        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" }))
         .child(
             row().key("sidebar-header-spaces")
                 .padding(space::S3)
@@ -504,7 +504,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     }
     col().key("sidebar")
         .w(240.0)
-        .fill(k.c.layer_01)
+        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" }))
         .child(
             row().key("sidebar-header")
                 .padding(space::S3)
@@ -1909,38 +1909,33 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
 
 fn app_shell(s: &ShellState, k: &Kit) -> El {
     let chat_surface = s.surface == "chat";
-    col().key("root")
-        .fill(k.c.bg_base)
-        .child(
-            row().key("body")
-                .grow(1.0)
-                .child(rail(s, &k))
-                .child(if chat_surface {
-                    sidebar(s, &k)
-                } else {
-                    el().key("sidebar-hidden").w(0.0)
-                })
-                .child(if !chat_surface {
-                    match s.surface.as_str() {
-                        "inbox" => inbox_surface(s, &k),
-                        "tasks" => tasks_surface(&k),
-                        "codereview" => codereview_surface(&k),
-                        "automations" => automations_surface(&k),
-                        "hubs" => hubs_surface(&k),
-                        "synbot" => synbot_surface(&k),
-                        "settings" => settings_surface(s, &k),
-                        other => placeholder_surface(other, &k),
-                    }
-                } else {
-                    col().key("main")
-                        .grow(1.0)
-                        .fill(k.c.bg_base)
-                        .child(tab_bar(s, &k))
-                        .child(if s.selected_thread.is_some() {
-                            transcript(s, &k)
-                        } else {
-                            hero(s, &k)
-                        })
+    // upstream chrome layering (measured on the Electron reference): window
+    // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
+    // sidebar is #151515 and every content surface lives inside a rounded-top
+    // card #111111 with a 1px #262626 border, flush with the window bottom.
+    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#ececec" });
+    let sidebar_fill = crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" });
+    let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#fafafa" });
+    let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
+    let surface_content: El = if !chat_surface {
+        match s.surface.as_str() {
+            "inbox" => inbox_surface(s, &k),
+            "tasks" => tasks_surface(&k),
+            "codereview" => codereview_surface(&k),
+            "automations" => automations_surface(&k),
+            "hubs" => hubs_surface(&k),
+            "synbot" => synbot_surface(&k),
+            "settings" => settings_surface(s, &k),
+            other => placeholder_surface(other, &k),
+        }
+    } else {
+        col().key("main")
+            .grow(1.0)
+            .child(if s.selected_thread.is_some() {
+                transcript(s, &k)
+            } else {
+                hero(s, &k)
+            })
                         .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
                             el().key("statusbar-empty").h(0.0)
                         } else {
@@ -1959,17 +1954,47 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 .into()
                         })
                         .child(composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
-                })
-                .child(if s.dock_panes.is_empty() {
-                    el().key("dock-closed").w(0.0)
-                } else {
-                    dock_panel(s, &k)
-                })
-                .child(if s.env_panel_open {
-                    env_panel(&k)
-                } else {
-                    el().key("env-closed").w(0.0)
-                }),
+                        .into()
+                };
+    col().key("root")
+        .fill(chrome)
+        .child(
+            row().key("body")
+                .grow(1.0)
+                .child(rail(s, &k))
+                .child(
+                    col().key("right-of-rail")
+                        .grow(1.0)
+                        .child(tab_bar(s, &k))
+                        .child(
+                            row().key("below-tabs")
+                                .grow(1.0)
+                                .child(if chat_surface {
+                                    sidebar(s, &k)
+                                } else {
+                                    el().key("sidebar-hidden").w(0.0)
+                                })
+                                .child(
+                                    col().key("content-card")
+                                        .grow(1.0)
+                                        .fill(card_fill)
+                                        .corners([10.0, 10.0, 0.0, 0.0])
+                                        .border_sides([1.0, 1.0, 1.0, 0.0], card_border)
+                                        .child(surface_content)
+                                        .into(),
+                                )
+                                .child(if s.dock_panes.is_empty() {
+                                    el().key("dock-closed").w(0.0)
+                                } else {
+                                    dock_panel(s, &k)
+                                })
+                                .child(if s.env_panel_open {
+                                    env_panel(&k)
+                                } else {
+                                    el().key("env-closed").w(0.0)
+                                }),
+                        ),
+                ),
         )
 
 }
