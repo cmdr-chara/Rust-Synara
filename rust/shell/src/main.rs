@@ -2555,20 +2555,18 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             col().key("sb-appearance")
                 .gap(4.0)
                 .child(
+                    text("Theme".to_string()).font(type_::LABEL).color(k.c.text_base),
+                )
+                .child(
                     row().key("sr-theme-row")
                         .w_full()
                         .py(8.0)
-                        .items_center()
-                        .child(
-                            el().key("sr-theme-l").grow(1.0).child(
-                                text("Theme".to_string()).font(type_::LABEL).color(k.c.text_base),
-                            ),
-                        )
                         .child(
                             row().key("sr-theme-choices")
-                                .gap(4.0)
-                                .child(theme_choice("Dark", true, s_dark_theme, k))
-                                .child(theme_choice("Light", false, s_dark_theme, k)),
+                                .gap(10.0)
+                                .child(theme_thumb("System", false, s_dark_theme, k))
+                                .child(theme_thumb("Light", !s_dark_theme, s_dark_theme, k))
+                                .child(theme_thumb("Dark", s_dark_theme, s_dark_theme, k)),
                         )
                         .into(),
                 )
@@ -3067,6 +3065,73 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             )
             .into(),
     }
+}
+
+
+fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
+    let accent = crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" });
+    let white = crate::theme::c("#ffffff");
+    let light_rail = crate::theme::c("#ededed");
+    let light_line = crate::theme::c("#d8d8d8");
+    let dark_bg = crate::theme::c("#161616");
+    let dark_rail = crate::theme::c("#262626");
+    let dark_line = crate::theme::c("#3d3d3d");
+    let preview = |bg: Color, rail: Color, line: Color, key: &str, w: f32| -> El {
+        row().key(format!("tt-{key}"))
+            .w(w)
+            .h_full()
+            .fill(bg)
+            .child(el().key(format!("tt-{key}-rail")).w(w * 0.24f32).h_full().fill(rail))
+            .child(
+                col().key(format!("tt-{key}-lines"))
+                    .px(7.0)
+                    .py(9.0)
+                    .gap(5.0)
+                    .child(el().key(format!("tt-{key}-l1")).h(3.0).w(w * 0.42f32).radius(1.5).fill(line))
+                    .child(el().key(format!("tt-{key}-l2")).h(3.0).w(w * 0.55f32).radius(1.5).fill(line))
+                    .child(el().key(format!("tt-{key}-l3")).h(3.0).w(w * 0.3f32).radius(1.5).fill(line)),
+            )
+            .into()
+    };
+    let body: El = match kind {
+        "Light" => preview(white, light_rail, light_line, "light", 118.0),
+        "Dark" => preview(dark_bg, dark_rail, dark_line, "dark", 118.0),
+        _ => row().key("tt-system")
+            .w(118.0)
+            .h_full()
+            .child(preview(white, light_rail, light_line, "sysl", 59.0))
+            .child(preview(dark_bg, dark_rail, dark_line, "sysd", 59.0))
+            .into(),
+    };
+    let to_dark = match kind {
+        "Light" => Some(false),
+        "Dark" => Some(true),
+        _ => None,
+    };
+    let mut card = el().key(format!("tt-card-{kind}"))
+        .role("button")
+        .label(format!("{kind} theme"));
+    if let Some(d) = to_dark {
+        card = card.on_press(move |s: &mut ShellState| {
+            s.dark_theme = d;
+        });
+    }
+    card.child(
+        col().key(format!("tt-col-{kind}"))
+            .gap(6.0)
+            .child(
+                el().key(format!("tt-frame-{kind}"))
+                    .size(120.0, 80.0)
+                    .radius(9.0)
+                    .border(2.0, if active { accent } else { k.c.border_base })
+                    .child(body),
+            )
+            .child(
+                row().key(format!("tt-label-{kind}")).w(120.0).center().child(
+                    text(kind.to_string()).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted }),
+                ),
+            ),
+    )
 }
 
 fn theme_choice(label: &str, dark: bool, current_dark: bool, k: &Kit) -> El {
