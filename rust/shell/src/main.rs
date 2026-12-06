@@ -808,10 +808,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .size(22.0, 22.0)
                         .center()
                         .radius(6.0)
-                        .fill(crate::theme::c("#c7461433"))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::ARCHIVE, 12.0)
-                                .color(crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" })),
+                                .color(k.c.text_muted),
                         )
                         .on_press(|s: &mut ShellState| {
                             s.surface = "inbox".into();
