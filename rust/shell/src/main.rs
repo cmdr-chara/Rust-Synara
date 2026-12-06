@@ -2327,7 +2327,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             ("providers", "Providers", "Coding agents.", &crate::central_icons::CI_PUZZLE, false),
             ("models", "Models", "Model configuration.", &crate::central_icons::CI_BRAIN, false),
             ("skills", "Skills", "Reusable workflows.", &crate::central_icons::CI_BUILDING_BLOCKS, false),
-            ("usage", "Usage", "Provider usage and limits.", &crate::central_icons::CI_GAUGE, false),
+            ("usage", "Usage", "See remaining", &crate::central_icons::CI_GAUGE, false),
             ("synbot", "SynBot", "Bots.", &crate::central_icons::CI_ROBOT, true),
         ]),
         ("Connections", &[
@@ -2531,7 +2531,7 @@ fn set_tog_slim(key: &'static str, label: &str, k: &Kit, toggles: &std::collecti
     let on = toggles.get(key).copied().unwrap_or(false);
     row().key(format!("sts-{key}"))
         .w_full()
-        .py(7.0)
+        .py(5.0)
         .items_center()
         .child(
             el().key(format!("sts-{key}-l")).grow(1.0).child(
