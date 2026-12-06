@@ -1925,6 +1925,16 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         .w(480.0)
                         .gap(12.0)
                         .child(
+                            // upstream: "Your day so far" is the section header OUTSIDE
+                            // the recap card, the update time on its right.
+                            row().key("inbox-day-section-header")
+                                .w_full()
+                                .items_center()
+                                .child(text("Your day so far".to_string()).font(type_::LABEL).color(k.c.text_base))
+                                .child(el().key("inbox-day-sec-spacer").grow(1.0))
+                                .child(text("Updated just now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                        )
+                        .child(
                             col().key("inbox-recap-card")
                                 .w_full()
                                 .px(14.0)
@@ -1933,45 +1943,48 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .radius(10.0)
                                 .fill(k.c.layer_01)
                                 .child(
-                                    row().key("inbox-recap-head")
-                                        .w_full()
-                                        .items_start()
-                                        .child(
-                                            el().key("inbox-recap-text").shrink().child(
-                                                text("Nothing ran yet today. This fills in as your agents work.")
-                                                    .font(type_::LABEL)
-                                                    .color(k.c.text_muted)
-                                                    .w(280.0)
-                                                    .wrap(),
-                                            ),
-                                        )
-                                        .child(el().key("inbox-recap-spacer").grow(1.0))
-                                        .child(text("Updated just now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                    el().key("inbox-recap-text").child(
+                                        text("Nothing ran yet today.".to_string())
+                                            .font(type_::BODY)
+                                            .color(k.c.text_base)
+                                            .w(440.0)
+                                            .wrap(),
+                                    ),
                                 )
+                                .child(el().key("inbox-recap-divider").w_full().h(1.0).fill(k.c.border_base))
                                 .child(
                                     row().key("inbox-day-header")
                                         .w_full()
                                         .items_center()
-                                        .child(text("Your day so far".to_string()).font(type_::LABEL).color(k.c.text_base))
+                                        .child(text("Morning, now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
                                         .child(el().key("inbox-day-spacer").grow(1.0))
                                         .child(text("0 prompts".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
                                 .child(
-                                    // upstream: a light bar-line activity chart; empty day renders
-                                    // as a quiet baseline of small bars.
+                                    // upstream: tiny horizontal dashes evenly spread on the
+                                    // day axis; an empty day renders as the dash baseline only.
                                     row().key("inbox-day-chart")
                                         .w_full()
-                                        .h(48.0)
-                                        .gap(3.0)
-                                        .items_end()
-                                        .child(el().key("c1").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c2").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c3").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c4").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c5").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c6").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c7").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
-                                        .child(el().key("c8").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03)),
+                                        .h(14.0)
+                                        .items_center()
+                                        .child(
+                                            row().key("inbox-dashes").w_full().gap(0.0).items_center()
+                                                .child(el().key("d1").grow(1.0).h(0.0))
+                                                .child(el().key("dash1").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d2").grow(1.0).h(0.0))
+                                                .child(el().key("dash2").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d3").grow(1.0).h(0.0))
+                                                .child(el().key("dash3").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d4").grow(1.0).h(0.0))
+                                                .child(el().key("dash4").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d5").grow(1.0).h(0.0))
+                                                .child(el().key("dash5").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d6").grow(1.0).h(0.0))
+                                                .child(el().key("dash6").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d7").grow(1.0).h(0.0))
+                                                .child(el().key("dash7").size(8.0, 1.5).radius(0.75).fill(k.c.layer_03))
+                                                .child(el().key("d8").grow(1.0).h(0.0)),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1989,7 +2002,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .child(text("Yesterday you used".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
                                         .child(
                                             row().key("inbox-yesterday-tokens").gap(5.0).items_center()
-                                                .child(rune::icon(&rune_kit::glyphs::SPARKLE, 11.0).color(k.c.text_base))
+                                                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
                                                 .child(text("0 tokens".to_string()).font(type_::LABEL).color(k.c.text_base)),
                                         )
                                         .child(text("No prompts yet".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
@@ -2009,7 +2022,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     row().key("inbox-usage-pct")
                                         .gap(6.0)
                                         .items_center()
-                                        .child(rune::icon(&rune_kit::glyphs::SPARKLE, 12.0).color(k.c.text_base))
+                                        .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
                                         .child(
                                             text("67%").font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base),
                                         ),
