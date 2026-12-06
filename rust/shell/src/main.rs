@@ -887,7 +887,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     s.sidebar_hidden = !s.sidebar_hidden;
                 }),
         );
-    if let Some(sel) = s.selected_thread.as_deref() {
+    if s.surface == "chat" { if let Some(sel) = s.selected_thread.as_deref() {
         if let Some(t) = s.threads.iter().find(|t| t.id == sel) {
             bar = bar.child(
                 row().key("tab-active")
@@ -924,6 +924,8 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
             );
         }
     }
+    }
+    if s.surface == "chat" {
     bar = bar.child(
         el().key("tab-new")
             .role("button")
@@ -935,6 +937,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 crate::commands::send(crate::commands::ShellCommand::NewThread);
             }),
     );
+    }
     bar = bar.child(el().key("tab-spacer").grow(1.0));
     // upstream top-right cluster: layout/panel toggles; the last one toggles
     // the Environment panel (upstream: environment icon button).
@@ -1338,7 +1341,7 @@ pub fn inbox_greeting() -> String {
     let now = chrono::Local::now();
     let hour = now.format("%H").to_string().parse::<u32>().unwrap_or(12);
     let part = if hour < 12 { "Good morning" } else if hour < 18 { "Good afternoon" } else { "Good evening" };
-    format!("{}, {}", part, now.format("%A, %B %-d"))
+    format!("{}. {}", part, now.format("%A, %B %-d"))
 }
 
 fn inbox_surface(s: &ShellState, k: &Kit) -> El {
@@ -1370,7 +1373,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .items_start()
                 .child(
                     col().key("inbox-card")
-                        .grow(1.0)
+                        .w(560.0)
                         .px(14.0)
                         .py(10.0)
                         .gap(10.0)
@@ -1395,17 +1398,25 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .py(6.0)
                                 .gap(8.0)
                                 .items_center()
-                                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
                                 .child(
-                                    text("Add a task for today, or press Tab to hand it to an agent")
-                                        .font(type_::LABEL)
-                                        .color(k.c.text_muted),
+                                    el().key("inbox-add-circle")
+                                        .size(14.0, 14.0)
+                                        .radius(7.0)
+                                        .border(1.0, k.c.border_base),
+                                )
+                                .child(
+                                    el().key("inbox-add-text").shrink().child(
+                                        text("Add a task for today, or press Tab to hand it to an agent")
+                                            .font(type_::LABEL)
+                                            .color(k.c.text_muted)
+                                            .truncate(),
+                                    ),
                                 ),
                         ),
                 )
                 .child(
                     col().key("inbox-right-col")
-                        .grow(1.0)
+                        .w(340.0)
                         .gap(12.0)
                         .child(
                             col().key("inbox-recap-card")
@@ -1417,7 +1428,9 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(
                                     text("Nothing ran yet today. This fills in as your agents work.")
                                         .font(type_::LABEL)
-                                        .color(k.c.text_muted),
+                                        .color(k.c.text_muted)
+                                        .w(300.0)
+                                        .wrap(),
                                 ),
                         )
                         .child(
@@ -1432,24 +1445,41 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     text("Left on Devin, daily").font(type_::LABEL).color(k.c.text_muted),
                                 )
                                 .child(
-                                    text("67%").font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base),
-                                )
-                                .child(
-                                    row().key("inbox-usage-bar")
-                                        .w_full()
-                                        .h(4.0)
-                                        .radius(2.0)
-                                        .fill(k.c.layer_03)
+                                    row().key("inbox-usage-pct")
+                                        .gap(6.0)
+                                        .items_center()
+                                        .child(rune::icon(&rune_kit::glyphs::SPARKLE, 12.0).color(k.c.text_base))
                                         .child(
-                                            el().key("inbox-usage-fill")
-                                                .w(120.0)
-                                                .h(4.0)
-                                                .radius(2.0)
-                                                .fill(crate::theme::c("#22c55e")),
+                                            text("67%").font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base),
                                         ),
                                 )
                                 .child(
-                                    text("Resets in 20h 16m").font(type_::LABEL).color(k.c.text_muted),
+                                    row().key("inbox-usage-bar-row")
+                                        .gap(8.0)
+                                        .items_center()
+                                        .child(
+                                            row().key("inbox-usage-bar")
+                                                .w(120.0)
+                                                .h(4.0)
+                                                .radius(2.0)
+                                                .fill(k.c.layer_03)
+                                                .child(
+                                                    el().key("inbox-usage-fill")
+                                                        .w(80.0)
+                                                        .h(4.0)
+                                                        .radius(2.0)
+                                                        .fill(crate::theme::c("#22c55e")),
+                                                )
+                                                .child(
+                                                    el().key("inbox-usage-tick")
+                                                        .w(2.0)
+                                                        .h(6.0)
+                                                        .fill(crate::theme::c("#ef4444")),
+                                                ),
+                                        )
+                                        .child(
+                                            text("Resets in 20h 16m").font(type_::LABEL).color(k.c.text_muted),
+                                        ),
                                 ),
                         ),
                 ),
