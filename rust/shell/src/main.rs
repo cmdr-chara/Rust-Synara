@@ -2713,7 +2713,7 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
             s.automation_edit_name = rune::TextEdit::new(&row_name);
             s.automation_edit_prompt = rune::TextEdit::new(&row_prompt);
             if row_unread && !row_run_id.is_empty() {
-                crate::commands::send(crate::commands::ShellCommand::MarkAutomationRunRead(row_run_id.clone()));
+                crate::commands::send(crate::commands::ShellCommand::MarkAutomationRunRead(row_run_id.clone(), false));
             }
         })
         .into()
@@ -2874,6 +2874,23 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                         }),
                 );
             } else {
+                let toggle_rid = r.id.clone();
+                let target_unread = !r.unread;
+                let toggle_label = if r.unread { "Read" } else { "Unread" };
+                row_el = row_el.child(
+                    el().key(format!("automation-run-readtoggle-{}", r.id))
+                        .role("button")
+                        .label(toggle_label)
+                        .px(4.0)
+                        .h(20.0)
+                        .center()
+                        .radius(4.0)
+                        .child(text(toggle_label).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            let _ = s;
+                            crate::commands::send(crate::commands::ShellCommand::MarkAutomationRunRead(toggle_rid.clone(), target_unread));
+                        }),
+                );
                 let archive_rid = r.id.clone();
                 row_el = row_el.child(
                     el().key(format!("automation-run-archive-{}", r.id))

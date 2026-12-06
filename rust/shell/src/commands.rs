@@ -27,7 +27,7 @@ pub enum ShellCommand {
     CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String),
     DeleteAutomation(String),
     UpdateAutomationFields(String, String, String),
-    MarkAutomationRunRead(String),
+    MarkAutomationRunRead(String, bool),
     CancelAutomationRun(String),
     ArchiveAutomationRun(String),
     CreateTodo(String),
@@ -302,8 +302,8 @@ fn cancel_automation_run(client: &Arc<Client>, handle: &AppHandle<ShellState>, r
     }
 }
 
-fn mark_automation_run_read(client: &Arc<Client>, handle: &AppHandle<ShellState>, run_id: &str) {
-    if client.call_result("automation.markRunRead", serde_json::json!({"runId": run_id, "unread": false})).ok().flatten().is_some() {
+fn mark_automation_run_read(client: &Arc<Client>, handle: &AppHandle<ShellState>, run_id: &str, unread: bool) {
+    if client.call_result("automation.markRunRead", serde_json::json!({"runId": run_id, "unread": unread})).ok().flatten().is_some() {
         fetch_automations(client, handle);
     }
 }
@@ -570,7 +570,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron),
                 ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
-                ShellCommand::MarkAutomationRunRead(run_id) => mark_automation_run_read(&client, &handle, &run_id),
+                ShellCommand::MarkAutomationRunRead(run_id, unread) => mark_automation_run_read(&client, &handle, &run_id, unread),
                 ShellCommand::CancelAutomationRun(run_id) => cancel_automation_run(&client, &handle, &run_id),
                 ShellCommand::ArchiveAutomationRun(run_id) => archive_automation_run(&client, &handle, &run_id),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
