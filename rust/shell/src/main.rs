@@ -1727,7 +1727,24 @@ fn list_section_surface(
                 .py(10.0)
                 .gap(6.0)
                 .child(
-                    text(title.to_string()).font(type_::TITLE).color(k.c.text_base),
+                    row().key(format!("{key}-header"))
+                        .w_full()
+                        .items_center()
+                        .child(
+                            row().key(format!("{key}-title-row"))
+                                .gap(4.0)
+                                .items_center()
+                                .child(
+                                    text(title.to_string()).font(type_::TITLE).color(k.c.text_base),
+                                )
+                                .child(
+                                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted),
+                                ),
+                        )
+                        .child(el().key(format!("{key}-header-spacer")).grow(1.0))
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_muted),
+                        ),
                 )
                 .child(
                     row().key(format!("{key}-new"))
@@ -1741,7 +1758,14 @@ fn list_section_surface(
                 .child(if empty_sidebar.is_empty() {
                     el().key(format!("{key}-noempty")).h(0.0).into()
                 } else {
-                    text(empty_sidebar.to_string()).font(type_::LABEL).color(k.c.text_faint).into()
+                    col().key(format!("{key}-empty-wrap"))
+                        .w_full()
+                        .pt(18.0)
+                        .items_center()
+                        .child(
+                            text(empty_sidebar.to_string()).font(type_::LABEL).color(k.c.text_faint),
+                        )
+                        .into()
                 })
                 .children(sidebar_sections.iter().map(|sec| {
                     el().key(format!("{key}-sec-{sec}"))
