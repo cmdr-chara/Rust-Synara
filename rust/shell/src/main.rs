@@ -3001,13 +3001,13 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_subhead("Usage popovers", k))
             .child(set_card("sb-usage-popovers", k, vec![
                 set_tog("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", k, toggles),
-                set_tog("usage-details-default", "Show details by default", "Open the details below the limits. When off, they stay behind a disclosure.", k, toggles),
-                set_tog("usage-banked-resets", "Show banked resets in usage popovers", "Include Codex banked resets in the details.", k, toggles),
-                set_tog("usage-credits-totals", "Show credits and token totals in usage popovers", "Include credit balances and recent token totals (24h, 7d, 30d) in the details.", k, toggles),
+                set_tog("usage-details-default", "Show details by default", "Show usage details by default in usage popovers.", k, toggles),
+                set_tog("usage-banked-resets", "Show banked resets", "Show banked resets in usage popovers.", k, toggles),
+                set_tog("usage-credits-totals", "Show credits and token totals", "Show credits and token totals in usage popovers.", k, toggles),
             ]))
-            .child(set_subhead("Sidebar usage", k))
+            .child(set_subhead("Ring", k))
             .child(set_card("sb-usage-sidebar", k, vec![
-                set_tog("usage-sidebar-ring", "Sidebar usage ring", "Show both limits as two rings, or a single ring for one of them, around provider icons in the sidebar.", k, toggles),
+                set_row_segmented("Sidebar usage rings", "Show both limits as two rings, or a single ring for one of them.", &["Both", "5h", "Weekly"], 0, k),
                 set_tog("usage-sidebar-bottom", "Show usage at the bottom of the sidebar", "Show usage at the bottom of the sidebar.", k, toggles),
             ]))
             .child(set_subhead("When you hit a limit", k))
