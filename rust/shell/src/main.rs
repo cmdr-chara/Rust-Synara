@@ -311,7 +311,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(el().key("sh-spacer").grow(1.0))
                 .child(
-                    rune::icon(&rune_kit::glyphs::SEARCH, 12.0)
+                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0)
                         .color(k.c.text_muted),
                 ),
         )
@@ -342,14 +342,17 @@ fn rail(k: &Kit) -> El {
         .fill(k.c.bg_base);
     // upstream rail: home, threads, folder, pin, branch, kanban, activity;
     // bottom cluster: settings, help, account. Best-match glyphs from the kit.
-    let top: [&'static rune::Icon; 7] = [
-        &rune_theme_opencode::icons::TERMINAL,
-        &rune_theme_opencode::icons::PROMPT,
-        &rune_kit::glyphs::FOLDER,
-        &rune_kit::glyphs::STAR,
+    let top: [&'static rune::Icon; 10] = [
+        &rune_theme_opencode::icons::WORKSPACE,
+        &rune_theme_opencode::icons::ARCHIVE,
         &rune_theme_opencode::icons::BRAIN,
-        &rune_theme_opencode::icons::BULLET_LIST,
+        &rune_theme_opencode::icons::SERVER,
+        &rune_theme_opencode::icons::FILE_DOCUMENT,
+        &rune_theme_opencode::icons::BRANCH,
         &rune_kit::glyphs::CLOCK,
+        &rune_theme_opencode::icons::DOT_GRID,
+        &rune_kit::glyphs::SPARKLE,
+        &rune_theme_opencode::icons::OUTLINE_DOTS,
     ];
     for (i, ic) in top.iter().enumerate() {
         strip = strip.child(
@@ -363,8 +366,8 @@ fn rail(k: &Kit) -> El {
     }
     strip = strip.child(el().key("rail-spacer").grow(1.0));
     let bottom: [&'static rune::Icon; 2] = [
-        &rune_kit::glyphs::INFO,
-        &rune_kit::glyphs::CIRCLE_CHECK,
+        &rune_theme_opencode::icons::HELP,
+        &rune_theme_opencode::icons::SETTINGS_GEAR,
     ];
     for (i, ic) in bottom.iter().enumerate() {
         strip = strip.child(
@@ -379,25 +382,63 @@ fn rail(k: &Kit) -> El {
     strip
 }
 
-fn hero(_s: &ShellState, k: &Kit) -> El {
-    // upstream empty-state: centered logo glyph + "What should we work on?"
+fn hero_pixels() -> &'static rune::Pixels {
+    use std::sync::OnceLock;
+    static P: OnceLock<rune::Pixels> = OnceLock::new();
+    P.get_or_init(|| {
+        // pre-dithered upstream temple scene (amber halftone dots on transparent),
+        // generated offline from apps/web/public/chat/empty-chat-scene.jpg
+        let raw = include_bytes!("../assets/hero-dots.png");
+        let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
+        rune::Pixels::from_rgba(w, h, rgba)
+    })
+}
+
+fn hero(s: &ShellState, k: &Kit) -> El {
+    // upstream empty-state: full-bleed dithered temple backdrop, centered logo
+    // glyph + project-aware prompt.
+    let project = s.projects.first().map(|p| p.name.clone());
+    let question = match project.as_deref() {
+        Some(name) if !name.is_empty() => format!("What should we do in {name}?"),
+        _ => "What should we work on?".to_string(),
+    };
     col().key("hero")
         .grow(1.0)
         .w_full()
-        .center()
+        .child(
+            el().key("hero-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(hero_pixels(), rune::SurfaceFit::Fill),
+        )
         .child(
             col().key("hero-inner")
-                .gap(16.0)
-                .items_center()
+                .grow(1.0)
+                .w_full()
+                .center()
                 .child(
-                    text("𝚈".to_string())
-                        .font(rune::TextStyle::new(34.0, 400.0))
-                        .color(k.c.text_base),
+                    el().key("hero-logo-frame")
+                        .fill(crate::theme::c("#0e0e0e").alpha(0.85))
+                        .radius(14.0)
+                        .px(18.0)
+                        .py(12.0)
+                        .child(
+                            text("𝚈".to_string())
+                                .font(rune::TextStyle::new(34.0, 400.0))
+                                .color(k.c.text_base),
+                        ),
                 )
+                .child(el().key("hero-gap").h(16.0))
                 .child(
-                    text("What should we work on?")
-                        .font(rune::TextStyle::new(20.0, 500.0))
-                        .color(k.c.text_base),
+                    el().key("hero-text-frame")
+                        .fill(crate::theme::c("#0e0e0e").alpha(0.6))
+                        .radius(10.0)
+                        .px(12.0)
+                        .py(6.0)
+                        .child(
+                            text(question)
+                                .font(rune::TextStyle::new(20.0, 500.0))
+                                .color(k.c.text_base),
+                        ),
                 ),
         )
 }
@@ -431,7 +472,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                         ),
                     )
                     .child(
-                        text("✕".to_string()).font(type_::LABEL).color(k.c.text_muted),
+                        rune::icon(&rune_theme_opencode::icons::CLOSE, 9.0).color(k.c.text_muted),
                     ),
             );
         }
@@ -451,9 +492,9 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream top-right cluster: layout/panel toggles; the last one toggles
     // the Environment panel (upstream: environment icon button).
     let icons: [&'static rune::Icon; 3] = [
-        &rune_kit::glyphs::CHEVRONS_RIGHT,
-        &rune_theme_opencode::icons::BULLET_LIST,
-        &rune_kit::glyphs::CIRCLE_CHECK,
+        &rune_theme_opencode::icons::LAYOUT_LEFT_PARTIAL,
+        &rune_theme_opencode::icons::LAYOUT_BOTTOM_PARTIAL,
+        &rune_theme_opencode::icons::LAYOUT_RIGHT_PARTIAL,
     ];
     for (i, ic) in icons.iter().enumerate() {
         let toggle = i == 2;
@@ -526,13 +567,24 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         ),
                 )
                 .child(
-                    el().key(format!("star-{i}"))
+                    el().key(format!("fork-{i}"))
                         .role("button")
-                        .label("Star message")
+                        .label("Fork from message")
                         .size(16.0, 16.0)
                         .center()
                         .child(
-                            rune::icon(&rune_kit::glyphs::STAR, 12.0)
+                            rune::icon(&rune_theme_opencode::icons::FORK, 12.0)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(
+                    el().key(format!("retry-{i}"))
+                        .role("button")
+                        .label("Retry message")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(
+                            rune::icon(&rune_kit::glyphs::SPARKLE, 12.0)
                                 .color(k.c.text_muted),
                         ),
                 )
@@ -683,6 +735,23 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         } else {
                             hero(s, &k)
                         })
+                        .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
+                            el().key("statusbar-empty").h(0.0)
+                        } else {
+                            row().key("statusbar")
+                                .px(20.0)
+                                .pb(4.0)
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    el().key("status-dot")
+                                        .size(6.0, 6.0)
+                                        .radius(3.0)
+                                        .fill(crate::theme::c("#f59e0b")),
+                                )
+                                .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
+                                .into()
+                        })
                         .child(composer::composer_wrap(s, &crate::theme::dark())),
                 )
                 .child(if s.env_panel_open {
@@ -691,17 +760,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                     el().key("env-closed").w(0.0)
                 }),
         )
-        // upstream has no persistent status line; surface only errors/reconnecting states
-        .child(
-            if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
-                el().key("statusbar-empty").h(0.0)
-            } else {
-                row().key("statusbar")
-                    .padding(space::S1)
-                    .child(text(s.status.clone()).font(type_::LABEL).color(k.c.text_faint))
-                    .into()
-            },
-        )
+
 }
 
 fn main() {
