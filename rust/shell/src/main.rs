@@ -70,6 +70,8 @@ mod state {
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
         pub todos: Vec<(String, String, bool)>,
+        pub automations: Vec<AutomationRow>,
+        pub automation_selected: Option<String>,
         pub task_input: rune::TextEdit,
         pub inbox_input: rune::TextEdit,
         pub recap_top_model: String,
@@ -152,6 +154,27 @@ mod state {
     }
 
     #[derive(Clone)]
+    pub struct AutomationRow {
+        pub id: String,
+        pub name: String,
+        pub enabled: bool,
+        pub detail: String,
+        pub prompt: String,
+        pub cadence: String,
+        pub next_run_at: Option<String>,
+        pub next_run_display: String,
+        pub last_run_display: String,
+        pub run_summary: String,
+        pub memory: String,
+        pub project_id: String,
+        pub mode: String,
+        pub runtime_mode: String,
+        pub worktree_mode: String,
+        pub status: String,
+        pub unread: bool,
+    }
+
+    #[derive(Clone)]
     pub struct MessageRow {
         pub role: String,
         pub body: String,
@@ -193,6 +216,8 @@ mod state {
             appearance_bg_style: 0,
             attachments: Vec::new(),
             todos: Vec::new(),
+            automations: Vec::new(),
+            automation_selected: None,
             task_input: rune::TextEdit::new(""),
             inbox_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
@@ -904,6 +929,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         }
                         if surface == "tasks" || surface == "inbox" {
                             crate::commands::send(crate::commands::ShellCommand::FetchTodos);
+                        }
+                        if surface == "automations" {
+                            crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
                         }
                         s.more_menu_open = false;
                     }
@@ -2558,21 +2586,401 @@ fn list_section_surface(
         .into()
 }
 
-fn automations_surface(dark: bool, k: &Kit) -> El {
-    list_section_surface(
-        "automations",
-        "Automations",
-        "New automation",
-        "No automations yet",
-        &[],
-        Some(&rune_kit::glyphs::CLOCK),
-        "Automations",
-        "Pick an automation in the panel to see its runs, or schedule a new one.",
-        Some("New automation"),
-        false,
-        dark,
+fn automation_status_icon<'a>(status: &str, enabled: bool) -> (&'static rune::Icon, &'static str) {
+    if !enabled {
+        return (&crate::central_icons::CI_PAUSE, "paused");
+    }
+    match status {
+        "running" | "claimed" | "pending" | "waiting-for-approval" => (&crate::central_icons::CI_LOADING_CIRCLE, "running"),
+        "succeeded" => (&crate::central_icons::CI_CIRCLE_CHECK, "succeeded"),
+        "failed" | "cancelled" | "interrupted" => (&crate::central_icons::CI_EXCLAMATION_CIRCLE, "failed"),
+        _ => (&crate::central_icons::CI_CLOCK, "scheduled"),
+    }
+}
+
+fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> El {
+    let id = a.id.clone();
+    let (icon, icon_kind) = automation_status_icon(&a.status, a.enabled);
+    let icon_color = match icon_kind {
+        "succeeded" => crate::theme::c("#22c55e"),
+        "failed" => crate::theme::c("#f59e0b"),
+        "running" => crate::theme::c("#3b82f6"),
+        "paused" => k.c.text_muted,
+        _ => k.c.text_base,
+    };
+    let title_color = if a.enabled { k.c.text_base } else { k.c.text_muted };
+    let detail_color = if a.enabled { k.c.text_muted } else { k.c.text_faint };
+    row().key(format!("automation-row-{}", a.id))
+        .role("button")
+        .label(a.name.clone())
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+        .child(
+            el().key(format!("automation-icon-{}", a.id))
+                .pt(2.0)
+                .child(rune::icon(icon, 16.0).color(icon_color)),
+        )
+        .child(
+            col().key(format!("automation-copy-{}", a.id))
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(a.name.clone()).font(rune::TextStyle::new(13.0, 400.0)).color(title_color))
+                .child(text(a.detail.clone()).font(rune::TextStyle::new(12.0, 400.0)).color(detail_color)),
+        )
+        .child(if a.unread {
+            el().key(format!("automation-unread-{}", a.id))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(k.c.text_accent)
+                .into()
+        } else {
+            el().key(format!("automation-unread-none-{}", a.id)).w(0.0).h(0.0).into()
+        })
+        .on_press(move |s: &mut ShellState| {
+            s.automation_selected = Some(id.clone());
+        })
+        .into()
+}
+
+fn automation_detail_row(key: &str, label: &str, value: El, k: &Kit) -> El {
+    row().key(format!("automation-detail-row-{key}"))
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .items_center()
+        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(el().key(format!("automation-detail-row-spacer-{key}")).grow(1.0))
+        .child(value)
+        .into()
+}
+
+fn automation_detail_text(key: &str, label: &str, value: String, muted: bool, k: &Kit) -> El {
+    automation_detail_row(
+        key,
+        label,
+        text(value).font(type_::LABEL).color(if muted { k.c.text_muted } else { k.c.text_base }),
         k,
     )
+}
+
+fn automation_detail_group(key: &str, title: &str, rows: Vec<El>, k: &Kit) -> El {
+    col().key(format!("automation-group-{key}"))
+        .w_full()
+        .gap(2.0)
+        .child(
+            el().key(format!("automation-group-title-{key}"))
+                .w_full()
+                .px(6.0)
+                .pb(4.0)
+                .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_faint)),
+        )
+        .children(rows)
+        .into()
+}
+
+fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark: bool, k: &Kit) -> El {
+    let status_label = if a.enabled { "Active" } else { "Paused" };
+    let status_dot = if a.enabled { crate::theme::c("#10b981") } else { crate::theme::c("#f59e0b") };
+    let status_value = row().key("automation-status-value")
+        .items_center()
+        .gap(6.0)
+        .child(el().key("automation-status-value-dot").size(7.0, 7.0).radius(4.0).fill(status_dot))
+        .child(text(status_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+        .into();
+    let project_name = s.projects.iter()
+        .find(|p| p.id == a.project_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Unknown project".to_string());
+    let worktree = match a.worktree_mode.as_str() {
+        "local" => "Local",
+        "worktree" => "Worktree",
+        _ => "Auto",
+    };
+    let mode = match a.mode.as_str() {
+        "heartbeat" => "Heartbeat",
+        "dedicated" => "Dedicated thread",
+        _ => "Standalone",
+    };
+    let runtime = match a.runtime_mode.as_str() {
+        "full-access" => "Full access",
+        _ => "Approval required",
+    };
+    let status_rows = vec![
+        automation_detail_row("status", "Status", status_value, k),
+        automation_detail_text("next-run", "Next run", if a.enabled { a.next_run_display.clone() } else { "—".into() }, true, k),
+        automation_detail_text("last-ran", "Last ran", a.last_run_display.clone(), true, k),
+    ];
+    let detail_rows = vec![
+        automation_detail_text("runs-in", "Runs in", worktree.to_string(), false, k),
+        automation_detail_text("project", "Project", project_name, false, k),
+        automation_detail_text("repeats", "Repeats", a.cadence.clone(), false, k),
+        automation_detail_text("mode", "Mode", mode.to_string(), false, k),
+        automation_detail_text("runtime", "Runtime mode", runtime.to_string(), false, k),
+    ];
+    let memory_text = if a.memory.trim().is_empty() { "No persistent memory yet.".to_string() } else { a.memory.clone() };
+    let memory_box = el().key("automation-memory-box")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .child(text(memory_text).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted).w(280.0).wrap())
+        .into();
+    let run_row: El = if a.status.is_empty() {
+        el().key("automation-no-runs")
+            .w_full()
+            .px(6.0)
+            .py(4.0)
+            .child(text("No runs yet.".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .into()
+    } else {
+        let label = match a.status.as_str() {
+            "succeeded" => "Completed",
+            "failed" => "Failed",
+            "cancelled" => "Cancelled",
+            "interrupted" => "Interrupted",
+            "running" => "Running",
+            "pending" => "Queued",
+            "claimed" => "Starting",
+            "waiting-for-approval" => "Waiting for approval",
+            _ => "Skipped",
+        };
+        let mut summary = if a.run_summary.is_empty() { a.last_run_display.clone() } else { format!("{} · {}", a.run_summary, a.last_run_display) };
+        if summary.chars().count() > 44 {
+            summary = summary.chars().take(41).collect::<String>() + "…";
+        }
+        row().key("automation-latest-run")
+            .w_full()
+            .px(6.0)
+            .py(6.0)
+            .gap(8.0)
+            .items_center()
+            .child(rune::icon(&crate::central_icons::CI_CIRCLE_CHECK, 15.0).color(crate::theme::c("#22c55e")))
+            .child(text(format!("{label} · {summary}")).font(type_::LABEL).color(k.c.text_base))
+            .into()
+    };
+
+    row().key("automation-detail")
+        // rune does not propagate the parent's grow width into nested rows; the
+        // default 1200pt window leaves 910pt here after rail + automations sidebar.
+        .w(910.0)
+        .h_full()
+        .child(
+            col().key("automation-detail-left")
+                .w(590.0)
+                .h_full()
+                .child(
+                    row().key("automation-detail-breadcrumb")
+                        .w_full()
+                        .h(52.0)
+                        .px(16.0)
+                        .items_center()
+                        .gap(6.0)
+                        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+                        .child(text("Automations".to_string()).font(rune::TextStyle::new(13.0, 400.0)).color(k.c.text_muted))
+                        .child(rune::icon(&crate::central_icons::CI_CHEVRON_RIGHT_SMALL, 14.0).color(k.c.text_muted))
+                        .child(text(a.name.clone()).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base)),
+                )
+                .child(
+                    col().key("automation-detail-main")
+                        .w_full()
+                        .px(32.0)
+                        .pt(48.0)
+                        .gap(16.0)
+                        .child(
+                            col().key("automation-detail-heading-fields")
+                                .w(526.0)
+                                .gap(12.0)
+                                .child(text(a.name.clone()).font(rune::TextStyle::new(24.0, 400.0)).color(k.c.text_base))
+                                .child(text(a.prompt.clone()).font(rune::TextStyle::new(15.0, 400.0)).color(k.c.text_muted).w(526.0).wrap())
+                                .child(text("Run on this computer. Keep Synara running on that computer.".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted))
+                                .child(el().key("automation-save-status-space").h(16.0)),
+                        ),
+                ),
+        )
+        .child(
+            col().key("automation-detail-right")
+                .w(320.0)
+                .h_full()
+                .child(
+                    row().key("automation-detail-actions")
+                        .w_full()
+                        .h(52.0)
+                        .px(16.0)
+                        .items_center()
+                        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+                        .child(el().key("automation-actions-spacer").grow(1.0))
+                        .child(
+                            el().key("automation-pause-button")
+                                .role("button")
+                                .label(if a.enabled { "Pause" } else { "Resume" })
+                                .size(28.0, 28.0)
+                                .center()
+                                .radius(6.0)
+                                .child(rune::icon(if a.enabled { &crate::central_icons::CI_PAUSE } else { &crate::central_icons::CI_PLAY }, 16.0).color(k.c.text_muted)),
+                        )
+                        .child(
+                            el().key("automation-delete-button")
+                                .role("button")
+                                .label("Delete")
+                                .size(28.0, 28.0)
+                                .center()
+                                .radius(6.0)
+                                .child(rune::icon(&crate::central_icons::CI_TRASH_CAN_SIMPLE, 16.0).color(k.c.text_muted)),
+                        )
+                        .child(
+                            row().key("automation-run-now")
+                                .role("button")
+                                .label("Run now")
+                                .px(10.0)
+                                .py(5.0)
+                                .gap(5.0)
+                                .items_center()
+                                .radius(7.0)
+                                .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
+                                .child(rune::icon(&crate::central_icons::CI_PLAY, 13.0).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
+                                .child(text("Run now".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" }))),
+                        ),
+                )
+                .child(
+                    col().key("automation-detail-panel")
+                        .w_full()
+                        .grow(1.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+                        .px(16.0)
+                        .py(32.0)
+                        .gap(24.0)
+                        .child(automation_detail_group("status", "Status", status_rows, k))
+                        .child(automation_detail_group("details", "Details", detail_rows, k))
+                        .child(automation_detail_group("memory", "Memory", vec![memory_box], k))
+                        .child(automation_detail_group("runs", "Previous runs", vec![run_row], k)),
+                ),
+        )
+        .into()
+}
+
+fn automation_section(label: &str, rows: Vec<El>, k: &Kit) -> El {
+    if rows.is_empty() {
+        return el().key(format!("automation-section-none-{label}")).w(0.0).h(0.0).into();
+    }
+    col().key(format!("automation-section-{label}"))
+        .w_full()
+        .gap(2.0)
+        .child(
+            el().key(format!("automation-section-label-{label}"))
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_muted)),
+        )
+        .children(rows)
+        .into()
+}
+
+fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
+    if s.automations.is_empty() {
+        return list_section_surface(
+            "automations",
+            "Automations",
+            "New automation",
+            "No automations yet",
+            &[],
+            Some(&rune_kit::glyphs::CLOCK),
+            "Automations",
+            "Pick an automation in the panel to see its runs, or schedule a new one.",
+            Some("New automation"),
+            false,
+            dark,
+            k,
+        );
+    }
+
+    let active_rows: Vec<El> = s.automations.iter()
+        .filter(|a| a.enabled)
+        .map(|a| automation_row_ui(a, s.automation_selected.as_deref() == Some(a.id.as_str()), k))
+        .collect();
+    let paused_rows: Vec<El> = s.automations.iter()
+        .filter(|a| !a.enabled)
+        .map(|a| automation_row_ui(a, s.automation_selected.as_deref() == Some(a.id.as_str()), k))
+        .collect();
+
+    let selected = s.automation_selected.as_deref()
+        .and_then(|id| s.automations.iter().find(|a| a.id == id));
+    let main_content: El = if let Some(a) = selected {
+        automation_detail_page(a, s, dark, k)
+    } else {
+        col().key("automations-main-inner")
+            .items_center()
+            .gap(6.0)
+            .child(rune::icon(&rune_kit::glyphs::CLOCK, 30.0).color(k.c.text_muted))
+            .child(el().key("automations-icon-gap").h(4.0))
+            .child(text("Automations".to_string()).font(type_::TITLE).color(k.c.text_base))
+            .child(
+                text("Pick an automation in the panel to see its runs, or schedule a new one.".to_string())
+                    .font(type_::LABEL)
+                    .color(k.c.text_muted)
+                    .w(340.0)
+                    .wrap()
+                    .align(rune::Align::Center),
+            )
+            .into()
+    };
+
+    row().key("automations")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            col().key("automations-sidebar")
+                .w(240.0)
+                .h_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .px(10.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(
+                    row().key("automations-header")
+                        .w_full()
+                        .items_center()
+                        .child(
+                            row().key("automations-title-row")
+                                .gap(4.0)
+                                .items_center()
+                                .child(text("Automations".to_string()).font(type_::TITLE).color(k.c.text_base))
+                                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                        )
+                        .child(el().key("automations-header-spacer").grow(1.0))
+                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_muted)),
+                )
+                .child(
+                    row().key("automations-new")
+                        .role("button")
+                        .gap(6.0)
+                        .items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_base))
+                        .child(text("New automation".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                )
+                .child(el().key("automations-gap").h(6.0))
+                .child(automation_section("Active", active_rows, k))
+                .child(automation_section("Paused", paused_rows, k)),
+        )
+        .child(if selected.is_some() {
+            col().key("automations-main")
+                .grow(1.0)
+                .child(main_content)
+                .into()
+        } else {
+            col().key("automations-main")
+                .grow(1.0)
+                .center()
+                .child(main_content)
+                .into()
+        })
+        .into()
 }
 
 
@@ -5150,7 +5558,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
             "inbox" => inbox_surface(s, &k),
             "tasks" => tasks_surface(s, &k),
             "codereview" => codereview_surface(&k),
-            "automations" => automations_surface(s.dark_theme, &k),
+            "automations" => automations_surface(s, s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
             "design" => design_surface(s.dark_theme, &k),
             "synbot" => synbot_surface(&k),

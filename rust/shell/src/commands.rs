@@ -21,6 +21,7 @@ pub enum ShellCommand {
     RefreshProviders,
     FetchRecap,
     FetchTodos,
+    FetchAutomations,
     CreateTodo(String),
     ToggleTodo(String, bool),
 }
@@ -78,6 +79,177 @@ fn fetch_todos(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         let rows = parse_todos(v);
         handle.update(|s, _tx| {
             s.todos = rows;
+        });
+    }
+}
+
+fn cadence_label(schedule: &serde_json::Value) -> String {
+    let ty = schedule.get("type").and_then(|v| v.as_str()).unwrap_or("manual");
+    match ty {
+        "manual" => "Manual".to_string(),
+        "project-event" => "On project events".to_string(),
+        "once" => "Once".to_string(),
+        "interval" => {
+            let secs = schedule.get("everySeconds").and_then(|v| v.as_i64()).unwrap_or(0);
+            if secs == 3600 {
+                "Hourly".to_string()
+            } else if secs % 3600 == 0 && secs > 0 {
+                format!("Every {} hours", secs / 3600)
+            } else if secs == 60 {
+                "Every minute".to_string()
+            } else if secs % 60 == 0 && secs > 0 {
+                format!("Every {} minutes", secs / 60)
+            } else if secs == 1 {
+                "Every second".to_string()
+            } else {
+                format!("Every {} seconds", secs)
+            }
+        }
+        "daily" => format!("Daily at {}", schedule.get("timeOfDay").and_then(|v| v.as_str()).unwrap_or("9:00").trim_start_matches('0')),
+        "weekdays" => format!("Weekdays at {}", schedule.get("timeOfDay").and_then(|v| v.as_str()).unwrap_or("9:00").trim_start_matches('0')),
+        "weekly" => {
+            let day = match schedule.get("dayOfWeek").and_then(|v| v.as_i64()).unwrap_or(0) {
+                1 => "Mon",
+                2 => "Tue",
+                3 => "Wed",
+                4 => "Thu",
+                5 => "Fri",
+                6 => "Sat",
+                _ => "Sun",
+            };
+            format!("{} at {}", day, schedule.get("timeOfDay").and_then(|v| v.as_str()).unwrap_or("9:00").trim_start_matches('0'))
+        }
+        "cron" => format!("Cron {}", schedule.get("expression").and_then(|v| v.as_str()).unwrap_or("")),
+        _ => "Manual".to_string(),
+    }
+}
+
+fn next_run_label(next_run_at: Option<&str>) -> Option<String> {
+    let raw = next_run_at?;
+    let then = chrono::DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&chrono::Utc);
+    let delta = then - chrono::Utc::now();
+    let seconds = delta.num_seconds();
+    if seconds < 60 {
+        return Some("now".into());
+    }
+    let minutes = (seconds + 30) / 60;
+    if minutes < 60 {
+        return Some(if minutes == 1 { "in 1 minute".into() } else { format!("in {minutes} minutes") });
+    }
+    let hours = (minutes + 30) / 60;
+    if hours < 24 {
+        return Some(if hours == 1 { "in 1 hour".into() } else { format!("in {hours} hours") });
+    }
+    let days = (hours + 12) / 24;
+    Some(if days == 1 { "in 1 day".into() } else { format!("in {days} days") })
+}
+
+fn run_timestamp_label(raw: Option<&str>) -> String {
+    let Some(raw) = raw else { return "—".into() };
+    let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) else { return raw.to_string() };
+    let local = dt.with_timezone(&chrono::Local);
+    let now = chrono::Local::now();
+    let time = local.format("%H:%M").to_string();
+    let day_delta = (local.date_naive() - now.date_naive()).num_days();
+    match day_delta {
+        0 => format!("Today at {time}"),
+        1 => format!("Tomorrow at {time}"),
+        -1 => format!("Yesterday at {time}"),
+        _ => local.format("%-d %b %Y, %H:%M").to_string(),
+    }
+}
+
+fn parse_automations(v: serde_json::Value) -> Vec<crate::state::AutomationRow> {
+    let defs = v.get("definitions").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    let runs = v.get("runs").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    let memories = v.get("memories").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    defs.iter().filter_map(|d| {
+        let id = d.get("id")?.as_str()?.to_string();
+        let latest = runs.iter().find(|r| r.get("automationId").and_then(|x| x.as_str()) == Some(id.as_str()));
+        let status = latest.and_then(|r| r.get("status")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let unread = latest
+            .and_then(|r| r.get("result"))
+            .map(|res| {
+                res.get("unread").and_then(|x| x.as_bool()).unwrap_or(false)
+                    && res.get("archivedAt").map(|x| x.is_null()).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let enabled = d.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        let cadence = cadence_label(d.get("schedule").unwrap_or(&serde_json::Value::Null));
+        let mut segments = vec![cadence.clone()];
+        let live = matches!(status.as_str(), "pending" | "claimed" | "running" | "waiting-for-approval");
+        if live {
+            let label = match status.as_str() {
+                "pending" => "Queued",
+                "claimed" => "Starting",
+                "running" => "Running",
+                "waiting-for-approval" => "Waiting for approval",
+                _ => "Running",
+            };
+            segments.push(label.to_string());
+        } else if enabled {
+            if let Some(nr) = next_run_label(d.get("nextRunAt").and_then(|x| x.as_str())) {
+                segments.push(format!("Next run {nr}"));
+            }
+        } else if let Some(reason) = d.get("disabledReason").and_then(|x| x.as_str()) {
+            let count = d.get("consecutiveFailureCount").and_then(|x| x.as_i64()).unwrap_or(0);
+            let stopped = match reason {
+                "failures" if count == 1 => Some("Stopped after a failed run".to_string()),
+                "failures" => Some(format!("Stopped after {count} failed runs")),
+                "max-iterations" => Some("Stopped at run limit".to_string()),
+                "completion" => Some("Stop condition met".to_string()),
+                _ => None,
+            };
+            if let Some(stopped) = stopped {
+                segments.push(stopped);
+            }
+        }
+        if !live && matches!(status.as_str(), "failed" | "cancelled" | "interrupted") {
+            segments.push(match status.as_str() { "cancelled" => "Last run cancelled".to_string(), "interrupted" => "Last run interrupted".to_string(), _ => "Last run failed".to_string() });
+        }
+        let memory = memories.iter()
+            .find(|m| m.get("automationId").and_then(|x| x.as_str()) == Some(id.as_str()))
+            .and_then(|m| m.get("content"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let run_summary = latest
+            .and_then(|r| r.get("result"))
+            .and_then(|r| r.get("summary"))
+            .and_then(|x| x.as_str())
+            .or_else(|| latest.and_then(|r| r.get("error")).and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let last_run_display = latest
+            .map(|r| run_timestamp_label(r.get("finishedAt").and_then(|x| x.as_str()).or_else(|| r.get("startedAt").and_then(|x| x.as_str()))))
+            .unwrap_or_else(|| "—".into());
+        Some(crate::state::AutomationRow {
+            id,
+            name: d.get("name").and_then(|x| x.as_str()).unwrap_or("Automation").to_string(),
+            enabled,
+            detail: segments.join(" · "),
+            prompt: d.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            cadence,
+            next_run_at: d.get("nextRunAt").and_then(|x| x.as_str()).map(str::to_string),
+            next_run_display: run_timestamp_label(d.get("nextRunAt").and_then(|x| x.as_str())),
+            last_run_display,
+            run_summary,
+            memory,
+            project_id: d.get("projectId").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            mode: d.get("mode").and_then(|x| x.as_str()).unwrap_or("standalone").to_string(),
+            runtime_mode: d.get("runtimeMode").and_then(|x| x.as_str()).unwrap_or("approval-required").to_string(),
+            worktree_mode: d.get("worktreeMode").and_then(|x| x.as_str()).unwrap_or("auto").to_string(),
+            status,
+            unread,
+        })
+    }).collect()
+}
+
+fn fetch_automations(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(v)) = client.call_result("automation.list", serde_json::json!({})) {
+        let rows = parse_automations(v);
+        handle.update(|s, _tx| {
+            s.automations = rows;
         });
     }
 }
@@ -243,6 +415,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::FetchRecap => fetch_recap(&client, &handle),
                 ShellCommand::FetchTodos => fetch_todos(&client, &handle),
+                ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {
