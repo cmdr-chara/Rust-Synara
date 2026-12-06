@@ -143,9 +143,14 @@ mod state {
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut merged: Vec<MessageRow> = rows.into_iter().map(|(_, r)| r).collect();
-        // keep optimistic local messages the journal has not stored yet — the
+        // keep optimistic USER bubbles the journal has not stored yet — the
         // canonical list replacing them wholesale is what wiped fresh bubbles.
+        // assistant rows stream through the canonical list only, or every chunk
+        // snapshot would survive as a duplicate.
         for local in &s.messages {
+            if local.role != "user" {
+                continue;
+            }
             let present = merged
                 .iter()
                 .any(|m| m.role == local.role && m.body == local.body);
