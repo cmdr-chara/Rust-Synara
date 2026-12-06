@@ -1797,6 +1797,54 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn set_card(key: &str, k: &Kit, children: Vec<El>) -> El {
+    let mut c = col().key(key.to_string())
+        .w_full()
+        .mb(14.0)
+        .px(18.0)
+        .py(14.0)
+        .gap(6.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    for ch in children {
+        c = c.child(ch);
+    }
+    c.into()
+}
+
+fn set_subhead(label: &str, k: &Kit) -> El {
+    el().key(format!("ssub-{label}")).pt(8.0).pb(2.0).child(
+        text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+    ).into()
+}
+
+fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
+    let on = toggles.get(key).copied().unwrap_or(false);
+    col().key(format!("st-{key}"))
+        .w_full()
+        .py(6.0)
+        .gap(4.0)
+        .child(
+            row().key(format!("st-{key}-row"))
+                .w_full()
+                .items_center()
+                .child(el().key(format!("st-{key}-l")).grow(1.0).child(
+                    text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                ))
+                .child(
+                    rune_kit::Switch::new(on).hide_label()
+                        .on_toggle(move |s: &mut ShellState| {
+                            let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
+                            s.settings_toggles.insert(key.to_string(), !cur);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+        .into()
+}
+
 fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
@@ -1976,14 +2024,44 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "notifications" => col().key("sb-notifications")
             .gap(4.0)
-            .child(settings_row("System notifications", "On", k))
-            .child(settings_row("Thread updates", "On", k))
-            .child(settings_row("Sounds", "Off", k))
+            .child(set_subhead("Activity alerts", k))
+            .child(set_card("sb-notif-activity", k, vec![
+                set_tog("notif-desktop", "Desktop activity notifications", "Show an OS notification when a chat or managed terminal agent finishes or needs input while Synara is in the background.", k, toggles),
+                set_tog("notif-toast", "Activity toast notifications", "Show an in-app toast when a chat or managed terminal agent finishes or needs input.", k, toggles),
+                set_tog("notif-subagents", "Wait for subagents before alerting", "Alert once the agent and all of its background subagents have finished. Turn this off to be notified as soon as the main agent completes.", k, toggles),
+                settings_row("Test notification", "Send", k),
+            ]))
+            .child(set_subhead("Sounds", k))
+            .child(set_card("sb-notif-sounds", k, vec![
+                set_tog("notif-appsnap-sound", "AppSnap capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
+            ]))
             .into(),
         "chats" => col().key("sb-chats")
             .gap(4.0)
-            .child(settings_row("Default provider", "Command Code", k))
-            .child(settings_row("Default effort", "Medium", k))
+            .child(set_subhead("Conversation", k))
+            .child(set_card("sb-chats-conv", k, vec![
+                set_tog("chats-effort-slider", "Show effort slider in the composer", "Show effort as a slider at the bottom of the composer's model picker, with fast mode and reset controls.", k, toggles),
+                set_tog("chats-effort-bars", "Show effort bars in the composer", "Show reasoning effort as bars next to the model. Scroll over them or click a bar to change it.", k, toggles),
+                set_tog("chats-stream", "Stream assistant messages", "Show token-by-token output while a response is in progress.", k, toggles),
+                set_tog("chats-fold", "Fold finished turns", "Hide a finished turn's tool calls and intermediate messages behind a single \"Worked for…\" line.", k, toggles),
+                set_tog("chats-move-top", "Move sent messages to top", "Move each sent message to the top of the conversation. Turn off to keep it at the bottom and follow the reply.", k, toggles),
+                set_tog("chats-suggestions", "Show suggestions", "After a reply finishes, show a predicted next message in the empty composer. Press Tab to insert it.", k, toggles),
+            ]))
+            .child(set_subhead("Safety confirmations", k))
+            .child(set_card("sb-chats-safety", k, vec![
+                set_tog("chats-confirm-archive", "Confirm thread archive", "Ask before archiving a thread.", k, toggles),
+                set_tog("chats-confirm-delete", "Confirm thread deletion", "Ask before deleting a thread and its chat history.", k, toggles),
+                set_tog("chats-confirm-terminal", "Confirm terminal tab close", "Ask before closing a terminal tab and clearing its history.", k, toggles),
+            ]))
+            .child(set_subhead("Assistant output", k))
+            .child(set_card("sb-chats-output", k, vec![
+                settings_row("Diff layout", "Stacked", k),
+                set_tog("chats-diff-wrap", "Wrap diff lines by default", "Set the default wrap state when the diff panel opens. The in-panel wrap toggle only affects the current diff.", k, toggles),
+                set_tog("chats-pr-colors", "Show pull request diff colors", "Show additions in green and deletions in red in pull request summaries.", k, toggles),
+                set_tog("chats-fork-upstreams", "Include fork upstreams in code review", "Also list pull requests and issues from each project's other GitHub remotes, such as the repository a fork was created from.", k, toggles),
+                settings_row("Max title words", "6", k),
+                settings_row("Side chat expiry", "24 hours", k),
+            ]))
             .into(),
         "keyboard" => col().key("sb-keyboard")
             .gap(4.0)
