@@ -29,14 +29,31 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
         el().key("tab-starred")
             .role("button")
             .label("Starred models")
-            .size(26.0, 26.0)
+            .w(26.0)
+            .h(28.0)
             .center()
-            .radius(6.0)
-            .fill(if starred_active { t.chip_fill } else { Color::TRANSPARENT })
             .child(
-                text("★".to_string())
-                    .font(type_::LABEL)
-                    .color(if starred_active { t.accent_blue } else { t.muted_foreground }),
+                col().key("tab-starred-col")
+                    .items_center()
+                    .gap(2.0)
+                    .child(
+                        el().key("tab-starred-ic")
+                            .size(22.0, 20.0)
+                            .center()
+                            .radius(6.0)
+                            .child(
+                                text("\u{2606}".to_string())
+                                    .font(type_::LABEL)
+                                    .color(if starred_active { t.foreground } else { t.muted_foreground }),
+                            ),
+                    )
+                    .child(
+                        el().key("tab-starred-bar")
+                            .w(14.0)
+                            .h(2.0)
+                            .radius(1.0)
+                            .fill(if starred_active { t.accent_orange } else { Color::TRANSPARENT }),
+                    ),
             )
             .on_press(|s: &mut ShellState| {
                 s.picker_tab = "starred".to_string();
@@ -55,14 +72,31 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
             el().key(format!("tab-{p}"))
                 .role("button")
                 .label(format!("{p} models"))
-                .size(26.0, 26.0)
+                .w(26.0)
+                .h(28.0)
                 .center()
-                .radius(6.0)
-                .fill(if active { t.chip_fill } else { Color::TRANSPARENT })
                 .child(
-                    text(p.chars().next().unwrap_or('?').to_uppercase().to_string())
-                        .font(type_::LABEL)
-                        .color(if active { t.foreground } else { t.muted_foreground }),
+                    col().key(format!("tabcol-{p}"))
+                        .items_center()
+                        .gap(2.0)
+                        .child(
+                            el().key(format!("tabic-{p}"))
+                                .size(22.0, 20.0)
+                                .center()
+                                .radius(6.0)
+                                .child(
+                                    text(p.chars().next().unwrap_or('?').to_uppercase().to_string())
+                                        .font(type_::LABEL)
+                                        .color(if active { t.foreground } else { t.muted_foreground }),
+                                ),
+                        )
+                        .child(
+                            el().key(format!("tabbar-{p}"))
+                                .w(14.0)
+                                .h(2.0)
+                                .radius(1.0)
+                                .fill(if active { t.accent_orange } else { Color::TRANSPARENT }),
+                        ),
                 )
                 .on_press(move |s: &mut ShellState| {
                     s.picker_tab = p2.clone();
@@ -124,7 +158,12 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                         .child(text(name.clone()).font(type_::BODY).color(t.foreground).truncate()),
                 )
                 .child(
-                    text(hint).font(type_::LABEL).color(t.muted_foreground),
+                    el().key(format!("kbd-{slug}"))
+                        .px(6.0)
+                        .py(1.5)
+                        .radius(5.0)
+                        .fill(t.chip_fill)
+                        .child(text(hint).font(type_::LABEL).color(t.muted_foreground)),
                 )
                 .child(
                     el().key(format!("star-{slug}"))
