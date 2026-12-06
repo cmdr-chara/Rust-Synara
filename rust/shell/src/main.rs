@@ -1604,6 +1604,35 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(settings_row("Command Code", "Connected", k))
             .into(),
+        "layout" => col().key("sb-layout")
+            .gap(4.0)
+            .child(settings_group_header("Sidebar sections", k))
+            .child(settings_row("Show the Hubs section in the sidebar", "On", k))
+            .child(settings_row("Show the Chats section in the sidebar", "On", k))
+            .child(settings_row("Show automation run threads in the sidebar", "Off", k))
+            .child(settings_group_header("Panels", k))
+            .child(settings_row("Environment panel default open", "Off", k))
+            .child(settings_row("Diff layout", "Unified", k))
+            .into(),
+        "connectors" => col().key("sb-connectors")
+            .gap(4.0)
+            .child(settings_row("MCP connectors", "None configured", k))
+            .child(settings_caption("Connect local or remote Model Context Protocol servers.", k))
+            .into(),
+        "devices" => col().key("sb-devices")
+            .gap(4.0)
+            .child(settings_row("This computer", "Active", k))
+            .child(settings_row("Paired devices", "None", k))
+            .into(),
+        "profile" => col().key("sb-profile")
+            .gap(4.0)
+            .child(settings_row("Account", "Not signed in", k))
+            .child(settings_row("Sign in", "Sign in", k))
+            .into(),
+        "accounts" => col().key("sb-accounts")
+            .gap(4.0)
+            .child(settings_row("Command Code", "Connected", k))
+            .into(),
         "models" => {
             let mut mc = col().key("sb-models").gap(2.0);
             for m in s_models.iter().take(20) {
