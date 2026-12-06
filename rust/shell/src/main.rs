@@ -3445,7 +3445,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
     } else {
         col().key("main")
             .grow(1.0)
-            .child(if s.selected_thread.is_some() {
+            .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                 transcript(s, &k)
             } else {
                 hero(s, &k)
