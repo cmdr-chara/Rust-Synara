@@ -103,7 +103,7 @@ fn plus_button(t: &Synara) -> El {
 fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
     text_input(&s.prompt, type_::BODY)
         .key("prompt")
-        .w_full()
+        .grow(1.0)
         .placeholder(placeholder, t.muted_foreground)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_submit(|s: &mut ShellState, _tx| {
@@ -238,7 +238,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .py(8.0)
         .items_center()
         .child(input_editor(s, t, "Do anything in Synara"))
-        .child(el().key("editor-spacer").grow(1.0))
         .child(
             row().key("composer-change-model")
                 .gap(6.0)
