@@ -1192,6 +1192,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                     format!("{h12}:{mm} {ampm}")
                 }
             };
+            let copy_body = m.body.clone();
             let actions = row().key(format!("msg-{i}-actions"))
                 .gap(10.0)
                 .pt(2.0)
@@ -1205,7 +1206,10 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         .child(
                             rune::icon(&rune_theme_opencode::icons::COPY, 12.0)
                                 .color(k.c.text_muted),
-                        ),
+                        )
+                        .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
+                            tx.copy(copy_body.clone());
+                        }),
                 )
                 .child(
                     el().key(format!("fork-{i}"))
