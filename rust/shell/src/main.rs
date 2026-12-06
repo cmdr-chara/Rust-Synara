@@ -1627,6 +1627,14 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
         ("env-recap", true), ("env-pinned-messages", true),
         ("env-project-instructions", true), ("env-notepad", false),
         ("topbar-thread-tabs", true), ("topbar-handoff", true), ("topbar-project-actions", true),
+        // upstream chats defaults: streaming, effort controls and suggestions ship on.
+        ("chats-effort-slider", true), ("chats-effort-bars", true),
+        ("chats-stream", true), ("chats-suggestions", true),
+        ("chats-fold", false), ("chats-move-top", true),
+        ("chats-confirm-archive", true), ("chats-confirm-delete", true), ("chats-confirm-terminal", true),
+        ("chats-diff-wrap", false), ("chats-pr-colors", true), ("chats-fork-upstreams", true),
+        ("notif-desktop", true), ("notif-toast", true), ("notif-subagents", true),
+        ("notif-appsnap-sound", true),
     ] {
         m.insert(k.to_string(), v);
     }
