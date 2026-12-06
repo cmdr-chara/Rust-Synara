@@ -2709,11 +2709,17 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "usage" => col().key("sb-usage")
             .gap(4.0)
-            .child(set_subhead("Provider usage", k))
+            .child(set_subhead("Sidebar · up to 4 accounts", k))
             .child(set_card("sb-usage-providers", k, vec![
-                settings_row("Command Code", "Not signed in", k),
-                settings_row("Codex", "Not signed in", k),
-                settings_caption("Usage and rate limits reported by each signed-in provider appear here.", k),
+                set_tog("usage-side-codex", "Codex", "", k, toggles),
+                set_tog("usage-side-claude", "Claude", "", k, toggles),
+                set_tog("usage-side-cursor", "Cursor", "", k, toggles),
+                set_tog("usage-side-antigravity", "Antigravity", "", k, toggles),
+                set_tog("usage-side-grok", "Grok", "", k, toggles),
+                set_tog("usage-side-droid", "Droid", "", k, toggles),
+                set_tog("usage-side-opencode", "OpenCode", "", k, toggles),
+                set_tog("usage-side-pi", "Pi", "", k, toggles),
+                set_tog("usage-side-devin", "Devin", "", k, toggles),
             ]))
             .child(set_subhead("Usage popovers", k))
             .child(set_card("sb-usage-popovers", k, vec![
