@@ -655,7 +655,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .gap(6.0)
                 .items_center()
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::PROMPT, 12.0).color(k.c.text_base),
+                    rune::icon(&crate::central_icons::CI_PENCIL, 12.0).color(k.c.text_base),
                 )
                 .child(text("New thread").font(type_::BODY).color(k.c.text_base))
                 .on_press(|_s: &mut ShellState| {
