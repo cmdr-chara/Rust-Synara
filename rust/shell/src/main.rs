@@ -57,6 +57,7 @@ mod state {
         pub cr_sort_menu_open: bool,
         pub review_sort: String,
         pub review_kind_tab: String,
+        pub review_rows_shown: usize,
         pub cr_filter_menu_open: bool,
         pub cr_more_menu_open: bool,
         pub cr_filter_state: String,
@@ -297,6 +298,7 @@ mod state {
                 cr_sort_menu_open: false,
                 review_sort: "newest".into(),
                 review_kind_tab: "all".into(),
+                review_rows_shown: 10,
                 cr_filter_menu_open: false,
                 cr_more_menu_open: false,
                 cr_filter_state: "open".into(),
@@ -2886,6 +2888,9 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     }
                     let ordered: Vec<&&crate::state::ReviewRow> = pinned_rows.iter().chain(unpinned_rows.iter()).collect();
                     let mut after_pins = false;
+                    let total_rows = ordered.len();
+                    let shown = s.review_rows_shown.min(total_rows);
+                    let ordered: Vec<&&crate::state::ReviewRow> = ordered.into_iter().take(shown).collect();
                     for r in ordered {
                         if !after_pins && !r.pinned && !pinned_rows.is_empty() {
                             after_pins = true;
@@ -2964,6 +2969,29 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         })
                                         .child(rune::icon(if r.pinned { &crate::central_icons::CI_PIN_FILLED } else { &crate::central_icons::CI_PIN }, 14.0).color(if r.pinned { k.c.text_base } else { k.c.text_faint }))
                                 }),
+                        );
+                    }
+                    if total_rows > shown {
+                        list = list.child(
+                            row().key("cr-show-more")
+                                .role("button")
+                                .label("Show more".to_string())
+                                .px(10.0)
+                                .py(5.0)
+                                .radius(6.0)
+                                .on_press(|s: &mut ShellState| { s.review_rows_shown += 10; })
+                                .child(text("Show more").font(type_::LABEL).color(k.c.text_muted)),
+                        );
+                    } else if s.review_rows_shown > 10 {
+                        list = list.child(
+                            row().key("cr-show-less")
+                                .role("button")
+                                .label("Show less".to_string())
+                                .px(10.0)
+                                .py(5.0)
+                                .radius(6.0)
+                                .on_press(|s: &mut ShellState| { s.review_rows_shown = 10; })
+                                .child(text("Show less").font(type_::LABEL).color(k.c.text_muted)),
                         );
                     }
                     list.into()
