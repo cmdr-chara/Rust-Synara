@@ -2526,6 +2526,29 @@ fn set_subhead(label: &str, k: &Kit) -> El {
     ).into()
 }
 
+
+fn set_tog_slim(key: &'static str, label: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
+    let on = toggles.get(key).copied().unwrap_or(false);
+    row().key(format!("sts-{key}"))
+        .w_full()
+        .py(7.0)
+        .items_center()
+        .child(
+            el().key(format!("sts-{key}-l")).grow(1.0).child(
+                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+            ),
+        )
+        .child(
+            rune_kit::Switch::new(on).hide_label()
+                .on_toggle(move |s: &mut ShellState| {
+                    let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
+                    s.settings_toggles.insert(key.to_string(), !cur);
+                })
+                .build(k),
+        )
+        .into()
+}
+
 fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
     let on = toggles.get(key).copied().unwrap_or(false);
     col().key(format!("st-{key}"))
@@ -2933,17 +2956,31 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "usage" => col().key("sb-usage")
             .gap(4.0)
+            .child(
+                row().key("usage-tabs")
+                    .gap(14.0)
+                    .pb(6.0)
+                    .child(
+                        col().key("usage-tab-overview")
+                            .gap(3.0)
+                            .child(text("Overview".to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .child(el().key("usage-tab-ov-line").h(2.0).w(44.0).fill(crate::theme::c(if s_dark_theme { "#f5f5f5" } else { "#0e0e0e" }))),
+                    )
+                    .child(
+                        text("Analytics".to_string()).font(type_::LABEL).color(k.c.text_faint),
+                    ),
+            )
             .child(set_subhead("Sidebar · up to 4 accounts", k))
             .child(set_card("sb-usage-providers", k, vec![
-                set_tog("usage-side-codex", "Codex", "", k, toggles),
-                set_tog("usage-side-claude", "Claude", "", k, toggles),
-                set_tog("usage-side-cursor", "Cursor", "", k, toggles),
-                set_tog("usage-side-antigravity", "Antigravity", "", k, toggles),
-                set_tog("usage-side-grok", "Grok", "", k, toggles),
-                set_tog("usage-side-droid", "Droid", "", k, toggles),
-                set_tog("usage-side-opencode", "OpenCode", "", k, toggles),
-                set_tog("usage-side-pi", "Pi", "", k, toggles),
-                set_tog("usage-side-devin", "Devin", "", k, toggles),
+                set_tog_slim("usage-side-codex", "Codex", k, toggles),
+                set_tog_slim("usage-side-claude", "Claude", k, toggles),
+                set_tog_slim("usage-side-cursor", "Cursor", k, toggles),
+                set_tog_slim("usage-side-antigravity", "Antigravity", k, toggles),
+                set_tog_slim("usage-side-grok", "Grok", k, toggles),
+                set_tog_slim("usage-side-droid", "Droid", k, toggles),
+                set_tog_slim("usage-side-opencode", "OpenCode", k, toggles),
+                set_tog_slim("usage-side-pi", "Pi", k, toggles),
+                set_tog_slim("usage-side-devin", "Devin", k, toggles),
             ]))
             .child(set_subhead("Usage popovers", k))
             .child(set_card("sb-usage-popovers", k, vec![
