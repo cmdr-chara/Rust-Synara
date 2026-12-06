@@ -289,11 +289,31 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             ),
     );
     for p in &s.projects {
+        let mut cards = Vec::new();
         for t in s.threads.iter().filter(|t| t.project_id == p.id) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = p.name.clone();
-            list = list.child(thread_card(t, proj, selected, tid, k));
+            cards.push(thread_card(t, proj, selected, tid, k));
+        }
+        if cards.is_empty() {
+            continue;
+        }
+        // upstream: project name as a small header row above its threads
+        list = list.child(
+            row().key(format!("proj-header-{}", p.id))
+                .w_full()
+                .px(10.0)
+                .pt(8.0)
+                .pb(2.0)
+                .child(
+                    text(p.name.clone())
+                        .font(type_::SECTION)
+                        .color(k.c.text_faint),
+                ),
+        );
+        for c in cards {
+            list = list.child(c);
         }
     }
     // threads without a matching project still show, ungrouped
@@ -435,28 +455,14 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                 .w_full()
                 .center()
                 .child(
-                    el().key("hero-logo-frame")
-                        .fill(crate::theme::c("#0e0e0e").alpha(0.85))
-                        .radius(14.0)
-                        .px(18.0)
-                        .py(12.0)
-                        .child(
-                            rune::icon(&crate::logo::SYNARA_LOGO, 30.0)
-                                .color(k.c.text_base),
-                        ),
+                    rune::icon(&crate::logo::SYNARA_LOGO, 30.0)
+                        .color(crate::theme::c("#f5f5f5")),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
-                    el().key("hero-text-frame")
-                        .fill(crate::theme::c("#0e0e0e").alpha(0.6))
-                        .radius(10.0)
-                        .px(12.0)
-                        .py(6.0)
-                        .child(
-                            text(question)
-                                .font(rune::TextStyle::new(20.0, 500.0))
-                                .color(k.c.text_base),
-                        ),
+                    text(question)
+                        .font(rune::TextStyle::new(20.0, 500.0))
+                        .color(crate::theme::c("#f5f5f5")),
                 ),
         )
 }
@@ -843,6 +849,167 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn tasks_surface(k: &Kit) -> El {
+    // upstream tasks: centered narrow column, title + add row with circle checkbox,
+    // list/kanban toggle top-right
+    col().key("tasks")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            row().key("tasks-topright")
+                .w_full()
+                .px(16.0)
+                .pt(8.0)
+                .child(el().key("tasks-tr-spacer").grow(1.0))
+                .child(
+                    row().key("tasks-toggle")
+                        .gap(10.0)
+                        .child(text("List".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("Kanban".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                ),
+        )
+        .child(
+            col().key("tasks-column")
+                .grow(1.0)
+                .w_full()
+                .items_center()
+                .child(
+                    col().key("tasks-inner")
+                        .w_full()
+                        .max_w(640.0)
+                        .pt(24.0)
+                        .gap(4.0)
+                        .child(text("Tasks").font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base))
+                        .child(
+                            text("Add anything you need to do")
+                                .font(type_::LABEL)
+                                .color(k.c.text_muted),
+                        )
+                        .child(el().key("tasks-gap").h(14.0))
+                        .child(
+                            row().key("tasks-add")
+                                .gap(8.0)
+                                .items_center()
+                                .child(
+                                    el().key("tasks-add-circle")
+                                        .size(14.0, 14.0)
+                                        .radius(7.0)
+                                        .border(1.0, k.c.border_base),
+                                )
+                                .child(
+                                    text("Add a task, or press Tab to hand it to an agent")
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_muted),
+                                ),
+                        ),
+                ),
+        )
+        .into()
+}
+
+fn codereview_surface(k: &Kit) -> El {
+    // upstream code review: left sub-sidebar (search, all/prs/issues tabs, list)
+    // + main pane asking to select a PR or issue.
+    row().key("codereview")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(
+            col().key("cr-sidebar")
+                .w(280.0)
+                .h_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .px(10.0)
+                .py(10.0)
+                .gap(8.0)
+                .child(
+                    row().key("cr-header")
+                        .items_center()
+                        .child(
+                            el().key("cr-title").grow(1.0).child(
+                                text("Code review").font(type_::TITLE).color(k.c.text_base),
+                            ),
+                        )
+                        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 12.0).color(k.c.text_muted))
+                        .child(el().key("cr-hgap").w(8.0))
+                        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 12.0).color(k.c.text_muted)),
+                )
+                .child(
+                    row().key("cr-search")
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(6.0)
+                        .items_center()
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 10.0).color(k.c.text_muted))
+                        .child(
+                            text("Search or paste a PR link")
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint),
+                        ),
+                )
+                .child(
+                    row().key("cr-tabs")
+                        .gap(12.0)
+                        .child(text("All  0".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text("PRs  0".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                        .child(text("Issues  0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                )
+                .child(el().key("cr-gap").h(10.0))
+                .child(
+                    col().key("cr-empty")
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text("No pull requests\nand issues found")
+                                .font(type_::TITLE)
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("Nothing here in the repositories of your projects.")
+                                .font(type_::LABEL)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(el().key("cr-spacer").grow(1.0))
+                .child(
+                    col().key("cr-warning")
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .border(1.0, crate::theme::c("#f59e0b").alpha(0.4))
+                        .child(
+                            text("1 project repository was unavailable. Healthy repositories are still shown.")
+                                .font(type_::LABEL)
+                                .color(crate::theme::c("#f59e0b")),
+                        ),
+                ),
+        )
+        .child(
+            col().key("cr-main")
+                .grow(1.0)
+                .center()
+                .child(
+                    col().key("cr-main-inner")
+                        .items_center()
+                        .gap(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::BRANCH, 20.0).color(k.c.text_faint))
+                        .child(text("Select a pull request or issue").font(type_::TITLE).color(k.c.text_muted))
+                        .child(
+                            text("Choose one from the sidebar to review it")
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint),
+                        ),
+                ),
+        )
+        .into()
+}
+
 fn placeholder_surface(name: &str, k: &Kit) -> El {
     col().key(format!("surface-{name}"))
         .grow(1.0)
@@ -882,6 +1049,8 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                 .child(if !chat_surface {
                     match s.surface.as_str() {
                         "inbox" => inbox_surface(s, &k),
+                        "tasks" => tasks_surface(&k),
+                        "codereview" => codereview_surface(&k),
                         other => placeholder_surface(other, &k),
                     }
                 } else {
