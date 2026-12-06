@@ -3,6 +3,7 @@
 
 mod appsnap;
 mod central_icons;
+mod brand_icons;
 mod provider_icons;
 mod rail_icons;
 mod logo;
@@ -2731,9 +2732,24 @@ fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize
 
 
 fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
-    // upstream: rounded-square brand badge + bold name + muted one-line
-    // description + a plus button; brand glyphs are monogram stand-ins.
-    let initial = name.chars().next().unwrap_or('?').to_string();
+    // upstream: rounded-square brand badge with the simple-icons glyph in the
+    // brand color (near-black marks inherit text color) + bold name + muted
+    // one-line description + a plus button; unlisted brands fall back to a monogram.
+    let key = name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+    let badge_inner: El = match crate::brand_icons::named(&key) {
+        Some((ic, hex)) => {
+            let color = if crate::brand_icons::readable(hex) {
+                crate::theme::c(hex)
+            } else {
+                k.c.text_base
+            };
+            rune::icon(ic, 15.0).color(color).into()
+        }
+        None => text(name.chars().next().unwrap_or('?').to_string())
+            .font(type_::LABEL)
+            .color(k.c.text_base)
+            .into(),
+    };
     row().key(format!("conn-item-{idx}"))
         .w(338.0)
         .py(7.0)
@@ -2746,11 +2762,7 @@ fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_base)
                 .center()
-                .child(
-                    text(initial)
-                        .font(type_::LABEL)
-                        .color(k.c.text_base),
-                ),
+                .child(badge_inner),
         )
         .child(
             col().key(format!("conn-text-{idx}"))
