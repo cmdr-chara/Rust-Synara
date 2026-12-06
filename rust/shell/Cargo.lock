@@ -3185,7 +3185,6 @@ dependencies = [
 [[package]]
 name = "rune-theme-opencode"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=89db607c546fa97bca58709485d3d034f324fce2#89db607c546fa97bca58709485d3d034f324fce2"
 dependencies = [
  "rune",
  "rune-kit",

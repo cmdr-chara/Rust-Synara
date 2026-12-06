@@ -1,0 +1,11 @@
+[package]
+name = "rune-theme-opencode"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+description = "OpenCode's design language as a rune-kit theme (vendored for Synara accent overrides)."
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }
+serde_json = "1"

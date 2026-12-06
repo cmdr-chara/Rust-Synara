@@ -12,7 +12,7 @@ license = "MIT"
 rune = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2", features = ["markdown"] }
 rune-image = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }
+rune-theme-opencode = { path = "../vendor/rune-theme-opencode" }
 anyhow = "1"
 http = "1"
 serde_json = "1"

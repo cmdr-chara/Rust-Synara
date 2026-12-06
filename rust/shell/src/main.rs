@@ -34,6 +34,7 @@ mod state {
         pub rail_pins: Vec<String>,
         pub extras_menu_open: bool,
         pub fast_mode: bool,
+        pub settings_toggles: std::collections::HashMap<String, bool>,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -101,6 +102,7 @@ mod state {
                 rail_pins: Vec::new(),
                 extras_menu_open: false,
                 fast_mode: false,
+                settings_toggles: crate::default_layout_toggles(),
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -1538,6 +1540,23 @@ check the operation's status. (ref: sock-0002)")
         .into()
 }
 
+fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
+    // upstream defaults visible in the Layout reference capture.
+    let mut m = std::collections::HashMap::new();
+    for (k, v) in [
+        ("env-open-default", true),
+        ("env-subagents", true), ("env-usage", true),
+        ("env-repository", true), ("env-pull-request", true),
+        ("env-editor", true), ("env-actions", true),
+        ("env-recap", true), ("env-pinned-messages", true),
+        ("env-project-instructions", true), ("env-notepad", false),
+        ("topbar-thread-tabs", true), ("topbar-handoff", true), ("topbar-project-actions", true),
+    ] {
+        m.insert(k.to_string(), v);
+    }
+    m
+}
+
 fn settings_surface(s: &ShellState, k: &Kit) -> El {
     // upstream settings: full-screen surface with its own nav sidebar (pinned
     // group then titled groups) and a centered content column per section.
@@ -1696,14 +1715,14 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models)),
+                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles)),
                         ),
                 ),
         )
         .into()
 }
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption]) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => col().key("sb-appearance")
@@ -1800,16 +1819,116 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(settings_row("Command Code", "Connected", k))
             .into(),
-        "layout" => col().key("sb-layout")
-            .gap(4.0)
-            .child(settings_group_header("Sidebar sections", k))
-            .child(settings_row("Show the Hubs section in the sidebar", "On", k))
-            .child(settings_row("Show the Chats section in the sidebar", "On", k))
-            .child(settings_row("Show automation run threads in the sidebar", "Off", k))
-            .child(settings_group_header("Panels", k))
-            .child(settings_row("Environment panel default open", "Off", k))
-            .child(settings_row("Diff layout", "Unified", k))
-            .into(),
+        "layout" => {
+            // upstream Layout panel verbatim from the reference capture: eyebrow-labelled
+            // cards, two-column toggle grids, captioned rows, real switches.
+            let get = |key: &str| toggles.get(key).copied().unwrap_or(false);
+            let trow = |key: &'static str, label: &'static str| -> El {
+                let on = get(key);
+                row().key(format!("lt-{key}"))
+                    .w_full()
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                    )
+                    .child(el().key(format!("lt-sp-{key}")).grow(1.0))
+                    .child(
+                        rune_kit::Switch::new(on)
+                            .label(label)
+                            .hide_label()
+                            .on_toggle(move |s: &mut ShellState| {
+                                let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
+                                s.settings_toggles.insert(key.to_string(), !cur);
+                            })
+                            .build(k),
+                    )
+            };
+            let eyebrow = |txt: &'static str, key: &'static str| -> El {
+                el().key(format!("leye-{key}")).pt(10.0).pb(4.0).child(
+                    text(txt.to_string()).font(type_::SECTION).color(k.c.text_faint),
+                )
+            };
+            let card = |key: &'static str, children: Vec<El>| -> El {
+                let mut c = col().key(format!("lcard-{key}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(8.0)
+                    .gap(2.0)
+                    .radius(12.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base);
+                for ch in children {
+                    c = c.child(ch);
+                }
+                c.into()
+            };
+            let subhead = |txt: &'static str, key: &'static str| -> El {
+                el().key(format!("lsub-{key}")).pt(8.0).pb(2.0).child(
+                    text(txt.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+                )
+            };
+            let grid2 = |rows: &[(&'static str, &'static str)], key: &'static str| -> El {
+                // upstream two-column layout: pairs per row.
+                let mut g = col().key(format!("lgrid-{key}")).w_full();
+                for pair in rows.chunks(2) {
+                    let mut r = row().key(format!("lgrid-{key}-{}", pair[0].0)).w_full();
+                    for (kkey, label) in pair {
+                        r = r.child(
+                            el().key(format!("lcell-{kkey}")).w(250.0).child(trow(kkey, label)),
+                        );
+                    }
+                    g = g.child(r);
+                }
+                g.into()
+            };
+            let env_card = card("env", vec![
+                trow("env-open-default", "Open by default"),
+                el().key("lenv-cap").w_full().pb(4.0).child(
+                    text("Open the chat Environment panel automatically on normal threads. When off, the panel stays closed until you open it. Your last open/close also updates this preference.".to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                ),
+                subhead("Code and status", "cs"),
+                grid2(&[
+                    ("env-subagents", "Subagents"), ("env-usage", "Usage"),
+                    ("env-repository", "Repository"), ("env-pull-request", "Pull request"),
+                    ("env-editor", "Editor"), ("env-actions", "Actions"),
+                ], "cs"),
+                subhead("Context and notes", "cn"),
+                grid2(&[
+                    ("env-recap", "Recap"), ("env-pinned-messages", "Pinned messages"),
+                    ("env-project-instructions", "Project instructions"), ("env-notepad", "Notepad"),
+                ], "cn"),
+            ]);
+            let topbar_card = card("topbar", vec![
+                trow("topbar-thread-tabs", "Thread tabs"),
+                el().key("ltb-cap1").w_full().pb(4.0).child(
+                    text("Show open threads as tabs in the chat header. Turn off to show only the current thread's title.".to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                ),
+                trow("topbar-handoff", "Hand off"),
+                el().key("ltb-cap2").w_full().pb(4.0).child(
+                    text("Show the Hand off button in the chat top bar. Handoff stays available from a thread's sidebar menu and the composer's model picker.".to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                ),
+                trow("topbar-project-actions", "Project actions"),
+                el().key("ltb-cap3").w_full().pb(4.0).child(
+                    text("Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.".to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                ),
+            ]);
+            col().key("sb-layout")
+                .gap(4.0)
+                .child(eyebrow("Environment panel", "env"))
+                .child(env_card)
+                .child(eyebrow("Chat top bar", "topbar"))
+                .child(topbar_card)
+                .into()
+        }
         "connectors" => col().key("sb-connectors")
             .gap(4.0)
             .child(settings_row("MCP connectors", "None configured", k))
