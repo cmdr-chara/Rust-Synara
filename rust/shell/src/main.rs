@@ -92,6 +92,7 @@ mod state {
         pub dock_panes: Vec<String>,
         pub dock_active: String,
         pub providers_failed: Vec<String>,
+        pub provider_rows: Vec<ProviderRow>,
         pub dark_theme: bool,
         pub theme_mode: String,
         pub tour_step: i32,
@@ -102,6 +103,15 @@ mod state {
         pub id: u64,
         pub title: String,
         pub body: String,
+    }
+
+    pub struct ProviderRow {
+        pub provider: String,
+        pub display: String,
+        pub installed: bool,
+        pub installed_version: String,
+        pub latest_version: String,
+        pub update_available: bool,
     }
 
     pub struct ModelOption {
@@ -189,6 +199,7 @@ mod state {
                 dock_panes: Vec::new(),
                 dock_active: String::new(),
                 providers_failed: Vec::new(),
+                provider_rows: Vec::new(),
                 dark_theme: crate::system_dark_mode(),
                 theme_mode: "system".to_string(),
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
@@ -373,6 +384,58 @@ mod state {
     }
 
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
+        s.provider_rows = snap
+            .get("providers")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        let provider = r.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+                        if provider.is_empty() {
+                            return None;
+                        }
+                        Some(ProviderRow {
+                            display: r
+                                .get("displayName")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&provider)
+                                .to_string(),
+                            installed: r.get("installed").and_then(Value::as_bool).unwrap_or(false),
+                            installed_version: r
+                                .get("installedVersion")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            latest_version: r
+                                .pointer("/versionAdvisory/latestVersion")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            update_available: r
+                                .pointer("/versionAdvisory/updateAvailable")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            provider,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // upstream toast: "N provider updates available" while updates are pending.
+        let updates: Vec<&ProviderRow> = s.provider_rows.iter().filter(|p| p.update_available).collect();
+        if !updates.is_empty() {
+            let n = updates.len();
+            let title = format!("{n} provider update{} available", if n == 1 { "" } else { "s" });
+            let first = updates[0].display.clone();
+            let body = if n == 1 {
+                format!("{first} has a newer version available.")
+            } else {
+                format!("{} and {} more provider{} have newer versions available.", first, n - 1, if n == 2 { "" } else { "s" })
+            };
+            if !s.toasts.iter().any(|t| t.title.contains("provider update")) {
+                s.toasts.push(ToastRow { id: 900, title, body });
+            }
+        }
         s.projects = snap
             .get("projects")
             .and_then(Value::as_array)
@@ -723,12 +786,14 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 
 fn rail(s: &ShellState, k: &Kit) -> El {
     // upstream far-left narrow icon rail
+    let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
-        .w(48.0)
+        .w(50.0)
         .py(8.0)
         .gap(6.0)
         .items_center()
-        .fill(k.c.bg_base)
+        .fill(chrome_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
     // upstream rail: home, threads, folder, pin, branch, kanban, activity;
     // bottom cluster: settings, help, account. Best-match glyphs from the kit.
@@ -752,11 +817,11 @@ fn rail(s: &ShellState, k: &Kit) -> El {
             el().key(format!("rail-{i}"))
                 .role("button")
                 .label(surface.clone())
-                .size(32.0, 32.0)
+                .size(36.0, 36.0)
                 .center()
-                .radius(8.0)
-                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .child(rune::icon(*ic, 16.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .radius(9.0)
+                .fill(if active { pill_bg } else { Color::TRANSPARENT })
+                .child(rune::icon(*ic, 19.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .child(if surface == "automations" {
                     // upstream: the automations rail glyph carries a small coral
                     // activity dot at its top-right corner.
@@ -797,7 +862,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 el().key(format!("rail-pin-{pid}"))
                     .role("button")
                     .label(pname.clone())
-                    .size(32.0, 32.0)
+                    .size(36.0, 36.0)
                     .center()
                     .radius(8.0)
                     .child(
@@ -827,7 +892,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         strip = strip.child(
             el().key(format!("rail-bottom-{i}"))
                 .role("button")
-                .size(32.0, 32.0)
+                .size(36.0, 36.0)
                 .center()
                 .radius(8.0)
                 .on_press(move |s: &mut ShellState| {
@@ -2552,7 +2617,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode)),
+                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows)),
                         ),
                 ),
         )
@@ -2827,7 +2892,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow]) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -3026,7 +3091,24 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let failed = s_providers_failed.iter().any(|p| p == prov);
                 let nmodels = s_models.iter().filter(|m| m.provider == prov).count();
                 let known = nmodels > 0 || failed || prov == "codex" || prov == "claudeAgent";
-                let status = if failed {
+                let prow = s_provider_rows.iter().find(|r| r.provider == prov || (prov == "claudeAgent" && r.provider == "claude"));
+                let has_update = prow.map(|r| r.update_available).unwrap_or(false);
+                let status = if let Some(r) = prow {
+                    // upstream captions: version state verbatim.
+                    if !r.installed {
+                        if !r.installed_version.is_empty() {
+                            format!("Unavailable · Current v{}", r.installed_version)
+                        } else {
+                            "Unavailable".to_string()
+                        }
+                    } else if r.update_available && !r.installed_version.is_empty() {
+                        format!("v{} -> v{}", r.installed_version, r.latest_version)
+                    } else if !r.installed_version.is_empty() {
+                        format!("Connected · Current v{}", r.installed_version)
+                    } else {
+                        "Connected".to_string()
+                    }
+                } else if failed {
                     "CLI is not installed or not on PATH.".to_string()
                 } else if nmodels > 0 {
                     format!("Connected — {nmodels} models")
@@ -3075,6 +3157,34 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 })
                                 .build(k),
                         )
+                        .child(if has_update {
+                            let prov_owned = prow.map(|r| r.provider.clone()).unwrap_or_else(|| prov.to_string());
+                            el().key(format!("prov-update-{prov}"))
+                                .role("button")
+                                .label("Update")
+                                .px(10.0)
+                                .py(4.0)
+                                .center()
+                                .radius(7.0)
+                                .border(1.0, k.c.border_base)
+                                .fill(k.c.layer_02)
+                                .child(
+                                    text("Update".to_string())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(k.c.text_base),
+                                )
+                                .on_press(move |s: &mut ShellState| {
+                                    crate::commands::send(crate::commands::ShellCommand::UpdateProvider(prov_owned.clone()));
+                                    s.toasts.push(crate::state::ToastRow {
+                                        id: 950,
+                                        title: "Provider update started".into(),
+                                        body: "The CLI updates in the background.".into(),
+                                    });
+                                })
+                                .into()
+                        } else {
+                            el().key(format!("prov-noupdate-{prov}")).w(0.0).h(0.0).into()
+                        })
                         .child(
                             rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_faint),
                         ),

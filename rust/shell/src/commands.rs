@@ -17,6 +17,8 @@ pub enum ShellCommand {
     TerminalOpen,
     CaptureWindow,
     TerminalWrite(String),
+    UpdateProvider(String),
+    RefreshProviders,
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -71,6 +73,12 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         "terminal.write",
                         json!({"threadId": tid, "terminalId": term, "data": data}),
                     );
+                }
+                ShellCommand::UpdateProvider(provider) => {
+                    client.call("server.updateProvider", json!({"provider": provider}));
+                }
+                ShellCommand::RefreshProviders => {
+                    client.call("server.refreshProviders", json!({}));
                 }
             }
         }

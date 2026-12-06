@@ -115,6 +115,13 @@ pub fn start(handle: AppHandle<ShellState>) {
                 // upstream boots to the empty-thread home; no thread is auto-selected.
                 let _ = first_thread;
             }
+            {
+                // upstream: provider CLI versions are probed in the background so
+                // the settings rows and the update toast reflect reality.
+                std::thread::spawn(|| {
+                    crate::commands::send(crate::commands::ShellCommand::RefreshProviders);
+                });
+            }
             if let Ok(test_msg) = std::env::var("SYNARA_TEST_SEND") {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));

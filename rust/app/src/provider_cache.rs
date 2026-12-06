@@ -3064,6 +3064,78 @@ fn refresh_devin_statuses(
 /// `server.refreshProviders`: re-probe each provider's configured binary and
 /// rewrite its provider-status snapshot in place, preserving fields only a
 /// live probe can know (auth, version advisory).
+
+/// upstream providerMaintenance.ts: npm package backing each CLI provider.
+fn npm_package_for(provider: &str) -> Option<&'static str> {
+    match provider {
+        "codex" => Some("@openai/codex"),
+        "claude" | "claudeAgent" => Some("@anthropic-ai/claude-code"),
+        "droid" => Some("@factory/cli"),
+        "opencode" => Some("opencode-ai"),
+        "pi" => Some("@earendil-works/pi-coding-agent"),
+        _ => None,
+    }
+}
+
+/// upstream nativeUpdate: CLIs that self-update rather than via npm.
+fn native_update_command(provider: &str) -> Option<String> {
+    match provider {
+        "claude" | "claudeAgent" => Some("claude update".into()),
+        "antigravity" => Some("agy update".into()),
+        "droid" => Some("droid update".into()),
+        "pi" => Some("pi update".into()),
+        "opencode" => Some("opencode upgrade".into()),
+        _ => None,
+    }
+}
+
+/// upstream CLI_VERSION_PATTERN: first x.y[.z][-pre] token in --version output.
+fn probe_cli_version(binary: &str) -> Option<String> {
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("{} --version 2>/dev/null | head -5", shell_escape(binary))])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
+    let caps = re.captures(&text)?;
+    Some(caps.get(1)?.as_str().trim_start_matches('v').to_string())
+}
+
+fn npm_latest_version(pkg: &str) -> Option<String> {
+    let encoded = pkg.replace('/', "%2F");
+    let url = format!("https://registry.npmjs.org/{encoded}/latest");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let body = client.get(&url).send().ok()?.text().ok()?;
+    let v: Value = serde_json::from_str(&body).ok()?;
+    v.get("version").and_then(Value::as_str).map(str::to_string)
+}
+
+/// semver-ish compare: true when `latest` is strictly newer than `installed`.
+fn is_newer_version(installed: &str, latest: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.trim_start_matches('v')
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|s| s.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let a = parts(installed);
+    let b = parts(latest);
+    for i in 0..3 {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if y != x {
+            return y > x;
+        }
+    }
+    false
+}
+
 fn refresh_providers() -> Result<Value, WsErr> {
     let dir = std::path::PathBuf::from(state_dir()).join("provider-status");
     std::fs::create_dir_all(&dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
@@ -3122,6 +3194,22 @@ fn refresh_providers() -> Result<Value, WsErr> {
             snap["status"] = json!("ready");
             snap["available"] = json!(enabled);
             snap["message"] = Value::Null;
+            if let Some(ver) = probe_cli_version(&binary) {
+                snap["installedVersion"] = json!(ver);
+                let latest = npm_package_for(&provider).and_then(npm_latest_version);
+                if let Some(latest) = latest {
+                    let newer = is_newer_version(&ver, &latest);
+                    let update_command = native_update_command(&provider).or_else(|| {
+                        npm_package_for(&provider)
+                            .map(|pkg| format!("npm i -g {pkg}@latest"))
+                    });
+                    snap["versionAdvisory"] = json!({
+                        "latestVersion": latest,
+                        "updateAvailable": newer,
+                        "updateCommand": update_command,
+                    });
+                }
+            }
         } else {
             snap["status"] = json!("error");
             snap["available"] = json!(false);
