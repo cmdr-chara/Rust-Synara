@@ -240,10 +240,11 @@ fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: Strin
     let subtitle = if project.is_empty() {
         t.preview.clone()
     } else if t.preview.is_empty() {
-        project.clone()
+        String::new()
     } else {
-        format!("{}  ·  {}", t.preview, project)
+        t.preview.clone()
     };
+    let projline = project.clone();
     let mut card = col().key(format!("thread-{}", t.id))
         .px(8.0)
         .py(6.0)
@@ -290,6 +291,20 @@ fn thread_card(t: &state::ThreadRow, project: String, selected: bool, tid: Strin
                 .child(
                     el().key(format!("ts-{}", t.id)).shrink().child(
                         text(subtitle)
+                            .font(type_::LABEL)
+                            .color(k.c.text_faint)
+                            .truncate(),
+                    ),
+                ),
+        );
+    }
+    if !projline.is_empty() {
+        card = card.child(
+            row().key(format!("tc-proj-{}", t.id))
+                .pl(17.0)
+                .child(
+                    el().key(format!("tp-{}", t.id)).shrink().child(
+                        text(projline)
                             .font(type_::LABEL)
                             .color(k.c.text_faint)
                             .truncate(),
