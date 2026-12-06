@@ -71,7 +71,7 @@ fn manual_pass() -> Result<(), WsErr> {
         let mut stmt = conn
             .prepare(
                 "SELECT run_id, automation_id, scheduled_for FROM automation_runs
-                 WHERE status = 'queued' LIMIT 50",
+                 WHERE status = 'pending' LIMIT 50",
             )
             .map_err(|e| err(format!("automation manual scan: {e}")))?;
         stmt.query_map(params![], |r| {
