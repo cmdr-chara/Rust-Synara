@@ -1812,47 +1812,104 @@ fn synbot_surface(k: &Kit) -> El {
                 )
                 .child(el().key("synbot-sgap").h(6.0))
                 .child(
-                    text("SynBot could not load.")
+                    text("My bots")
                         .font(type_::LABEL)
                         .color(k.c.text_muted),
                 )
                 .child(
-                    row().key("synbot-retry-side")
+                    text("No bots yet. Create one, or start with a ready-made team of bots.")
+                        .w(210.0)
+                        .wrap()
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_faint),
+                )
+                .child(
+                    row().key("synbot-create-team")
                         .role("button")
                         .px(8.0)
-                        .py(3.0)
-                        .radius(5.0)
+                        .py(4.0)
+                        .radius(6.0)
                         .fill(k.c.layer_02)
-                        .child(text("Retry".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        .child(text("Create a team of bots".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                )
+                .child(
+                    row().key("synbot-new-bot")
+                        .role("button")
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("New bot".to_string()).font(type_::LABEL).color(k.c.text_base)),
                 ),
         )
         .child(
-            // upstream reference renders this recovery-exhausted state when the
-            // embedded agent connection drops; the rust backend has no synbot
-            // endpoint yet, so the honest surface is the same state.
+            // upstream default: synbot is itself a chat — header chips, the intro
+            // assistant message and a composer. the intro copy is verbatim.
             col().key("synbot-main")
                 .grow(1.0)
-                .center()
+                .h_full()
                 .child(
-                    col().key("synbot-main-inner")
+                    row().key("synbot-chat-header")
+                        .w_full()
+                        .px(16.0)
+                        .py(10.0)
+                        .gap(8.0)
                         .items_center()
-                        .gap(6.0)
-                        .child(text("SynBot could not load.").font(type_::TITLE).color(k.c.text_base))
+                        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+                        .child(text("SynBot".to_string()).font(type_::TITLE).color(k.c.text_base))
                         .child(
-                            text("Connection recovery stopped. Reload the app and
-check the operation's status. (ref: sock-0002)")
-                                .font(type_::LABEL)
-                                .color(k.c.text_faint),
+                            el().key("synbot-approval-chip")
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(9999.0)
+                                .border(1.0, k.c.border_base)
+                                .child(text("Ask for approval".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
                         )
-                        .child(el().key("synbot-mgap").h(6.0))
                         .child(
-                            row().key("synbot-retry-main")
-                                .role("button")
+                            el().key("synbot-model-chip")
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(9999.0)
+                                .border(1.0, k.c.border_base)
+                                .child(text("Adaptive".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                        ),
+                )
+                .child(
+                    col().key("synbot-transcript")
+                        .grow(1.0)
+                        .w_full()
+                        .px(20.0)
+                        .py(16.0)
+                        .child(
+                            el().key("synbot-intro")
+                                .w(560.0)
+                                .child(
+                                    text("I'm SynBot. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.")
+                                        .w(560.0)
+                                        .wrap()
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_base),
+                                ),
+                        ),
+                )
+                .child(
+                    row().key("synbot-composer")
+                        .w_full()
+                        .px(16.0)
+                        .py(10.0)
+                        .child(
+                            el().key("synbot-input")
+                                .grow(1.0)
                                 .px(12.0)
-                                .py(5.0)
-                                .radius(7.0)
-                                .fill(k.c.layer_02)
-                                .child(text("Retry".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                .py(8.0)
+                                .radius(10.0)
+                                .fill(k.c.layer_01)
+                                .border(1.0, k.c.border_base)
+                                .child(
+                                    text("Message SynBot".to_string())
+                                        .font(type_::LABEL)
+                                        .color(k.c.text_faint),
+                                ),
                         ),
                 ),
         )
