@@ -87,6 +87,7 @@ mod state {
         pub automation_runtime_menu_open: bool,
         pub automation_iterations: String,
         pub automation_iterations_menu_open: bool,
+        pub automation_template_menu_open: bool,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -251,6 +252,7 @@ mod state {
             automation_runtime_menu_open: false,
             automation_iterations: String::new(),
             automation_iterations_menu_open: false,
+            automation_template_menu_open: false,
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5134,7 +5136,10 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         .py(5.0)
                         .radius(7.0)
                         .border(1.0, k.c.border_base)
-                        .child(text("Use template".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        .child(text("Use template".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_template_menu_open = !s.automation_template_menu_open;
+                        }),
                 )
                 .child(
                     el().key("automation-dialog-close")
@@ -5563,6 +5568,49 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         root = root.child(
             el().key("automation-runtime-menu-pos")
                 .pin(Some(610.0), Some(418.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_template_menu_open {
+        // verbatim upstream AUTOMATION_TEMPLATES (en locale).
+        let templates: [(&str, &str, &str); 3] = [
+            ("triage", "Triage new crashes", "Triage crashes"),
+            ("deps", "Update dependencies", "Update dependencies"),
+            ("standup", "Daily standup summary", "Daily summary"),
+        ];
+        let prompts: [(&str, &str); 3] = [
+            ("triage", "Look for new crashes in $sentry and open a fix PR for the most impactful one."),
+            ("deps", "Check for outdated dependencies, bump the safe minor and patch versions, then run the tests."),
+            ("standup", "Summarize what changed on the main branch in the last 24 hours as a short standup update."),
+        ];
+        let mut menu = col().key("automation-template-menu")
+            .w(240.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (key, label, name) in templates {
+            let prompt = prompts.iter().find(|(k2, _)| *k2 == key).map(|(_, p)| p.to_string()).unwrap_or_default();
+            let name_owned = name.to_string();
+            menu = menu.child(
+                row().key(format!("automation-template-{key}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_name_input = rune::TextEdit::new(&name_owned);
+                        s.automation_prompt_input = rune::TextEdit::new(&prompt);
+                        s.automation_template_menu_open = false;
+                    }),
+            );
+        }
+        // the Use template button sits in the dialog header at the right; menu opens below it.
+        root = root.child(
+            el().key("automation-template-menu-pos")
+                .pin(Some(730.0), Some(190.0), None, None)
                 .child(menu),
         );
     }
