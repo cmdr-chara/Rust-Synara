@@ -738,7 +738,18 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                         ),
                     )
                     .child(
-                        rune::icon(&rune_theme_opencode::icons::CLOSE, 9.0).color(k.c.text_muted),
+                        el().key("tab-close")
+                            .role("button")
+                            .label("Close tab")
+                            .size(14.0, 14.0)
+                            .center()
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::CLOSE, 9.0).color(k.c.text_muted),
+                            )
+                            .on_press(|s: &mut ShellState| {
+                                s.selected_thread = None;
+                                s.messages.clear();
+                            }),
                     ),
             );
         }
