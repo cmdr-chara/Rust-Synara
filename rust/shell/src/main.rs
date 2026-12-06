@@ -2,6 +2,7 @@
 //! native WS-RPC protocol; renders the workspace natively.
 
 mod appsnap;
+mod rail_icons;
 mod logo;
 mod composer;
 mod picker;
@@ -576,14 +577,14 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     // upstream rail: home, threads, folder, pin, branch, kanban, activity;
     // bottom cluster: settings, help, account. Best-match glyphs from the kit.
     let top: [&'static rune::Icon; 10] = [
-        &rune_theme_opencode::icons::WORKSPACE,
-        &rune_theme_opencode::icons::ARCHIVE,
+        &rail_icons::RAIL_HOME,
+        &rail_icons::RAIL_INBOX,
         &rune_theme_opencode::icons::BRAIN,
-        &rune_theme_opencode::icons::SERVER,
-        &rune_theme_opencode::icons::FILE_DOCUMENT,
-        &rune_theme_opencode::icons::BRANCH,
-        &rune_kit::glyphs::CLOCK,
-        &rune_theme_opencode::icons::DOT_GRID,
+        &rail_icons::RAIL_SPACES,
+        &rail_icons::RAIL_TASKS,
+        &rail_icons::RAIL_CODEREVIEW,
+        &rail_icons::RAIL_AUTOMATIONS,
+        &rail_icons::RAIL_HUBS,
         &rune_kit::glyphs::SPARKLE,
         &rune_theme_opencode::icons::OUTLINE_DOTS,
     ];
