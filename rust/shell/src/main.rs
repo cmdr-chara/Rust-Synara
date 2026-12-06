@@ -2877,40 +2877,31 @@ fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
             [lv(r), lv(g), lv(b)]
         }
     }
-    let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = vec![vec![]];
+    let default_color = [229, 229, 229];
+    // character-cell grid per line: \r returns to column 0 and later cells overwrite.
+    let mut grid: Vec<Vec<(char, [u8; 3], bool)>> = vec![vec![]];
+    let mut colpos = 0usize;
     let mut fg: Option<[u8; 3]> = None;
     let mut bold = false;
-    let mut cur = String::new();
     let bytes: Vec<char> = input.chars().collect();
     let mut i = 0usize;
-    let flush = |cur: &mut String, lines: &mut Vec<Vec<(String, [u8; 3], bool)>>, fg: Option<[u8; 3]>, bold: bool| {
-        if !cur.is_empty() {
-            let color = fg.unwrap_or([229, 229, 229]);
-            lines.last_mut().unwrap().push((std::mem::take(cur), color, bold));
-        }
-    };
     while i < bytes.len() {
         let c = bytes[i];
         if c == '\u{1b}' && i + 1 < bytes.len() && bytes[i + 1] == '[' {
-            // CSI: consume until final byte in @..~
             let mut j = i + 2;
             let mut params = String::new();
             while j < bytes.len() {
                 let fc = bytes[j];
-                if ('@'..='~').contains(&fc) && fc != '[' && fc != ';' && !fc.is_ascii_digit() && fc != '?' {
+                if fc.is_ascii_alphabetic() || fc == '@' || fc == '`' {
                     break;
                 }
                 if fc.is_ascii_digit() || fc == ';' {
                     params.push(fc);
                 }
-                if fc.is_ascii_alphabetic() {
-                    break;
-                }
                 j += 1;
             }
             let fin = bytes.get(j).copied().unwrap_or(' ');
             if fin == 'm' {
-                flush(&mut cur, &mut lines, fg, bold);
                 let codes: Vec<u32> = params
                     .split(';')
                     .filter(|p| !p.is_empty())
@@ -2946,29 +2937,89 @@ fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
                     }
                     k += 1;
                 }
+            } else if fin == 'K' {
+                // erase in line: clear from cursor to end
+                let line = grid.last_mut().unwrap();
+                line.truncate(colpos);
+            } else if fin == 'C' {
+                // cursor forward
+                let n: usize = params.parse().unwrap_or(1);
+                colpos += n.max(1);
             }
             i = j + 1;
             continue;
         }
+        if c == '\u{1b}' && i + 1 < bytes.len() && bytes[i + 1] == ']' {
+            // OSC: consume until BEL or ST
+            let mut j = i + 2;
+            while j < bytes.len() {
+                if bytes[j] == '\u{7}' {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == '\u{1b}' && bytes.get(j + 1) == Some(&'\\') {
+                    j += 2;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
         if c == '\u{1b}' {
-            // non-CSI escape: skip introducer + one payload byte
             i += 2;
             continue;
         }
         if c == '\n' {
-            flush(&mut cur, &mut lines, fg, bold);
-            lines.push(vec![]);
+            grid.push(vec![]);
+            colpos = 0;
             i += 1;
             continue;
         }
-        if c == '\r' || c == '\u{7}' {
+        if c == '\r' {
+            colpos = 0;
             i += 1;
             continue;
         }
-        cur.push(c);
+        if c == '\u{7}' || c == '\u{8}' {
+            if c == '\u{8}' {
+                colpos = colpos.saturating_sub(1);
+            }
+            i += 1;
+            continue;
+        }
+        if (c as u32) < 0x20 {
+            i += 1;
+            continue;
+        }
+        let color = fg.unwrap_or(default_color);
+        let line = grid.last_mut().unwrap();
+        if colpos < line.len() {
+            line[colpos] = (c, color, bold);
+        } else {
+            while line.len() < colpos {
+                line.push((' ', color, false));
+            }
+            line.push((c, color, bold));
+        }
+        colpos += 1;
         i += 1;
     }
-    flush(&mut cur, &mut lines, fg, bold);
+    // collapse grid cells into (text, color, bold) segments
+    let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = Vec::new();
+    for cells in grid {
+        let mut segs: Vec<(String, [u8; 3], bool)> = Vec::new();
+        for (ch, color, b) in cells {
+            if let Some(last) = segs.last_mut() {
+                if last.1 == color && last.2 == b {
+                    last.0.push(ch);
+                    continue;
+                }
+            }
+            segs.push((ch.to_string(), color, b));
+        }
+        lines.push(segs);
+    }
     lines
 }
 
@@ -3013,25 +3064,41 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
     } else {
         let parsed = ansi_segments(output);
         let pstart = parsed.len().saturating_sub(200);
+        let default_rgb: [u8; 3] = [0xdd, 0xdd, 0xdd];
         for (i, line) in parsed[pstart..].iter().enumerate() {
-            let mut segrow = row().key(format!("term-line-{i}"));
-            if line.is_empty() {
-                segrow = segrow.child(
-                    text(" ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_base),
-                );
+            let mut joined = String::new();
+            let mut spans: Vec<rune::Span> = Vec::new();
+            for (seg, rgb, bold) in line.iter() {
+                let start = joined.len();
+                joined.push_str(seg);
+                let end = joined.len();
+                if end == start {
+                    continue;
+                }
+                let mut sp = rune::Span::new(start, end);
+                if *rgb != default_rgb {
+                    sp = sp.color(crate::theme::c(&format!(
+                        "#{:02x}{:02x}{:02x}",
+                        rgb[0], rgb[1], rgb[2]
+                    )));
+                }
+                if *bold {
+                    sp = sp.bold();
+                }
+                if sp.color.is_some() || sp.weight.is_some() {
+                    spans.push(sp);
+                }
             }
-            for (j, (seg, rgb, bold)) in line.iter().enumerate() {
-                let color = crate::theme::c(&format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
-                let style = if *bold {
-                    rune::TextStyle::new(type_::MONO_CAPTION.size, 700.0)
-                } else {
-                    type_::MONO_CAPTION
-                };
-                segrow = segrow.child(
-                    text(seg.clone()).font(style).color(color).key(format!("term-seg-{i}-{j}")),
-                );
+            if joined.is_empty() {
+                joined.push(' ');
             }
-            view = view.child(segrow);
+            view = view.child(
+                text(joined)
+                    .font(type_::MONO_CAPTION)
+                    .color(k.c.text_base)
+                    .spans(spans)
+                    .key(format!("term-line-{i}")),
+            );
         }
     }
     col().key("dock-terminal")
