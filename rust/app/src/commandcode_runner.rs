@@ -613,8 +613,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             "commandcode",
             instance_id.as_deref(),
         );
-        eprintln!("commandcode spawn: binary={binary} cwd={cwd} nargs={}", args.len());
-        let mut child = command
+            let mut child = command
             .args(&args)
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -622,8 +621,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| err(format!("could not launch Command Code CLI: {e}")))?;
-        eprintln!("commandcode spawn: ok pid={:?}", child.id());
-        let stdout = child
+            let stdout = child
             .stdout
             .take()
             .ok_or_else(|| err("commandcode stdout"))?;
