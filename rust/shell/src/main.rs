@@ -2639,6 +2639,92 @@ fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize
         .into()
 }
 
+
+fn conn_item(idx: usize, name: &str, desc: &str, k: &Kit) -> El {
+    // upstream: rounded-square brand badge + bold name + muted one-line
+    // description + a plus button; brand glyphs are monogram stand-ins.
+    let initial = name.chars().next().unwrap_or('?').to_string();
+    row().key(format!("conn-item-{idx}"))
+        .w(338.0)
+        .py(7.0)
+        .px(6.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            el().key(format!("conn-badge-{idx}"))
+                .w(30.0).h(30.0).radius(8.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_base)
+                .center()
+                .child(
+                    text(initial)
+                        .font(type_::LABEL)
+                        .color(k.c.text_base),
+                ),
+        )
+        .child(
+            col().key(format!("conn-text-{idx}"))
+                .w(250.0)
+                .gap(1.0)
+                .child(
+                    text(name.to_string())
+                        .font(type_::LABEL)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(desc.to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted)
+                        .w(250.0)
+                        .wrap(),
+                ),
+        )
+        .child(el().key(format!("conn-sp-{idx}")).grow(1.0))
+        .child(
+            rune::icon(&rune_theme_opencode::icons::PLUS, 12.0)
+                .color(k.c.text_muted),
+        )
+        .into()
+}
+
+fn connectors_grid(k: &Kit) -> El {
+    // verbatim upstream catalog (packages/shared/src/mcpConnectors.ts)
+    let catalog: [(&str, &str); 18] = [
+        ("Supabase", "Query Postgres, manage projects, and deploy Edge Functions."),
+        ("Vercel", "Manage projects and deployments, and read deployment logs."),
+        ("WorkOS", "Manage users, organizations, SSO, and AuthKit in your dashboard."),
+        ("Convex", "Start Convex apps and get setup and scaling guidance."),
+        ("Cloudflare", "Build with Workers, KV, R2, and D1 on your account."),
+        ("Slack", "Search, read, and post in your workspace. Needs your own Slack app."),
+        ("Linear", "Find, create, and update issues, projects, and comments."),
+        ("Notion", "Search, read, and edit pages and databases."),
+        ("Sentry", "Investigate errors, issues, and releases."),
+        ("Stripe", "Work with customers, payments, and Stripe docs."),
+        ("Neon", "Manage serverless Postgres projects and branches."),
+        ("Atlassian", "Work with Jira issues and Confluence pages."),
+        ("Todoist", "Find, add, and complete tasks and projects."),
+        ("PostHog", "Query product analytics, feature flags, and errors."),
+        ("Netlify", "Create, deploy, and manage Netlify sites."),
+        ("Railway", "Deploy and manage Railway projects and services."),
+        ("Prisma", "Manage Prisma Postgres databases and backups."),
+        ("Hugging Face", "Search models, datasets, Spaces, and papers."),
+    ];
+    let mut grid = col().key("conn-grid").gap(2.0);
+    let mut i = 0;
+    while i < catalog.len() {
+        let mut r = row().key(format!("conn-row-{i}")).gap(8.0);
+        r = r.child(conn_item(i, catalog[i].0, catalog[i].1, k));
+        if i + 1 < catalog.len() {
+            r = r.child(conn_item(i + 1, catalog[i + 1].0, catalog[i + 1].1, k));
+        }
+        grid = grid.child(r);
+        i += 2;
+    }
+    grid.into()
+}
+
+
+
 fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
@@ -3159,7 +3245,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(topbar_card)
                 .into()
         }
-        "connectors" => col().key("sb-connectors")
+        
+"connectors" => col().key("sb-connectors")
             .gap(4.0)
             .child(set_subhead("Connectors", k))
             .child(set_card("sb-conn-main", k, vec![
@@ -3168,14 +3255,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("Agents in new chats can use the services you connect here. Popular connectors are suggested below; use Add custom for any MCP server URL.", k),
             ]))
             .child(set_subhead("Popular connectors", k))
-            .child(set_card("sb-conn-popular", k, vec![
-                settings_row("GitHub", "Connect", k),
-                settings_row("Linear", "Connect", k),
-                settings_row("Notion", "Connect", k),
-                settings_row("Slack", "Connect", k),
-                settings_row("Figma", "Connect", k),
-                settings_caption("No connectors match? Use Add custom to connect any MCP server.", k),
-            ]))
+            .child(connectors_grid(k))
+            .child(settings_caption("No connectors match? Use Add custom to connect any MCP server.", k))
             .into(),
         "devices" => col().key("sb-devices")
             .gap(4.0)
