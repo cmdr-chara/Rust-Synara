@@ -5043,6 +5043,8 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                     rune::text_input(&s.automation_name_input, rune::TextStyle::new(18.0, 500.0))
                         .key("automation-name-input")
                         .grow(1.0)
+                        .color(k.c.text_base)
+                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
                         .placeholder("Automation title", k.c.text_muted)
                         .on_edit(|s: &mut ShellState| &mut s.automation_name_input)
                 )
@@ -5088,6 +5090,8 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                             rune::text_input(&s.automation_prompt_input, type_::LABEL)
                                 .key("automation-prompt-input")
                                 .w(728.0)
+                                .color(k.c.text_base)
+                                .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
                                 .placeholder("Add prompt e.g. look for crashes in $sentry", k.c.text_muted)
                                 .on_edit(|s: &mut ShellState| &mut s.automation_prompt_input)
                         ),
