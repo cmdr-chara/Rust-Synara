@@ -24,7 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
-    CreateAutomation(String, String, String, String, String, String, String, String, String),
+    CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String),
     DeleteAutomation(String),
     UpdateAutomationFields(String, String, String),
     MarkAutomationRunRead(String),
@@ -323,16 +323,16 @@ fn delete_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: &
     }
 }
 
-fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str, worktree_mode: &str, mode: &str, runtime: &str, iterations: &str, model: &str) {
+fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str, schedule_kind: &str, worktree_mode: &str, mode: &str, runtime: &str, iterations: &str, model: &str, day_of_week: i32, interval_seconds: i64, cron_expression: &str) {
     // schedule shapes mirror packages/contracts/src/automation.ts upstream.
     let mut schedule = match schedule_kind {
         "manual" => serde_json::json!({"type": "manual"}),
         "once" => serde_json::json!({"type": "once", "runAt": "in 15 minutes"}),
         "daily" => serde_json::json!({"type": "daily", "timeOfDay": "09:00"}),
         "weekdays" => serde_json::json!({"type": "weekdays", "timeOfDay": "09:00"}),
-        "weekly" => serde_json::json!({"type": "weekly", "dayOfWeek": 1, "timeOfDay": "09:00"}),
-        "custom" => serde_json::json!({"type": "interval", "everySeconds": 1800}),
-        "cron" => serde_json::json!({"type": "cron", "expression": "0 9 * * *", "timezone": "UTC"}),
+        "weekly" => serde_json::json!({"type": "weekly", "dayOfWeek": day_of_week, "timeOfDay": "09:00"}),
+        "custom" => serde_json::json!({"type": "interval", "everySeconds": interval_seconds}),
+        "cron" => serde_json::json!({"type": "cron", "expression": cron_expression, "timezone": "UTC"}),
         _ => serde_json::json!({"type": "interval", "everySeconds": 3600}),
     };
     if schedule_kind == "once" {
@@ -559,7 +559,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
-                ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model),
+                ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron),
                 ShellCommand::DeleteAutomation(id) => delete_automation(&client, &handle, &id),
                 ShellCommand::UpdateAutomationFields(id, name, prompt) => update_automation_fields(&client, &handle, &id, &name, &prompt),
                 ShellCommand::MarkAutomationRunRead(run_id) => mark_automation_run_read(&client, &handle, &run_id),

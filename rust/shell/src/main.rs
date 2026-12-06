@@ -90,6 +90,11 @@ mod state {
         pub automation_template_menu_open: bool,
         pub automation_model: String,
         pub automation_model_menu_open: bool,
+        pub automation_day_of_week: i32,
+        pub automation_day_menu_open: bool,
+        pub automation_interval: i64,
+        pub automation_interval_menu_open: bool,
+        pub automation_cron_input: rune::TextEdit,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -268,6 +273,11 @@ mod state {
             automation_template_menu_open: false,
             automation_model: "deepseek/deepseek-v4.1-flash".to_string(),
             automation_model_menu_open: false,
+            automation_day_of_week: 1,
+            automation_day_menu_open: false,
+            automation_interval: 1800,
+            automation_interval_menu_open: false,
+            automation_cron_input: rune::TextEdit::new("0 9 * * *"),
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5229,6 +5239,26 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         ),
                 ),
         )
+        .child(if s.automation_schedule_kind == "cron" {
+            col().key("automation-cron-row")
+                .w_full()
+                .px(20.0)
+                .pb(8.0)
+                .gap(4.0)
+                .child(text("Cron expression".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                .child(
+                    rune::text_input(&s.automation_cron_input, type_::LABEL)
+                        .key("automation-cron-input")
+                        .w(300.0)
+                        .color(k.c.text_base)
+                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                        .placeholder("0 9 * * *", k.c.text_muted)
+                        .on_edit(|s: &mut ShellState| &mut s.automation_cron_input)
+                )
+                .into()
+        } else {
+            el().key("automation-cron-none").w(0.0).h(0.0).into()
+        })
         .child(
             col().key("automation-dialog-runon")
                 .w_full()
@@ -5309,6 +5339,59 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                             s.automation_runtime_menu_open = false;
                             s.automation_iterations_menu_open = false;
                         })
+                })
+                .child(if s.automation_schedule_kind == "weekly" {
+                    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                    let day_label = days[(s.automation_day_of_week.clamp(0, 6)) as usize];
+                    row().key("automation-chip-day")
+                        .role("button")
+                        .label("Day of week")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(day_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_day_menu_open = !s.automation_day_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
+                            s.automation_model_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
+                            s.automation_interval_menu_open = false;
+                        })
+                        .into()
+                } else {
+                    el().key("automation-chip-day-none").w(0.0).h(0.0).into()
+                })
+                .child(if s.automation_schedule_kind == "custom" {
+                    let interval_label = if s.automation_interval % 3600 == 0 {
+                        format!("Every {}h", s.automation_interval / 3600)
+                    } else if s.automation_interval % 60 == 0 {
+                        format!("Every {}m", s.automation_interval / 60)
+                    } else {
+                        format!("Every {}s", s.automation_interval)
+                    };
+                    row().key("automation-chip-interval")
+                        .role("button")
+                        .label("Interval")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(interval_label).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_interval_menu_open = !s.automation_interval_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
+                            s.automation_model_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
+                            s.automation_day_menu_open = false;
+                        })
+                        .into()
+                } else {
+                    el().key("automation-chip-interval-none").w(0.0).h(0.0).into()
                 })
                 .child({
                     let model_label = s.automation_model.rsplit('/').next().unwrap_or(&s.automation_model).to_string();
@@ -5414,7 +5497,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                                 s.automation_project_id.clone()
                             };
                             if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone(), s.automation_model.clone()));
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone(), s.automation_model.clone(), s.automation_day_of_week, s.automation_interval, s.automation_cron_input.text.clone()));
                             }
                         }),
                 ),
@@ -5641,6 +5724,94 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         root = root.child(
             el().key("automation-runtime-menu-pos")
                 .pin(Some(610.0), Some(418.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_day_menu_open {
+        let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        let mut menu = col().key("automation-day-menu")
+            .w(160.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (i, day) in days.iter().enumerate() {
+            let selected = s.automation_day_of_week == i as i32;
+            let idx = i as i32;
+            menu = menu.child(
+                row().key(format!("automation-day-{i}"))
+                    .role("button")
+                    .label(day.to_string())
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-day-label-{i}")).grow(1.0).child(
+                            text(day.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-day-no-{i}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_day_of_week = idx;
+                        s.automation_day_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-day-menu-pos")
+                .pin(Some(500.0), Some(290.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_interval_menu_open {
+        let presets: [(i64, &str); 6] = [
+            (300, "Every 5m"),
+            (900, "Every 15m"),
+            (1800, "Every 30m"),
+            (3600, "Every 1h"),
+            (7200, "Every 2h"),
+            (21600, "Every 6h"),
+        ];
+        let mut menu = col().key("automation-interval-menu")
+            .w(160.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (seconds, label) in presets {
+            let selected = s.automation_interval == seconds;
+            menu = menu.child(
+                row().key(format!("automation-interval-{seconds}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-interval-label-{seconds}")).grow(1.0).child(
+                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-interval-no-{seconds}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_interval = seconds;
+                        s.automation_interval_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-interval-menu-pos")
+                .pin(Some(520.0), Some(300.0), None, None)
                 .child(menu),
         );
     }
