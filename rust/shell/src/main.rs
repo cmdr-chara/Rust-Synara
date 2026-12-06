@@ -3011,6 +3011,31 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 )
                                 .child(text(truncate_chars(&s.review_detail_repo_line, 60)).font(type_::LABEL).color(k.c.text_muted))
                                 .child(el().key("cr-detail-row1-spacer").grow(1.0))
+                                .child(if s.review_detail_state == "open" || s.review_detail_state == "closed" {
+                                    let sel2 = s.review_selected.clone().unwrap_or_default();
+                                    let act = if s.review_detail_state == "open" { "close" } else { "reopen" };
+                                    let label = if s.review_detail_state == "open" { "Close" } else { "Reopen" };
+                                    el().key("cr-close-btn")
+                                        .role("button")
+                                        .label(format!("{label} pull request"))
+                                        .px(10.0)
+                                        .py(4.0)
+                                        .radius(12.0)
+                                        .border(1.0, k.c.border_base)
+                                        .on_press(move |s: &mut ShellState| {
+                                            let parts: Vec<&str> = sel2.splitn(3, ':').collect();
+                                            if parts.len() == 3 {
+                                                if let Ok(num) = parts[2].parse::<i64>() {
+                                                    crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, act.into(), "pullRequest".into()));
+                                                }
+                                            }
+                                        })
+                                        .child(text(label).font(rune::TextStyle::new(12.0, 500.0)).color(k.c.text_base))
+                                        .into()
+                                } else {
+                                    el().key("cr-close-none").h(0.0).into()
+                                })
+                                .child(el().key("cr-detail-row1-gap").w(6.0))
                                 .child(if s.review_detail_state == "open" && !s.review_detail_is_draft {
                                     let sel = s.review_selected.clone().unwrap_or_default();
                                     el().key("cr-merge-btn")
