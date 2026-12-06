@@ -1953,7 +1953,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let env_card = card("env", vec![
                 trow("env-open-default", "Open by default"),
                 el().key("lenv-cap").w_full().pb(4.0).child(
-                    text("Open the chat Environment panel automatically on normal threads. When off, the panel stays closed until you open it. Your last open/close also updates this preference.".to_string())
+                    text("Open the chat Environment panel automatically on normal threads. When off, the panel stays closed until you open it. Your last open/close also updates this preference.".to_string()).w_full()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
@@ -1972,19 +1972,19 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let topbar_card = card("topbar", vec![
                 trow("topbar-thread-tabs", "Thread tabs"),
                 el().key("ltb-cap1").w_full().pb(4.0).child(
-                    text("Show open threads as tabs in the chat header. Turn off to show only the current thread's title.".to_string())
+                    text("Show open threads as tabs in the chat header. Turn off to show only the current thread's title.".to_string()).w_full()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
                 trow("topbar-handoff", "Hand off"),
                 el().key("ltb-cap2").w_full().pb(4.0).child(
-                    text("Show the Hand off button in the chat top bar. Handoff stays available from a thread's sidebar menu and the composer's model picker.".to_string())
+                    text("Show the Hand off button in the chat top bar. Handoff stays available from a thread's sidebar menu and the composer's model picker.".to_string()).w_full()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
                 trow("topbar-project-actions", "Project actions"),
                 el().key("ltb-cap3").w_full().pb(4.0).child(
-                    text("Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.".to_string())
+                    text("Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.".to_string()).w_full()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
