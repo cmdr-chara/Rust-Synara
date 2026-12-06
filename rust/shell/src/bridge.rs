@@ -3,6 +3,16 @@
 //! snapshot, subscribe to shell events, refetch on each event, reconnect on
 //! drop. Mutations reach the UI through `AppHandle::update`.
 
+fn provider_display(p: &str) -> &str {
+    match p {
+        "commandcode" => "Command Code",
+        "codex" => "Codex",
+        "devin" => "Devin",
+        "claudeAgent" => "Claude Agent",
+        other => other,
+    }
+}
+
 use crate::state::{self, ShellState};
 use crate::ws_client::Client;
 use rune::AppHandle;
@@ -70,8 +80,8 @@ pub fn start(handle: AppHandle<ShellState>) {
                             }
                             s.toasts.push(crate::state::ToastRow {
                                 id: 100 + i as u64,
-                                title: format!("{p} provider status"),
-                                body: format!("{p} CLI is not installed or not on PATH."),
+                                title: format!("{} provider status", provider_display(p)),
+                                body: format!("{} CLI is not installed or not on PATH.", provider_display(p)),
                             });
                         }
                     });
