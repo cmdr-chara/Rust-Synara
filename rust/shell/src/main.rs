@@ -46,6 +46,7 @@ mod state {
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub tools: Vec<ToolRow>,
+        pub expanded_tool: Option<String>,
         pub prompt: TextEdit,
         pub model_name: String,
         pub model_slug: String,
@@ -133,6 +134,7 @@ mod state {
                 selected_thread: None,
                 messages: Vec::new(),
             tools: Vec::new(),
+            expanded_tool: None,
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 effort: 2,
@@ -979,7 +981,7 @@ fn user_bubble_fill() -> Color {
     crate::theme::c("#ffffff").alpha(0.07)
 }
 
-fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize) -> El {
+fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState) -> El {
     // upstream work rows: compact single line — small glyph + truncated sentence,
     // muted; in-progress rows read as the working state, failures tint destructive.
     let failed = tl.status == "failed";
@@ -1016,7 +1018,37 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize) -> El {
                 .color(k.c.text_muted),
         );
     }
-    col().key(format!("tool-wrap-{i}")).w_full().child(r)
+    let expanded = s.expanded_tool.as_deref() == Some(tl.tool_call_id.as_str()) && !tl.output.is_empty();
+    let tcid = tl.tool_call_id.clone();
+    let mut wrap = col().key(format!("tool-wrap-{i}")).w_full().child(
+        el().key(format!("toolbtn-{i}"))
+            .role("button")
+            .label(format!("tool call {i}"))
+            .on_press(move |s: &mut crate::state::ShellState| {
+                if s.expanded_tool.as_deref() == Some(tcid.as_str()) {
+                    s.expanded_tool = None;
+                } else {
+                    s.expanded_tool = Some(tcid.clone());
+                }
+            })
+            .child(r),
+    );
+    if expanded {
+        let out: String = tl.output.chars().take(2000).collect();
+        wrap = wrap.child(
+            col().key(format!("toolout-{i}"))
+                .pl(20.0)
+                .pt(2.0)
+                .child(
+                    text(out)
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted)
+                        .w(560.0)
+                        .wrap(),
+                ),
+        );
+    }
+    wrap
 }
 
 fn transcript(s: &ShellState, k: &Kit) -> El {
@@ -1039,7 +1071,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .map(|n| n.created_at.clone())
                 .unwrap_or_else(|| "\u{10ffff}".to_string());
             while tool_idx < s.tools.len() && s.tools[tool_idx].created_at < next_user {
-                list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx));
+                list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx, s));
                 tool_idx += 1;
                 emitted += 1;
             }
@@ -1118,7 +1150,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
         }
     }
     while tool_idx < s.tools.len() {
-        list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx));
+        list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx, s));
         tool_idx += 1;
         emitted += 1;
     }
