@@ -2095,7 +2095,17 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "usage" => col().key("sb-usage")
             .gap(4.0)
-            .child(settings_row("Command Code", "Connected", k))
+            .child(set_subhead("Provider usage", k))
+            .child(set_card("sb-usage-providers", k, vec![
+                settings_row("Command Code", "Not signed in", k),
+                settings_row("Codex", "Not signed in", k),
+                settings_caption("Usage and rate limits reported by each signed-in provider appear here.", k),
+            ]))
+            .child(set_subhead("Usage popovers", k))
+            .child(set_card("sb-usage-popovers", k, vec![
+                set_tog("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", k, toggles),
+                set_tog("usage-sidebar-ring", "Sidebar usage rings", "Show a usage ring around provider icons in the sidebar.", k, toggles),
+            ]))
             .into(),
         "layout" => {
             // upstream Layout panel verbatim from the reference capture: eyebrow-labelled
@@ -2228,13 +2238,71 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         }
         "connectors" => col().key("sb-connectors")
             .gap(4.0)
-            .child(settings_row("MCP connectors", "None configured", k))
-            .child(settings_caption("Connect local or remote Model Context Protocol servers.", k))
+            .child(set_subhead("MCP connections", k))
+            .child(set_card("sb-conn-main", k, vec![
+                settings_row("Add a custom connector", "Add", k),
+                settings_caption("Connect local or remote Model Context Protocol servers. Connect Codex, Claude, or another local MCP agent to create and follow Synara tasks.", k),
+                settings_row("MCP configuration (JSON)", "Open", k),
+            ]))
             .into(),
         "devices" => col().key("sb-devices")
             .gap(4.0)
-            .child(settings_row("This computer", "Active", k))
-            .child(settings_row("Paired devices", "None", k))
+            .child(set_subhead("This computer", k))
+            .child(set_card("sb-devices-main", k, vec![
+                settings_row("This computer", "Active", k),
+                settings_caption("Computers connected to this workspace can run threads and share terminals.", k),
+            ]))
+            .child(set_subhead("Other computers", k))
+            .child(set_card("sb-devices-other", k, vec![
+                settings_row("Add a computer", "Pair", k),
+                settings_caption("Pair another computer to run threads on it from this workspace.", k),
+            ]))
+            .into(),
+        "computer" => col().key("sb-computer")
+            .gap(4.0)
+            .child(
+                row().key("sb-computer-beta")
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(9999.0)
+                    .border(1.0, k.c.border_base)
+                    .child(text("Beta".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                    .into(),
+            )
+            .child(set_subhead("Computer control", k))
+            .child(set_card("sb-computer-main", k, vec![
+                set_tog("computer-enabled", "Computer use", "Let agents control this computer's desktop: mouse, keyboard, windows and apps. Actions are audited.", k, toggles),
+                set_tog("computer-confirm", "Confirm sensitive actions", "Ask before the agent clicks, types, or opens apps that could change files or accounts.", k, toggles),
+                settings_row("Audit history", "View", k),
+                settings_caption("Every computer action the agent takes is logged here with a screenshot.", k),
+            ]))
+            .into(),
+        "integrations" => col().key("sb-integrations")
+            .gap(4.0)
+            .child(set_subhead("External MCP integrations", k))
+            .child(set_card("sb-int-main", k, vec![
+                settings_row("Connect an agent", "Add", k),
+                settings_caption("Connect Codex, Claude, or another local MCP agent to create and follow Synara tasks.", k),
+                settings_row("Configuration", "Open", k),
+            ]))
+            .into(),
+        "appsnap" => col().key("sb-appsnap")
+            .gap(4.0)
+            .child(set_subhead("AppSnap", k))
+            .child(set_card("sb-appsnap-main", k, vec![
+                set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
+                settings_row("Capture shortcut", "\u{2318}\u{21e7}S", k),
+                settings_row("Screen recording permission", "Granted", k),
+                settings_caption("AppSnap captures a window and attaches it to the composer so the agent can see it.", k),
+            ]))
+            .into(),
+        "archive" => col().key("sb-archive")
+            .gap(4.0)
+            .child(set_subhead("Archive", k))
+            .child(set_card("sb-archive-main", k, vec![
+                settings_row("Archived threads", "None", k),
+                settings_caption("Archived threads are hidden from the sidebar but keep their chat history. Unarchive them any time.", k),
+            ]))
             .into(),
         "profile" => col().key("sb-profile")
             .gap(4.0)
@@ -2257,8 +2325,12 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         }
         "skills" => col().key("sb-skills")
             .gap(4.0)
-            .child(settings_row("Skills directory", "~/.synara/skills", k))
-            .child(settings_caption("Skills are markdown instructions the agent can invoke.", k))
+            .child(set_subhead("Portable skills", k))
+            .child(set_card("sb-skills-main", k, vec![
+                settings_row("Synara skills folder", "~/.synara/skills", k),
+                settings_caption("Skills are markdown instructions the agent can invoke. Drop a SKILL.md folder here to make it available in every thread.", k),
+                settings_row("Skills enabled", "0 of 0", k),
+            ]))
             .into(),
         "privacy" => col().key("sb-privacy")
             .gap(4.0)
