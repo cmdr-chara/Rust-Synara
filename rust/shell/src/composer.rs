@@ -71,7 +71,6 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         } else {
             el().key("model-chip-effort-none").into()
         })
-        .child(rune::icon(&CHEVRON_DOWN, 12.0).color(t.muted_foreground))
         .on_press(|s: &mut ShellState| {
             s.picker_open = !s.picker_open;
             if s.picker_open {
@@ -90,9 +89,14 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .size(28.0, 28.0)
         .radius(9999.0)
         .center()
-        .fill(if has_text { t.foreground } else { t.chip_fill })
+        .fill(if has_text {
+            t.foreground
+        } else {
+            // measured upstream disabled prominent circle ≈ #cdcdcd light / #4a4a4a dark
+            crate::theme::c(if s.dark_theme { "#4a4a4a" } else { "#cdcdcd" })
+        })
         .child(
-            rune::icon(&ARROW_UP, 14.0).color(if has_text { t.background } else { t.muted_foreground }),
+            rune::icon(&ARROW_UP, 14.0).color(if has_text { t.background } else { crate::theme::c("#ffffff") }),
         )
         .on_press(|s: &mut ShellState| {
             let text = s.prompt.text.clone();
