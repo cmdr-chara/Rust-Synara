@@ -36,6 +36,7 @@ mod state {
         pub starred: Vec<String>,
         pub picker_tab: String,
         pub working: bool,
+        pub env_panel_open: bool,
     }
 
     pub struct ModelOption {
@@ -80,6 +81,7 @@ mod state {
                 model_slug: String::new(),
                 picker_tab: "starred".to_string(),
                 working: false,
+                env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
             }
         }
     }
@@ -238,6 +240,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     let mut list = col().key("sidebar-list").gap(1.0).px(8.0).py(4.0);
     list = list.child(
         row().key("all-activity")
+            .w_full()
             .px(8.0)
             .py(5.0)
             .gap(4.0)
@@ -251,15 +254,26 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 text("›".to_string())
                     .font(type_::LABEL)
                     .color(k.c.text_faint),
+            )
+            .child(el().key("aa-spacer").grow(1.0))
+            .child(
+                rune::icon(&rune_theme_opencode::icons::BULLET_LIST, 11.0)
+                    .color(k.c.text_faint),
             ),
     );
     list = list.child(
         row().key("priority-label")
+            .w_full()
             .px(8.0)
             .py(4.0)
             .child(
                 text("Priority")
                     .font(type_::LABEL)
+                    .color(k.c.text_faint),
+            )
+            .child(el().key("prio-spacer").grow(1.0))
+            .child(
+                rune::icon(&rune_kit::glyphs::STAR, 10.0)
                     .color(k.c.text_faint),
             ),
     );
@@ -433,7 +447,32 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 crate::commands::send(crate::commands::ShellCommand::NewThread);
             }),
     );
-    bar.child(el().key("tab-spacer").grow(1.0))
+    bar = bar.child(el().key("tab-spacer").grow(1.0));
+    // upstream top-right cluster: layout/panel toggles; the last one toggles
+    // the Environment panel (upstream: environment icon button).
+    let icons: [&'static rune::Icon; 3] = [
+        &rune_kit::glyphs::CHEVRONS_RIGHT,
+        &rune_theme_opencode::icons::BULLET_LIST,
+        &rune_kit::glyphs::CIRCLE_CHECK,
+    ];
+    for (i, ic) in icons.iter().enumerate() {
+        let toggle = i == 2;
+        bar = bar.child(
+            el().key(format!("tab-right-{i}"))
+                .role("button")
+                .label(if toggle { "Toggle environment panel" } else { "Panel" })
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .child(rune::icon(*ic, 13.0).color(k.c.text_muted))
+                .on_press(move |s: &mut ShellState| {
+                    if toggle {
+                        s.env_panel_open = !s.env_panel_open;
+                    }
+                }),
+        );
+    }
+    bar
 }
 
 fn user_bubble_fill() -> Color {
@@ -542,6 +581,81 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
         .child(col().key("transcript-column").w_full().max_w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
 
+
+fn env_section_header(label: &str, k: &Kit) -> El {
+    text(label.to_string())
+        .font(type_::SECTION)
+        .color(k.c.text_faint)
+        .into()
+}
+
+fn env_row(icon: &'static rune::Icon, label: &str, trailing: &str, k: &Kit) -> El {
+    let mut r = row().key(format!("env-row-{label}"))
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(6.0)
+        .child(rune::icon(icon, 13.0).color(k.c.text_muted))
+        .child(
+            el().key(format!("env-label-{label}")).grow(1.0).child(
+                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+            ),
+        );
+    if !trailing.is_empty() {
+        r = r.child(
+            text(trailing.to_string()).font(type_::LABEL).color(k.c.text_muted),
+        );
+    }
+    r.into()
+}
+
+fn env_panel(k: &Kit) -> El {
+    // upstream right-hand Environment surface: server/env controls, usage and
+    // editor sections. Static structure first — live data wiring follows.
+    col().key("env-panel")
+        .w(264.0)
+        .h_full()
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .fill(k.c.layer_01)
+        .child(
+            row().key("env-header")
+                .w_full()
+                .h(36.0)
+                .px(12.0)
+                .items_center()
+                .child(
+                    el().key("env-title").grow(1.0).child(
+                        text("Environment").font(type_::TITLE).color(k.c.text_base),
+                    ),
+                )
+                .child(
+                    el().key("env-gear")
+                        .role("button")
+                        .label("Environment settings")
+                        .size(20.0, 20.0)
+                        .center()
+                        .child(rune::icon(&rune_kit::glyphs::INFO, 12.0).color(k.c.text_muted)),
+                ),
+        )
+        .child(
+            col().key("env-body")
+                .grow(1.0)
+                .px(8.0)
+                .gap(4.0)
+                .child(env_row(&rune_theme_opencode::icons::TERMINAL, "Local Servers", "⌄", k))
+                .child(el().key("env-gap-1").h(8.0))
+                .child(env_section_header("Usage", k))
+                .child(env_row(&rune_kit::glyphs::SPARKLE, "Devin", "Daily  100%  ⌄", k))
+                .child(el().key("env-gap-2").h(8.0))
+                .child(env_section_header("Editor", k))
+                .child(env_row(&rune_theme_opencode::icons::PROMPT, "Editor view", "", k))
+                .child(env_row(&rune_kit::glyphs::ARROW_RIGHT, "Open in Antigravity", "⌄", k)),
+        )
+        .into()
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -570,7 +684,12 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                             hero(s, &k)
                         })
                         .child(composer::composer_wrap(s, &crate::theme::dark())),
-                ),
+                )
+                .child(if s.env_panel_open {
+                    env_panel(&k)
+                } else {
+                    el().key("env-closed").w(0.0)
+                }),
         )
         // upstream has no persistent status line; surface only errors/reconnecting states
         .child(
