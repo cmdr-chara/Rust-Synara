@@ -2260,15 +2260,6 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "computer" => col().key("sb-computer")
             .gap(4.0)
-            .child(
-                row().key("sb-computer-beta")
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(9999.0)
-                    .border(1.0, k.c.border_base)
-                    .child(text("Beta".to_string()).font(type_::LABEL).color(k.c.text_muted))
-                    .into(),
-            )
             .child(set_subhead("Computer control", k))
             .child(set_card("sb-computer-main", k, vec![
                 set_tog("computer-enabled", "Computer use", "Let agents control this computer's desktop: mouse, keyboard, windows and apps. Actions are audited.", k, toggles),
