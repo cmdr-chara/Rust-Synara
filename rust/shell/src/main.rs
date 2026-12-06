@@ -939,6 +939,32 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     );
     }
     bar = bar.child(el().key("tab-spacer").grow(1.0));
+    if s.surface == "tasks" {
+        // upstream: the List/Kanban segmented control lives in the chrome row
+        bar = bar.child(
+            row().key("tasks-view-toggle")
+                .gap(2.0)
+                .px(2.0)
+                .py(2.0)
+                .radius(7.0)
+                .items_center()
+                .child(
+                    el().key("tasks-view-list")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(6.0)
+                        .fill(k.c.layer_02)
+                        .child(text("List".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                )
+                .child(
+                    el().key("tasks-view-kanban")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(6.0)
+                        .child(text("Kanban".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                ),
+        );
+    }
     // upstream top-right cluster: layout/panel toggles; the last one toggles
     // the Environment panel (upstream: environment icon button).
     let icons: [&'static rune::Icon; 3] = [
@@ -1517,19 +1543,6 @@ fn tasks_surface(k: &Kit) -> El {
         .w_full()
         .fill(k.c.bg_base)
         .child(
-            row().key("tasks-topright")
-                .w_full()
-                .px(16.0)
-                .pt(8.0)
-                .child(el().key("tasks-tr-spacer").grow(1.0))
-                .child(
-                    row().key("tasks-toggle")
-                        .gap(10.0)
-                        .child(text("List".to_string()).font(type_::LABEL).color(k.c.text_base))
-                        .child(text("Kanban".to_string()).font(type_::LABEL).color(k.c.text_muted)),
-                ),
-        )
-        .child(
             col().key("tasks-column")
                 .grow(1.0)
                 .w_full()
@@ -1618,25 +1631,28 @@ fn codereview_surface(k: &Kit) -> El {
                         .child(text("PRs  0".to_string()).font(type_::LABEL).color(k.c.text_muted))
                         .child(text("Issues  0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
                 )
-                .child(el().key("cr-gap").h(10.0))
+                .child(el().key("cr-spacer-top").grow(1.0))
                 .child(
                     col().key("cr-empty")
                         .w_full()
+                        .items_center()
                         .gap(6.0)
                         .child(
                             text("No projects yet")
-                                .font(type_::LABEL)
+                                .font(rune::TextStyle::new(15.0, 600.0))
                                 .color(k.c.text_base),
                         )
                         .child(
                             text("Code review lists pull requests and issues from the GitHub repositories of your projects.")
-                                .w(240.0)
+                                .w(230.0)
                                 .wrap()
-                                .font(type_::MONO_CAPTION)
+                                .align(rune::Align::Center)
+                                .font(type_::LABEL)
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(el().key("cr-spacer").grow(1.0)),
+                .child(el().key("cr-spacer").grow(1.0))
+                .child(el().key("cr-spacer-bottom").grow(1.0)),
         )
         .child(
             col().key("cr-main")
@@ -1752,8 +1768,8 @@ fn automations_surface(k: &Kit) -> El {
         "automations",
         "Automations",
         "New automation",
-        "",
-        &["Active", "SynBot events", "On project events"],
+        "No automations yet",
+        &[],
         &rune_kit::glyphs::CLOCK,
         "Automations",
         "Pick an automation in the panel to see its runs, or\nschedule a new one.",
