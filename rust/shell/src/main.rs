@@ -950,7 +950,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                 .py(10.0)
                 .gap(10.0)
                 .items_center()
-                .fill(crate::theme::c("#1a1a1a"))
+                .fill(k.c.layer_02)
                 .border(1.0, k.c.border_base)
                 .radius(10.0)
                 .child(
