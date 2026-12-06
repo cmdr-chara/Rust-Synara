@@ -136,7 +136,8 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         }
         idx += 1;
         let slug = m.slug.clone();
-        let name = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
+        let raw = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
+        let name = crate::composer::display_name(&raw);
         let selected = s.model_slug == m.slug;
         let starred = s.starred.contains(&m.slug);
         let hint = if idx < 10 { format!("⌘{idx}") } else { String::new() };
