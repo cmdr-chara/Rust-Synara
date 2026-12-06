@@ -1541,6 +1541,36 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(settings_row("Command Code", "Connected", k))
             .into(),
+        "models" => {
+            let mut mc = col().key("sb-models").gap(2.0);
+            for m in s_models.iter().take(20) {
+                mc = mc.child(settings_row(&m.slug, &m.provider, k));
+            }
+            if s_models.is_empty() {
+                mc = mc.child(settings_row("No models", "Connect a provider", k));
+            }
+            mc.into()
+        }
+        "skills" => col().key("sb-skills")
+            .gap(4.0)
+            .child(settings_row("Skills directory", "~/.synara/skills", k))
+            .child(settings_caption("Skills are markdown instructions the agent can invoke.", k))
+            .into(),
+        "privacy" => col().key("sb-privacy")
+            .gap(4.0)
+            .child(settings_row("Diagnostics", "Off", k))
+            .child(settings_caption("Diagnostics are Beta-only and redacted before sending.", k))
+            .into(),
+        "advanced" => col().key("sb-advanced")
+            .gap(4.0)
+            .child(settings_row("Server data directory", "~/.synara", k))
+            .child(settings_row("Protocol", "epoch 1 rev 3", k))
+            .into(),
+        "worktrees" => col().key("sb-worktrees")
+            .gap(4.0)
+            .child(settings_row("Default mode", "Local", k))
+            .child(settings_row("Copy ignored files", "On", k))
+            .into(),
         "about" => col().key("sb-about")
             .gap(4.0)
             .child(settings_row("Version", "0.1.0", k))
