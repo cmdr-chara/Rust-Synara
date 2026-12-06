@@ -88,6 +88,7 @@ mod state {
         pub toasts: Vec<ToastRow>,
         pub seen_provider_toast_keys: std::collections::HashSet<String>,
         pub surface: String,
+        pub model_explicit: bool,
         pub settings_section: String,
         pub sidebar_mode: String,
         pub dock_panes: Vec<String>,
@@ -199,6 +200,7 @@ mod state {
                 toasts: Vec::new(),
                 seen_provider_toast_keys: std::collections::HashSet::new(),
                 surface: "chat".into(),
+                model_explicit: false,
                 settings_section: "general".into(),
                 sidebar_mode: "home".into(),
                 dock_panes: Vec::new(),
@@ -1064,6 +1066,8 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                         .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
                 ),
         )
+        // upstream: the dither is full-bleed — the composer floats over it.
+        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
 }
 
 fn tab_bar(s: &ShellState, k: &Kit) -> El {
@@ -4908,7 +4912,10 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
         col().key("main")
             .grow(1.0)
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
-                transcript(s, &k)
+                col().key("transcript-col")
+                    .grow(1.0)
+                    .child(transcript(s, &k))
+                    .into()
             } else {
                 hero(s, &k)
             })
@@ -4929,7 +4936,11 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
                         })
-                        .child(composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
+                        .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
+                            composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
+                        } else {
+                            el().key("composer-in-hero").h(0.0).into()
+                        })
                         .into()
                 };
     col().key("root")

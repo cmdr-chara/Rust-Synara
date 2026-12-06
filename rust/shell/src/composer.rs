@@ -47,17 +47,33 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .radius(9999.0)
         .border(1.0, t.border)
         .fill(t.chip_fill)
+        .child(if s.model_explicit {
+            el().key("model-chip-name-explicit").into()
+        } else {
+            el().key("model-chip-adaptive-icon")
+                .center()
+                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 13.0).color(t.foreground))
+                .into()
+        })
         .child(
-            text(display_name(&s.model_name))
+            text(if s.model_explicit { display_name(&s.model_name) } else { "Adaptive".to_string() })
                 .font(type_::LABEL)
                 .color(t.foreground),
         )
-        .child(
-            text(EFFORTS[s.effort])
-                .font(type_::LABEL)
-                .color(t.muted_foreground),
-        )
-        .child(effort_bars(t, s.effort))
+        .child(if s.model_explicit {
+            row().key("model-chip-effort")
+                .gap(6.0)
+                .items_center()
+                .child(
+                    text(EFFORTS[s.effort])
+                        .font(type_::LABEL)
+                        .color(t.muted_foreground),
+                )
+                .child(effort_bars(t, s.effort))
+                .into()
+        } else {
+            el().key("model-chip-effort-none").into()
+        })
         .child(rune::icon(&CHEVRON_DOWN, 12.0).color(t.muted_foreground))
         .on_press(|s: &mut ShellState| {
             s.picker_open = !s.picker_open;
@@ -279,31 +295,13 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     }
     let attach_row: El = if has_chips { chips.into() } else { el().key("composer-attachments-none").into() };
 
+    // upstream: the editor row is only the input; "Change model" is the chip's
+    // accessibility label, never visible text.
     let editor = row().key("composer-editor")
         .px(14.0)
         .py(8.0)
         .items_center()
-        .child(input_editor(s, t, "Do anything in Synara"))
-        .child(
-            row().key("composer-change-model")
-                .gap(6.0)
-                .items_center()
-                .child(text("Change model".to_string()).font(type_::LABEL).color(t.foreground))
-                .child(
-                    row().key("composer-change-model-kbd")
-                        .px(4.0)
-                        .py(1.0)
-                        .gap(2.0)
-                        .radius(4.0)
-                        .border(1.0, t.border)
-                        .fill(t.chip_fill)
-                        .items_center()
-                        .child(text("⌘M".to_string()).font(type_::MONO_CAPTION).color(t.muted_foreground)),
-                )
-                .on_press(|s: &mut ShellState| {
-                    s.picker_open = !s.picker_open;
-                }),
-        );
+        .child(input_editor(s, t, "Do anything in Synara"));
 
     let footer = row().key("composer-footer")
         .px(8.0)
@@ -316,6 +314,8 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .label("Add attachment")
                 .size(24.0, 24.0)
                 .center()
+                .radius(9999.0)
+                .fill(t.chip_fill)
                 .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
                 .on_press(|s: &mut ShellState| {
                     s.extras_menu_open = !s.extras_menu_open;

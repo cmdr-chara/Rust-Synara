@@ -188,6 +188,7 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                     let slug3 = slug.clone();
                     let display = name.clone();
                     move |s: &mut ShellState| {
+                        s.model_explicit = true;
                         s.model_slug = slug3.clone();
                         s.model_name = display.clone();
                         s.picker_open = false;
