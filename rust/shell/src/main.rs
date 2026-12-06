@@ -3339,27 +3339,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let runtime = runtime_menu_overlay(s, &k);
     let extras = extras_menu_overlay(s, &k);
     let account = account_popover(s, &k);
-    let shell = app_shell(s, &k).on_key_preview(|s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
-        use rune::Chord;
-        let _ = tx;
-        if Chord::parse("cmd+n").map(|c| c.matches(ev)).unwrap_or(false) {
-            crate::commands::send(crate::commands::ShellCommand::NewThread);
-            return true;
-        }
-        if Chord::parse("cmd+,").map(|c| c.matches(ev)).unwrap_or(false) {
-            s.surface = if s.surface == "settings" { "chat".into() } else { "settings".into() };
-            return true;
-        }
-        if Chord::parse("cmd+w").map(|c| c.matches(ev)).unwrap_or(false) {
-            if s.selected_thread.is_some() {
-                s.selected_thread = None;
-                s.messages.clear();
-                return true;
-            }
-        }
-        false
-    });
-    return rune_kit::root(shell, [overlay, toasts, more, runtime, extras, account]);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -3998,7 +3978,28 @@ fn main() {
         scenes: &[("default", |_| {})],
         ..AppSpec::new("Synara", (1200.0, 800.0), ShellState::default, view)
     };
-    let app = App::new(spec);
+    fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        // upstream app-level equivalents: new thread, close tab, settings toggle.
+        // typing in a text field keeps its keys (capture only takes cmd chords).
+        let _ = tx;
+        if ev.is_command('n') {
+            crate::commands::send(crate::commands::ShellCommand::NewThread);
+            return true;
+        }
+        if ev.is_command('w') {
+            if s.selected_thread.is_some() {
+                s.selected_thread = None;
+                s.messages.clear();
+                return true;
+            }
+        }
+        if ev.is_command(',') {
+            s.surface = if s.surface == "settings" { "chat".into() } else { "settings".into() };
+            return true;
+        }
+        false
+    }
+    let app = App::new(spec).on_key_capture(app_keys);
     let handle = app.handle();
     let app = app.init(move || {
         bridge::start(handle.clone());
