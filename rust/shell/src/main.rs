@@ -173,6 +173,15 @@ mod state {
     }
 
     #[derive(Clone)]
+    pub struct AutomationRunRow {
+        pub id: String,
+        pub status: String,
+        pub summary: String,
+        pub time_display: String,
+        pub unread: bool,
+    }
+
+    #[derive(Clone)]
     pub struct AutomationRow {
         pub id: String,
         pub name: String,
@@ -192,6 +201,7 @@ mod state {
         pub status: String,
         pub unread: bool,
         pub run_id: String,
+        pub runs: Vec<AutomationRunRow>,
     }
 
     #[derive(Clone)]
@@ -2782,39 +2792,74 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
         .fill(k.c.layer_02)
         .child(text(memory_text).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted).w(280.0).wrap())
         .into();
-    let run_row: El = if a.status.is_empty() {
-        el().key("automation-no-runs")
-            .w_full()
-            .px(6.0)
-            .py(4.0)
-            .child(text("No runs yet.".to_string()).font(type_::LABEL).color(k.c.text_muted))
-            .into()
-    } else {
-        let label = match a.status.as_str() {
-            "succeeded" => "Completed",
-            "failed" => "Failed",
-            "cancelled" => "Cancelled",
-            "interrupted" => "Interrupted",
-            "running" => "Running",
-            "pending" | "queued" => "Queued",
-            "claimed" => "Starting",
-            "waiting-for-approval" => "Waiting for approval",
-            _ => "Skipped",
-        };
-        let mut summary = if a.run_summary.is_empty() { a.last_run_display.clone() } else { format!("{} · {}", a.run_summary, a.last_run_display) };
-        if summary.chars().count() > 44 {
-            summary = summary.chars().take(41).collect::<String>() + "…";
-        }
-        row().key("automation-latest-run")
-            .w_full()
-            .px(6.0)
-            .py(6.0)
-            .gap(8.0)
-            .items_center()
-            .child(rune::icon(&crate::central_icons::CI_CIRCLE_CHECK, 15.0).color(crate::theme::c("#22c55e")))
-            .child(text(format!("{label} · {summary}")).font(type_::LABEL).color(k.c.text_base))
-            .into()
+    let status_label = |st: &str| match st {
+        "succeeded" => "Completed",
+        "failed" => "Failed",
+        "cancelled" => "Cancelled",
+        "interrupted" => "Interrupted",
+        "running" => "Running",
+        "claimed" => "Starting",
+        "waiting-for-approval" => "Waiting for approval",
+        "pending" | "queued" => "Queued",
+        _ => "Skipped",
     };
+    let mut run_rows: Vec<El> = Vec::new();
+    if a.runs.is_empty() {
+        run_rows.push(
+            el().key("automation-no-runs")
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .child(text("No runs yet.".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                .into(),
+        );
+    } else {
+        for r in &a.runs {
+            let mut summary = if r.summary.is_empty() { r.time_display.clone() } else { format!("{} · {}", r.summary, r.time_display) };
+            if summary.chars().count() > 38 {
+                summary = summary.chars().take(35).collect::<String>() + "…";
+            }
+            let live = matches!(r.status.as_str(), "pending" | "queued" | "claimed" | "running" | "waiting-for-approval");
+            let rid = r.id.clone();
+            let mut row_el = row().key(format!("automation-run-row-{}", r.id))
+                .w_full()
+                .px(6.0)
+                .py(6.0)
+                .gap(8.0)
+                .items_center()
+                .child({
+                    let (icon, icon_kind) = automation_status_icon(&r.status, true);
+                    let icon_color = match icon_kind {
+                        "succeeded" => crate::theme::c("#22c55e"),
+                        "failed" => crate::theme::c("#f59e0b"),
+                        "running" => crate::theme::c("#3b82f6"),
+                        _ => k.c.text_muted,
+                    };
+                    rune::icon(icon, 15.0).color(icon_color)
+                })
+                .child(
+                    el().key(format!("automation-run-label-{}", r.id)).grow(1.0).child(
+                        text(format!("{} · {}", status_label(&r.status), summary)).font(type_::LABEL).color(k.c.text_base),
+                    ),
+                );
+            if live {
+                row_el = row_el.child(
+                    el().key(format!("automation-run-cancel-{}", r.id))
+                        .role("button")
+                        .label("Cancel run")
+                        .size(20.0, 20.0)
+                        .center()
+                        .radius(4.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 10.0).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            let _ = s;
+                            crate::commands::send(crate::commands::ShellCommand::CancelAutomationRun(rid.clone()));
+                        }),
+                );
+            }
+            run_rows.push(row_el.into());
+        }
+    }
 
     row().key("automation-detail")
         // rune does not propagate the parent's grow width into nested rows; the
@@ -2950,7 +2995,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                         .child(automation_detail_group("status", "Status", status_rows, k))
                         .child(automation_detail_group("details", "Details", detail_rows, k))
                         .child(automation_detail_group("memory", "Memory", vec![memory_box], k))
-                        .child(automation_detail_group("runs", "Previous runs", vec![run_row], k)),
+                        .child(automation_detail_group("runs", "Previous runs", run_rows, k)),
                 ),
         )
         .into()
