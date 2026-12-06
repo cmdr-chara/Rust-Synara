@@ -112,9 +112,8 @@ pub fn start(handle: AppHandle<ShellState>) {
                 handle.update(move |s, _tx| {
                     state::apply_snapshot(s, &snap);
                 });
-                if let Some(tid) = first_thread {
-                    crate::commands::send(crate::commands::ShellCommand::OpenThread(tid));
-                }
+                // upstream boots to the empty-thread home; no thread is auto-selected.
+                let _ = first_thread;
             }
             if let Ok(test_msg) = std::env::var("SYNARA_TEST_SEND") {
                 std::thread::spawn(move || {
