@@ -555,13 +555,20 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     strip
 }
 
-fn hero_pixels() -> &'static rune::Pixels {
+fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     use std::sync::OnceLock;
-    static P: OnceLock<rune::Pixels> = OnceLock::new();
-    P.get_or_init(|| {
-        // pre-dithered upstream temple scene (amber halftone dots on transparent),
-        // generated offline from apps/web/public/chat/empty-chat-scene.jpg
-        let raw = include_bytes!("../assets/hero-dots.png");
+    static DARK: OnceLock<rune::Pixels> = OnceLock::new();
+    static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
+    // pre-dithered upstream temple scene (halftone dots on transparent),
+    // generated offline from apps/web/public/chat/empty-chat-scene.jpg;
+    // the light variant recolors dots dark-amber for contrast on light surfaces.
+    let cell = if dark { &DARK } else { &LIGHT };
+    cell.get_or_init(|| {
+        let raw = if dark {
+            include_bytes!("../assets/hero-dots.png").as_slice()
+        } else {
+            include_bytes!("../assets/hero-dots-light.png").as_slice()
+        };
         let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
         rune::Pixels::from_rgba(w, h, rgba)
     })
@@ -581,7 +588,7 @@ fn hero(s: &ShellState, k: &Kit) -> El {
         .child(
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(hero_pixels(), rune::SurfaceFit::Fill),
+                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
         )
         .child(
             col().key("hero-inner")
@@ -590,13 +597,13 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                 .center()
                 .child(
                     rune::icon(&crate::logo::SYNARA_LOGO, 30.0)
-                        .color(crate::theme::c("#f5f5f5")),
+                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
                     text(question)
                         .font(rune::TextStyle::new(20.0, 500.0))
-                        .color(crate::theme::c("#f5f5f5")),
+                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
                 ),
         )
 }
