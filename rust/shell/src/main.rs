@@ -2314,14 +2314,18 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(settings_row("Command Code", "Connected", k))
             .into(),
         "models" => {
-            let mut mc = col().key("sb-models").gap(2.0);
+            let mut rows: Vec<El> = Vec::new();
             for m in s_models.iter().take(20) {
-                mc = mc.child(settings_row(&m.slug, &m.provider, k));
+                rows.push(settings_row(&m.slug, &m.provider, k));
             }
             if s_models.is_empty() {
-                mc = mc.child(settings_row("No models", "Connect a provider", k));
+                rows.push(settings_row("No models", "Connect a provider", k));
             }
-            mc.into()
+            col().key("sb-models-wrap")
+                .gap(4.0)
+                .child(set_subhead("Available models", k))
+                .child(set_card("sb-models-card", k, rows))
+                .into()
         }
         "skills" => col().key("sb-skills")
             .gap(4.0)
