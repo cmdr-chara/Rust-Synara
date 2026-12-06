@@ -965,34 +965,46 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         )
         .child(el().key("inbox-gap").h(14.0))
         .child(
-            row().key("inbox-tabs")
-                .gap(18.0)
-                .child(
-                    row().key("inbox-tab-today")
-                        .gap(6.0)
-                        .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
-                        .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
-                )
-                .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
-        )
-        .child(el().key("inbox-gap-2").h(8.0))
-        .child(
-            row().key("inbox-add")
+            col().key("inbox-card")
                 .w_full()
-                .max_w(560.0)
-                .px(12.0)
+                .max_w(640.0)
+                .px(14.0)
                 .py(10.0)
-                .gap(8.0)
-                .items_center()
+                .gap(10.0)
                 .radius(10.0)
-                .border(1.0, k.c.border_base)
                 .fill(k.c.layer_01)
-                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
                 .child(
-                    text("Add a task for today, or press Tab to hand it to an agent")
-                        .font(type_::LABEL)
-                        .color(k.c.text_muted),
+                    row().key("inbox-tabs")
+                        .w_full()
+                        .items_center()
+                        .child(
+                            row().key("inbox-tab-today")
+                                .gap(6.0)
+                                .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
+                                .child(text("0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                        )
+                        .child(el().key("inbox-tabs-spacer").grow(1.0))
+                        .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
+                )
+                .child(
+                    row().key("inbox-add")
+                        .w_full()
+                        .py(6.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
+                        .child(
+                            text("Add a task for today, or press Tab to hand it to an agent")
+                                .font(type_::LABEL)
+                                .color(k.c.text_muted),
+                        ),
                 ),
+        )
+        .child(el().key("inbox-gap-3").h(32.0))
+        .child(
+            text("Sign in to automatically save private recaps across your devices.")
+                .font(type_::LABEL)
+                .color(k.c.text_muted),
         )
         .into()
 }
