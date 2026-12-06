@@ -1453,7 +1453,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .items_start()
                 .child(
                     col().key("inbox-card")
-                        .w(560.0)
+                        .w(300.0)
                         .px(14.0)
                         .py(10.0)
                         .gap(10.0)
@@ -1496,25 +1496,79 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(
                     col().key("inbox-right-col")
-                        .w(340.0)
+                        .w(480.0)
                         .gap(12.0)
                         .child(
                             col().key("inbox-recap-card")
                                 .w_full()
                                 .px(14.0)
                                 .py(12.0)
+                                .gap(8.0)
                                 .radius(10.0)
                                 .fill(k.c.layer_01)
                                 .child(
-                                    text("Nothing ran yet today. This fills in as your agents work.")
-                                        .font(type_::LABEL)
-                                        .color(k.c.text_muted)
-                                        .w(300.0)
-                                        .wrap(),
+                                    row().key("inbox-recap-head")
+                                        .w_full()
+                                        .items_start()
+                                        .child(
+                                            el().key("inbox-recap-text").shrink().child(
+                                                text("Nothing ran yet today. This fills in as your agents work.")
+                                                    .font(type_::LABEL)
+                                                    .color(k.c.text_muted)
+                                                    .w(300.0)
+                                                    .wrap(),
+                                            ),
+                                        )
+                                        .child(el().key("inbox-recap-spacer").grow(1.0)),
+                                )
+                                .child(
+                                    row().key("inbox-day-header")
+                                        .w_full()
+                                        .items_center()
+                                        .child(text("Your day so far".to_string()).font(type_::LABEL).color(k.c.text_base))
+                                        .child(el().key("inbox-day-spacer").grow(1.0))
+                                        .child(text("0 prompts".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                )
+                                .child(
+                                    // upstream: a light bar-line activity chart; empty day renders
+                                    // as a quiet baseline of small bars.
+                                    row().key("inbox-day-chart")
+                                        .w_full()
+                                        .h(48.0)
+                                        .gap(3.0)
+                                        .items_end()
+                                        .child(el().key("c1").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c2").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c3").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c4").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c5").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c6").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c7").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03))
+                                        .child(el().key("c8").grow(1.0).h(3.0).radius(1.5).fill(k.c.layer_03)),
                                 ),
                         )
                         .child(
-                            col().key("inbox-usage-card")
+                            row().key("inbox-mini-cards")
+                                .w_full()
+                                .gap(12.0)
+                                .child(
+                                    col().key("inbox-yesterday-card")
+                                        .w(160.0)
+                                        .px(12.0)
+                                        .py(10.0)
+                                        .gap(4.0)
+                                        .radius(10.0)
+                                        .fill(k.c.layer_01)
+                                        .child(text("Yesterday you used".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(
+                                            row().key("inbox-yesterday-tokens").gap(5.0).items_center()
+                                                .child(rune::icon(&rune_kit::glyphs::SPARKLE, 11.0).color(k.c.text_base))
+                                                .child(text("0 tokens".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                        )
+                                        .child(text("No prompts yet".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                )
+                                .child(
+            col().key("inbox-usage-card")
                                 .w_full()
                                 .px(14.0)
                                 .py(12.0)
@@ -1560,6 +1614,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .child(
                                             text("Resets in 20h 16m").font(type_::LABEL).color(k.c.text_muted),
                                         ),
+                                ),
                                 ),
                         ),
                 ),
