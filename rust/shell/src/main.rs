@@ -2287,12 +2287,10 @@ fn list_section_surface(
         .items_center()
         .gap(6.0)
         .child(if let Some(ic) = main_icon {
-            el().key(format!("{key}-icon-circle"))
-                .size(34.0, 34.0)
-                .radius(17.0)
-                .border(1.0, k.c.border_base)
+            // upstream: plain large muted glyph, no circle (automations empty state)
+            el().key(format!("{key}-icon-plain"))
                 .center()
-                .child(rune::icon(ic, 16.0).color(k.c.text_muted))
+                .child(rune::icon(ic, 30.0).color(k.c.text_muted))
                 .into()
         } else {
             el().key(format!("{key}-icon-none")).h(0.0).into()
@@ -2404,7 +2402,7 @@ fn automations_surface(dark: bool, k: &Kit) -> El {
         &[],
         Some(&rune_kit::glyphs::CLOCK),
         "Automations",
-        "Pick an automation in the panel to see its runs, or\nschedule a new one.",
+        "Pick an automation in the panel to see its runs, or schedule a new one.",
         Some("New automation"),
         false,
         dark,
