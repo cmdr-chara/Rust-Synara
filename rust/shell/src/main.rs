@@ -1193,6 +1193,30 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 ),
         );
     }
+    if s.surface == "synbot" {
+        // upstream: the SynBot chrome carries the model chip top-right
+        // (the composer is a slim pill without one).
+        bar = bar.child(
+            el().key("synbot-model-chip")
+                .role("button")
+                .label("Change model")
+                .h(24.0)
+                .px(6.0)
+                .center()
+                .radius(6.0)
+                .on_press(|s: &mut ShellState| {
+                    s.picker_open = !s.picker_open;
+                })
+                .child(
+                    row().key("synbot-model-chip-row")
+                        .gap(5.0)
+                        .items_center()
+                        .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 13.0).color(k.c.text_muted))
+                        .child(text("Adaptive".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                ),
+        );
+    }
     // upstream top-right cluster: layout/panel toggles; the last one toggles
     // the Environment panel (upstream: environment icon button).
     let icons: [&'static rune::Icon; 3] = [
