@@ -110,6 +110,23 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
     });
 }
 
+fn model_selection(handle: &AppHandle<ShellState>) -> Value {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let found = s
+            .models
+            .iter()
+            .find(|m| m.slug == s.model_slug)
+            .or_else(|| s.models.first());
+        let v = match found {
+            Some(m) => json!({"provider": m.provider, "model": m.slug}),
+            None => json!({"provider": "commandcode", "model": s.model_slug}),
+        };
+        let _ = tx.send(v);
+    });
+    rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
+}
+
 fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
     let tid = handle_thread_target(handle);
     let tid = match tid {
@@ -131,6 +148,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
         },
         "runtimeMode": "full-access",
         "interactionMode": "default",
+        "modelSelection": model_selection(handle),
         "createdAt": now_iso(),
     });
     // optimistic: upstream renders the user bubble immediately on send
@@ -204,6 +222,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
     for key in ["branch", "worktreePath", "associatedWorktreePath", "associatedWorktreeBranch", "associatedWorktreeRef"] {
         create[key] = Value::Null;
     }
+    create["modelSelection"] = model_selection(handle);
     let result = client.call_result("orchestration.dispatchCommand", create);
     match result {
         Ok(Some(_)) => {
