@@ -125,6 +125,7 @@ mod state {
         pub automation_prompt_input: rune::TextEdit,
         pub task_input: rune::TextEdit,
         pub inbox_input: rune::TextEdit,
+        pub review_comment_input: rune::TextEdit,
         pub recap_top_model: String,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_hour_prompts: Vec<i64>,
@@ -358,6 +359,7 @@ mod state {
             automation_prompt_input: rune::TextEdit::new(""),
             task_input: rune::TextEdit::new(""),
             inbox_input: rune::TextEdit::new(""),
+                review_comment_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
             recap_hour_tokens: Vec::new(),
             recap_hour_prompts: Vec::new(),
@@ -2868,6 +2870,29 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         }))
                                 )
                                 .child(text(truncate_chars(&s.review_detail_repo_line, 60)).font(type_::LABEL).color(k.c.text_muted))
+                                .child(el().key("cr-detail-row1-spacer").grow(1.0))
+                                .child(if s.review_detail_state == "open" && !s.review_detail_is_draft {
+                                    let sel = s.review_selected.clone().unwrap_or_default();
+                                    el().key("cr-merge-btn")
+                                        .role("button")
+                                        .label("Merge pull request".to_string())
+                                        .px(12.0)
+                                        .py(4.0)
+                                        .radius(12.0)
+                                        .fill(if s.dark_theme { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
+                                        .on_press(move |s: &mut ShellState| {
+                                            let parts: Vec<&str> = sel.splitn(3, ':').collect();
+                                            if parts.len() == 3 {
+                                                if let Ok(num) = parts[2].parse::<i64>() {
+                                                    crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, "merge".into(), "pullRequest".into()));
+                                                }
+                                            }
+                                        })
+                                        .child(text("Merge").font(rune::TextStyle::new(12.0, 500.0)).color(if s.dark_theme { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
+                                        .into()
+                                } else {
+                                    el().key("cr-merge-none").h(0.0).into()
+                                })
                         )
                         .child(text(s.review_detail_title.clone()).font(rune::TextStyle::new(22.0, 600.0)).color(k.c.text_base).w(520.0).wrap())
                         .child(text(truncate_chars(&format!("{} · {} · {}", s.review_detail_author, s.review_detail_created, s.review_detail_branches), 110)).font(type_::LABEL).color(k.c.text_muted).w(520.0).wrap())
@@ -2965,6 +2990,67 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .child(rune_kit::Markdown::new(cm.body.clone()).build(k)),
                                 );
                             }
+                            cs = cs.child(
+                                row().key("cr-comment-composer")
+                                    .w_full()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .pt(8.0)
+                                    .child(
+                                        el().key("cr-comment-input-wrap")
+                                            .grow(1.0)
+                                            .px(10.0)
+                                            .py(6.0)
+                                            .radius(8.0)
+                                            .border(1.0, k.c.border_base)
+                                            .child(
+                                                rune::text_input(&s.review_comment_input, type_::LABEL)
+                                                    .key("cr-comment-input")
+                                                    .grow(1.0)
+                                                    .placeholder("Add a comment", k.c.text_muted)
+                                                    .on_edit(|s: &mut ShellState| &mut s.review_comment_input)
+                                                    .on_submit(|s: &mut ShellState, _tx| {
+                                                        let body = s.review_comment_input.text.clone();
+                                                        if !body.trim().is_empty() {
+                                                            s.review_comment_input = rune::TextEdit::new("");
+                                                            if let Some(sel) = s.review_selected.clone() {
+                                                                let parts: Vec<&str> = sel.splitn(3, ':').collect();
+                                                                if parts.len() == 3 {
+                                                                    if let Ok(num) = parts[2].parse::<i64>() {
+                                                                        crate::commands::send(crate::commands::ShellCommand::ReviewCommentPost(parts[0].to_string(), parts[1].to_string(), num, body, "pullRequest".into()));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    })
+                                                    .into(),
+                                            ),
+                                    )
+                                    .child(
+                                        el().key("cr-comment-send")
+                                            .role("button")
+                                            .label("Comment".to_string())
+                                            .px(12.0)
+                                            .py(5.0)
+                                            .radius(8.0)
+                                            .fill(k.c.layer_02)
+                                            .on_press(|s: &mut ShellState| {
+                                                let body = s.review_comment_input.text.clone();
+                                                if !body.trim().is_empty() {
+                                                    s.review_comment_input = rune::TextEdit::new("");
+                                                    if let Some(sel) = s.review_selected.clone() {
+                                                        let parts: Vec<&str> = sel.splitn(3, ':').collect();
+                                                        if parts.len() == 3 {
+                                                            if let Ok(num) = parts[2].parse::<i64>() {
+                                                                crate::commands::send(crate::commands::ShellCommand::ReviewCommentPost(parts[0].to_string(), parts[1].to_string(), num, body, "pullRequest".into()));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            })
+                                            .child(text("Comment").font(rune::TextStyle::new(12.0, 500.0)).color(k.c.text_base)),
+                                    ),
+                            );
                             cs
                         }
                         })

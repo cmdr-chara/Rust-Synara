@@ -25,6 +25,8 @@ pub enum ShellCommand {
     FetchCodeReview,
     FetchReviewDetail(String, String, i64, String),
     FetchReviewDiff(String, String, i64),
+    ReviewAction(String, String, i64, String, String),
+    ReviewCommentPost(String, String, i64, String, String),
     PinReview(String, String, i64, bool),
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
@@ -735,7 +737,20 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
                 ShellCommand::FetchReviewDetail(p, r, n, k) => fetch_review_detail(&client, &handle, &p, &r, n, &k),
-                ShellCommand::FetchReviewDiff(p, r, n) => {
+                ShellCommand::ReviewCommentPost(p, r, n, body, kind) => {
+        let payload = serde_json::json!({"projectId": p, "repository": r, "number": n, "body": body});
+        if client.call_result("pullRequests.comment", payload).is_ok() {
+            fetch_review_detail(&client, &handle, &p, &r, n, &kind);
+        }
+    },
+    ShellCommand::ReviewAction(p, r, n, act, kind) => {
+        let payload = serde_json::json!({"projectId": p, "repository": r, "number": n, "action": act, "mergeMethod": "merge"});
+        if client.call_result("pullRequests.action", payload).is_ok() {
+            fetch_review_detail(&client, &handle, &p, &r, n, &kind);
+            fetch_code_review(&client, &handle);
+        }
+    },
+    ShellCommand::FetchReviewDiff(p, r, n) => {
         let payload = serde_json::json!({"projectId": p, "repository": r, "number": n});
         let mut patch = String::new();
         let mut truncated = false;
