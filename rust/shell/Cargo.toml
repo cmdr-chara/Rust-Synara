@@ -38,4 +38,5 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "89d
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }
 
 [profile.dev]
-debug = 1
+debug = 0
+strip = true

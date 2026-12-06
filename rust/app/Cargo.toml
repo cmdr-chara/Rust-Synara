@@ -75,3 +75,7 @@ ort = "2.0.0-rc.15"
 tokenizers = "0.21.1"
 
 [workspace]
+
+[profile.dev]
+debug = 0
+strip = true
