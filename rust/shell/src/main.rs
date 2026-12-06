@@ -1942,8 +1942,27 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 for pair in rows.chunks(2) {
                     let mut r = row().key(format!("lgrid-{key}-{}", pair[0].0)).w_full();
                     for (kkey, label) in pair {
+                        // upstream grid cells: label followed closely by the switch.
+                        let on = get(kkey);
+                        let kk: &'static str = kkey;
                         r = r.child(
-                            el().key(format!("lcell-{kkey}")).w(250.0).child(trow(kkey, label)),
+                            el().key(format!("lcell-{kkey}")).w(250.0).child(
+                                row().key(format!("ltg-{kkey}"))
+                                    .py(5.0)
+                                    .gap(10.0)
+                                    .items_center()
+                                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                                    .child(
+                                        rune_kit::Switch::new(on)
+                                            .label(*label)
+                                            .hide_label()
+                                            .on_toggle(move |s: &mut ShellState| {
+                                                let cur = s.settings_toggles.get(kk).copied().unwrap_or(false);
+                                                s.settings_toggles.insert(kk.to_string(), !cur);
+                                            })
+                                            .build(k),
+                                    ),
+                            ),
                         );
                     }
                     g = g.child(r);
@@ -1953,7 +1972,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let env_card = card("env", vec![
                 trow("env-open-default", "Open by default"),
                 el().key("lenv-cap").w_full().pb(4.0).child(
-                    text("Open the chat Environment panel automatically on normal threads. When off, the panel stays closed until you open it. Your last open/close also updates this preference.".to_string()).w_full()
+                    text("Open the chat Environment panel automatically on normal threads. When off, the panel stays closed until you open it. Your last open/close also updates this preference.".to_string()).wrap()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
@@ -1972,19 +1991,19 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let topbar_card = card("topbar", vec![
                 trow("topbar-thread-tabs", "Thread tabs"),
                 el().key("ltb-cap1").w_full().pb(4.0).child(
-                    text("Show open threads as tabs in the chat header. Turn off to show only the current thread's title.".to_string()).w_full()
+                    text("Show open threads as tabs in the chat header. Turn off to show only the current thread's title.".to_string()).wrap()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
                 trow("topbar-handoff", "Hand off"),
                 el().key("ltb-cap2").w_full().pb(4.0).child(
-                    text("Show the Hand off button in the chat top bar. Handoff stays available from a thread's sidebar menu and the composer's model picker.".to_string()).w_full()
+                    text("Show the Hand off button in the chat top bar. Handoff stays available from a thread's sidebar menu and the composer's model picker.".to_string()).wrap()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
                 trow("topbar-project-actions", "Project actions"),
                 el().key("ltb-cap3").w_full().pb(4.0).child(
-                    text("Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.".to_string()).w_full()
+                    text("Show the selected project's actions in the chat top bar. When off, actions still run from their keybindings and the Environment panel's Actions section.".to_string()).wrap()
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_muted),
                 ),
