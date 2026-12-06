@@ -93,13 +93,24 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             (prompts, tokens)
         }).unwrap_or((0, 0))
     };
-    let (tp, tt) = extract(today);
+    let (tp, tt) = extract(today.clone());
     let (yp, yt) = extract(yesterday);
+    // dominant model across the day, for "mostly with <model>" upstream copy
+    let top_model = today
+        .as_ref()
+        .and_then(|v| v.get("models"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|ms| ms.first())
+        .and_then(|m| m.get("model").or_else(|| m.get("name")))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
     handle.update(move |s, _tx| {
         s.recap_today_prompts = tp;
         s.recap_today_tokens = tt;
         s.recap_yesterday_prompts = yp;
         s.recap_yesterday_tokens = yt;
+        s.recap_top_model = top_model;
     });
 }
 

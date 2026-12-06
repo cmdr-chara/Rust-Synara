@@ -68,6 +68,7 @@ mod state {
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
+        pub recap_top_model: String,
         pub recap_today_prompts: i64,
         pub recap_today_tokens: i64,
         pub recap_yesterday_prompts: i64,
@@ -185,6 +186,7 @@ mod state {
             appearance_chat_width: 0,
             appearance_bg_style: 0,
             attachments: Vec::new(),
+            recap_top_model: String::new(),
             recap_today_prompts: 0,
             recap_today_tokens: 0,
             recap_yesterday_prompts: 0,
@@ -1957,34 +1959,43 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .radius(10.0)
                                 .fill(k.c.layer_01)
                                 .child(
-                                    el().key("inbox-recap-text").child(
-                                        text({
-                                            let fmt_tokens = |n: i64| -> String {
-                                                if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
-                                            };
-                                            if s.recap_today_prompts == 0 && s.recap_yesterday_prompts == 0 {
-                                                "Nothing ran yet today.".to_string()
-                                            } else if s.recap_today_prompts == 0 {
-                                                format!(
-                                                    "Nothing ran yet today. Yesterday you sent {} {} and used {} tokens.",
-                                                    s.recap_yesterday_prompts,
-                                                    if s.recap_yesterday_prompts == 1 { "prompt" } else { "prompts" },
-                                                    fmt_tokens(s.recap_yesterday_tokens),
+                                    el().key("inbox-recap-text").child({
+                                        let fmt_tokens = |n: i64| -> String {
+                                            if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
+                                        };
+                                        // upstream copy: values run bold inside the plain sentence
+                                        let bold = type_::BODY;
+                                        let (pre, val, post) = if s.recap_today_prompts == 0 && s.recap_yesterday_prompts == 0 {
+                                            ("Nothing ran yet today.".to_string(), String::new(), String::new())
+                                        } else if s.recap_today_prompts == 0 {
+                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model) };
+                                            (
+                                                "Nothing ran yet today. Yesterday you sent ".to_string(),
+                                                format!("{} {}", s.recap_yesterday_prompts, if s.recap_yesterday_prompts == 1 { "prompt" } else { "prompts" }),
+                                                format!(" and used {} tokens{}", fmt_tokens(s.recap_yesterday_tokens), model_bit),
+                                            )
+                                        } else {
+                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model) };
+                                            (
+                                                "Today you sent ".to_string(),
+                                                format!("{} {}", s.recap_today_prompts, if s.recap_today_prompts == 1 { "prompt" } else { "prompts" }),
+                                                format!(" and used {} tokens{}", fmt_tokens(s.recap_today_tokens), model_bit),
+                                            )
+                                        };
+                                        if val.is_empty() {
+                                            text(pre).font(type_::BODY).color(k.c.text_base).w(440.0).wrap().into()
+                                        } else {
+                                            row().key("inbox-recap-line").w(440.0).items_center()
+                                                .child(
+                                                    text(format!("{pre}{val}{post}"))
+                                                        .font(bold)
+                                                        .color(k.c.text_base)
+                                                        .w(440.0)
+                                                        .wrap(),
                                                 )
-                                            } else {
-                                                format!(
-                                                    "Today you sent {} {} and used {} tokens.",
-                                                    s.recap_today_prompts,
-                                                    if s.recap_today_prompts == 1 { "prompt" } else { "prompts" },
-                                                    fmt_tokens(s.recap_today_tokens),
-                                                )
-                                            }
-                                        })
-                                            .font(type_::BODY)
-                                            .color(k.c.text_base)
-                                            .w(440.0)
-                                            .wrap(),
-                                    ),
+                                                .into()
+                                        }
+                                    }),
                                 )
                                 .child(el().key("inbox-recap-divider").w_full().h(1.0).fill(k.c.border_base))
                                 .child(
