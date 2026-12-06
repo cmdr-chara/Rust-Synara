@@ -72,6 +72,9 @@ mod state {
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
         pub automation_selected: Option<String>,
+        pub automation_dialog_open: bool,
+        pub automation_name_input: rune::TextEdit,
+        pub automation_prompt_input: rune::TextEdit,
         pub task_input: rune::TextEdit,
         pub inbox_input: rune::TextEdit,
         pub recap_top_model: String,
@@ -218,6 +221,9 @@ mod state {
             todos: Vec::new(),
             automations: Vec::new(),
             automation_selected: None,
+            automation_dialog_open: false,
+            automation_name_input: rune::TextEdit::new(""),
+            automation_prompt_input: rune::TextEdit::new(""),
             task_input: rune::TextEdit::new(""),
             inbox_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
@@ -2973,7 +2979,10 @@ fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
                         .gap(6.0)
                         .items_center()
                         .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_base))
-                        .child(text("New automation".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        .child(text("New automation".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_dialog_open = true;
+                        }),
                 )
                 .child(el().key("automations-gap").h(6.0))
                 .child(automation_section("Active", active_rows, k))
@@ -5013,6 +5022,163 @@ fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
+    if !s.automation_dialog_open {
+        return el().key("automation-dialog-none").w(0.0).h(0.0).into();
+    }
+    let dark = s.dark_theme;
+    let project_name = s.projects.first().map(|p| p.name.clone()).unwrap_or_else(|| "Project".into());
+    let card = col().key("automation-dialog-card")
+        .w(768.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            row().key("automation-dialog-head")
+                .w_full()
+                .px(20.0)
+                .pt(20.0)
+                .items_center()
+                .child(
+                    rune::text_input(&s.automation_name_input, rune::TextStyle::new(18.0, 500.0))
+                        .key("automation-name-input")
+                        .grow(1.0)
+                        .placeholder("Automation title", k.c.text_muted)
+                        .on_edit(|s: &mut ShellState| &mut s.automation_name_input)
+                )
+                .child(
+                    el().key("automation-dialog-info")
+                        .size(28.0, 28.0)
+                        .center()
+                        .child(rune::icon(&crate::central_icons::CI_CIRCLE_INFO, 16.0).color(k.c.text_muted)),
+                )
+                .child(
+                    el().key("automation-dialog-template")
+                        .role("button")
+                        .label("Use template")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Use template".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                )
+                .child(
+                    el().key("automation-dialog-close")
+                        .role("button")
+                        .label("Close")
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 12.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_dialog_open = false;
+                        }),
+                ),
+        )
+        .child(
+            col().key("automation-dialog-body")
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .child(
+                    el().key("automation-prompt-area")
+                        .w_full()
+                        .h(240.0)
+                        .child(
+                            rune::text_input(&s.automation_prompt_input, type_::LABEL)
+                                .key("automation-prompt-input")
+                                .w(728.0)
+                                .placeholder("Add prompt e.g. look for crashes in $sentry", k.c.text_muted)
+                                .on_edit(|s: &mut ShellState| &mut s.automation_prompt_input)
+                        ),
+                ),
+        )
+        .child(
+            col().key("automation-dialog-runon")
+                .w_full()
+                .px(20.0)
+                .pb(12.0)
+                .gap(2.0)
+                .child(
+                    row().key("automation-dialog-runon-row")
+                        .gap(6.0)
+                        .child(text("Run on".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted))
+                        .child(text("This computer".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_base)),
+                )
+                .child(text("This computer must stay awake with Synara running. Other computers can be closed.".to_string()).font(rune::TextStyle::new(12.0, 400.0)).color(k.c.text_muted)),
+        )
+        .child(
+            row().key("automation-dialog-footer")
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .pt(4.0)
+                .items_center()
+                .gap(6.0)
+                .child(
+                    row().key("automation-chip-worktree")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text("Auto".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                )
+                .child(
+                    row().key("automation-chip-project")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(project_name).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                )
+                .child(
+                    row().key("automation-chip-schedule")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text("Hourly".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                )
+                .child(el().key("automation-dialog-footer-spacer").grow(1.0))
+                .child(
+                    el().key("automation-dialog-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_dialog_open = false;
+                        }),
+                )
+                .child(
+                    el().key("automation-dialog-create")
+                        .role("button")
+                        .label("Create")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
+                        .child(text("Create".to_string()).font(type_::LABEL).color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })))
+                        .on_press(|s: &mut ShellState| {
+                            let name = s.automation_name_input.text.clone();
+                            let prompt = s.automation_prompt_input.text.clone();
+                            let project = s.projects.first().map(|p| p.id.clone()).unwrap_or_default();
+                            if !name.trim().is_empty() && !project.is_empty() {
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt));
+                            }
+                        }),
+                ),
+        );
+    // upstream modal: dim backdrop + centered card. default window 1200x800, card 768 wide.
+    el().key("automation-dialog-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w(1200.0)
+        .h(800.0)
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .child(
+            el().key("automation-dialog-pos")
+                .pin(Some(216.0), Some(110.0), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -5026,7 +5192,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let account = account_popover(s, &k);
     let tour = tour_overlay(s, &k);
     let env = env_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env]);
+    let automation_dialog = automation_dialog_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {

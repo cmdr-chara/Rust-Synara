@@ -24,6 +24,7 @@ pub enum ShellCommand {
     FetchAutomations,
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
+    CreateAutomation(String, String, String),
     CreateTodo(String),
     ToggleTodo(String, bool),
 }
@@ -259,6 +260,31 @@ fn run_automation_now(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: 
     }
 }
 
+fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str, name: &str, prompt: &str) {
+    let payload = serde_json::json!({
+        "projectId": project_id,
+        "name": name.trim(),
+        "prompt": prompt,
+        "schedule": {"type": "interval", "everySeconds": 3600},
+        "enabled": true,
+        "modelSelection": {"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"},
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "worktreeMode": "auto",
+        "mode": "standalone",
+        "stopAfterConsecutiveFailures": 3,
+        "acknowledgedRisks": [],
+    });
+    if client.call_result("automation.create", payload).ok().flatten().is_some() {
+        handle.update(|s, _tx| {
+            s.automation_dialog_open = false;
+            s.automation_name_input = rune::TextEdit::new("");
+            s.automation_prompt_input = rune::TextEdit::new("");
+        });
+        fetch_automations(client, handle);
+    }
+}
+
 fn fetch_automations(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     if let Ok(Some(v)) = client.call_result("automation.list", serde_json::json!({})) {
         let rows = parse_automations(v);
@@ -432,6 +458,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
+                ShellCommand::CreateAutomation(project, name, prompt) => create_automation(&client, &handle, &project, &name, &prompt),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {
