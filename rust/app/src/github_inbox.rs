@@ -122,16 +122,34 @@ pub(crate) fn graphql_host(
 }
 
 fn graphql(query: &str, vars: &[String], cwd: &str) -> Result<Value, String> {
-    let mut args: Vec<String> = vec![
-        "api".into(),
-        "graphql".into(),
-        "--hostname".into(),
-        GITHUB_HOST.into(),
-        "-f".into(),
-        format!("query={query}"),
-    ];
-    args.extend(vars.iter().cloned());
-    gh_json(&args, cwd)
+    let build = |q: &str| {
+        let mut args: Vec<String> = vec![
+            "api".into(),
+            "graphql".into(),
+            "--hostname".into(),
+            GITHUB_HOST.into(),
+            "-f".into(),
+            format!("query={q}"),
+        ];
+        args.extend(vars.iter().cloned());
+        args
+    };
+    match gh_json(&build(query), cwd) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // Tokens without read:org cannot select Team.slug; retry once with the
+            // team fragment stripped so review listing still works (team review
+            // requests are simply absent for those tokens).
+            if (e.contains("INSUFFICIENT_SCOPES") || e.contains("read:org"))
+                && query.contains("... on Team { slug }")
+            {
+                let stripped = query.replace("... on Team { slug }", "");
+                gh_json(&build(&stripped), cwd)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

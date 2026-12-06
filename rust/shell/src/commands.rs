@@ -22,6 +22,7 @@ pub enum ShellCommand {
     FetchRecap,
     FetchTodos,
     FetchAutomations,
+    FetchCodeReview,
     SetAutomationEnabled(String, bool),
     RunAutomationNow(String),
     CreateAutomation(String, String, String, String, String, String, String, String, String, i32, i64, String, String),
@@ -408,6 +409,66 @@ fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, proje
     }
 }
 
+fn parse_iso_seconds(iso: &str) -> Option<i64> {
+    // "YYYY-MM-DDTHH:MM:SS..." UTC — days-from-civil (Howard Hinnant inverse)
+    if iso.len() < 19 { return None; }
+    let y: i64 = iso.get(0..4)?.parse().ok()?;
+    let m: i64 = iso.get(5..7)?.parse().ok()?;
+    let d: i64 = iso.get(8..10)?.parse().ok()?;
+    let hh: i64 = iso.get(11..13)?.parse().ok()?;
+    let mm: i64 = iso.get(14..16)?.parse().ok()?;
+    let ss: i64 = iso.get(17..19)?.parse().ok()?;
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn relative_time(iso: &str) -> String {
+    // compact upstream-style relative label: 5m / 3h / 2d / 4w
+    let then = parse_iso_seconds(iso).unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let delta = (now - then).max(0);
+    if delta < 3600 { format!("{}m", (delta / 60).max(1)) }
+    else if delta < 86400 { format!("{}h", delta / 3600) }
+    else if delta < 86400 * 7 { format!("{}d", delta / 86400) }
+    else { format!("{}w", delta / (86400 * 7)) }
+}
+
+fn fetch_code_review(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(v)) = client.call_result("githubInbox.list", serde_json::json!({})) {
+        let mut rows = Vec::new();
+        if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+            for it in items {
+                let author = it.get("author").and_then(|a| a.get("login")).and_then(|x| x.as_str())
+                    .or_else(|| it.get("author").and_then(|x| x.as_str()))
+                    .unwrap_or("").to_string();
+                let ts = it.get("updatedAt").and_then(|x| x.as_str())
+                    .or_else(|| it.get("createdAt").and_then(|x| x.as_str()))
+                    .unwrap_or("");
+                rows.push(crate::state::ReviewRow {
+                    number: it.get("number").and_then(|x| x.as_i64()).unwrap_or(0),
+                    title: it.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    author,
+                    time_display: relative_time(ts),
+                    state: it.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    kind: it.get("kind").and_then(|x| x.as_str()).unwrap_or("pullRequest").to_string(),
+                    is_draft: it.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
+                    pinned: it.get("isPinned").and_then(|x| x.as_bool()).unwrap_or(false),
+                });
+            }
+        }
+        rows.sort_by(|a, b| b.number.cmp(&a.number));
+        handle.update(move |s, _tx| {
+            s.review_items = rows;
+        });
+    }
+}
+
 fn fetch_automations(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     if let Ok(Some(v)) = client.call_result("automation.list", serde_json::json!({})) {
         let rows = parse_automations(v);
@@ -579,6 +640,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchRecap => fetch_recap(&client, &handle),
                 ShellCommand::FetchTodos => fetch_todos(&client, &handle),
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
+                ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
                 ShellCommand::SetAutomationEnabled(id, enabled) => set_automation_enabled(&client, &handle, &id, enabled),
                 ShellCommand::RunAutomationNow(id) => run_automation_now(&client, &handle, &id),
                 ShellCommand::CreateAutomation(project, name, prompt, kind, worktree, mode, runtime, iterations, model, day, interval, cron, once_at) => create_automation(&client, &handle, &project, &name, &prompt, &kind, &worktree, &mode, &runtime, &iterations, &model, day, interval, &cron, &once_at),

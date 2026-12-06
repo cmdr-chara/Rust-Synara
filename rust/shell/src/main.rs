@@ -71,6 +71,7 @@ mod state {
         pub attachments: Vec<String>,
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
+        pub review_items: Vec<ReviewRow>,
         pub automation_selected: Option<String>,
         pub automation_dialog_open: bool,
         pub automation_delete_confirm: Option<String>,
@@ -214,6 +215,18 @@ mod state {
     }
 
     #[derive(Clone)]
+    pub struct ReviewRow {
+        pub number: i64,
+        pub title: String,
+        pub author: String,
+        pub time_display: String,
+        pub state: String,
+        pub kind: String,
+        pub is_draft: bool,
+        pub pinned: bool,
+    }
+
+    #[derive(Clone)]
     pub struct MessageRow {
         pub role: String,
         pub body: String,
@@ -256,6 +269,7 @@ mod state {
             attachments: Vec::new(),
             todos: Vec::new(),
             automations: Vec::new(),
+            review_items: Vec::new(),
             automation_selected: None,
             automation_dialog_open: false,
             automation_delete_confirm: None,
@@ -998,6 +1012,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         }
                         if surface == "automations" {
                             crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
+                        }
+                        if surface == "codereview" {
+                            crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
                         }
                         s.more_menu_open = false;
                     }
@@ -2420,7 +2437,25 @@ fn tasks_surface(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn codereview_surface(k: &Kit) -> El {
+fn review_row_glyph(r: &crate::state::ReviewRow) -> (&'static rune::Icon, rune::Color) {
+    // upstream GitHubItemStateGlyph: open PR green, merged purple, closed red; issues similar
+    if r.kind == "issue" {
+        let color = if r.state == "CLOSED" || r.state == "closed" { crate::theme::c("#a371f7") } else { crate::theme::c("#3fb950") };
+        return (&crate::central_icons::CI_CIRCLE_INFO, color);
+    }
+    let color = if r.is_draft {
+        crate::theme::c("#6e7681")
+    } else if r.state == "MERGED" || r.state == "merged" {
+        crate::theme::c("#a371f7")
+    } else if r.state == "CLOSED" || r.state == "closed" {
+        crate::theme::c("#f85149")
+    } else {
+        crate::theme::c("#3fb950")
+    };
+    (&crate::central_icons::CI_BRANCH_SIMPLE, color)
+}
+
+fn codereview_surface(s: &ShellState, k: &Kit) -> El {
     // upstream code review: left sub-sidebar (search, all/prs/issues tabs, list)
     // + main pane asking to select a PR or issue.
     row().key("codereview")
@@ -2475,16 +2510,16 @@ fn codereview_surface(k: &Kit) -> El {
                                 .py(2.0)
                                 .radius(6.0)
                                 .fill(k.c.layer_02)
-                                .child(text("All  0".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                .child(text(format!("All  {}", s.review_items.len())).font(type_::LABEL).color(k.c.text_base)),
                         )
-                        .child(text("PRs  0".to_string()).font(type_::LABEL).color(k.c.text_muted))
-                        .child(text("Issues  0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                        .child(text(format!("PRs  {}", s.review_items.iter().filter(|r| r.kind == "pullRequest").count())).font(type_::LABEL).color(k.c.text_muted))
+                        .child(text(format!("Issues  {}", s.review_items.iter().filter(|r| r.kind == "issue").count())).font(type_::LABEL).color(k.c.text_muted)),
                 )
-                .child(el().key("cr-spacer-top").grow(1.0))
-                .child(
+                .child(if s.review_items.is_empty() {
                     col().key("cr-empty")
                         .w_full()
-                        .items_center()
+                        .grow(1.0)
+                        .center()
                         .gap(6.0)
                         .child(
                             text("No projects yet")
@@ -2498,9 +2533,40 @@ fn codereview_surface(k: &Kit) -> El {
                                 .align(rune::Align::Center)
                                 .font(type_::LABEL)
                                 .color(k.c.text_muted),
-                        ),
-                )
-                .child(el().key("cr-spacer").grow(3.0)),
+                        )
+                        .into()
+                } else {
+                    let mut list = col().key("cr-list").w_full().grow(1.0).gap(2.0);
+                    for r in &s.review_items {
+                        let (glyph, color) = review_row_glyph(r);
+                        list = list.child(
+                            row().key(format!("cr-row-{}-{}", r.kind, r.number))
+                                .role("button")
+                                .label(format!("#{} {}", r.number, r.title))
+                                .w_full()
+                                .px(8.0)
+                                .py(6.0)
+                                .radius(6.0)
+                                .child(
+                                    col().key(format!("cr-copy-{}", r.number))
+                                        .grow(1.0)
+                                        .gap(3.0)
+                                        .child(text(truncate_chars(&r.title, 64)).font(rune::TextStyle::new(13.0, 500.0)).color(k.c.text_base))
+                                        .child(
+                                            row().key(format!("cr-meta-{}", r.number))
+                                                .gap(6.0)
+                                                .items_center()
+                                                .child(rune::icon(glyph, 12.0).color(color))
+                                                .child(text(r.author.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                                                .child(text(r.time_display.clone()).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted))
+                                                .child(el().key(format!("cr-meta-flex-{}", r.number)).grow(1.0))
+                                                .child(text(format!("#{}", r.number)).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_faint)),
+                                        ),
+                                ),
+                        );
+                    }
+                    list.into()
+                }),
         )
         .child(
             col().key("cr-main")
@@ -6630,7 +6696,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
             "tasks" => tasks_surface(s, &k),
-            "codereview" => codereview_surface(&k),
+            "codereview" => codereview_surface(s, &k),
             "automations" => automations_surface(s, s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
             "design" => design_surface(s.dark_theme, &k),
