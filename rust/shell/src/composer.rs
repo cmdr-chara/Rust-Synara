@@ -41,12 +41,9 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .role("button")
         .label("Model picker")
         .h(CAPSULE_H)
-        .px(10.0)
+        .px(6.0)
         .gap(6.0)
         .items_center()
-        .radius(9999.0)
-        .border(1.0, t.border)
-        .fill(t.chip_fill)
         .child(if s.model_explicit {
             el().key("model-chip-name-explicit").into()
         } else {
@@ -314,8 +311,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .label("Add attachment")
                 .size(24.0, 24.0)
                 .center()
-                .radius(9999.0)
-                .fill(t.chip_fill)
                 .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
                 .on_press(|s: &mut ShellState| {
                     s.extras_menu_open = !s.extras_menu_open;
