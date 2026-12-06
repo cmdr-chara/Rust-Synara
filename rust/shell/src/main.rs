@@ -1759,7 +1759,15 @@ fn codereview_surface(k: &Kit) -> El {
                 .child(
                     row().key("cr-tabs")
                         .gap(12.0)
-                        .child(text("All  0".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .items_center()
+                        .child(
+                            el().key("cr-tab-all")
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(6.0)
+                                .fill(k.c.layer_02)
+                                .child(text("All  0".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        )
                         .child(text("PRs  0".to_string()).font(type_::LABEL).color(k.c.text_muted))
                         .child(text("Issues  0".to_string()).font(type_::LABEL).color(k.c.text_muted)),
                 )
