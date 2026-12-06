@@ -81,6 +81,12 @@ mod state {
         pub automation_worktree_menu_open: bool,
         pub automation_project_menu_open: bool,
         pub automation_project_id: String,
+        pub automation_mode: String,
+        pub automation_mode_menu_open: bool,
+        pub automation_runtime: String,
+        pub automation_runtime_menu_open: bool,
+        pub automation_iterations: String,
+        pub automation_iterations_menu_open: bool,
         pub automation_edit_prompt: rune::TextEdit,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
@@ -239,6 +245,12 @@ mod state {
             automation_worktree_menu_open: false,
             automation_project_menu_open: false,
             automation_project_id: String::new(),
+            automation_mode: "standalone".to_string(),
+            automation_mode_menu_open: false,
+            automation_runtime: "approval-required".to_string(),
+            automation_runtime_menu_open: false,
+            automation_iterations: String::new(),
+            automation_iterations_menu_open: false,
             automation_edit_prompt: rune::TextEdit::new(""),
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
@@ -5190,6 +5202,9 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                             s.automation_worktree_menu_open = !s.automation_worktree_menu_open;
                             s.automation_schedule_menu_open = false;
                             s.automation_project_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
                         }),
                 )
                 .child(
@@ -5203,6 +5218,9 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                             s.automation_project_menu_open = !s.automation_project_menu_open;
                             s.automation_schedule_menu_open = false;
                             s.automation_worktree_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
                         }),
                 )
                 .child({
@@ -5227,6 +5245,64 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                             s.automation_schedule_menu_open = !s.automation_schedule_menu_open;
                             s.automation_worktree_menu_open = false;
                             s.automation_project_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
+                        })
+                })
+                .child({
+                    let mode_label = match s.automation_mode.as_str() {
+                        "heartbeat" => "Heartbeat",
+                        "dedicated" => "Dedicated",
+                        _ => "Standalone",
+                    };
+                    row().key("automation-chip-mode")
+                        .role("button")
+                        .label("Mode")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(mode_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_mode_menu_open = !s.automation_mode_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
+                            s.automation_runtime_menu_open = false;
+                            s.automation_iterations_menu_open = false;
+                        })
+                })
+                .child({
+                    let rt_label = if s.automation_runtime == "full-access" { "Full access" } else { "Approval required" };
+                    row().key("automation-chip-runtime")
+                        .role("button")
+                        .label("Runtime mode")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(rt_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_runtime_menu_open = !s.automation_runtime_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_iterations_menu_open = false;
+                        })
+                })
+                .child({
+                    let iter_label = if s.automation_iterations.is_empty() { "Unlimited".to_string() } else { format!("{} runs", s.automation_iterations) };
+                    row().key("automation-chip-iterations")
+                        .role("button")
+                        .label("Max iterations")
+                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(text(iter_label).font(type_::LABEL).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_iterations_menu_open = !s.automation_iterations_menu_open;
+                            s.automation_schedule_menu_open = false;
+                            s.automation_worktree_menu_open = false;
+                            s.automation_project_menu_open = false;
+                            s.automation_mode_menu_open = false;
+                            s.automation_runtime_menu_open = false;
                         })
                 })
                 .child(el().key("automation-dialog-footer-spacer").grow(1.0))
@@ -5260,7 +5336,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                                 s.automation_project_id.clone()
                             };
                             if !name.trim().is_empty() && !project.is_empty() {
-                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone()));
+                                crate::commands::send(crate::commands::ShellCommand::CreateAutomation(project, name, prompt, s.automation_schedule_kind.clone(), s.automation_worktree_mode.clone(), s.automation_mode.clone(), s.automation_runtime.clone(), s.automation_iterations.clone()));
                             }
                         }),
                 ),
@@ -5407,6 +5483,127 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         root = root.child(
             el().key("automation-project-menu-pos")
                 .pin(Some(310.0), Some(540.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_mode_menu_open {
+        let mut menu = col().key("automation-mode-menu")
+            .w(160.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (value, label) in [("standalone", "Standalone"), ("dedicated", "Dedicated"), ("heartbeat", "Heartbeat")] {
+            let selected = s.automation_mode == value;
+            let v = value.to_string();
+            menu = menu.child(
+                row().key(format!("automation-mode-{value}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-mode-label-{value}")).grow(1.0).child(
+                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-mode-no-{value}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_mode = v.clone();
+                        s.automation_mode_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-mode-menu-pos")
+                .pin(Some(560.0), Some(560.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_runtime_menu_open {
+        let mut menu = col().key("automation-runtime-menu")
+            .w(180.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (value, label) in [("approval-required", "Approval required"), ("full-access", "Full access")] {
+            let selected = s.automation_runtime == value;
+            let v = value.to_string();
+            menu = menu.child(
+                row().key(format!("automation-runtime-{value}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-runtime-label-{value}")).grow(1.0).child(
+                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-runtime-no-{value}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_runtime = v.clone();
+                        s.automation_runtime_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-runtime-menu-pos")
+                .pin(Some(660.0), Some(585.0), None, None)
+                .child(menu),
+        );
+    }
+    if s.automation_iterations_menu_open {
+        let mut menu = col().key("automation-iterations-menu")
+            .w(160.0)
+            .py(4.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (value, label) in [("", "Unlimited"), ("10", "10 runs"), ("25", "25 runs"), ("50", "50 runs"), ("100", "100 runs"), ("250", "250 runs")] {
+            let selected = s.automation_iterations == value;
+            let v = value.to_string();
+            let key = if value.is_empty() { "unlimited".to_string() } else { value.to_string() };
+            menu = menu.child(
+                row().key(format!("automation-iterations-{key}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-iterations-label-{key}")).grow(1.0).child(
+                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-iterations-no-{key}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_iterations = v.clone();
+                        s.automation_iterations_menu_open = false;
+                    }),
+            );
+        }
+        root = root.child(
+            el().key("automation-iterations-menu-pos")
+                .pin(Some(800.0), Some(500.0), None, None)
                 .child(menu),
         );
     }
