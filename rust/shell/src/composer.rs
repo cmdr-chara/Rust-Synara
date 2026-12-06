@@ -98,6 +98,9 @@ fn plus_button(t: &Synara) -> El {
         .radius(9999.0)
         .center()
         .child(text("+".to_string()).font(type_::BODY).color(t.muted_foreground))
+        .on_press(|s: &mut ShellState| {
+            s.extras_menu_open = !s.extras_menu_open;
+        })
 }
 
 fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
@@ -273,7 +276,10 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .label("Add attachment")
                 .size(24.0, 24.0)
                 .center()
-                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground)),
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
+                .on_press(|s: &mut ShellState| {
+                    s.extras_menu_open = !s.extras_menu_open;
+                }),
         )
         .child(
             row().key("runtime-mode-chip")

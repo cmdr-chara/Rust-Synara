@@ -31,6 +31,8 @@ mod state {
         pub runtime_mode: String,
         pub runtime_menu_open: bool,
         pub rail_pins: Vec<String>,
+        pub extras_menu_open: bool,
+        pub fast_mode: bool,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -96,6 +98,8 @@ mod state {
                 runtime_mode: "full-access".into(),
                 runtime_menu_open: false,
                 rail_pins: Vec::new(),
+                extras_menu_open: false,
+                fast_mode: false,
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -2006,6 +2010,78 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream composer "+" extras panel: files, window capture, goal, mode rows, fast toggle.
+    if !s.extras_menu_open {
+        return el().key("extras-menu-none");
+    }
+    let mut panel = col().key("extras-menu")
+        .w(230.0)
+        .py(4.0)
+        .px(4.0)
+        .gap(1.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    fn menu_row(key: &str, icon: &'static rune::Icon, label: &str, k: &Kit, trailing: &str) -> El {
+        row().key(format!("extras-{key}"))
+            .role("button")
+            .label(label.to_string())
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .radius(6.0)
+            .gap(8.0)
+            .items_center()
+            .child(rune::icon(icon, 13.0).color(k.c.text_muted))
+            .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+            .child(el().key(format!("extras-spacer-{key}")).grow(1.0))
+            .child(text(trailing.to_string()).font(type_::LABEL).color(k.c.text_muted))
+    }
+    panel = panel.child(
+        menu_row("files", &rune_theme_opencode::icons::FILE_DOCUMENT, "Files", k, "")
+            .on_press(|s: &mut ShellState| {
+                // platform file dialog is a framework gap; the row is wired when one lands.
+                s.extras_menu_open = false;
+            }),
+    );
+    panel = panel.child(
+        menu_row("window", &rune_theme_opencode::icons::WORKSPACE, "Capture window", k, "\u{203a}")
+            .on_press(|s: &mut ShellState| {
+                s.extras_menu_open = false;
+            }),
+    );
+    panel = panel.child(
+        menu_row("goal", &rune_theme_opencode::icons::DOT_GRID, "Goal", k, "")
+            .on_press(|s: &mut ShellState| {
+                if s.prompt.text.is_empty() {
+                    s.prompt = rune::TextEdit::new("/goal ");
+                } else if !s.prompt.text.starts_with("/goal") {
+                    s.prompt = rune::TextEdit::new(format!("/goal {}", s.prompt.text));
+                }
+                s.extras_menu_open = false;
+            }),
+    );
+    panel = panel.child(
+        el().key("extras-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base),
+    );
+    let fast_on = s.fast_mode;
+    panel = panel.child(
+        menu_row("fast", &rail_icons::FAST_ZAP, "Fast mode", k, if fast_on { "\u{2713}" } else { "" })
+            .on_press(move |s: &mut ShellState| {
+                s.fast_mode = !fast_on;
+                s.extras_menu_open = false;
+            }),
+    );
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "composer-plus",
+        rune_kit::Placement::TopStart,
+        4.0,
+    )
+}
+
 fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream composer permission picker: rows for the two runtime modes.
     if !s.runtime_menu_open {
@@ -2067,7 +2143,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let toasts = toast_overlay(s, &k);
     let more = more_menu_overlay(s, &k);
     let runtime = runtime_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime]);
+    let extras = extras_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
