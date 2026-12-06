@@ -1519,11 +1519,12 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                                 text("Nothing ran yet today. This fills in as your agents work.")
                                                     .font(type_::LABEL)
                                                     .color(k.c.text_muted)
-                                                    .w(300.0)
+                                                    .w(280.0)
                                                     .wrap(),
                                             ),
                                         )
-                                        .child(el().key("inbox-recap-spacer").grow(1.0)),
+                                        .child(el().key("inbox-recap-spacer").grow(1.0))
+                                        .child(text("Updated just now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
                                 .child(
                                     row().key("inbox-day-header")
