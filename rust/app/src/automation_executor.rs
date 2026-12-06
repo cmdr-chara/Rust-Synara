@@ -476,17 +476,28 @@ fn dispatch_run(
     }
 
     if continuation.is_none() {
-        let create = json!({
+        // upstream: dedicated/heartbeat threads are titled for the automation itself;
+        // per-run standalone threads get "name - <iso>", plain hyphen, raw ISO.
+        let owns_thread = automation.mode != "standalone";
+        let title = if owns_thread {
+            automation.name.clone()
+        } else {
+            format!("{} - {}", automation.name, scheduled_for)
+        };
+        let mut create = json!({
             "type": "thread.create",
             "commandId": format!("{run_id}-thread-create"),
             "threadId": thread_id,
             "projectId": automation.project_id,
-            "title": format!("{} — {}", automation.name, scheduled_for),
+            "title": title,
             "createdAt": now,
             "modelSelection": automation.model_selection,
             "runtimeMode": automation.runtime_mode,
             "interactionMode": automation.interaction_mode,
         });
+        if !owns_thread {
+            create["creationSource"] = json!("automation_run");
+        }
         let obj = create.as_object().expect("object");
         crate::orchestration_engine::handle(
             "orchestration.dispatchCommand",
