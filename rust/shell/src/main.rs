@@ -58,6 +58,7 @@ mod state {
         pub review_sort: String,
         pub review_kind_tab: String,
         pub cr_filter_menu_open: bool,
+        pub cr_more_menu_open: bool,
         pub cr_filter_state: String,
         pub sidebar_hidden: bool,
         pub sidebar_chats_open: bool,
@@ -297,6 +298,7 @@ mod state {
                 review_sort: "newest".into(),
                 review_kind_tab: "all".into(),
                 cr_filter_menu_open: false,
+                cr_more_menu_open: false,
                 cr_filter_state: "open".into(),
                 sidebar_hidden: false,
                 sidebar_chats_open: false,
@@ -2722,7 +2724,16 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 12.0).color(if s.cr_filter_state != "open" { k.c.text_base } else { k.c.text_muted })),
                         )
                         .child(el().key("cr-hgap").w(8.0))
-                        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 12.0).color(k.c.text_muted)),
+                        .child(
+                            el().key("cr-more-btn")
+                                .role("button")
+                                .label("More code review actions".to_string())
+                                .size(20.0, 20.0)
+                                .center()
+                                .radius(5.0)
+                                .on_press(|s: &mut ShellState| { s.cr_more_menu_open = !s.cr_more_menu_open; })
+                                .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 12.0).color(k.c.text_muted)),
+                        ),
                 )
                 .child(
                     row().key("cr-search")
@@ -5749,6 +5760,58 @@ fn placeholder_surface(name: &str, k: &Kit) -> El {
         .into()
 }
 
+fn cr_more_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream GitHubInboxFilterBar "More" menu: Refresh, then Clear filters when active.
+    if !s.cr_more_menu_open {
+        return el().key("cr-more-menu-none");
+    }
+    let mut panel = col().key("cr-more-menu")
+        .w(176.0)
+        .py(6.0)
+        .gap(2.0)
+        .px(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            row().key("cr-more-refresh")
+                .role("button")
+                .label("Refresh".to_string())
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .child(text("Refresh").font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    s.cr_more_menu_open = false;
+                    crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
+                }),
+        );
+    if s.cr_filter_state != "open" {
+        panel = panel.child(
+            row().key("cr-more-clear")
+                .role("button")
+                .label("Clear filters".to_string())
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .child(text("Clear filters").font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    s.cr_filter_state = "open".into();
+                    s.cr_more_menu_open = false;
+                }),
+        );
+    }
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "cr-more-btn",
+        rune_kit::Placement::BottomEnd,
+        4.0,
+    )
+}
+
 fn cr_filter_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream GitHubInboxFilterBar filter menu: Status radios, then Clear filters
     // when any filter is active. (Projects/Labels/Involvement submenus pending.)
@@ -7048,7 +7111,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let automation_delete = automation_delete_overlay(s, &k);
     let cr_sort = cr_sort_menu_overlay(s, &k);
     let cr_filter = cr_filter_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter]);
+    let cr_more = cr_more_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
