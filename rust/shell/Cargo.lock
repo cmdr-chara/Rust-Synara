@@ -3789,6 +3789,7 @@ dependencies = [
  "http",
  "libc",
  "rune",
+ "rune-image",
  "rune-kit",
  "rune-theme-opencode",
  "serde",

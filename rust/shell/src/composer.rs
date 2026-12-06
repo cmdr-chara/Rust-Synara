@@ -129,7 +129,7 @@ fn footer_strip(s: &ShellState, t: &Synara) -> El {
                 .label("Runtime mode")
                 .gap(4.0)
                 .items_center()
-                .child(text("⚠".to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.muted_foreground))
                 .child(text("Full access".to_string()).font(type_::LABEL).color(t.muted_foreground))
                 .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
         )
@@ -163,7 +163,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .label("Runtime mode")
                 .gap(4.0)
                 .items_center()
-                .child(text("⚠".to_string()).font(type_::LABEL).color(t.accent_orange))
+                .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.accent_orange))
                 .child(text("Full access".to_string()).font(type_::LABEL).color(t.accent_orange))
                 .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
         )
@@ -184,20 +184,108 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
 }
 
 fn block_composer(s: &ShellState, t: &Synara) -> El {
-    // upstream home/empty-state composer: editor inside the card, footer inside
-    let footer = row().key("composer-footer")
-        .px(8.0)
-        .py(6.0)
-        .gap(6.0)
+    // upstream home/empty-state composer: three rows inside the card —
+    // project/branch + workspace row, editor row with change-model hint,
+    // footer row with + / full-access / model chip / send.
+    let project_name = s.projects.first().map(|p| p.name.clone()).unwrap_or_default();
+    let header = row().key("composer-header")
+        .px(12.0)
+        .pt(10.0)
+        .pb(4.0)
+        .gap(14.0)
         .items_center()
-        .child(model_chip(s, t))
-        .child(el().key("footer-spacer").grow(1.0))
-        .child(send_button(s, t));
+        .child(
+            row().key("composer-project")
+                .gap(6.0)
+                .items_center()
+                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(t.muted_foreground))
+                .child(
+                    text(if project_name.is_empty() { "Select project".to_string() } else { project_name })
+                        .font(type_::LABEL)
+                        .color(t.foreground),
+                ),
+        )
+        .child(
+            row().key("composer-branch")
+                .gap(6.0)
+                .items_center()
+                .child(rune::icon(&rune_theme_opencode::icons::BRANCH, 12.0).color(t.muted_foreground))
+                .child(text("Select branch".to_string()).font(type_::LABEL).color(t.muted_foreground)),
+        )
+        .child(el().key("composer-header-spacer").grow(1.0))
+        .child(
+            row().key("composer-temporary")
+                .gap(6.0)
+                .items_center()
+                .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_WORKTREE, 12.0).color(t.muted_foreground))
+                .child(text("Temporary".to_string()).font(type_::LABEL).color(t.muted_foreground)),
+        )
+        .child(
+            row().key("composer-worktree")
+                .gap(6.0)
+                .items_center()
+                .child(text("Worktree".to_string()).font(type_::LABEL).color(t.foreground))
+                .child(
+                    el().key("composer-worktree-check")
+                        .size(12.0, 12.0)
+                        .radius(3.0)
+                        .border(1.0, t.border),
+                ),
+        );
 
     let editor = row().key("composer-editor")
         .px(14.0)
-        .py(10.0)
-        .child(input_editor(s, t, "Do anything in Synara"));
+        .py(8.0)
+        .items_center()
+        .child(input_editor(s, t, "Do anything in Synara"))
+        .child(el().key("editor-spacer").grow(1.0))
+        .child(
+            row().key("composer-change-model")
+                .gap(6.0)
+                .items_center()
+                .child(text("Change model".to_string()).font(type_::LABEL).color(t.foreground))
+                .child(
+                    row().key("composer-change-model-kbd")
+                        .px(4.0)
+                        .py(1.0)
+                        .gap(2.0)
+                        .radius(4.0)
+                        .border(1.0, t.border)
+                        .fill(t.chip_fill)
+                        .items_center()
+                        .child(text("⌘M".to_string()).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+                )
+                .on_press(|s: &mut ShellState| {
+                    s.picker_open = !s.picker_open;
+                }),
+        );
+
+    let footer = row().key("composer-footer")
+        .px(8.0)
+        .py(6.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            el().key("composer-plus")
+                .role("button")
+                .label("Add attachment")
+                .size(24.0, 24.0)
+                .center()
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground)),
+        )
+        .child(
+            row().key("composer-access")
+                .gap(5.0)
+                .items_center()
+                .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.accent_orange))
+                .child(text("Full access".to_string()).font(type_::LABEL).color(t.accent_orange))
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 8.0).color(t.accent_orange),
+                ),
+        )
+        .child(el().key("footer-spacer").grow(1.0))
+        .child(model_chip(s, t))
+        .child(send_button(s, t));
 
     col().key("composer-column")
         .w_full()
@@ -208,6 +296,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .fill(t.card)
                 .border(1.0, t.border)
                 .radius(COMPOSER_RADIUS)
+                .child(header)
                 .child(editor)
                 .child(footer),
         )
