@@ -1213,7 +1213,7 @@ fn codereview_surface(k: &Kit) -> El {
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(el().key("cr-spacer").grow(1.0))
+                .child(el().key("cr-gap2").h(10.0))
                 .child(
                     col().key("cr-warning")
                         .w_full()
@@ -1226,7 +1226,21 @@ fn codereview_surface(k: &Kit) -> El {
                                 .font(type_::LABEL)
                                 .color(crate::theme::c("#f59e0b")),
                         ),
-                ),
+                )
+                .child(
+                    col().key("cr-warning2")
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .border(1.0, crate::theme::c("#f59e0b").alpha(0.4))
+                        .child(
+                            text("The latest background refresh failed. Showing the last loaded items.")
+                                .font(type_::LABEL)
+                                .color(crate::theme::c("#f59e0b")),
+                        ),
+                )
+                .child(el().key("cr-spacer").grow(1.0)),
         )
         .child(
             col().key("cr-main")
