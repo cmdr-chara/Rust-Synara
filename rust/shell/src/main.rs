@@ -202,6 +202,7 @@ mod state {
         pub project_id: String,
         pub preview: String,
         pub needs_you: bool,
+        pub needs_reason: String,
         pub turn_status: String,
     }
 
@@ -728,6 +729,15 @@ mod state {
                             needs_you: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false)
                                 || r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false)
                                 || r.get("has_actionable_proposed_plan").and_then(Value::as_bool).unwrap_or(false),
+                            needs_reason: if r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false) {
+                                "approve a command".to_string()
+                            } else if r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false) {
+                                "has a question".to_string()
+                            } else if r.get("has_actionable_proposed_plan").and_then(Value::as_bool).unwrap_or(false) {
+                                "plan ready".to_string()
+                            } else {
+                                String::new()
+                            },
                             turn_status: r.get("latestTurn")
                                 .and_then(|t| t.get("status"))
                                 .and_then(Value::as_str)
@@ -2091,6 +2101,26 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
         );
         for t in rows.iter().take(5) {
             let tid = t.id.clone();
+            // upstream row: state glyph per group + title (+ reason suffix for needs/failed)
+            let (icon, icon_color) = match key {
+                "needs" => (&crate::central_icons::CI_CIRCLE_INFO, crate::theme::c("#3b82f6")),
+                "working" => (&crate::central_icons::CI_LOADER, k.c.text_muted),
+                "finished" => (&crate::central_icons::CI_CHECK_CIRCLE, crate::theme::c("#22c55e")),
+                "failed" => (&crate::central_icons::CI_CIRCLE_X, crate::theme::c("#ef4444")),
+                _ => (&crate::central_icons::CI_CIRCLE_INFO, k.c.text_muted),
+            };
+            let reason = if key == "failed" {
+                "turn failed".to_string()
+            } else if key == "needs" {
+                t.needs_reason.clone()
+            } else {
+                String::new()
+            };
+            let title = if reason.is_empty() {
+                truncate_chars(&t.title, 30)
+            } else {
+                truncate_chars(&format!("{}, {}", t.title, reason), 34)
+            };
             g = g.child(
                 row().key(format!("inbox-thread-{key}-{}", t.id))
                     .role("button")
@@ -2101,7 +2131,8 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
                     .on_press(move |s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
                     })
-                    .child(text(truncate_chars(&t.title, 30)).font(type_::LABEL).color(k.c.text_base)),
+                    .child(rune::icon(icon, 13.0).color(icon_color))
+                    .child(text(title).font(type_::LABEL).color(k.c.text_base)),
             );
         }
         // append group into the card column
