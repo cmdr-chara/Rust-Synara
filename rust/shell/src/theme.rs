@@ -45,3 +45,29 @@ pub fn dark() -> Synara {
         chip_fill: c("#ffffff08"),
     }
 }
+
+pub fn light() -> Synara {
+    Synara {
+        // upstream light: near-white background, dark ink text
+        background: c("#fafafa"),
+        foreground: c("#171717"),
+        card: c("#ffffff"),
+        popover: c("#ffffff"),
+        muted_foreground: c("#525252"),
+        faint: c("#a3a3a3"),
+        border: c("#00000014"),
+        input_border: c("#0000001a"),
+        accent_blue: c("#0169cc"),
+        accent_orange: c("#d97706"),
+        button_secondary_hover: c("#0000000a"),
+        chip_fill: c("#00000008"),
+    }
+}
+
+pub fn of(dark_theme: bool) -> Synara {
+    if dark_theme {
+        dark()
+    } else {
+        light()
+    }
+}

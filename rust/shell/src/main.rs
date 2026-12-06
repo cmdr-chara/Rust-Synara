@@ -45,6 +45,7 @@ mod state {
         pub dock_panes: Vec<String>,
         pub dock_active: String,
         pub providers_failed: Vec<String>,
+        pub dark_theme: bool,
     }
 
     pub struct ToastRow {
@@ -103,6 +104,7 @@ mod state {
                 dock_panes: Vec::new(),
                 dock_active: String::new(),
                 providers_failed: Vec::new(),
+                dark_theme: true,
             }
         }
     }
@@ -1405,7 +1407,24 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
     match section {
         "appearance" => col().key("sb-appearance")
             .gap(4.0)
-            .child(settings_row("Theme", "System", k))
+            .child(
+                row().key("sr-theme-row")
+                    .w_full()
+                    .py(8.0)
+                    .items_center()
+                    .child(
+                        el().key("sr-theme-l").grow(1.0).child(
+                            text("Theme".to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(
+                        row().key("sr-theme-choices")
+                            .gap(4.0)
+                            .child(theme_choice("Dark", true, k))
+                            .child(theme_choice("Light", false, k)),
+                    )
+                    .into(),
+            )
             .child(settings_row("Font size", "13", k))
             .child(settings_row("Density", "Comfortable", k))
             .into(),
@@ -1466,6 +1485,21 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
     }
 }
 
+fn theme_choice(label: &str, dark: bool, k: &Kit) -> El {
+    el().key(format!("theme-choice-{label}"))
+        .role("button")
+        .label(label)
+        .px(10.0)
+        .py(4.0)
+        .radius(6.0)
+        .border(1.0, k.c.border_base)
+        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .on_press(move |s: &mut ShellState| {
+            s.dark_theme = dark;
+        })
+        .into()
+}
+
 fn settings_row(label: &str, value: &str, k: &Kit) -> El {
     row().key(format!("sr-{label}"))
         .w_full()
@@ -1499,8 +1533,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
     let _ = cx;
-    let k = rune_theme_opencode::kit(true);
-    let overlay = picker::picker_overlay(s, &crate::theme::dark(), &k);
+    let k = rune_theme_opencode::kit(s.dark_theme);
+    let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
     return rune_kit::root(app_shell(s, &k), [overlay, toasts]);
 }
@@ -1683,7 +1717,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
                         })
-                        .child(composer::composer_wrap(s, &crate::theme::dark()))
+                        .child(composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
                 })
                 .child(if s.dock_panes.is_empty() {
                     el().key("dock-closed").w(0.0)
