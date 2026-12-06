@@ -1970,14 +1970,14 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         let (pre, val, post) = if s.recap_today_prompts == 0 && s.recap_yesterday_prompts == 0 {
                                             ("Nothing ran yet today.".to_string(), String::new(), String::new())
                                         } else if s.recap_today_prompts == 0 {
-                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model) };
+                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
                                             (
                                                 "Nothing ran yet today. Yesterday you sent ".to_string(),
                                                 format!("{} {}", s.recap_yesterday_prompts, if s.recap_yesterday_prompts == 1 { "prompt" } else { "prompts" }),
                                                 format!(" and used {} tokens{}", fmt_tokens(s.recap_yesterday_tokens), model_bit),
                                             )
                                         } else {
-                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model) };
+                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
                                             (
                                                 "Today you sent ".to_string(),
                                                 format!("{} {}", s.recap_today_prompts, if s.recap_today_prompts == 1 { "prompt" } else { "prompts" }),
