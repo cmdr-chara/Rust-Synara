@@ -2329,7 +2329,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_card("sb-appsnap-main", k, vec![
                 set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
                 settings_row("Capture shortcut", "\u{2318}\u{21e7}S", k),
-                settings_row("Screen recording permission", "Granted", k),
+                settings_row("Screen recording", "Permission granted", k),
+                settings_row("Input Monitoring", "Grant", k),
+                settings_caption("Lets Synara notice the double-Option chord while another app owns the keyboard. Use Grant next to a permission to walk through setup.", k),
+                settings_row("Recheck permissions", "Recheck", k),
                 settings_caption("AppSnap captures a window and attaches it to the composer so the agent can see it.", k),
             ]))
             .into(),
@@ -2337,8 +2340,12 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("Archive", k))
             .child(set_card("sb-archive-main", k, vec![
-                settings_row("Archived threads", "None", k),
+                settings_row("No archived threads", "", k),
                 settings_caption("Archived threads are hidden from the sidebar but keep their chat history. Unarchive them any time.", k),
+            ]))
+            .child(set_subhead("Automatic archiving", k))
+            .child(set_card("sb-archive-auto", k, vec![
+                set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, toggles),
             ]))
             .into(),
         "profile" => col().key("sb-profile")
@@ -2363,7 +2370,16 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "accounts" => col().key("sb-accounts")
             .gap(4.0)
-            .child(settings_row("Command Code", "Connected", k))
+            .child(set_subhead("Accounts", k))
+            .child(set_card("sb-accounts-main", k, vec![
+                settings_row("Command Code", "Connected", k),
+                settings_row("Codex", "Not installed", k),
+                settings_row("Claude", "Not installed", k),
+                settings_caption("Enable an agent under Providers to add its accounts. Not installed agents can be installed under Providers to add their accounts.", k),
+            ]))
+            .child(set_card("sb-accounts-footnote", k, vec![
+                settings_caption("A chat stays on the account it started with. Pick the account for a new chat in the model picker.", k),
+            ]))
             .into(),
         "models" => {
             let mut rows: Vec<El> = Vec::new();
