@@ -56,6 +56,9 @@ mod state {
         pub more_menu_open: bool,
         pub cr_sort_menu_open: bool,
         pub review_sort: String,
+        pub review_kind_tab: String,
+        pub cr_filter_menu_open: bool,
+        pub cr_filter_state: String,
         pub sidebar_hidden: bool,
         pub sidebar_chats_open: bool,
         pub runtime_mode: String,
@@ -126,6 +129,7 @@ mod state {
         pub task_input: rune::TextEdit,
         pub inbox_input: rune::TextEdit,
         pub review_comment_input: rune::TextEdit,
+        pub cr_search_input: rune::TextEdit,
         pub recap_top_model: String,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_hour_prompts: Vec<i64>,
@@ -290,6 +294,9 @@ mod state {
                 more_menu_open: false,
                 cr_sort_menu_open: false,
                 review_sort: "newest".into(),
+                review_kind_tab: "all".into(),
+                cr_filter_menu_open: false,
+                cr_filter_state: "open".into(),
                 sidebar_hidden: false,
                 sidebar_chats_open: false,
                 runtime_mode: "full-access".into(),
@@ -360,6 +367,7 @@ mod state {
             task_input: rune::TextEdit::new(""),
             inbox_input: rune::TextEdit::new(""),
                 review_comment_input: rune::TextEdit::new(""),
+                cr_search_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
             recap_hour_tokens: Vec::new(),
             recap_hour_prompts: Vec::new(),
@@ -2672,7 +2680,16 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(rune::icon(&crate::central_icons::CI_SORT, 12.0).color(if s.cr_sort_menu_open { k.c.text_base } else { k.c.text_muted })),
                         )
                         .child(el().key("cr-hgap0").w(8.0))
-                        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 12.0).color(k.c.text_muted))
+                        .child(
+                            el().key("cr-filter-btn")
+                                .role("button")
+                                .label(if s.cr_filter_state != "open" { "Filter (1 active)".to_string() } else { "Filter".to_string() })
+                                .size(20.0, 20.0)
+                                .center()
+                                .radius(5.0)
+                                .on_press(|s: &mut ShellState| { s.cr_filter_menu_open = !s.cr_filter_menu_open; })
+                                .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 12.0).color(if s.cr_filter_state != "open" { k.c.text_base } else { k.c.text_muted })),
+                        )
                         .child(el().key("cr-hgap").w(8.0))
                         .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 12.0).color(k.c.text_muted)),
                 )
@@ -2687,26 +2704,88 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .border(1.0, k.c.border_base)
                         .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 10.0).color(k.c.text_muted))
                         .child(
-                            text("Search or paste a PR link")
-                                .font(type_::LABEL)
-                                .color(k.c.text_faint),
+                            el().key("cr-search-input-wrap").grow(1.0).child(
+                                rune::text_input(&s.cr_search_input, type_::LABEL)
+                                    .key("cr-search-input")
+                                    .grow(1.0)
+                                    .placeholder("Search or paste a PR link", k.c.text_faint)
+                                    .on_edit(|s: &mut ShellState| &mut s.cr_search_input)
+                                    .into(),
+                            ),
                         ),
                 )
                 .child(
                     row().key("cr-tabs")
                         .gap(12.0)
                         .items_center()
-                        .child(
-                            el().key("cr-tab-all")
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(6.0)
-                                .fill(k.c.layer_02)
-                                .child(text(format!("All  {}", s.review_items.len())).font(type_::LABEL).color(k.c.text_base)),
-                        )
-                        .child(text(format!("PRs  {}", s.review_items.iter().filter(|r| r.kind == "pullRequest").count())).font(type_::LABEL).color(k.c.text_muted))
-                        .child(text(format!("Issues  {}", s.review_items.iter().filter(|r| r.kind == "issue").count())).font(type_::LABEL).color(k.c.text_muted)),
+                        .child({
+                            let pr_count = s.review_items.iter().filter(|r| r.kind == "pullRequest").count();
+                            let issue_count = s.review_items.iter().filter(|r| r.kind == "issue").count();
+                            let all_count = s.review_items.len();
+                            let mut tabs_row = row().key("cr-kind-tabs-inner").items_center().gap(10.0);
+                            for (tab, label, count) in [("all", "All", all_count), ("pullRequest", "PRs", pr_count), ("issue", "Issues", issue_count)] {
+                                let active = s.review_kind_tab == tab;
+                                let tname = tab.to_string();
+                                tabs_row = tabs_row.child(
+                                    el().key(format!("cr-kind-{tab}"))
+                                        .role("button")
+                                        .label(format!("{label}, {count}"))
+                                        .px(7.0)
+                                        .py(2.0)
+                                        .radius(6.0)
+                                        .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                                        .on_press(move |s: &mut ShellState| { s.review_kind_tab = tname.clone(); })
+                                        .child(text(format!("{label}  {count}")).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted })),
+                                );
+                            }
+                            tabs_row
+                        }),
                 )
+                .child(if s.cr_filter_state == "open" {
+                    el().key("cr-chips-none").h(0.0).into()
+                } else {
+                    // upstream active filter chips: one per active filter, round X removes it,
+                    // trailing plain Clear button.
+                    let label = match s.cr_filter_state.as_str() {
+                        "closed" => "Closed",
+                        "merged" => "Merged",
+                        _ => "Open",
+                    };
+                    row().key("cr-filter-chips")
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            row().key("cr-chip-state")
+                                .items_center()
+                                .gap(4.0)
+                                .pl(8.0)
+                                .pr(4.0)
+                                .py(2.0)
+                                .radius(10.0)
+                                .fill(k.c.layer_02)
+                                .child(text(label).font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_base))
+                                .child(
+                                    el().key("cr-chip-state-x")
+                                        .role("button")
+                                        .label(format!("Remove filter: {label}"))
+                                        .size(14.0, 14.0)
+                                        .center()
+                                        .radius(7.0)
+                                        .on_press(|s: &mut ShellState| { s.cr_filter_state = "open".into(); })
+                                        .child(text("×").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                                ),
+                        )
+                        .child(
+                            el().key("cr-chips-clear")
+                                .role("button")
+                                .label("Clear".to_string())
+                                .px(6.0)
+                                .py(2.0)
+                                .on_press(|s: &mut ShellState| { s.cr_filter_state = "open".into(); })
+                                .child(text("Clear").font(rune::TextStyle::new(11.0, 400.0)).color(k.c.text_muted)),
+                        )
+                        .into()
+                })
                 .child(if s.review_items.is_empty() {
                     col().key("cr-empty")
                         .w_full()
@@ -2733,8 +2812,27 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         let iso = if s.review_sort == "updated" { r.updated_iso.as_str() } else { r.created_iso.as_str() };
                         crate::commands::parse_iso_seconds_pub(iso).unwrap_or(0)
                     };
-                    let mut pinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| r.pinned).collect();
-                    let mut unpinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| !r.pinned).collect();
+                    let kind_match = |r: &crate::state::ReviewRow| -> bool {
+                        s.review_kind_tab == "all" || r.kind == s.review_kind_tab
+                    };
+                    let state_match = |r: &crate::state::ReviewRow| -> bool {
+                        match s.cr_filter_state.as_str() {
+                            "open" => r.state.to_uppercase() == "OPEN",
+                            "closed" => r.state.to_uppercase() == "CLOSED",
+                            "merged" => r.state.to_uppercase() == "MERGED",
+                            _ => true,
+                        }
+                    };
+                    let query = s.cr_search_input.text.trim().to_lowercase();
+                    let search_match = |r: &crate::state::ReviewRow| -> bool {
+                        query.is_empty()
+                            || r.title.to_lowercase().contains(&query)
+                            || r.author.to_lowercase().contains(&query)
+                            || format!("#{}", r.number) == query
+                            || r.number.to_string() == query.trim_start_matches('#')
+                    };
+                    let mut pinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| r.pinned && kind_match(r) && state_match(r) && search_match(r)).collect();
+                    let mut unpinned_rows: Vec<&crate::state::ReviewRow> = s.review_items.iter().filter(|r| !r.pinned && kind_match(r) && state_match(r) && search_match(r)).collect();
                     pinned_rows.sort_by(|a, b| sort_epoch(b).cmp(&sort_epoch(a)));
                     unpinned_rows.sort_by(|a, b| sort_epoch(b).cmp(&sort_epoch(a)));
                     if !pinned_rows.is_empty() {
@@ -5620,6 +5718,78 @@ fn placeholder_surface(name: &str, k: &Kit) -> El {
         .into()
 }
 
+fn cr_filter_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream GitHubInboxFilterBar filter menu: Status radios, then Clear filters
+    // when any filter is active. (Projects/Labels/Involvement submenus pending.)
+    if !s.cr_filter_menu_open {
+        return el().key("cr-filter-menu-none");
+    }
+    let mut panel = col().key("cr-filter-menu")
+        .w(192.0)
+        .py(6.0)
+        .gap(2.0)
+        .px(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            el().key("cr-filter-label").px(10.0).py(3.0).child(
+                text("Status").font(type_::MONO_CAPTION).color(k.c.text_faint),
+            ),
+        );
+    for (value, label) in [("open", "Open"), ("closed", "Closed"), ("merged", "Merged")] {
+        let active = s.cr_filter_state == value;
+        let v = value.to_string();
+        panel = panel.child(
+            row().key(format!("cr-filter-{value}"))
+                .role("button")
+                .label(label.to_string())
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .items_center()
+                .child(el().key(format!("cr-filter-spacer-{value}")).w(14.0).child(
+                    if active {
+                        text("✓").font(type_::LABEL).color(k.c.text_base)
+                    } else {
+                        text("").font(type_::LABEL).color(k.c.text_base)
+                    },
+                ))
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.cr_filter_state = v.clone();
+                    s.cr_filter_menu_open = false;
+                }),
+        );
+    }
+    if s.cr_filter_state != "open" {
+        panel = panel
+            .child(el().key("cr-filter-sep").h(1.0).w_full().fill(k.c.border_base))
+            .child(
+                row().key("cr-filter-clear")
+                    .role("button")
+                    .label("Clear filters".to_string())
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .child(text("Clear filters").font(type_::LABEL).color(k.c.text_base))
+                    .on_press(|s: &mut ShellState| {
+                        s.cr_filter_state = "open".into();
+                        s.cr_filter_menu_open = false;
+                    }),
+            );
+    }
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "cr-filter-btn",
+        rune_kit::Placement::BottomEnd,
+        4.0,
+    )
+}
+
 fn cr_sort_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream GitHubInboxFilterBar sort menu: min-w-44, group "Sort by",
     // radios Newest / Recently updated.
@@ -6846,7 +7016,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let automation_dialog = automation_dialog_overlay(s, &k);
     let automation_delete = automation_delete_overlay(s, &k);
     let cr_sort = cr_sort_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort]);
+    let cr_filter = cr_filter_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
