@@ -446,7 +446,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         if cards.is_empty() {
             continue;
         }
-        // upstream: project name as a small header row above its threads
+        // upstream: project name as a small header row above its threads —
+        // only when multiple projects exist; with one the card line suffices
+        if s.projects.len() > 1 {
         list = list.child(
             row().key(format!("proj-header-{}", p.id))
                 .w_full()
@@ -459,6 +461,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .color(k.c.text_faint),
                 ),
         );
+        }
         for c in cards {
             list = list.child(c);
         }
