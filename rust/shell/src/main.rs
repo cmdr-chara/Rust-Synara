@@ -492,6 +492,23 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .child(
                     rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0)
                         .color(k.c.text_muted),
+                )
+                .child(el().key("sh-gap").w(8.0))
+                .child(
+                    el().key("sh-inbox-btn")
+                        .role("button")
+                        .label("Inbox")
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(crate::theme::c("#cc7d5e33"))
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::ARCHIVE, 12.0)
+                                .color(crate::theme::c("#cc7d5e")),
+                        )
+                        .on_press(|s: &mut ShellState| {
+                            s.surface = "inbox".into();
+                        }),
                 ),
         )
         .child(
