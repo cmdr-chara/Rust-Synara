@@ -579,14 +579,14 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     let top: [&'static rune::Icon; 10] = [
         &rail_icons::RAIL_HOME,
         &rail_icons::RAIL_INBOX,
-        &rune_theme_opencode::icons::BRAIN,
+        &rail_icons::RAIL_CANVAS,
         &rail_icons::RAIL_SPACES,
         &rail_icons::RAIL_TASKS,
         &rail_icons::RAIL_CODEREVIEW,
         &rail_icons::RAIL_AUTOMATIONS,
         &rail_icons::RAIL_HUBS,
-        &rune_kit::glyphs::SPARKLE,
-        &rune_theme_opencode::icons::OUTLINE_DOTS,
+        &rail_icons::RAIL_SYNBOT,
+        &rail_icons::RAIL_MORE,
     ];
     let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "synbot", "more"];
     for (i, ic) in top.iter().enumerate() {
