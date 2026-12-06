@@ -72,6 +72,7 @@ mod state {
         pub name: String,
     }
 
+    #[derive(Clone)]
     pub struct MessageRow {
         pub role: String,
         pub body: String,
@@ -141,8 +142,20 @@ mod state {
             })
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
-        s.messages = rows.into_iter().map(|(_, r)| r).collect();
-        s.working = detail
+        let mut merged: Vec<MessageRow> = rows.into_iter().map(|(_, r)| r).collect();
+        // keep optimistic local messages the journal has not stored yet — the
+        // canonical list replacing them wholesale is what wiped fresh bubbles.
+        for local in &s.messages {
+            let present = merged
+                .iter()
+                .any(|m| m.role == local.role && m.body == local.body);
+            if !present {
+                merged.push(local.clone());
+            }
+        }
+        merged.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        s.messages = merged;
+        let streaming_message = detail
             .get("thread")
             .and_then(|t| t.get("messages"))
             .and_then(Value::as_array)
@@ -152,6 +165,15 @@ mod state {
                 })
             })
             .unwrap_or(false);
+        // upstream working state follows the turn, not just message flags
+        let turn_running = detail
+            .get("thread")
+            .and_then(|t| t.get("latestTurn"))
+            .and_then(|t| t.get("state"))
+            .and_then(Value::as_str)
+            .map(|st| st == "running" || st == "queued" || st == "pending")
+            .unwrap_or(false);
+        s.working = streaming_message || turn_running;
     }
 
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
