@@ -26,6 +26,7 @@ mod state {
         pub threads: Vec<ThreadRow>,
         pub projects: Vec<ProjectRow>,
         pub more_menu_open: bool,
+        pub sidebar_hidden: bool,
         pub rail_pins: Vec<String>,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
@@ -88,6 +89,7 @@ mod state {
                 threads: Vec::new(),
                 projects: Vec::new(),
                 more_menu_open: false,
+                sidebar_hidden: false,
                 rail_pins: Vec::new(),
                 selected_thread: None,
                 messages: Vec::new(),
@@ -702,7 +704,19 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
         .h(36.0)
         .px(8.0)
         .gap(4.0)
-        .items_center();
+        .items_center()
+        .child(
+            el().key("sidebar-toggle")
+                .role("button")
+                .label("Toggle sidebar")
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .child(rune::icon(&rune_theme_opencode::icons::SIDEBAR, 12.0).color(k.c.text_muted))
+                .on_press(|s: &mut ShellState| {
+                    s.sidebar_hidden = !s.sidebar_hidden;
+                }),
+        );
     if let Some(sel) = s.selected_thread.as_deref() {
         if let Some(t) = s.threads.iter().find(|t| t.id == sel) {
             bar = bar.child(
@@ -2176,7 +2190,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         .child(
                             row().key("below-tabs")
                                 .grow(1.0)
-                                .child(if chat_surface {
+                                .child(if chat_surface && !s.sidebar_hidden {
                                     sidebar(s, &k)
                                 } else {
                                     el().key("sidebar-hidden").w(0.0)
