@@ -254,7 +254,9 @@ fn iso_date_parse(s: &str) -> f64 {
                 (Some(h), None, _) if idx + 3 == b.len() => (h, 0),
                 _ => return f64::NAN,
             };
-            if idx + 3 + b.get(idx + 3).map_or(0, |_| 2) != b.len() && b.get(idx + 3).is_some() {
+            // "+HH:MM" spans idx..idx+6, "+HH" idx..idx+3: the digits must end the string
+            let end = if b.get(idx + 3).is_some() { idx + 6 } else { idx + 3 };
+            if end != b.len() {
                 return f64::NAN;
             }
             let total = (oh * 60 + om) as f64 * 60_000.0;
