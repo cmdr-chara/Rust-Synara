@@ -2168,7 +2168,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             ("accounts", "Accounts", "Agent sign-ins.", &crate::central_icons::CI_PEOPLE_ID_CARD, false),
         ]),
         ("Synara", &[
-            ("general", "General", "Workflow defaults.", &crate::central_icons::CI_SETTINGS_GEAR_4, false),
+            ("general", "General", "Defaults for new chats, power, time, and getting started.", &crate::central_icons::CI_SETTINGS_GEAR_4, false),
             ("appearance", "Appearance", "Visual language.", &crate::central_icons::CI_COLOR_PALETTE, false),
             ("layout", "Layout", "Sidebar and panels.", &crate::central_icons::CI_LAYOUT_SIDEBAR, false),
             ("chats", "Chats", "Interaction rules.", &crate::central_icons::CI_CHAT_BUBBLES, false),
@@ -2314,9 +2314,34 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 .py(24.0)
                                 .gap(6.0)
                                 .child(
-                                    text(title.to_string())
-                                        .font(rune::TextStyle::new(18.0, 500.0))
-                                        .color(k.c.text_base),
+                                    row().key("settings-title-row")
+                                        .w_full()
+                                        .items_center()
+                                        .child(
+                                            text(title.to_string())
+                                                .font(rune::TextStyle::new(18.0, 500.0))
+                                                .color(k.c.text_base),
+                                        )
+                                        .child(el().key("settings-title-spacer").grow(1.0))
+                                        .child(if s.settings_section == "general" {
+                                            el().key("settings-restore")
+                                                .role("button")
+                                                .label("Restore defaults".to_string())
+                                                .px(10.0)
+                                                .py(4.0)
+                                                .radius(6.0)
+                                                .border(1.0, k.c.border_base)
+                                                .child(
+                                                    row().key("settings-restore-row")
+                                                        .gap(5.0)
+                                                        .items_center()
+                                                        .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
+                                                        .child(text("Restore defaults".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                                )
+                                                .into()
+                                        } else {
+                                            el().key("settings-restore-none").w(0.0).into()
+                                        }),
                                 )
                                 .child(
                                     text(desc.to_string())
@@ -2643,12 +2668,19 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("Conversation", k))
             .child(set_card("sb-chats-conv", k, vec![
+                set_row_segmented("Follow-up behavior", "Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message.", &["Queue", "Steer"], 0, k),
+                set_row_segmented("Side chat expiry", "Expire a side chat after it sits idle, unviewed and not running, for this long. Expired side chats are read-only and unload their provider session.", &["1 hour", "24 hours", "Never"], 2, k),
+                set_row_control("Max title words", "Auto-generated thread titles use at most this many words. Titles you set yourself are not changed.", "6 words", k),
+                set_row_segmented("Enter while dictating", "Choose what Enter does while a voice note is recording: stop and transcribe into the composer, or stop and send the message once it is transcribed.", &["Stop", "Stop and send"], 0, k),
+                set_tog("chats-stream", "Assistant output", "Show token-by-token output while a response is in progress.", k, toggles),
+                set_tog("chats-fold", "Fold finished turns", "Hide a finished turn's tool calls and intermediate messages behind a single \"Worked for…\" line. A turn stays open while it runs or while its background subagents are active.", k, toggles),
+                set_tog("chats-move-top", "Move sent messages to top", "Move each sent message to the top of the conversation. Turn off to keep it at the bottom and follow replies as they stream.", k, toggles),
+                set_tog("chats-suggestions", "Show suggestions", "After a reply finishes, show a predicted next message in the empty composer. Press Tab to insert it as a draft you can edit before sending.", k, toggles),
+            ]))
+            .child(set_subhead("Composer", k))
+            .child(set_card("sb-chats-composer", k, vec![
                 set_tog("chats-effort-slider", "Show effort slider in the composer", "Show effort as a slider at the bottom of the composer's model picker, with fast mode and reset controls.", k, toggles),
                 set_tog("chats-effort-bars", "Show effort bars in the composer", "Show reasoning effort as bars next to the model. Scroll over them or click a bar to change it.", k, toggles),
-                set_tog("chats-stream", "Stream assistant messages", "Show token-by-token output while a response is in progress.", k, toggles),
-                set_tog("chats-fold", "Fold finished turns", "Hide a finished turn's tool calls and intermediate messages behind a single \"Worked for…\" line.", k, toggles),
-                set_tog("chats-move-top", "Move sent messages to top", "Move each sent message to the top of the conversation. Turn off to keep it at the bottom and follow the reply.", k, toggles),
-                set_tog("chats-suggestions", "Show suggestions", "After a reply finishes, show a predicted next message in the empty composer. Press Tab to insert it.", k, toggles),
             ]))
             .child(set_subhead("Safety confirmations", k))
             .child(set_card("sb-chats-safety", k, vec![
@@ -2656,36 +2688,23 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 set_tog("chats-confirm-delete", "Confirm thread deletion", "Ask before deleting a thread and its chat history.", k, toggles),
                 set_tog("chats-confirm-terminal", "Confirm terminal tab close", "Ask before closing a terminal tab and clearing its history.", k, toggles),
             ]))
-            .child(set_subhead("Assistant output", k))
-            .child(set_card("sb-chats-output", k, vec![
-                settings_row("Diff layout", "Stacked", k),
-                set_tog("chats-diff-wrap", "Wrap diff lines by default", "Set the default wrap state when the diff panel opens. The in-panel wrap toggle only affects the current diff.", k, toggles),
-                set_tog("chats-pr-colors", "Show pull request diff colors", "Show additions in green and deletions in red in pull request summaries.", k, toggles),
-                set_tog("chats-fork-upstreams", "Include fork upstreams in code review", "Also list pull requests and issues from each project's other GitHub remotes, such as the repository a fork was created from.", k, toggles),
-                settings_row("Max title words", "6", k),
-                settings_row("Side chat expiry", "24 hours", k),
-            ]))
             .into(),
         "shortcuts" => col().key("sb-keyboard")
             .gap(4.0)
-            .child(set_subhead("Threads", k))
-            .child(set_card("sb-kb-threads", k, vec![
-                settings_row("New thread", "\u{2318}N", k),
-                settings_row("Close tab", "\u{2318}W", k),
-                settings_row("Toggle sidebar", "\u{2318}B", k),
-                settings_row("Change model", "\u{2318}M", k),
-            ]))
-            .child(set_subhead("Composer", k))
-            .child(set_card("sb-kb-composer", k, vec![
-                settings_row("Send message", "\u{23ce}", k),
-                settings_row("Newline", "\u{21e7}\u{23ce}", k),
-                settings_row("Model picker rows", "\u{2318}1\u{2026}9", k),
-                settings_row("Insert suggestion", "Tab", k),
-            ]))
-            .child(set_subhead("Keybindings file", k))
-            .child(set_card("sb-kb-file", k, vec![
-                settings_row("Open keybindings.json", "Open", k),
-                settings_caption("Open the persisted keybindings.json file to edit advanced bindings directly.", k),
+            .child(set_card("sb-kb-main", k, vec![
+                set_row_control("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
+                set_row_control("Add project", "Open the Create project dialog to import a local folder.", "\u{2318}O", k),
+                set_row_control("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", "\u{2318}K", k),
+                set_row_control("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", "\u{2318}U", k),
+                set_row_control("Import thread", "Bring an existing conversation into the current workspace.", "\u{2318}I", k),
+                set_row_control("Previous space", "Switch to the previous project space and restore its last working context.", "\u{2325}\u{2318}\u{2190}", k),
+                set_row_control("Next space", "Switch to the next project space and restore its last working context.", "\u{2325}\u{2318}\u{2192}", k),
+                set_row_control("New thread", "Start a fresh thread in the current project, or the most recent one.", "\u{2318}N", k),
+                set_row_control("New thread in latest project", "Jump back into the most recently used project with a new thread.", "\u{2325}\u{2318}N", k),
+                set_row_control("Close tab", "Close the current thread tab.", "\u{2318}W", k),
+                set_row_control("Change model", "Open the composer model picker.", "\u{2318}M", k),
+                set_row_control("Send message", "Send the composer contents.", "\u{23ce}", k),
+                set_row_control("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
             ]))
             .into(),
         "usage" => col().key("sb-usage")
@@ -3024,10 +3043,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("Conversations", k))
             .child(set_card("sb-wt-conv", k, vec![
-                set_tog("wt-delete-on-archive", "Delete worktree on archive", "Remove the managed worktree from disk when its thread is archived.", k, toggles),
+                set_tog("wt-delete-on-archive", "Delete worktree on archive", "After Archive's Undo period, remove a clean worktree only if the task has stopped and no other task uses it. Its branch remains available for recovery.", k, toggles),
                 set_tog("wt-shared-checkout", "Use the shared local checkout", "Share dependencies and build outputs across worktrees of the same project instead of copying them into each one.", k, toggles),
                 settings_row("Shared credential directory", "Optional", k),
-                settings_caption("Optional shared credential directory copied into new worktrees.", k),
+                settings_caption("No app-managed worktrees found yet.", k),
             ]))
             .into(),
         "about" => col().key("sb-about")
