@@ -159,6 +159,30 @@ mod state {
             }
         }
         merged.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        // derive the sidebar preview locally: the list snapshot's preview only
+        // refreshes when shell events fire, while detail refetches are certain.
+        if let Some(tid) = detail
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+        {
+            if let Some(last_assistant) = merged
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant" && !m.body.trim().is_empty())
+            {
+                let cleaned: String = last_assistant
+                    .body
+                    .chars()
+                    .filter(|c| !matches!(c, '#' | '*' | '_' | '`'))
+                    .collect();
+                let flat: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview: String = flat.chars().take(120).collect();
+                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    t.preview = preview;
+                }
+            }
+        }
         s.messages = merged;
         let streaming_message = detail
             .get("thread")
