@@ -18,6 +18,7 @@ mod reliability;
 mod ws_client;
 
 use rune::tok::{space, type_};
+use chrono::Timelike;
 use rune::{App, AppSpec, Color, Cx, El, col, el, row, text, text_input, TextEdit};
 use rune_kit::Kit;
 
@@ -1990,7 +1991,12 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     row().key("inbox-day-header")
                                         .w_full()
                                         .items_center()
-                                        .child(text("Morning, now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                                        .child(text({
+                                            // upstream inboxDay slots: morning 4h, afternoon 12h, evening 18h local
+                                            let h = chrono::Local::now().hour();
+                                            let slot = if h >= 18 { "Evening" } else if h >= 12 { "Afternoon" } else { "Morning" };
+                                            format!("{slot}, now")
+                                        }).font(type_::MONO_CAPTION).color(k.c.text_faint))
                                         .child(el().key("inbox-day-spacer").grow(1.0))
                                         .child(text(format!("{} prompts", s.recap_today_prompts)).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )

@@ -54,7 +54,8 @@ fn uuid() -> String {
 /// and yesterday's window in local time, real prompt/token totals.
 fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let now = chrono::Local::now();
-    let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
+    // upstream inboxDay: the working day starts at 4am local
+    let today_start = now.date_naive().and_hms_opt(4, 0, 0).unwrap();
     // windows must be UTC RFC3339: projections store "...Z" and the backend
     // compares them as strings — mixed offsets break the comparison
     let utc = |ndt: chrono::NaiveDateTime| -> String {
@@ -64,7 +65,7 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     };
     let today_from = utc(today_start);
     let tomorrow_from = utc(today_start + chrono::Duration::days(1));
-    let yesterday_start = (now.date_naive() - chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap();
+    let yesterday_start = (now.date_naive() - chrono::Duration::days(1)).and_hms_opt(4, 0, 0).unwrap();
     let yesterday_from = utc(yesterday_start);
 
     let mk = |from: &str, to: &str| serde_json::json!({"from": from, "to": to, "slotBoundaries": []});
