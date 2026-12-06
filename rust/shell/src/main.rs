@@ -694,7 +694,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .fill(crate::theme::c("#c7461433"))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::ARCHIVE, 12.0)
-                                .color(crate::theme::c("#c74614")),
+                                .color(crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" })),
                         )
                         .on_press(|s: &mut ShellState| {
                             s.surface = "inbox".into();
@@ -923,7 +923,7 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                             el().key("sponsor-star")
                                 .size(32.0, 32.0)
                                 .center()
-                                .child(rune::icon(&crate::central_icons::CI_STAR, 18.0).color(crate::theme::c("#c74614"))),
+                                .child(rune::icon(&crate::central_icons::CI_STAR, 18.0).color(crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" }))),
                         )
                         .child(
                             col().key("sponsor-text")
