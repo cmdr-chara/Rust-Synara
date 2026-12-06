@@ -16,7 +16,7 @@ mod reliability;
 mod ws_client;
 
 use rune::tok::{space, type_};
-use rune::{App, AppSpec, Color, Cx, El, col, el, row, text, text_input};
+use rune::{App, AppSpec, Color, Cx, El, col, el, row, text, text_input, TextEdit};
 use rune_kit::Kit;
 
 mod state {
@@ -41,6 +41,7 @@ mod state {
         pub attachments: Vec<String>,
         pub terminal_output: String,
         pub terminal_active: bool,
+        pub terminal_input: TextEdit,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub prompt: TextEdit,
@@ -115,6 +116,7 @@ mod state {
             attachments: Vec::new(),
             terminal_output: String::new(),
             terminal_active: false,
+            terminal_input: TextEdit::new(""),
                 selected_thread: None,
                 messages: Vec::new(),
                 prompt: TextEdit::new(""),
@@ -2778,7 +2780,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
-        .child(dock_pane_body(&s.dock_active, k, s.terminal_active, &s.terminal_output))
+        .child(dock_pane_body(&s.dock_active, k, s.terminal_active, &s.terminal_output, s))
         .into()
 }
 
@@ -2816,7 +2818,7 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn dock_terminal(output: &str, k: &Kit) -> El {
+fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
     let stripped = strip_ansi(output);
     let lines: Vec<&str> = stripped.lines().collect();
     let start = lines.len().saturating_sub(200);
@@ -2834,6 +2836,28 @@ fn dock_terminal(output: &str, k: &Kit) -> El {
         .grow(1.0)
         .fill(crate::theme::c("#0d0d0d"))
         .child(view)
+        .child(
+            row().key("dock-terminal-input-row")
+                .px(10.0)
+                .py(6.0)
+                .items_center()
+                .child(
+                    rune::text_input(&s.terminal_input, type_::MONO_CAPTION)
+                        .key("terminal-input")
+                        .grow(1.0)
+                        .label("Terminal input")
+                        .placeholder("type a command and press enter".to_string(), k.c.text_faint)
+                        .on_edit(|s: &mut ShellState| &mut s.terminal_input)
+                        .on_submit(|s: &mut ShellState, _tx| {
+                            let cmdline = s.terminal_input.text.clone();
+                            if !cmdline.is_empty() {
+                                s.terminal_input = TextEdit::new("");
+                                crate::commands::send(crate::commands::ShellCommand::TerminalWrite(format!("{cmdline}\r")));
+                            }
+                        }),
+                )
+                .into(),
+        )
         .into()
 }
 
@@ -2849,7 +2873,7 @@ fn dock_pane_label(kind: &str) -> &'static str {
     }
 }
 
-fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str) -> El {
+fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellState) -> El {
     match kind {
         "canvas" => col().key("dock-canvas")
             .grow(1.0)
@@ -2890,7 +2914,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str) -> El {
             if !active {
                 dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k)
             } else {
-                dock_terminal(output, k)
+                dock_terminal(output, k, s)
             }
         }
         "browser" => dock_empty("browser", "No browser open", "Open a browser pane from a thread to preview pages here.", k),
