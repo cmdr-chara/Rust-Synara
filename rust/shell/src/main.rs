@@ -3089,6 +3089,20 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "shortcuts" => col().key("sb-keyboard")
             .gap(4.0)
+            .child(
+                row().key("sb-kb-search")
+                    .w_full()
+                    .mb(8.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .border(1.0, k.c.border_base)
+                    .fill(k.c.layer_01)
+                    .gap(8.0)
+                    .items_center()
+                    .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
+                    .child(text("Search shortcuts".to_string()).font(type_::LABEL).color(k.c.text_faint)),
+            )
             .child(set_card("sb-kb-main", k, vec![
                 set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
                 set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", "\u{21e7}\u{2318}O", k),
