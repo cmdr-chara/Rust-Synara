@@ -2,6 +2,7 @@
 //! native WS-RPC protocol; renders the workspace natively.
 
 mod appsnap;
+mod logo;
 mod composer;
 mod picker;
 mod theme;
@@ -37,6 +38,13 @@ mod state {
         pub picker_tab: String,
         pub working: bool,
         pub env_panel_open: bool,
+        pub toasts: Vec<ToastRow>,
+    }
+
+    pub struct ToastRow {
+        pub id: u64,
+        pub title: String,
+        pub body: String,
     }
 
     pub struct ModelOption {
@@ -82,6 +90,7 @@ mod state {
                 picker_tab: "starred".to_string(),
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
+                toasts: Vec::new(),
             }
         }
     }
@@ -422,8 +431,7 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                         .px(18.0)
                         .py(12.0)
                         .child(
-                            text("𝚈".to_string())
-                                .font(rune::TextStyle::new(34.0, 400.0))
+                            rune::icon(&crate::logo::SYNARA_LOGO, 30.0)
                                 .color(k.c.text_base),
                         ),
                 )
@@ -708,13 +716,67 @@ fn env_panel(k: &Kit) -> El {
         .into()
 }
 
+
+fn toast_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream: top-centered notification cards (provider status etc.)
+    if s.toasts.is_empty() {
+        return el().key("toasts-empty").h(0.0);
+    }
+    let mut stack = col().key("toast-stack").gap(8.0).items_center();
+    for t in s.toasts.iter().take(3) {
+        let id = t.id;
+        stack = stack.child(
+            row().key(format!("toast-{id}"))
+                .max_w(460.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(10.0)
+                .items_center()
+                .fill(crate::theme::c("#1a1a1a"))
+                .border(1.0, k.c.border_base)
+                .radius(10.0)
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::WARNING, 14.0)
+                        .color(crate::theme::c("#f59e0b")),
+                )
+                .child(
+                    col().key(format!("toast-text-{id}"))
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text(t.title.clone()).font(type_::LABEL).color(k.c.text_base))
+                        .child(text(t.body.clone()).font(type_::LABEL).color(k.c.text_muted)),
+                )
+                .child(
+                    el().key(format!("toast-close-{id}"))
+                        .role("button")
+                        .label("Dismiss")
+                        .size(20.0, 20.0)
+                        .center()
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::CLOSE, 10.0)
+                                .color(k.c.text_muted),
+                        )
+                        .on_press(move |s: &mut ShellState| {
+                            s.toasts.retain(|x| x.id != id);
+                        }),
+                ),
+        );
+    }
+    el().key("toast-overlay")
+        .pin(Some(0.0), Some(12.0), Some(0.0), None)
+        .center()
+        .child(stack)
+        .into()
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
     let _ = cx;
     let k = rune_theme_opencode::kit(true);
     let overlay = picker::picker_overlay(s, &crate::theme::dark(), &k);
-    return rune_kit::root(app_shell(s, &k), [overlay]);
+    let toasts = toast_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts]);
 }
 
 fn app_shell(s: &ShellState, k: &Kit) -> El {

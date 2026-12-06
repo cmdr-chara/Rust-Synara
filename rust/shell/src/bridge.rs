@@ -30,11 +30,16 @@ pub fn start(handle: AppHandle<ShellState>) {
             {
                 // Model catalog for the picker (upstream provider.listModels per driver).
                 let mut options = Vec::new();
+                let mut failed: Vec<&str> = Vec::new();
                 for prov in ["commandcode", "codex", "devin", "claudeAgent"] {
-                    if let Some(v) = client.call(
+                    let result = client.call(
                         "provider.listModels",
                         json!({"provider": prov, "instanceId": prov, "cwd": null}),
-                    ) {
+                    );
+                    if result.is_none() {
+                        failed.push(prov);
+                    }
+                    if let Some(v) = result {
                         let rows = v
                             .get("models")
                             .or_else(|| v.get("values"))
@@ -53,6 +58,21 @@ pub fn start(handle: AppHandle<ShellState>) {
                             }
                         }
                     }
+                }
+                if !failed.is_empty() {
+                    let names: Vec<String> = failed.iter().map(|p| p.to_string()).collect();
+                    handle.update(move |s, _tx| {
+                        for (i, p) in names.iter().enumerate() {
+                            if s.toasts.iter().any(|t| t.title.contains(p)) {
+                                continue;
+                            }
+                            s.toasts.push(crate::state::ToastRow {
+                                id: 100 + i as u64,
+                                title: format!("{p} provider status"),
+                                body: format!("{p} CLI is not installed or not on PATH."),
+                            });
+                        }
+                    });
                 }
                 if !options.is_empty() {
                     handle.update(move |s, _tx| {

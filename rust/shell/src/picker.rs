@@ -221,12 +221,18 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
             row().key("picker-search")
                 .px(10.0)
                 .py(2.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0)
+                        .color(t.muted_foreground),
+                )
                 .child(
                     text_input(&s.picker_search, type_::BODY)
                         .key("picker-search-input")
                         .w_full()
                         .on_edit(|s: &mut ShellState| &mut s.picker_search)
-                        .placeholder("Search models", t.muted_foreground),
+                        .placeholder("Search models…", t.muted_foreground),
                 ),
         )
         .child(model_rows(s, t))
