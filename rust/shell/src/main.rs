@@ -633,6 +633,36 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 }),
         );
     }
+    // upstream: items pinned in the "…" menu join the rail (spaces lens or project entries).
+    for pin in s.rail_pins.clone() {
+        if let Some(pid) = pin.strip_prefix("project:") {
+            let pname = s.projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.to_string());
+            let initial = pname.chars().next().unwrap_or('?').to_uppercase().to_string();
+            strip = strip.child(
+                el().key(format!("rail-pin-{pid}"))
+                    .role("button")
+                    .label(pname.clone())
+                    .size(32.0, 32.0)
+                    .center()
+                    .radius(8.0)
+                    .child(
+                        el().key(format!("rail-pin-badge-{pid}"))
+                            .size(18.0, 18.0)
+                            .center()
+                            .radius(5.0)
+                            .fill(k.c.layer_02)
+                            .child(text(initial).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                    )
+                    .on_press(move |s: &mut ShellState| {
+                        s.surface = "chat".into();
+                        s.sidebar_mode = "home".into();
+                        s.more_menu_open = false;
+                    }),
+            );
+        } else if pin == "spaces" {
+            // spaces pin keeps the lens entry visible even if the fixed order changes; no-op here.
+        }
+    }
     strip = strip.child(el().key("rail-spacer").grow(1.0));
     let bottom: [&'static rune::Icon; 2] = [
         &rune_theme_opencode::icons::HELP,
