@@ -73,6 +73,7 @@ mod state {
         pub automations: Vec<AutomationRow>,
         pub automation_selected: Option<String>,
         pub automation_dialog_open: bool,
+        pub automation_delete_confirm: Option<String>,
         pub automation_name_input: rune::TextEdit,
         pub automation_prompt_input: rune::TextEdit,
         pub task_input: rune::TextEdit,
@@ -222,6 +223,7 @@ mod state {
             automations: Vec::new(),
             automation_selected: None,
             automation_dialog_open: false,
+            automation_delete_confirm: None,
             automation_name_input: rune::TextEdit::new(""),
             automation_prompt_input: rune::TextEdit::new(""),
             task_input: rune::TextEdit::new(""),
@@ -2702,6 +2704,7 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Unknown project".to_string());
     let automation_id = a.id.clone();
+    let delete_automation_id = a.id.clone();
     let automation_enabled = a.enabled;
     let run_automation_id = a.id.clone();
     let worktree = match a.worktree_mode.as_str() {
@@ -2843,7 +2846,10 @@ fn automation_detail_page(a: &crate::state::AutomationRow, s: &ShellState, dark:
                                 .size(28.0, 28.0)
                                 .center()
                                 .radius(6.0)
-                                .child(rune::icon(&crate::central_icons::CI_TRASH_CAN_SIMPLE, 16.0).color(k.c.text_muted)),
+                                .child(rune::icon(&crate::central_icons::CI_TRASH_CAN_SIMPLE, 16.0).color(k.c.text_muted))
+                                .on_press(move |s: &mut ShellState| {
+                                    s.automation_delete_confirm = Some(delete_automation_id.clone());
+                                }),
                         )
                         .child(
                             row().key("automation-run-now")
@@ -5183,6 +5189,68 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
+    let Some(id) = &s.automation_delete_confirm else {
+        return el().key("automation-delete-none").w(0.0).h(0.0).into();
+    };
+    let dark = s.dark_theme;
+    let name = s.automations.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
+    let delete_id = id.clone();
+    let card = col().key("automation-delete-card")
+        .w(400.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .px(20.0)
+        .py(16.0)
+        .gap(16.0)
+        .child(text(format!("Delete \u{201c}{name}\u{201d}?")).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
+        .child(
+            row().key("automation-delete-actions")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().key("automation-delete-spacer").grow(1.0))
+                .child(
+                    el().key("automation-delete-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.automation_delete_confirm = None;
+                        }),
+                )
+                .child(
+                    el().key("automation-delete-confirm")
+                        .role("button")
+                        .label("Delete")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(crate::theme::c("#e5484d"))
+                        .child(text("Delete".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .on_press(move |s: &mut ShellState| {
+                            s.automation_delete_confirm = None;
+                            crate::commands::send(crate::commands::ShellCommand::DeleteAutomation(delete_id.clone()));
+                        }),
+                ),
+        );
+    el().key("automation-delete-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w(1200.0)
+        .h(800.0)
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .child(
+            el().key("automation-delete-pos")
+                .pin(Some(400.0), Some(320.0), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -5197,7 +5265,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let tour = tour_overlay(s, &k);
     let env = env_overlay(s, &k);
     let automation_dialog = automation_dialog_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog]);
+    let automation_delete = automation_delete_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
