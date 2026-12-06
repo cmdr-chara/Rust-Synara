@@ -452,11 +452,24 @@ fn fetch_review_detail(client: &Arc<Client>, handle: &AppHandle<ShellState>, pro
         let adds = v.get("additions").and_then(|x| x.as_i64()).unwrap_or(0);
         let dels = v.get("deletions").and_then(|x| x.as_i64()).unwrap_or(0);
         let meta = format!("#{} {} · {} · {} -> {} · +{} -{}", number, state, author, head, base, adds, dels);
-        let _ = title;
+        let _ = &meta;
+        let repo = v.get("repository").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let repo_line = format!("{} #{}", repo, number);
+        let created = v.get("createdAt").and_then(|x| x.as_str()).unwrap_or("");
+        let created_rel = if created.is_empty() { String::new() } else { relative_time(created) };
+        let branches = format!("{} -> {}", head, base);
+        let state_word = if v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false) { "draft".to_string() } else { state.clone() };
+
         let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let body = if body.trim().is_empty() { "No description provided.".to_string() } else { body };
         handle.update(move |s, _tx| {
+            s.review_detail_title = title.clone();
             s.review_detail_meta = meta;
+            s.review_detail_state = state_word.clone();
+            s.review_detail_repo_line = repo_line.clone();
+            s.review_detail_author = author.clone();
+            s.review_detail_created = created_rel.clone();
+            s.review_detail_branches = branches.clone();
             s.review_detail_body = body;
         });
     }

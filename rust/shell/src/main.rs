@@ -73,6 +73,12 @@ mod state {
         pub automations: Vec<AutomationRow>,
         pub review_items: Vec<ReviewRow>,
         pub review_selected: Option<String>,
+        pub review_detail_title: String,
+        pub review_detail_state: String,
+        pub review_detail_repo_line: String,
+        pub review_detail_author: String,
+        pub review_detail_created: String,
+        pub review_detail_branches: String,
         pub review_detail_body: String,
         pub review_detail_meta: String,
         pub automation_selected: Option<String>,
@@ -276,6 +282,12 @@ mod state {
             automations: Vec::new(),
             review_items: Vec::new(),
             review_selected: None,
+            review_detail_title: String::new(),
+            review_detail_state: String::new(),
+            review_detail_repo_line: String::new(),
+            review_detail_author: String::new(),
+            review_detail_created: String::new(),
+            review_detail_branches: String::new(),
             review_detail_body: String::new(),
             review_detail_meta: String::new(),
             automation_selected: None,
@@ -2595,11 +2607,42 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                 .grow(1.0)
                 .center()
                 .child(if s.review_selected.is_some() {
+                    col().key("cr-detail-wrap")
+                        .grow(1.0)
+                        .pt(28.0)
+                        .items_center()
+                        .child(
                     col().key("cr-detail")
                         .w(520.0)
-                        .gap(10.0)
-                        .child(text(truncate_chars(&s.review_detail_meta, 120)).font(rune::TextStyle::new(13.0, 400.0)).color(k.c.text_muted).w(520.0).wrap())
-                        .child(text(s.review_detail_body.clone()).font(type_::LABEL).color(k.c.text_base).w(520.0).wrap())
+                        .gap(12.0)
+                        .child(
+                            row().key("cr-detail-row1")
+                                .items_center()
+                                .gap(8.0)
+                                .child(
+                                    row().key("cr-detail-pill")
+                                        .items_center()
+                                        .gap(6.0)
+                                        .px(10.0)
+                                        .py(3.0)
+                                        .radius(12.0)
+                                        .fill(match s.review_detail_state.as_str() {
+                                            "open" => crate::theme::c("#22c55e").alpha(0.12),
+                                            "merged" => crate::theme::c("#6366f1").alpha(0.12),
+                                            _ => crate::theme::c("#808080").alpha(0.12),
+                                        })
+                                        .child(text(s.review_detail_state.clone()).font(rune::TextStyle::new(13.0, 500.0)).color(match s.review_detail_state.as_str() {
+                                            "open" => crate::theme::c("#22c55e"),
+                                            "merged" => crate::theme::c("#6366f1"),
+                                            _ => k.c.text_muted,
+                                        }))
+                                )
+                                .child(text(truncate_chars(&s.review_detail_repo_line, 60)).font(type_::LABEL).color(k.c.text_muted))
+                        )
+                        .child(text(s.review_detail_title.clone()).font(rune::TextStyle::new(22.0, 600.0)).color(k.c.text_base).w(520.0).wrap())
+                        .child(text(truncate_chars(&format!("{} · {} · {}", s.review_detail_author, s.review_detail_created, s.review_detail_branches), 110)).font(type_::LABEL).color(k.c.text_muted).w(520.0).wrap())
+                        .child(rune_kit::Markdown::new(s.review_detail_body.clone()).build(k))
+                        )
                         .into()
                 } else {
                     col().key("cr-main-inner")
