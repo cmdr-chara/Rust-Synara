@@ -2,6 +2,7 @@
 //! native WS-RPC protocol; renders the workspace natively.
 
 mod appsnap;
+mod central_icons;
 mod rail_icons;
 mod logo;
 mod composer;
@@ -1540,37 +1541,42 @@ check the operation's status. (ref: sock-0002)")
 fn settings_surface(s: &ShellState, k: &Kit) -> El {
     // upstream settings: full-screen surface with its own nav sidebar (pinned
     // group then titled groups) and a centered content column per section.
-    let groups: &[(&str, &[(&str, &str, &str)])] = &[
+    // upstream settingsNavigation.ts verbatim: group order, item order, icons, beta badges.
+    let groups: &[(&str, &[(&str, &str, &str, &'static rune::Icon, bool)])] = &[
         ("", &[
-            ("profile", "Profile", "Your account and sign-in details."),
-            ("accounts", "Accounts", "Provider accounts connected to Synara."),
+            ("profile", "Profile", "Your stats.", &crate::central_icons::CI_USER, false),
+            ("accounts", "Accounts", "Agent sign-ins.", &crate::central_icons::CI_PEOPLE_ID_CARD, false),
         ]),
         ("Synara", &[
-            ("general", "General", "Startup, updates and workspace defaults."),
-            ("appearance", "Appearance", "Theme, font size and density."),
-            ("layout", "Layout", "Sidebar, panels and chat width."),
-            ("chats", "Chats", "Transcript and composer behavior."),
-            ("notifications", "Notifications", "Alerts and sounds."),
-            ("shortcuts", "Keyboard shortcuts", "Key bindings across the app."),
+            ("general", "General", "Workflow defaults.", &crate::central_icons::CI_SETTINGS_GEAR_4, false),
+            ("appearance", "Appearance", "Visual language.", &crate::central_icons::CI_COLOR_PALETTE, false),
+            ("layout", "Layout", "Sidebar and panels.", &crate::central_icons::CI_LAYOUT_SIDEBAR, false),
+            ("chats", "Chats", "Interaction rules.", &crate::central_icons::CI_CHAT_BUBBLES, false),
+            ("notifications", "Notifications", "Alerts.", &crate::central_icons::CI_BELL, false),
+            ("shortcuts", "Keyboard shortcuts", "Key bindings.", &crate::central_icons::CI_KEYBOARD, false),
         ]),
         ("Agents", &[
-            ("providers", "Providers", "Coding agent providers and CLIs."),
-            ("models", "Models", "Default models and effort."),
-            ("skills", "Skills", "Reusable agent instructions."),
+            ("providers", "Providers", "Coding agents.", &crate::central_icons::CI_PUZZLE, false),
+            ("models", "Models", "Model configuration.", &crate::central_icons::CI_BRAIN, false),
+            ("skills", "Skills", "Reusable workflows.", &crate::central_icons::CI_BUILDING_BLOCKS, false),
+            ("usage", "Usage", "Provider usage and limits.", &crate::central_icons::CI_GAUGE, false),
+            ("synbot", "SynBot", "Bots.", &crate::central_icons::CI_ROBOT, true),
         ]),
         ("Connections", &[
-            ("usage", "Usage", "Provider usage and limits."),
-            ("connectors", "Connectors", "External services and integrations."),
-            ("devices", "Devices", "Computers connected to this workspace."),
+            ("connectors", "Connectors", "Remote MCP servers.", &crate::central_icons::CI_CONNECTORS_1, false),
+            ("integrations", "External agents", "Scoped local agent access.", &crate::central_icons::CI_PLUGIN_1, false),
+            ("devices", "Devices", "Computers connected to this workspace.", &crate::central_icons::CI_GLOBE, false),
+            ("computer", "Computer use", "Desktop control.", &crate::central_icons::CI_COMPUTER_USE, true),
+            ("appsnap", "AppSnap", "Screen capture.", &crate::central_icons::CI_SCREEN_CAPTURE, false),
         ]),
         ("Workspace", &[
-            ("worktrees", "Worktrees", "Worktree defaults and cleanup."),
-            ("archive", "Archive", "Archived threads and projects."),
+            ("worktrees", "Worktrees", "Workspace management.", &crate::central_icons::CI_BRANCH_SIMPLE, false),
+            ("archive", "Archive", "Thread management.", &crate::central_icons::CI_ARCHIVE, false),
         ]),
         ("System", &[
-            ("privacy", "Privacy", "Data collection and diagnostics."),
-            ("advanced", "Advanced", "Developer and experimental options."),
-            ("about", "About", "Version and credits."),
+            ("privacy", "Privacy", "Sharing and access.", &crate::central_icons::CI_SHIELD, false),
+            ("advanced", "Advanced", "System tools.", &crate::central_icons::CI_TOOLBOX, false),
+            ("about", "About", "Version and releases.", &crate::central_icons::CI_CIRCLE_INFO, false),
         ]),
     ];
     let mut nav = col().key("settings-nav")
@@ -1581,7 +1587,18 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         .py(12.0)
         .gap(2.0)
         .child(
-            text("Settings".to_string()).font(type_::TITLE).color(k.c.text_base),
+            el().key("settings-search")
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .radius(9999.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .child(
+                    text("Search settings\u{2026}".to_string())
+                        .font(type_::LABEL)
+                        .color(k.c.text_faint),
+                ),
         )
         .child(el().key("settings-nav-gap").h(8.0));
     for (group_label, items) in groups {
@@ -1595,7 +1612,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(el().key(format!("sg-{group_label}-gap2")).h(2.0));
         }
-        for (id, label, _desc) in *items {
+        for (id, label, _desc, icon, beta) in *items {
             let idstr = id.to_string();
             let active = s.settings_section == *id;
             let mut rowel = el().key(format!("settings-nav-{id}"))
@@ -1606,9 +1623,27 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                 .py(4.0)
                 .radius(6.0)
                 .child(
-                    text(label.to_string())
-                        .font(type_::LABEL)
-                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                    row().key(format!("settings-navrow-{id}"))
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(rune::icon(*icon, 14.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                        .child(
+                            text(label.to_string())
+                                .font(type_::LABEL)
+                                .color(if active { k.c.text_base } else { k.c.text_muted }),
+                        )
+                        .child(el().key(format!("settings-navsp-{id}")).grow(1.0))
+                        .child(if *beta {
+                            el().key(format!("settings-beta-{id}"))
+                                .px(4.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(k.c.layer_02)
+                                .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                        } else {
+                            el().key(format!("settings-beta-none-{id}"))
+                        }),
                 );
             if active {
                 rowel = rowel.fill(k.c.layer_02);
@@ -1622,7 +1657,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
     let mut title = "General";
     let mut desc = "";
     for (_, items) in groups {
-        for (id, label, d) in *items {
+        for (id, label, d, _icon, _beta) in *items {
             if s.settings_section == *id {
                 title = label;
                 desc = d;
