@@ -45,6 +45,7 @@ mod state {
         pub terminal_input: TextEdit,
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
+        pub tools: Vec<ToolRow>,
         pub prompt: TextEdit,
         pub model_name: String,
         pub model_slug: String,
@@ -97,6 +98,16 @@ mod state {
         pub created_at: String,
     }
 
+    #[derive(Clone)]
+    pub struct ToolRow {
+        pub tool_call_id: String,
+        pub tool_name: String,
+        pub label: String,
+        pub output: String,
+        pub status: String,
+        pub created_at: String,
+    }
+
     impl Default for ShellState {
         fn default() -> Self {
             ShellState {
@@ -121,6 +132,7 @@ mod state {
             terminal_input: TextEdit::new(""),
                 selected_thread: None,
                 messages: Vec::new(),
+            tools: Vec::new(),
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 effort: 2,
@@ -217,6 +229,79 @@ mod state {
                 }
             }
         }
+        // tool-call activities merge inProgress/completed by toolCallId (upstream
+        // transcript renders them as compact work rows interleaved in the timeline).
+        let mut tools: Vec<ToolRow> = Vec::new();
+        if let Some(acts) = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+        {
+            for a in acts {
+                if a.get("kind").and_then(Value::as_str) != Some("command_execution") {
+                    continue;
+                }
+                let pl = a.get("payload").cloned().unwrap_or(serde_json::json!({}));
+                let tcid = pl
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let status = pl
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let created = a
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let input = pl.get("input").cloned().unwrap_or(serde_json::json!({}));
+                let label = input
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .or_else(|| input.get("command").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let output = pl
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tool_name = pl
+                    .get("toolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match tools.iter().position(|t: &ToolRow| t.tool_call_id == tcid) {
+                    Some(i) => {
+                        let t = &mut tools[i];
+                        if status == "completed" || status == "failed" {
+                            t.status = status.clone();
+                            if !output.is_empty() {
+                                t.output = output.clone();
+                            }
+                        }
+                        if t.label.is_empty() && !label.is_empty() {
+                            t.label = label.clone();
+                        }
+                    }
+                    None => {
+                        tools.push(ToolRow {
+                            tool_call_id: tcid,
+                            tool_name,
+                            label,
+                            output,
+                            status,
+                            created_at: created,
+                        });
+                    }
+                }
+            }
+        }
+        tools.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        s.tools = tools;
         s.messages = merged;
         let streaming_message = detail
             .get("thread")
@@ -894,12 +979,71 @@ fn user_bubble_fill() -> Color {
     crate::theme::c("#ffffff").alpha(0.07)
 }
 
+fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize) -> El {
+    // upstream work rows: compact single line — small glyph + truncated sentence,
+    // muted; in-progress rows read as the working state, failures tint destructive.
+    let failed = tl.status == "failed";
+    let working = tl.status == "inProgress";
+    let label = if tl.label.is_empty() {
+        tl.tool_name.clone()
+    } else {
+        tl.label.clone()
+    };
+    let mut r = row().key(format!("tool-{i}"))
+        .gap(6.0)
+        .items_center()
+        .h(20.0)
+        .child(
+            rune::icon(&rune_theme_opencode::icons::TERMINAL, 11.0)
+                .color(if failed { crate::theme::c("#e5534b") } else { k.c.text_muted }),
+        )
+        .child(
+            text(label)
+                .font(type_::BODY)
+                .color(if failed {
+                    crate::theme::c("#e5534b")
+                } else if working {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .truncate(),
+        );
+    if working {
+        r = r.child(
+            text("\u{2026}".to_string())
+                .font(type_::BODY)
+                .color(k.c.text_muted),
+        );
+    }
+    col().key(format!("tool-wrap-{i}")).w_full().child(r)
+}
+
 fn transcript(s: &ShellState, k: &Kit) -> El {
     // upstream MessagesTimeline: user rows are right-aligned bubbles
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
     // full-width markdown with no role label, in the same 736px chat column as the composer.
     let mut list = col().key("transcript-list").gap(28.0).px(16.0).pt(16.0).pb(24.0).w_full();
+    let mut tool_idx = 0usize;
+    let mut emitted = 0usize;
     for (i, m) in s.messages.iter().enumerate() {
+        if m.role == "assistant" {
+            // turn-anchored ordering: the assistant message is created when its
+            // turn STARTS streaming, so plain timestamp ordering would drop the
+            // turn's tool rows after the final text. Instead emit before each
+            // assistant message every tool that completed before the NEXT user
+            // message — tools of a turn always precede the next human input.
+            let next_user = s.messages[i + 1..]
+                .iter()
+                .find(|n| n.role == "user")
+                .map(|n| n.created_at.clone())
+                .unwrap_or_else(|| "\u{10ffff}".to_string());
+            while tool_idx < s.tools.len() && s.tools[tool_idx].created_at < next_user {
+                list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx));
+                tool_idx += 1;
+                emitted += 1;
+            }
+        }
         if m.role == "user" {
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
@@ -973,6 +1117,12 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
             );
         }
     }
+    while tool_idx < s.tools.len() {
+        list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx));
+        tool_idx += 1;
+        emitted += 1;
+    }
+    let _ = emitted;
     if s.working {
         list = list.child(
             row().key("working-row")

@@ -124,6 +124,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                 if let Some(detail) =
                     client.call("orchestration.getThreadDetailSnapshot", payload.clone())
                 {
+                    dump_detail_once(&detail);
                     let tid4 = tid.to_string();
                     handle.update(move |s, _tx| {
                         if s.selected_thread.as_deref() == Some(tid4.as_str()) {
@@ -245,11 +246,6 @@ fn handle_thread_target(handle: &AppHandle<ShellState>) -> Option<String> {
 }
 
 fn dump_detail_once(detail: &Value) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DUMPED: AtomicBool = AtomicBool::new(false);
-    if DUMPED.swap(true, Ordering::SeqCst) {
-        return;
-    }
     if let Ok(pretty) = serde_json::to_string_pretty(detail) {
         let _ = std::fs::write("/tmp/thread-detail.json", pretty);
     }
