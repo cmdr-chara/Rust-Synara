@@ -2204,6 +2204,8 @@ fn codereview_surface(k: &Kit) -> El {
                                 text("Code review").font(type_::TITLE).color(k.c.text_base),
                             ),
                         )
+                        .child(rune::icon(&crate::central_icons::CI_SORT, 12.0).color(k.c.text_muted))
+                        .child(el().key("cr-hgap0").w(8.0))
                         .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 12.0).color(k.c.text_muted))
                         .child(el().key("cr-hgap").w(8.0))
                         .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_DOTS, 12.0).color(k.c.text_muted)),
