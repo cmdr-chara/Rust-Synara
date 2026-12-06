@@ -107,6 +107,17 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         })
 }
 
+/// upstream context meter: a small ring beside the model chip showing context
+/// window usage; empty state is a plain ring outline.
+fn context_meter(t: &Synara) -> El {
+    el().key("context-meter")
+        .role("button")
+        .label("Context usage")
+        .size(13.0, 13.0)
+        .radius(9999.0)
+        .border(1.5, t.muted_foreground)
+}
+
 fn plus_button(t: &Synara) -> El {
     el().key("composer-plus")
         .role("button")
@@ -191,7 +202,11 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 }),
         )
         .child(el().key("strip-spacer").grow(1.0))
-        .child(model_chip(s, t));
+        .child(
+            row().key("strip-right").gap(8.0).items_center()
+                .child(model_chip(s, t))
+                .child(context_meter(t)),
+        );
     col().key("composer-column")
         .w_full()
         .child(
@@ -336,7 +351,11 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 }),
         )
         .child(el().key("footer-spacer").grow(1.0))
-        .child(model_chip(s, t))
+        .child(
+            row().key("footer-right").gap(8.0).items_center()
+                .child(model_chip(s, t))
+                .child(context_meter(t)),
+        )
         .child(send_button(s, t));
 
     col().key("composer-column")
