@@ -103,6 +103,7 @@ mod state {
     pub struct ToolRow {
         pub tool_call_id: String,
         pub tool_name: String,
+        pub command: String,
         pub label: String,
         pub output: String,
         pub status: String,
@@ -260,10 +261,14 @@ mod state {
                     .unwrap_or("")
                     .to_string();
                 let input = pl.get("input").cloned().unwrap_or(serde_json::json!({}));
+                let command = input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let label = input
                     .get("description")
                     .and_then(Value::as_str)
-                    .or_else(|| input.get("command").and_then(Value::as_str))
                     .unwrap_or("")
                     .to_string();
                 let output = pl
@@ -288,11 +293,15 @@ mod state {
                         if t.label.is_empty() && !label.is_empty() {
                             t.label = label.clone();
                         }
+                        if t.command.is_empty() && !command.is_empty() {
+                            t.command = command.clone();
+                        }
                     }
                     None => {
                         tools.push(ToolRow {
                             tool_call_id: tcid,
                             tool_name,
+                            command,
                             label,
                             output,
                             status,
@@ -986,10 +995,32 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
     // muted; in-progress rows read as the working state, failures tint destructive.
     let failed = tl.status == "failed";
     let working = tl.status == "inProgress";
-    let label = if tl.label.is_empty() {
-        tl.tool_name.clone()
-    } else {
+    // upstream commandRowDisplay: read-only commands read "Read <targets>",
+    // anything else "Ran <literal>" ("Reading"/"Running" while in flight).
+    let label = if !tl.command.is_empty() {
+        let cmd = tl.command.trim().to_string();
+        let first = cmd.split_whitespace().next().unwrap_or("");
+        let base = std::path::Path::new(first)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or(first);
+        let read_tools = ["cat", "nl", "head", "tail", "less", "more"];
+        let simple = !cmd.contains('|') && !cmd.contains('>') && !cmd.contains("&&") && !cmd.contains(';');
+        if simple && read_tools.contains(&base) {
+            let targets: Vec<&str> = cmd
+                .split_whitespace()
+                .skip(1)
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            let obj = if targets.is_empty() { cmd.clone() } else { targets.join(", ") };
+            format!("{} {}", if working { "Reading" } else { "Read" }, obj)
+        } else {
+            format!("{} {}", if working { "Running" } else { "Ran" }, cmd)
+        }
+    } else if !tl.label.is_empty() {
         tl.label.clone()
+    } else {
+        tl.tool_name.clone()
     };
     let mut r = row().key(format!("tool-{i}"))
         .gap(6.0)
