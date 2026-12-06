@@ -125,7 +125,7 @@ fn plus_button(t: &Synara) -> El {
         .size(28.0, 28.0)
         .radius(9999.0)
         .center()
-        .child(text("+".to_string()).font(type_::BODY).color(t.muted_foreground))
+        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
         .on_press(|s: &mut ShellState| {
             s.extras_menu_open = !s.extras_menu_open;
         })
