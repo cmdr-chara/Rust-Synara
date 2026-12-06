@@ -191,7 +191,8 @@ mod state {
                         Some(ProjectRow {
                             id: r.get("id")?.as_str()?.to_string(),
                             name: r
-                                .get("name")
+                                .get("title")
+                                .or_else(|| r.get("name"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("Project")
                                 .to_string(),
