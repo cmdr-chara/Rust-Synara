@@ -177,7 +177,6 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(model_chip(s, t));
     col().key("composer-column")
         .w_full()
-        .max_w(CHAT_COLUMN_MAX)
         .child(
             col().key("composer-surface")
                 .w_full()
@@ -343,7 +342,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
 
     col().key("composer-column")
         .w_full()
-        .max_w(CHAT_COLUMN_MAX)
         .child(
             col().key("composer-surface")
                 .w_full()
@@ -373,7 +371,7 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .px(24.0)
         .py(12.0)
         .center()
-        .child(composer(s, t).grow(1.0).max_w(CHAT_COLUMN_MAX))
+        .child(composer(s, t).w(CHAT_COLUMN_MAX))
 }
 
 /// Silence unused-import warnings during scaffolding.

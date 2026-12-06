@@ -1360,7 +1360,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
         .w_full()
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
-        .child(col().key("transcript-column").w_full().max_w(crate::composer::CHAT_COLUMN_MAX).child(list))
+        .child(col().key("transcript-column").w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
 
 
