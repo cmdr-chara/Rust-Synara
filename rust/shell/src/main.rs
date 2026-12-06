@@ -10,6 +10,7 @@ mod logo;
 mod composer;
 mod picker;
 mod theme;
+mod inbox_slots;
 mod commands;
 mod backend;
 mod bridge;
@@ -73,6 +74,7 @@ mod state {
         pub inbox_input: rune::TextEdit,
         pub recap_top_model: String,
         pub recap_hour_tokens: Vec<i64>,
+        pub recap_hour_prompts: Vec<i64>,
         pub recap_today_prompts: i64,
         pub recap_today_tokens: i64,
         pub recap_yesterday_prompts: i64,
@@ -195,6 +197,7 @@ mod state {
             inbox_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
             recap_hour_tokens: Vec::new(),
+            recap_hour_prompts: Vec::new(),
             recap_today_prompts: 0,
             recap_today_tokens: 0,
             recap_yesterday_prompts: 0,
@@ -1958,7 +1961,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(
                     col().key("inbox-right-col")
-                        .w(480.0)
+                        .w(720.0)
                         .gap(12.0)
                         .child(
                             // upstream: "Your day so far" is the section header OUTSIDE
@@ -2018,46 +2021,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     }),
                                 )
                                 .child(el().key("inbox-recap-divider").w_full().h(1.0).fill(k.c.border_base))
-                                .child(
-                                    row().key("inbox-day-header")
-                                        .w_full()
-                                        .items_center()
-                                        .child(text({
-                                            // upstream inboxDay slots: morning 4h, afternoon 12h, evening 18h local
-                                            let h = chrono::Local::now().hour();
-                                            let slot = if h >= 18 { "Evening" } else if h >= 12 { "Afternoon" } else { "Morning" };
-                                            format!("{slot}, now")
-                                        }).font(type_::MONO_CAPTION).color(k.c.text_faint))
-                                        .child(el().key("inbox-day-spacer").grow(1.0))
-                                        .child(text(format!("{} prompts", s.recap_today_prompts)).font(type_::MONO_CAPTION).color(k.c.text_faint)),
-                                )
-                                .child({
-                                    // upstream: dashes on the day axis, filled proportionally
-                                    // to the hour's tokens relative to the day's max hour
-                                    let max_tok = s.recap_hour_tokens.iter().copied().max().unwrap_or(0).max(1) as f64;
-                                    let current_hour = chrono::Local::now().hour() as usize;
-                                    let mut dashes = row().key("inbox-dashes").w_full().gap(0.0).items_center();
-                                    for i in 0..7 {
-                                        dashes = dashes.child(el().key(format!("dg{i}")).grow(1.0).h(0.0));
-                                        let day_hour: usize = 4 + i * 3; // spread across the working day
-                                        let tok = s.recap_hour_tokens.get(day_hour.saturating_sub(4)).copied().unwrap_or(0);
-                                        let fill = if day_hour > current_hour {
-                                            k.c.layer_02
-                                        } else if tok > 0 {
-                                            k.c.text_faint
-                                        } else {
-                                            k.c.layer_03
-                                        };
-                                        let _ = max_tok;
-                                        dashes = dashes.child(el().key(format!("dash{i}")).size(8.0, 1.5).radius(0.75).fill(fill));
-                                    }
-                                    dashes = dashes.child(el().key("dg-end").grow(1.0).h(0.0));
-                                    row().key("inbox-day-chart")
-                                        .w_full()
-                                        .h(14.0)
-                                        .items_center()
-                                        .child(dashes)
-                                }),
+                                .child(crate::inbox_slots::slot_columns(s, k)),
                         )
                         .child(
                             row().key("inbox-mini-cards")

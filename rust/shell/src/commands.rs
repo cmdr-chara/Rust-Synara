@@ -181,6 +181,16 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             }).collect()
         })
         .unwrap_or_default();
+    let hour_prompts: Vec<i64> = today
+        .as_ref()
+        .and_then(|v| v.get("slots"))
+        .and_then(serde_json::Value::as_array)
+        .map(|slots| {
+            slots.iter().map(|sl| {
+                sl.get("prompts").and_then(serde_json::Value::as_i64).unwrap_or(0)
+            }).collect()
+        })
+        .unwrap_or_default();
     // dominant model across the day, for "mostly with <model>" upstream copy
     let top_model = today
         .as_ref()
@@ -198,6 +208,7 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         s.recap_yesterday_tokens = yt;
         s.recap_top_model = top_model;
         s.recap_hour_tokens = hour_tokens;
+            s.recap_hour_prompts = hour_prompts;
     });
 }
 
