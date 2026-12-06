@@ -92,6 +92,7 @@ mod state {
         pub dock_active: String,
         pub providers_failed: Vec<String>,
         pub dark_theme: bool,
+        pub theme_mode: String,
         pub tour_step: i32,
     }
 
@@ -188,6 +189,7 @@ mod state {
                 dock_active: String::new(),
                 providers_failed: Vec::new(),
                 dark_theme: crate::system_dark_mode(),
+                theme_mode: "system".to_string(),
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
             }
         }
@@ -2549,7 +2551,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme)),
+                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode)),
                         ),
                 ),
         )
@@ -2813,7 +2815,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -2914,9 +2916,9 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .child(
                             row().key("sr-theme-choices")
                                 .gap(10.0)
-                                .child(theme_thumb("System", false, s_dark_theme, k))
-                                .child(theme_thumb("Light", !s_dark_theme, s_dark_theme, k))
-                                .child(theme_thumb("Dark", s_dark_theme, s_dark_theme, k)),
+                                .child(theme_thumb("System", s_theme_mode == "system", s_dark_theme, k))
+                                .child(theme_thumb("Light", s_theme_mode == "light", s_dark_theme, k))
+                                .child(theme_thumb("Dark", s_theme_mode == "dark", s_dark_theme, k)),
                         )
                         .into(),
                 )
@@ -3726,19 +3728,18 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
             .child(preview(dark_bg, dark_rail, dark_line, "sysd", 59.0))
             .into(),
     };
-    let to_dark = match kind {
-        "Light" => Some(false),
-        "Dark" => Some(true),
-        _ => None,
-    };
+    let kind_owned = kind.to_string();
     let mut card = el().key(format!("tt-card-{kind}"))
         .role("button")
-        .label(format!("{kind} theme"));
-    if let Some(d) = to_dark {
-        card = card.on_press(move |s: &mut ShellState| {
-            s.dark_theme = d;
+        .label(format!("{kind} theme"))
+        .on_press(move |s: &mut ShellState| {
+            s.theme_mode = kind_owned.clone();
+            s.dark_theme = match kind_owned.as_str() {
+                "Light" => false,
+                "Dark" => true,
+                _ => crate::system_dark_mode(),
+            };
         });
-    }
     card.child(
         col().key(format!("tt-col-{kind}"))
             .gap(6.0)
