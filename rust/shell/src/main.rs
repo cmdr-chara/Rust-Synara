@@ -1989,7 +1989,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .items_end()
                 .child(text("Inbox").font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base))
                 .child(
-                    text(format!("{}. You're all caught up.", crate::inbox_greeting()))
+                    text(truncate_chars(&format!("{}. You're all caught up.", crate::inbox_greeting()), 52))
                         .font(type_::LABEL)
                         .color(k.c.text_muted),
                 ),
