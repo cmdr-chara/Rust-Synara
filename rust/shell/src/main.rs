@@ -3014,6 +3014,11 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .py(8.0)
                         .gap(8.0)
                         .items_center()
+                        .child(
+                            text("\u{2261}".to_string())
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint),
+                        )
                         .child({
                             let ik = match prov {
                                 "claudeAgent" => "claude",
