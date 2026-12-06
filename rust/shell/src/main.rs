@@ -1683,6 +1683,7 @@ fn list_section_surface(
     title: &str,
     new_label: &str,
     empty_sidebar: &str,
+    sidebar_sections: &[&str],
     main_icon: &'static rune::Icon,
     main_title: &str,
     main_body: &str,
@@ -1741,9 +1742,21 @@ fn list_section_surface(
                         .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_base)),
                 )
                 .child(el().key(format!("{key}-gap")).h(6.0))
-                .child(
-                    text(empty_sidebar.to_string()).font(type_::LABEL).color(k.c.text_faint),
-                ),
+                .child(if empty_sidebar.is_empty() {
+                    el().key(format!("{key}-noempty")).h(0.0).into()
+                } else {
+                    text(empty_sidebar.to_string()).font(type_::LABEL).color(k.c.text_faint).into()
+                })
+                .children(sidebar_sections.iter().map(|sec| {
+                    el().key(format!("{key}-sec-{sec}"))
+                        .w_full()
+                        .px(2.0)
+                        .pt(8.0)
+                        .child(
+                            text(sec.to_string()).font(type_::LABEL).color(k.c.text_muted),
+                        )
+                        .into()
+                })),
         )
         .child(
             col().key(format!("{key}-main"))
@@ -1759,7 +1772,8 @@ fn automations_surface(k: &Kit) -> El {
         "automations",
         "Automations",
         "New automation",
-        "No automations yet",
+        "",
+        &["Active", "SynBot events", "On project events"],
         &rune_kit::glyphs::CLOCK,
         "Automations",
         "Pick an automation in the panel to see its runs, or\nschedule a new one.",
@@ -1774,6 +1788,7 @@ fn hubs_surface(k: &Kit) -> El {
         "Hubs",
         "New hub",
         "No hubs yet",
+        &[],
         &rune_theme_opencode::icons::DOT_GRID,
         "No hubs yet",
         "Create one from the sidebar to coordinate work across repos.",
