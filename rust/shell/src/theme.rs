@@ -22,23 +22,23 @@ pub struct Synara {
 
 pub fn dark() -> Synara {
     Synara {
-        // --background: #0e0e0e
-        background: c("#0e0e0e"),
+        // Electron measured inner canvas: #111111
+        background: c("#111111"),
         // neutral-100
         foreground: c("#f5f5f5"),
-        // card: background 99% + white 1% ≈ #131313
-        card: c("#131313"),
-        // neutral-500 90% + white ≈ #a8a8a8
-        muted_foreground: c("#a8a8a8"),
-        // white 4%
-        border: c("#ffffff0a"),
-        // white 5%
-        input_border: c("#ffffff0d"),
-        // info-foreground dark: #6073cc
+        // Electron measured composer & floating card surface: #171717
+        card: c("#171717"),
+        // Electron muted text: #8a8a8a
+        muted_foreground: c("#8a8a8a"),
+        // crisp subtle 1px card border (~#282828 on #171717)
+        border: c("#ffffff14"),
+        // input border
+        input_border: c("#ffffff18"),
+        // coral accent
         accent_blue: c("#f2612d"),
         accent_orange: c("#f2612d"),
-        button_secondary_hover: c("#ffffff0e"),
-        chip_fill: c("#ffffff08"),
+        button_secondary_hover: c("#ffffff10"),
+        chip_fill: c("#ffffff0a"),
     }
 }
 

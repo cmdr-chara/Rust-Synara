@@ -1300,17 +1300,16 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 }
 
 fn rail(s: &ShellState, k: &Kit) -> El {
-    // upstream far-left narrow icon rail (aligned below 36px top chrome bar)
-    let chrome_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#f7f7f7" });
-    let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
+    // upstream far-left narrow icon rail (aligned below 36px top chrome bar, seamless #1d1d1d frame)
+    let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    let pill_bg = crate::theme::c(if s.dark_theme { "#282828" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
         .pt(42.0)
         .pb(8.0)
         .gap(6.0)
         .items_center()
-        .fill(chrome_bg)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
+        .fill(chrome_bg);
     // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
     // bottom cluster: help, account.
     let top: [&'static rune::Icon; 9] = [
@@ -1508,9 +1507,23 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
         if dark {
-            // dark mode port pending: fall back to the static capture for now.
+            // Remap the baked #1d1d1d sky of hero-dots.png down to Electron's exact #111111 canvas
+            // while preserving the vivid coral dither dots.
             let raw = include_bytes!("../assets/hero-dots.png").as_slice();
-            let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
+            let (w, h, mut rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
+            for px in rgba.chunks_exact_mut(4) {
+                let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
+                // Measure how close this pixel is to neutral dark gray #1d1d1d (29,29,29)
+                // vs saturated coral dot (r >> b).
+                let sat = (r - b).max(0.0);
+                if sat < 24.0 && r <= 42.0 && g <= 42.0 && b <= 42.0 {
+                    let t = (sat / 24.0).clamp(0.0, 1.0);
+                    let shift = 12.0 * (1.0 - t);
+                    px[0] = (r - shift).max(17.0) as u8;
+                    px[1] = (g - shift).max(17.0) as u8;
+                    px[2] = (b - shift).max(17.0) as u8;
+                }
+            }
             return rune::Pixels::from_rgba(w, h, rgba);
         }
         // pane logical size: measured in the upstream DOM — canvas rect x308 y44
@@ -2857,7 +2870,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         .py(12.0)
                         .gap(4.0)
                         .radius(16.0)
-                        .fill(if s.dark_theme { crate::theme::c("#141414") } else { crate::theme::c("#f6f6f6") })
+                        .fill(if s.dark_theme { crate::theme::c("#131313") } else { crate::theme::c("#f6f6f6") })
                         .border(1.0, if s.dark_theme { crate::theme::c("#ffffff08") } else { k.c.border_base })
                         .child(
                             row().key("inbox-tabs")
@@ -2917,7 +2930,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .px(20.0)
                                 .py(18.0)
                                 .radius(16.0)
-                                .fill(if s.dark_theme { crate::theme::c("#141414") } else { k.c.layer_02 })
+                                .fill(if s.dark_theme { crate::theme::c("#131313") } else { k.c.layer_02 })
                                 .border(1.0, if s.dark_theme { crate::theme::c("#ffffff08") } else { k.c.border_base })
                                 .child(
                                     text("Nothing ran yet today. This fills in as your agents work.".to_string())
@@ -8426,7 +8439,15 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
     let win_h = cx.window_size().1;
-    let k = rune_theme_opencode::kit(s.dark_theme);
+    let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
+    if s.dark_theme {
+        // Align kit tokens to exact Electron Emanuele-web04/synara dark RGBs
+        // (#111111 inner canvas, #141414 elevated card, #1d1d1d chrome/pill, #ffffff12 border).
+        k.c.bg_base = crate::theme::c("#111111");
+        k.c.layer_01 = crate::theme::c("#141414");
+        k.c.layer_02 = crate::theme::c("#1d1d1d");
+        k.c.border_base = crate::theme::c("#ffffff12");
+    }
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
     let more = more_menu_overlay(s, &k);
@@ -9013,9 +9034,9 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
     // sidebar is #151515 and every content surface lives inside a rounded-top
     // card #111111 with a 1px #262626 border, flush with the window bottom.
-    let chrome = crate::theme::c(if s.dark_theme { "#151515" } else { "#f7f7f7" });
+    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
     let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
-    let card_border = crate::theme::c(if s.dark_theme { "#222222" } else { "#e0e0e0" });
+    let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
