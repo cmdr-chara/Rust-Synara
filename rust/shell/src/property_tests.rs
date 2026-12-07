@@ -363,3 +363,74 @@ fn bench_ansi_segments_200kb() {
     assert_eq!(r1.len(), 200);
     assert_eq!(r1.as_slice(), r2.as_slice());
 }
+
+#[test]
+fn prop_picker_tabs_and_visible_models_invariants() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "codex/GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "claude".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
+        crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-mini".into(), name: "GPT-5.3 Mini".into() },
+    ];
+    s.starred = vec!["claude/sonnet-4.6".into()];
+
+    let tabs = crate::picker::provider_tabs(&s);
+    assert_eq!(tabs, vec!["starred", "codex", "claude"]);
+
+    s.picker_tab = "starred".into();
+    let vis_starred = crate::picker::visible_models(&s);
+    assert_eq!(vis_starred, vec![("claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]);
+
+    s.picker_tab = "codex".into();
+    let vis_codex = crate::picker::visible_models(&s);
+    assert_eq!(vis_codex.len(), 2);
+    assert_eq!(vis_codex[0].1, "GPT-5.3 Codex");
+
+    s.picker_search = rune::TextEdit::new("mini");
+    let vis_filtered = crate::picker::visible_models(&s);
+    assert_eq!(vis_filtered, vec![("codex/gpt-5.3-mini".into(), "GPT-5.3 Mini".into())]);
+}
+
+#[test]
+fn prop_motion_builders_and_headless_frame_layout() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.picker_open = true;
+    s.fast_mode = true;
+    s.working = true;
+    s.selected_thread = Some("t1".into());
+    s.projects = vec![crate::state::ProjectRow {
+        id: "p1".into(),
+        name: "Rust-Synara".into(),
+        root: "/tmp".into(),
+        kind: "project".into(),
+    }];
+    s.threads = vec![crate::state::ThreadRow {
+        id: "t1".into(),
+        title: "A very long thread title that must truncate inside sidebar".into(),
+        project_id: "p1".into(),
+        preview: String::new(),
+        needs_you: false,
+        needs_reason: String::new(),
+        turn_status: "running".into(),
+        time_display: "1m".into(),
+        provider: "opencode".into(),
+        pinned: false,
+        has_worktree: true,
+        has_fork: false,
+        has_handoff: false,
+        has_pr: true,
+    }];
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+
+    // Sidebar thread status indicator must stay strictly inside the 290px (50 rail + 240 sidebar) right edge.
+    let status = rt.presented("tstatus-t1").expect("tstatus-t1 presented").0;
+    assert!(
+        status[0] + status[2] <= 290.5,
+        "sidebar status slot clipped past sidebar right edge: {:?}",
+        status
+    );
+}

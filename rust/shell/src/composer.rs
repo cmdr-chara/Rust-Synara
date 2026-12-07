@@ -37,48 +37,74 @@ fn effort_bars(t: &Synara, effort: usize) -> El {
 }
 
 fn model_chip(s: &ShellState, t: &Synara) -> El {
-    row().key("model-chip")
-        .role("button")
-        .label("Model picker")
-        .h(CAPSULE_H)
-        .px(6.0)
-        .gap(6.0)
-        .items_center()
-        .child(if s.model_explicit {
-            el().key("model-chip-name-explicit").into()
-        } else {
-            el().key("model-chip-adaptive-icon")
-                .center()
-                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 13.0).color(t.foreground))
-                .into()
-        })
-        .child(
-            text(if s.model_explicit { display_name(&s.model_name) } else { "Adaptive".to_string() })
-                .font(type_::LABEL)
-                .color(t.foreground),
-        )
-        .child(if s.model_explicit {
-            row().key("model-chip-effort")
-                .gap(6.0)
-                .items_center()
-                .child(
-                    text(EFFORTS[s.effort])
-                        .font(type_::LABEL)
-                        .color(t.muted_foreground),
-                )
-                .child(effort_bars(t, s.effort))
-                .into()
-        } else {
-            el().key("model-chip-effort-none").into()
-        })
-        .on_press(|s: &mut ShellState| {
-            s.picker_open = !s.picker_open;
-            if s.picker_open {
-                if let Some(m) = s.models.iter().find(|m| m.slug == s.model_slug) {
-                    s.picker_tab = m.provider.clone();
-                }
+    let model_label = if s.model_explicit {
+        display_name(&s.model_name)
+    } else {
+        "Adaptive".to_string()
+    };
+    let label_key = if s.model_explicit {
+        format!("model-label-{}", s.model_slug)
+    } else {
+        "model-label-adaptive".to_string()
+    };
+    crate::motion::interactive_button(
+        row().key("model-chip")
+            .role("button")
+            .label("Model picker")
+            .h(CAPSULE_H)
+            .px(6.0)
+            .gap(6.0)
+            .radius(8.0)
+            .items_center()
+            .child(if s.model_explicit {
+                el().key("model-chip-name-explicit").into()
+            } else {
+                el().key("model-chip-adaptive-icon")
+                    .center()
+                    .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 13.0).color(t.foreground))
+                    .into()
+            })
+            .child(
+                crate::motion::composer_label_enter(
+                    el().key(label_key).child(
+                        text(model_label)
+                            .font(type_::LABEL)
+                            .color(t.foreground),
+                    ),
+                ),
+            )
+            .child(if s.fast_mode {
+                text("⚡".to_string())
+                    .font(type_::LABEL)
+                    .color(t.accent_orange)
+                    .into()
+            } else {
+                el().key("model-chip-fast-none").w(0.0).into()
+            })
+            .child(if s.model_explicit {
+                row().key("model-chip-effort")
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text(EFFORTS[s.effort.min(4)])
+                            .font(type_::LABEL)
+                            .color(t.muted_foreground),
+                    )
+                    .child(effort_bars(t, s.effort))
+                    .into()
+            } else {
+                el().key("model-chip-effort-none").into()
+            }),
+        t.chip_fill,
+    )
+    .on_press(|s: &mut ShellState| {
+        s.picker_open = !s.picker_open;
+        if s.picker_open {
+            if let Some(m) = s.models.iter().find(|m| m.slug == s.model_slug) {
+                s.picker_tab = m.provider.clone();
             }
-        })
+        }
+    })
 }
 
 fn send_button(s: &ShellState, t: &Synara) -> El {
@@ -93,6 +119,8 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             .radius(9999.0)
             .center()
             .fill(t.foreground)
+            .press_scale(0.94)
+            .press_motion(crate::motion::press_in(), crate::motion::press_out())
             .child(
                 el().size(9.0, 9.0).radius(1.5).fill(t.background),
             )
@@ -112,6 +140,8 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             // measured upstream disabled prominent circle ≈ #cdcdcd light / #4a4a4a dark
             crate::theme::c(if s.dark_theme { "#4a4a4a" } else { "#cdcdcd" })
         })
+        .press_scale(0.94)
+        .press_motion(crate::motion::press_in(), crate::motion::press_out())
         .child(
             rune::icon(&ARROW_UP, 14.0).color(if has_text { t.background } else { crate::theme::c("#ffffff") }),
         )
@@ -136,23 +166,27 @@ fn context_meter(t: &Synara) -> El {
 }
 
 fn plus_button(t: &Synara) -> El {
-    el().key("composer-plus")
-        .role("button")
-        .label("Add attachment")
-        .size(28.0, 28.0)
-        .radius(9999.0)
-        .center()
-        .fill(t.button_secondary_hover)
-        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
-        .on_press(|s: &mut ShellState| {
-            s.extras_menu_open = !s.extras_menu_open;
-        })
+    crate::motion::interactive_button(
+        el().key("composer-plus")
+            .role("button")
+            .label("Add attachment")
+            .size(28.0, 28.0)
+            .radius(9999.0)
+            .center()
+            .fill(t.button_secondary_hover)
+            .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground)),
+        t.chip_fill,
+    )
+    .on_press(|s: &mut ShellState| {
+        s.extras_menu_open = !s.extras_menu_open;
+    })
 }
 
-fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
-    text_input(&s.prompt, type_::BODY)
+fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize, max_lines: usize) -> El {
+    let field = text_input(&s.prompt, type_::BODY)
         .key("prompt")
-        .grow(1.0)
+        .label("Message composer")
+        .w_full()
         .placeholder(placeholder, t.muted_foreground)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_submit(|s: &mut ShellState, _tx| {
@@ -161,8 +195,8 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
                 s.prompt = rune::TextEdit::new("");
                 crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
             }
-        })
-        .into()
+        });
+    rune::auto_grow(field, min_lines, max_lines).grow(1.0)
 }
 
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
@@ -170,16 +204,17 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // the strip below (runtime mode accent left, model chip right).
     let pill = row().key("composer-pill")
         .w_full()
-        .h(40.0)
+        .min_h(40.0)
         .pl(8.0)
         .pr(6.0)
+        .py(5.0)
         .gap(6.0)
         .items_center()
         .fill(t.card)
-        .radius(9999.0)
+        .radius(20.0)
         .border(1.0, t.border)
         .child(plus_button(t))
-        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }).grow(1.0))
+        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 1, 6))
         .child(send_button(s, t));
     let strip = row().key("composer-strip")
         .w_full()
@@ -187,17 +222,23 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .py(6.0)
         .items_center()
         .child(
-            row().key("runtime-mode-chip")
-                .role("button")
-                .label("Runtime mode")
-                .gap(4.0)
-                .items_center()
-                .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
-                .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
-                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange))
-                .on_press(|s: &mut ShellState| {
-                    s.runtime_menu_open = !s.runtime_menu_open;
-                }),
+            crate::motion::interactive_button(
+                row().key("runtime-mode-chip")
+                    .role("button")
+                    .label("Runtime mode")
+                    .px(6.0)
+                    .py(3.0)
+                    .radius(7.0)
+                    .gap(4.0)
+                    .items_center()
+                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
+                    .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
+                    .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
+                t.chip_fill,
+            )
+            .on_press(|s: &mut ShellState| {
+                s.runtime_menu_open = !s.runtime_menu_open;
+            }),
         )
         .child(el().key("strip-spacer").grow(1.0))
         .child(
@@ -233,26 +274,31 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         has_chips = true;
         let nm = name.clone();
         chips = chips.child(
-            row().key(format!("composer-attach-{i}"))
-                .px(8.0)
-                .py(3.0)
-                .gap(5.0)
-                .items_center()
-                .radius(9999.0)
-                .border(1.0, t.border)
-                .fill(t.chip_fill)
-                .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                .child(text(nm.clone()).font(type_::LABEL).color(t.foreground))
-                .child(
-                    text("\u{00d7}".to_string())
-                        .font(type_::LABEL)
-                        .color(t.muted_foreground),
-                )
-                .on_press(move |s: &mut ShellState| {
-                    if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
-                        s.attachments.remove(pos);
-                    }
-                }),
+            crate::motion::chip_motion(
+                crate::motion::interactive_button(
+                    row().key(format!("composer-attach-{i}"))
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(9999.0)
+                        .border(1.0, t.border)
+                        .fill(t.chip_fill)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
+                        .child(text(nm.clone()).font(type_::LABEL).color(t.foreground))
+                        .child(
+                            text("\u{00d7}".to_string())
+                                .font(type_::LABEL)
+                                .color(t.muted_foreground),
+                        ),
+                    t.button_secondary_hover,
+                ),
+            )
+            .on_press(move |s: &mut ShellState| {
+                if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
+                    s.attachments.remove(pos);
+                }
+            }),
         );
     }
     let attach_row: El = if has_chips { chips.into() } else { el().key("composer-attachments-none").into() };
@@ -263,9 +309,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .px(14.0)
         .pt(10.0)
         .pb(8.0)
-        .h(78.0)
+        .min_h(78.0)
         .items_start()
-        .child(input_editor(s, t, "Do anything in Synara"));
+        .child(input_editor(s, t, "Do anything in Synara", 2, 8));
 
     let footer = row().key("composer-footer")
         .px(14.0)
@@ -273,32 +319,41 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .gap(10.0)
         .items_center()
         .child(
-            el().key("composer-plus")
-                .role("button")
-                .label("Add attachment")
-                .size(30.0, 30.0)
-                .center()
-                .fill(t.chip_fill)
-                .radius(9999.0)
-                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(t.muted_foreground))
-                .on_press(|s: &mut ShellState| {
-                    s.extras_menu_open = !s.extras_menu_open;
-                }),
+            crate::motion::interactive_button(
+                el().key("composer-plus")
+                    .role("button")
+                    .label("Add attachment")
+                    .size(30.0, 30.0)
+                    .center()
+                    .fill(t.chip_fill)
+                    .radius(9999.0)
+                    .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(t.muted_foreground)),
+                t.button_secondary_hover,
+            )
+            .on_press(|s: &mut ShellState| {
+                s.extras_menu_open = !s.extras_menu_open;
+            }),
         )
         .child(
-            row().key("runtime-mode-chip")
-                .role("button")
-                .label("Runtime mode")
-                .gap(5.0)
-                .items_center()
-                .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
-                .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
-                .child(
-                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 8.0).color(t.accent_orange),
-                )
-                .on_press(|s: &mut ShellState| {
-                    s.runtime_menu_open = !s.runtime_menu_open;
-                }),
+            crate::motion::interactive_button(
+                row().key("runtime-mode-chip")
+                    .role("button")
+                    .label("Runtime mode")
+                    .px(6.0)
+                    .py(4.0)
+                    .radius(7.0)
+                    .gap(5.0)
+                    .items_center()
+                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
+                    .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 8.0).color(t.accent_orange),
+                    ),
+                t.chip_fill,
+            )
+            .on_press(|s: &mut ShellState| {
+                s.runtime_menu_open = !s.runtime_menu_open;
+            }),
         )
         .child(el().key("footer-spacer").grow(1.0))
         .child(

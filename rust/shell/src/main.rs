@@ -8,6 +8,7 @@ mod provider_icons;
 mod rail_icons;
 mod logo;
 mod composer;
+mod motion;
 mod picker;
 mod theme;
 mod inbox_slots;
@@ -930,78 +931,86 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
     let running = matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started");
     let unread_done = t.turn_status == "completed" && !selected;
     let tid2 = tid.clone();
-    row().key(format!("thread-{}", t.id))
-        .role("button")
-        .label(t.title.clone())
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .gap(8.0)
-        .items_center()
-        .radius(6.0)
-        .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-        .child(
-            rune::icon(provider_glyph(&t.provider), 12.0)
-                .color(k.c.text_muted),
-        )
-        .child(
-            el().key(format!("tt-{}", t.id)).shrink().child(
-                text(t.title.clone())
+    motion::interactive_row(
+        row().key(format!("thread-{}", t.id))
+            .role("button")
+            .label(t.title.clone())
+            .grow(1.0)
+            .min_w(0.0)
+            .h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .radius(6.0)
+            .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
+            .child(
+                rune::icon(provider_glyph(&t.provider), 12.0)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                el().key(format!("tt-{}", t.id)).min_w(0.0).shrink().child(
+                    text(t.title.clone())
+                        .font(type_::LABEL)
+                        .color(k.c.text_base)
+                        .truncate(),
+                ),
+            )
+            .child(if t.pinned && !_project.is_empty() {
+                text(format!(" {}", _project))
                     .font(type_::LABEL)
-                    .color(k.c.text_base)
-                    .truncate(),
+                    .color(k.c.text_faint)
+                    .into()
+            } else {
+                el().key(format!("tps-{}", t.id)).w(0.0).into()
+            })
+            .child(el().key(format!("tsp-{}", t.id)).grow(1.0))
+            .child(if t.has_fork {
+                rune::icon(&rune_theme_opencode::icons::BRANCH, 11.0).color(crate::theme::c("#10b981")).into()
+            } else if t.has_handoff {
+                rune::icon(&rune_theme_opencode::icons::BRANCH, 11.0).color(k.c.text_faint).into()
+            } else if t.has_worktree {
+                rune::icon(&rune_theme_opencode::icons::FOLDER, 10.0).color(k.c.text_faint).into()
+            } else {
+                el().key(format!("tmc-{}", t.id)).w(0.0).into()
+            })
+            .child(if t.has_pr {
+                rune::icon(&rune_theme_opencode::icons::FORK, 11.0).color(k.c.text_faint).into()
+            } else {
+                el().key(format!("tpr-{}", t.id)).w(0.0).into()
+            })
+            .child(
+                el().key(format!("tstatus-{}", t.id)).w(15.0).center().child(
+                    if running {
+                        motion::spin_stepped(
+                            el().key(format!("trun-{}", t.id))
+                                .size(12.0, 12.0)
+                                .center()
+                                .child(
+                                    rune::icon(&crate::central_icons::CI_LOADING_CIRCLE, 11.0)
+                                        .color(crate::theme::c("#0ea5e9")),
+                                ),
+                        )
+                    } else if unread_done {
+                        el().key(format!("tdot-{}", t.id))
+                            .size(7.0, 7.0)
+                            .radius(3.5)
+                            .fill(crate::theme::c("#f2612d"))
+                            .into()
+                    } else {
+                        el().key(format!("tnone-{}", t.id)).w(0.0).into()
+                    },
+                ),
             ),
-        )
-        .child(if t.pinned && !_project.is_empty() {
-            text(format!(" {}", _project))
-                .font(type_::LABEL)
-                .color(k.c.text_faint)
-                .into()
-        } else {
-            el().key(format!("tps-{}", t.id)).w(0.0).into()
-        })
-        .child(el().key(format!("tsp-{}", t.id)).grow(1.0))
-        .child(if t.has_fork {
-            rune::icon(&rune_theme_opencode::icons::BRANCH, 11.0).color(crate::theme::c("#10b981")).into()
-        } else if t.has_handoff {
-            rune::icon(&rune_theme_opencode::icons::BRANCH, 11.0).color(k.c.text_faint).into()
-        } else if t.has_worktree {
-            rune::icon(&rune_theme_opencode::icons::FOLDER, 10.0).color(k.c.text_faint).into()
-        } else {
-            el().key(format!("tmc-{}", t.id)).w(0.0).into()
-        })
-        .child(if t.has_pr {
-            rune::icon(&rune_theme_opencode::icons::FORK, 11.0).color(k.c.text_faint).into()
-        } else {
-            el().key(format!("tpr-{}", t.id)).w(0.0).into()
-        })
-        .child(
-            el().key(format!("tstatus-{}", t.id)).w(15.0).center().child(
-                if running {
-                    el().key(format!("trun-{}", t.id))
-                        .size(5.0, 5.0)
-                        .radius(2.5)
-                        .fill(crate::theme::c("#0ea5e9"))
-                        .into()
-                } else if unread_done {
-                    el().key(format!("tdot-{}", t.id))
-                        .size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(crate::theme::c("#f2612d"))
-                        .into()
-                } else {
-                    el().key(format!("tnone-{}", t.id)).w(0.0).into()
-                },
-            ),
-        )
-        .on_press(move |_s: &mut ShellState| {
-            crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
-        })
-        .pointer_buttons([rune::PointerButton::Secondary])
-        .on_secondary_press(move |s: &mut ShellState, press, _tx| {
-            s.thread_menu = Some((tid2.clone(), press.x, press.y));
-        })
-        .into()
+        k.c.layer_02,
+    )
+    .on_press(move |_s: &mut ShellState| {
+        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+    })
+    .pointer_buttons([rune::PointerButton::Secondary])
+    .on_secondary_press(move |s: &mut ShellState, press, _tx| {
+        s.thread_menu = Some((tid2.clone(), press.x, press.y));
+    })
+    .into()
 }
 
 fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
@@ -1146,7 +1155,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 list = list.child(
                     row().key(format!("pnest-{}", t.id))
                         .w_full()
-                        .child(el().key(format!("pgut-{}", t.id)).w(24.0))
+                        .pl(18.0)
                         .child(thread_card(t, p.name.clone(), selected, tid, k, 0)),
                 );
             }
@@ -1194,9 +1203,16 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     .color(k.c.text_muted),
             )
             .child(
-                text(if chats_open { "\u{2304}" } else { "›" }.to_string())
-                    .font(type_::LABEL)
-                    .color(k.c.text_faint),
+                motion::disclosure_chevron(
+                    el().key("chats-chevron")
+                        .size(12.0, 12.0)
+                        .center()
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::CHEVRON_RIGHT, 9.0)
+                                .color(k.c.text_faint),
+                        ),
+                    chats_open,
+                ),
             )
             .on_press(|s: &mut ShellState| {
                 s.sidebar_chats_open = !s.sidebar_chats_open;
@@ -1320,6 +1336,10 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .center()
                 .radius(9.0)
                 .fill(if active { pill_bg } else { Color::TRANSPARENT })
+                .hover_fill(pill_bg)
+                .hover_motion(motion::hover_in(), motion::hover_out())
+                .press_scale(0.95)
+                .press_motion(motion::press_in(), motion::press_out())
                 .child(rune::icon(*ic, 19.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .child(if surface == "automations" {
                     // upstream: the automations rail glyph carries a small coral
@@ -1425,42 +1445,49 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
     if !s.account_popover_open {
         return el().key("account-popover-none");
     }
-    let panel = col().key("account-popover")
-        .w(280.0)
-        .radius(12.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .child(
-            col().key("account-popover-head").px(14.0).pt(14.0).pb(10.0).gap(4.0)
-                .child(text("You're in local mode".to_string()).font(type_::LABEL).color(k.c.text_base))
-                .child(
-                    text("Sign in to sync your profile and workspace across devices.".to_string())
-                        .w(250.0)
-                        .wrap()
-                        .font(type_::MONO_CAPTION)
-                        .color(k.c.text_muted),
+    let panel = motion::popover_motion(
+        col().key("account-popover")
+            .w(280.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .child(
+                col().key("account-popover-head").px(14.0).pt(14.0).pb(10.0).gap(4.0)
+                    .child(text("You're in local mode".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(
+                        text("Sign in to sync your profile and workspace across devices.".to_string())
+                            .w(250.0)
+                            .wrap()
+                            .font(type_::MONO_CAPTION)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        el().key("account-signin").role("button").label("Sign in").w_full().mt(8.0).py(7.0).center().radius(8.0)
+                            .fill(k.c.text_base)
+                            .press_scale(0.98)
+                            .press_motion(motion::press_in(), motion::press_out())
+                            .child(text("Sign in".to_string()).font(type_::LABEL).color(k.c.bg_base))
+                            .on_press(|s: &mut ShellState| {
+                                s.account_popover_open = false;
+                            }),
+                    ),
+            )
+            .child(el().key("account-popover-sep").w_full().h(1.0).fill(k.c.border_base))
+            .child(
+                motion::interactive_row(
+                    row().key("account-settings-row").role("button").label("Settings").w_full().px(14.0).py(9.0).gap(8.0).items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
+                        .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .child(el().key("account-settings-spacer").grow(1.0))
+                        .child(text("\u{2318},".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                    k.c.layer_02,
                 )
-                .child(
-                    el().key("account-signin").role("button").label("Sign in").w_full().mt(8.0).py(7.0).center().radius(8.0)
-                        .fill(k.c.text_base)
-                        .child(text("Sign in".to_string()).font(type_::LABEL).color(k.c.bg_base))
-                        .on_press(|s: &mut ShellState| {
-                            s.account_popover_open = false;
-                        }),
-                ),
-        )
-        .child(el().key("account-popover-sep").w_full().h(1.0).fill(k.c.border_base))
-        .child(
-            row().key("account-settings-row").role("button").label("Settings").w_full().px(14.0).py(9.0).gap(8.0).items_center()
-                .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
-                .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
-                .child(el().key("account-settings-spacer").grow(1.0))
-                .child(text("\u{2318},".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
                 .on_press(|s: &mut ShellState| {
                     s.account_popover_open = false;
                     s.surface = "settings".into();
                 }),
-        );
+            ),
+    );
     rune_kit::popover::anchored(k, panel, "rail-bottom-1", rune_kit::Placement::TopStart, 6.0)
 }
 
@@ -1569,7 +1596,7 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
             // reliably in real windows, so centering needs a real box. window minus
             // the 36pt tab strip, sponsor banner (~62) and composer wrap (~112).
             col().key("hero-inner")
-                .h((win_h - 270.0).max(120.0))
+                .h((win_h - 306.0).max(120.0))
                 .w_full()
                 .center()
                 .child(
@@ -2247,9 +2274,11 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             row().key("working-row")
                 .items_center()
                 .child(
-                    text("Thinking")
-                        .font(type_::SECTION)
-                        .color(k.c.text_muted),
+                    motion::thinking_shimmer(
+                        text("Thinking")
+                            .font(type_::SECTION)
+                            .color(k.c.text_muted),
+                    ),
                 ),
         );
     }
@@ -2568,39 +2597,41 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
             );
         }
         stack = stack.child(
-            row().key(format!("toast-{id}"))
-                .w(432.0)
-                .px(16.0)
-                .py(16.0)
-                .gap(8.0)
-                .items_start()
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_base)
-                .radius(16.0)
-                .child(
-                    el().key(format!("toast-icon-{id}"))
-                        .size(16.0, 16.0)
-                        .center()
-                        .child(
-                            rune::icon(&rune_theme_opencode::icons::WARNING, 14.0)
-                                .color(k.c.text_muted),
-                        ),
-                )
-                .child(text_col)
-                .child(
-                    el().key(format!("toast-close-{id}"))
-                        .role("button")
-                        .label("Dismiss")
-                        .size(20.0, 20.0)
-                        .center()
-                        .child(
-                            rune::icon(&rune_theme_opencode::icons::CLOSE, 10.0)
-                                .color(k.c.text_muted),
-                        )
-                        .on_press(move |s: &mut ShellState| {
-                            s.toasts.retain(|x| x.id != id);
-                        }),
-                ),
+            motion::toast_motion(
+                row().key(format!("toast-{id}"))
+                    .w(432.0)
+                    .px(16.0)
+                    .py(16.0)
+                    .gap(8.0)
+                    .items_start()
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_base)
+                    .radius(16.0)
+                    .child(
+                        el().key(format!("toast-icon-{id}"))
+                            .size(16.0, 16.0)
+                            .center()
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::WARNING, 14.0)
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(text_col)
+                    .child(
+                        el().key(format!("toast-close-{id}"))
+                            .role("button")
+                            .label("Dismiss")
+                            .size(20.0, 20.0)
+                            .center()
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::CLOSE, 10.0)
+                                    .color(k.c.text_muted),
+                            )
+                            .on_press(move |s: &mut ShellState| {
+                                s.toasts.retain(|x| x.id != id);
+                            }),
+                    ),
+            ),
         );
     }
     el().key("toast-overlay")
@@ -2664,35 +2695,50 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
                 String::new()
             };
             let title = truncate_chars(&t.title, 30);
+            let icon_el: El = if key == "working" {
+                motion::spin_stepped(
+                    el().key(format!("inbox-spin-{}", t.id))
+                        .size(13.0, 13.0)
+                        .center()
+                        .child(rune::icon(icon, 13.0).color(icon_color)),
+                )
+            } else {
+                rune::icon(icon, 13.0).color(icon_color).into()
+            };
             g = g.child(
-                row().key(format!("inbox-thread-{key}-{}", t.id))
-                    .role("button")
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .py(3.0)
-                    .on_press(move |_s: &mut ShellState| {
-                        crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
-                    })
-                    .child(rune::icon(icon, 13.0).color(icon_color))
-                    .child(
-                        col().key(format!("inbox-thread-{key}-{}-copy", t.id))
-                            .grow(1.0)
-                            .gap(1.0)
-                            .child(text(title).font(type_::LABEL).color(k.c.text_base))
-                            .child({
-                                let project = s.projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default();
-                                let meta = if reason.is_empty() {
-                                    project.clone()
-                                } else if project.is_empty() {
-                                    reason.clone()
-                                } else {
-                                    format!("{} · {}", project, reason)
-                                };
-                                text(truncate_chars(&meta, 34)).font(rune::TextStyle::new(10.0, 400.0)).color(k.c.text_faint)
-                            }),
-                    )
-                    .child(text(t.time_display.clone()).font(rune::TextStyle::new(10.0, 400.0)).color(k.c.text_faint)),
+                motion::interactive_row(
+                    row().key(format!("inbox-thread-{key}-{}", t.id))
+                        .role("button")
+                        .w_full()
+                        .px(4.0)
+                        .py(3.0)
+                        .radius(6.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon_el)
+                        .child(
+                            col().key(format!("inbox-thread-{key}-{}-copy", t.id))
+                                .grow(1.0)
+                                .gap(1.0)
+                                .child(text(title).font(type_::LABEL).color(k.c.text_base))
+                                .child({
+                                    let project = s.projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default();
+                                    let meta = if reason.is_empty() {
+                                        project.clone()
+                                    } else if project.is_empty() {
+                                        reason.clone()
+                                    } else {
+                                        format!("{} · {}", project, reason)
+                                    };
+                                    text(truncate_chars(&meta, 34)).font(rune::TextStyle::new(10.0, 400.0)).color(k.c.text_faint)
+                                }),
+                        )
+                        .child(text(t.time_display.clone()).font(rune::TextStyle::new(10.0, 400.0)).color(k.c.text_faint)),
+                    k.c.layer_02,
+                )
+                .on_press(move |_s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+                }),
             );
         }
         // append group into the card column
@@ -4324,20 +4370,30 @@ fn automation_row_ui(a: &crate::state::AutomationRow, active: bool, k: &Kit) -> 
     };
     let title_color = if a.enabled { k.c.text_base } else { k.c.text_muted };
     let detail_color = if a.enabled { k.c.text_muted } else { k.c.text_faint };
-    row().key(format!("automation-row-{}", a.id))
-        .role("button")
-        .label(a.name.clone())
-        .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(8.0)
-        .radius(6.0)
-        .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-        .child(
+    let icon_el: El = if a.status == "running" {
+        motion::spin_stepped(
             el().key(format!("automation-icon-{}", a.id))
                 .pt(2.0)
                 .child(rune::icon(icon, 16.0).color(icon_color)),
         )
+    } else {
+        el().key(format!("automation-icon-{}", a.id))
+            .pt(2.0)
+            .child(rune::icon(icon, 16.0).color(icon_color))
+    };
+    motion::interactive_row(
+        row().key(format!("automation-row-{}", a.id))
+            .role("button")
+            .label(a.name.clone())
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+            .child(icon_el),
+        k.c.layer_02,
+    )
         .child(
             col().key(format!("automation-copy-{}", a.id))
                 .grow(1.0)
@@ -6980,14 +7036,16 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     if !s.more_menu_open {
         return el().key("more-menu-none");
     }
-    let mut panel = col().key("more-menu")
-        .w(256.0)
-        .py(6.0)
-        .gap(2.0)
-        .px(4.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
+    let mut panel = motion::popover_motion(
+        col().key("more-menu")
+            .w(256.0)
+            .py(6.0)
+            .gap(2.0)
+            .px(4.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    )
         .child(
             row().key("more-hubs")
                 .role("button")
@@ -7094,26 +7152,31 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     if !s.extras_menu_open {
         return el().key("extras-menu-none");
     }
-    let mut panel = col().key("extras-menu")
-        .w(230.0)
-        .py(4.0)
-        .px(4.0)
-        .gap(1.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base);
+    let mut panel = motion::popover_motion(
+        col().key("extras-menu")
+            .w(230.0)
+            .py(4.0)
+            .px(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    );
     fn menu_row(key: &str, icon: &'static rune::Icon, label: &str, k: &Kit, trailing: &str) -> El {
-        row().key(format!("extras-{key}"))
-            .role("button")
-            .label(label.to_string())
-            .w_full()
-            .px(8.0)
-            .py(5.0)
-            .radius(6.0)
-            .gap(8.0)
-            .items_center()
-            .child(rune::icon(icon, 13.0).color(k.c.text_muted))
-            .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+        motion::interactive_row(
+            row().key(format!("extras-{key}"))
+                .role("button")
+                .label(label.to_string())
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .gap(8.0)
+                .items_center()
+                .child(rune::icon(icon, 13.0).color(k.c.text_muted))
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base)),
+            k.c.layer_02,
+        )
             .child(el().key(format!("extras-spacer-{key}")).grow(1.0))
             .child(text(trailing.to_string()).font(type_::LABEL).color(k.c.text_muted))
     }
@@ -7227,14 +7290,16 @@ fn rename_overlay(s: &ShellState, k: &Kit) -> El {
     let Some(tid) = s.rename_thread.clone() else {
         return el().key("rename-none").w(0.0).h(0.0).into();
     };
-    let card = col().key("rename-card")
-        .w(400.0)
-        .radius(12.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .px(16.0)
-        .py(16.0)
-        .gap(12.0)
+    let card = motion::dialog_pop_motion(
+        col().key("rename-card")
+            .w(400.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(16.0)
+            .py(16.0)
+            .gap(12.0),
+    )
         .child(
             text("Rename thread".to_string()).font(type_::TITLE).color(k.c.text_base),
         )
@@ -7435,14 +7500,16 @@ fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     if !s.runtime_menu_open {
         return el().key("runtime-menu-none");
     }
-    let mut panel = col().key("runtime-menu")
-        .w(220.0)
-        .py(4.0)
-        .px(4.0)
-        .gap(1.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base);
+    let mut panel = motion::popover_motion(
+        col().key("runtime-menu")
+            .w(220.0)
+            .py(4.0)
+            .px(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    );
     for (mode, label, desc) in [
         ("full-access", "Full access", "Agent acts without asking"),
         ("approval-required", "Approval required", "Ask before sensitive actions"),
@@ -7492,11 +7559,13 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         .or_else(|| s.projects.first())
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Project".into());
-    let card = col().key("automation-dialog-card")
-        .w(768.0)
-        .radius(14.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
+    let card = motion::dialog_pop_motion(
+        col().key("automation-dialog-card")
+            .w(768.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    )
         .child(
             row().key("automation-dialog-head")
                 .w_full()
@@ -8292,14 +8361,16 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
     let dark = s.dark_theme;
     let name = s.automations.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
     let delete_id = id.clone();
-    let card = col().key("automation-delete-card")
-        .w(400.0)
-        .radius(14.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .px(20.0)
-        .py(16.0)
-        .gap(16.0)
+    let card = motion::dialog_pop_motion(
+        col().key("automation-delete-card")
+            .w(400.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(20.0)
+            .py(16.0)
+            .gap(16.0),
+    )
         .child(text(format!("Delete \u{201c}{name}\u{201d}?")).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
         .child(
             row().key("automation-delete-actions")
@@ -8385,17 +8456,32 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         let active = s.dock_active == *pane;
         let pname = pane.clone();
         let label = dock_pane_label(pane);
-        let mut tab = el().key(format!("dock-tab-{pane}"))
-            .role("button")
-            .label(label)
-            .px(8.0)
-            .py(4.0)
-            .radius(6.0)
-            .child(
-                text(label.to_string())
-                    .font(type_::LABEL)
-                    .color(if active { k.c.text_base } else { k.c.text_muted }),
-            );
+        let mut tab = motion::interactive_row(
+            row().key(format!("dock-tab-{pane}"))
+                .role("button")
+                .label(label)
+                .px(8.0)
+                .py(4.0)
+                .gap(5.0)
+                .items_center()
+                .radius(6.0)
+                .child(if pane == "terminal" && s.terminal_active {
+                    motion::terminal_pulse(
+                        el().key("dock-term-running-dot")
+                            .size(6.0, 6.0)
+                            .radius(3.0)
+                            .fill(crate::theme::c("#22c55e")),
+                    )
+                } else {
+                    el().key(format!("dock-tab-dot-none-{pane}")).w(0.0).h(0.0)
+                })
+                .child(
+                    text(label.to_string())
+                        .font(type_::LABEL)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                ),
+            k.c.layer_02,
+        );
         if active {
             tab = tab.fill(k.c.layer_02);
         }
@@ -8991,9 +9077,9 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                 .child(if s.surface == "chat" && !s.sidebar_hidden {
                                     // upstream: the thread sidebar only mounts on chat thread routes;
                                     // inbox/tasks are full-width, other surfaces render their own sub-panels.
-                                    sidebar(s, &k)
+                                    motion::panel_width_slide(motion::sidebar_surface_enter(sidebar(s, &k)))
                                 } else {
-                                    el().key("sidebar-hidden").w(0.0)
+                                    motion::panel_width_slide(el().key("sidebar-hidden").w(0.0))
                                 })
                                 .child(
                                     col().key("content-card")
@@ -9002,18 +9088,25 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                         .fill(card_fill)
                                         .corners([10.0, 10.0, 0.0, 0.0])
                                         .border_sides([1.0, 1.0, 1.0, 0.0], card_border)
-                                        .child(surface_content)
+                                        .child(
+                                            motion::chat_pane_enter(
+                                                col().key(format!("surface-pane-{}", s.surface))
+                                                    .grow(1.0)
+                                                    .min_h(0.0)
+                                                    .child(surface_content),
+                                            ),
+                                        )
                                         .into(),
                                 )
                                 .child(if s.dock_panes.is_empty() {
-                                    el().key("dock-closed").w(0.0)
+                                    motion::dock_width_slide(el().key("dock-closed").w(0.0))
                                 } else {
-                                    dock_panel(s, &k)
+                                    motion::dock_width_slide(dock_panel(s, &k))
                                 })
                                 .child(if s.env_panel_open {
-                                    env_panel(&k)
+                                    motion::dock_width_slide(env_panel(&k))
                                 } else {
-                                    el().key("env-closed").w(0.0)
+                                    motion::dock_width_slide(el().key("env-closed").w(0.0))
                                 }),
                         ),
                 ),
@@ -9037,6 +9130,78 @@ pub fn system_dark_mode() -> bool {
 }
 
 fn main() {
+    if let Some(pos) = std::env::args().position(|a| a == "--snap") {
+        let out_dir = std::env::args().nth(pos + 1).unwrap_or_else(|| "/tmp/synara-snap".to_string());
+        let _ = std::fs::create_dir_all(&out_dir);
+        let save = |name: &str, s: ShellState| {
+            let dark = s.dark_theme;
+            let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(dark, 2.0));
+            rt.frame(0.0);
+            rt.frame(0.35);
+            match rt.capture_subtree_pixels("kit-root") {
+                Ok(px) => {
+                    let (w, h) = px.size();
+                    let rgba = px.rgba();
+                    if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+                        let path = format!("{out_dir}/{name}.png");
+                        if let Err(e) = img.save(&path) {
+                            eprintln!("save {path} failed: {e}");
+                        } else {
+                            println!("saved {path} ({w}x{h})");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("capture {name} failed: {e}"),
+            }
+        };
+        let base = |dark: bool| {
+            let mut s = ShellState::default();
+            s.dark_theme = dark;
+            s.tour_step = -1;
+            s.models = vec![
+                state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+                state::ModelOption { provider: "claude".into(), slug: "claude/claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into() },
+                state::ModelOption { provider: "opencode".into(), slug: "opencode/deepseek-v4.1-flash".into(), name: "DeepSeek V4.1 Flash".into() },
+                state::ModelOption { provider: "devin".into(), slug: "devin/swe-2.1".into(), name: "Devin SWE 2.1".into() },
+            ];
+            s.starred = vec!["opencode/deepseek-v4.1-flash".into(), "claude/claude-sonnet-4-6".into()];
+            s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into() }];
+            s.threads = vec![
+                state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, has_fork: false, has_handoff: false, has_pr: true },
+                state::ThreadRow { id: "t2".into(), title: "Benchmark ANSI cache".into(), project_id: "p1".into(), preview: "166 ns warm hit".into(), needs_you: false, needs_reason: String::new(), turn_status: "completed".into(), time_display: "14m".into(), provider: "claude".into(), pinned: false, has_worktree: false, has_fork: true, has_handoff: false, has_pr: false },
+            ];
+            s
+        };
+        save("home-dark", base(true));
+        save("home-light", base(false));
+        let mut s_thread = base(true);
+        s_thread.selected_thread = Some("t1".into());
+        s_thread.messages = vec![
+            state::MessageRow { role: "user".into(), body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(), created_at: "2026-12-07T21:55:00Z".into() },
+            state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into() },
+        ];
+        s_thread.working = true;
+        s_thread.model_explicit = true;
+        s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
+        s_thread.model_name = "DeepSeek V4.1 Flash".into();
+        s_thread.fast_mode = true;
+        save("thread-dark", s_thread);
+        let mut s_picker = base(true);
+        s_picker.picker_open = true;
+        s_picker.picker_tab = "starred".into();
+        s_picker.model_explicit = true;
+        s_picker.model_slug = "opencode/deepseek-v4.1-flash".into();
+        s_picker.model_name = "DeepSeek V4.1 Flash".into();
+        s_picker.fast_mode = true;
+        save("picker-dark", s_picker);
+        for surf in ["inbox", "tasks", "codereview", "automations", "synbot", "design", "settings"] {
+            let mut st = base(true);
+            st.surface = surf.into();
+            save(&format!("{surf}-dark"), st);
+        }
+        return;
+    }
+
     if std::env::args().any(|a| a == "--probe") {
         let mut s = ShellState::default();
         s.surface = "chat".into();
@@ -9069,9 +9234,56 @@ fn main() {
         ..AppSpec::new("Synara", (1200.0, 800.0), ShellState::default, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        // upstream app-level equivalents: new thread, close tab, settings toggle.
-        // typing in a text field keeps its keys (capture only takes cmd chords).
+        // upstream app-level equivalents: Esc dismisses popovers/dialogs,
+        // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
         let _ = tx;
+        if ev.key == rune::Key::Escape {
+            let mut closed = false;
+            if s.picker_open { s.picker_open = false; closed = true; }
+            if s.more_menu_open { s.more_menu_open = false; closed = true; }
+            if s.runtime_menu_open { s.runtime_menu_open = false; closed = true; }
+            if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
+            if s.account_popover_open { s.account_popover_open = false; closed = true; }
+            if s.thread_menu.is_some() { s.thread_menu = None; closed = true; }
+            if s.rename_thread.is_some() { s.rename_thread = None; closed = true; }
+            if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
+            if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
+            if s.cr_sort_menu_open { s.cr_sort_menu_open = false; closed = true; }
+            if s.cr_filter_menu_open { s.cr_filter_menu_open = false; closed = true; }
+            if s.cr_merge_menu_open { s.cr_merge_menu_open = false; closed = true; }
+            if s.cr_detail_menu_open { s.cr_detail_menu_open = false; closed = true; }
+            if s.cr_more_menu_open { s.cr_more_menu_open = false; closed = true; }
+            if closed {
+                return true;
+            }
+        }
+        if s.picker_open {
+            if ev.key == rune::Key::Tab {
+                let tabs = picker::provider_tabs(s);
+                if !tabs.is_empty() {
+                    let cur = tabs.iter().position(|t| t == &s.picker_tab).unwrap_or(0);
+                    let next = if ev.mods.shift {
+                        (cur + tabs.len() - 1) % tabs.len()
+                    } else {
+                        (cur + 1) % tabs.len()
+                    };
+                    s.picker_tab = tabs[next].clone();
+                    return true;
+                }
+            }
+            for (idx, digit) in ('1'..='9').enumerate() {
+                if ev.is_command(digit) {
+                    let visible = picker::visible_models(s);
+                    if let Some((slug, display)) = visible.get(idx) {
+                        s.model_explicit = true;
+                        s.model_slug = slug.clone();
+                        s.model_name = display.clone();
+                        s.picker_open = false;
+                        return true;
+                    }
+                }
+            }
+        }
         if ev.is_command('n') {
             crate::commands::send(crate::commands::ShellCommand::NewThread);
             return true;
