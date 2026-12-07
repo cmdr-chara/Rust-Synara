@@ -428,6 +428,42 @@ pub fn render_visual(spec_source: &str, format: &str, key: &str, s: &ShellState,
     }
 }
 
+
+fn is_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'~')
+}
+
+/// upstream renders absolute paths in chat text as inline link chips.
+fn path_links(run: &str) -> Vec<rune_kit::markdown::TextLink> {
+    let bytes = run.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && (i == 0 || !is_path_byte(bytes[i - 1])) && i + 2 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && is_path_byte(bytes[i]) {
+                i += 1;
+            }
+            let end = i;
+            // trim trailing punctuation-ish bytes
+            let mut e = end;
+            while e > start + 1 && matches!(bytes[e - 1], b'.' | b'/' ) {
+                e -= 1;
+            }
+            if e - start >= 3 {
+                out.push(rune_kit::markdown::TextLink::new(start..e, run[start..e].to_string()));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn chat_markdown(src: String) -> rune_kit::Markdown {
+    rune_kit::Markdown::new(src).text_links("paths", path_links)
+}
+
 /// Assistant message body with ```synara-visual fences expanded into their
 /// rendered visuals. A visual whose id never appears in the body is placed
 /// above the text, matching upstream's unplaced-visual rule.
@@ -456,7 +492,7 @@ pub fn render_assistant_content(
         let Some(start) = rest.find(fence) else { break };
         let before = &rest[..start];
         if !before.trim().is_empty() {
-            parts.push(el().key(format!("{key}-seg{seg}")).child(rune_kit::Markdown::new(before.to_string()).build(k).w(704.0)).into());
+            parts.push(el().key(format!("{key}-seg{seg}")).child(chat_markdown(before.to_string()).build(k).w(704.0)).into());
             seg += 1;
         }
         let after = &rest[start + fence.len()..];
@@ -473,10 +509,10 @@ pub fn render_assistant_content(
         rest = &trimmed[end..].trim_start_matches('`');
     }
     if !rest.trim().is_empty() {
-        parts.push(el().key(format!("{key}-seg{seg}")).child(rune_kit::Markdown::new(rest.to_string()).build(k).w(704.0)).into());
+        parts.push(el().key(format!("{key}-seg{seg}")).child(chat_markdown(rest.to_string()).build(k).w(704.0)).into());
     }
     if parts.is_empty() {
-        parts.push(el().key(format!("{key}-segx")).child(rune_kit::Markdown::new(body.to_string()).build(k).w(704.0)).into());
+        parts.push(el().key(format!("{key}-segx")).child(chat_markdown(body.to_string()).build(k).w(704.0)).into());
     }
     let mut wrap = col().key(format!("{key}-content")).gap(6.0).w(704.0);
     for (pi, p) in parts.into_iter().enumerate() {
