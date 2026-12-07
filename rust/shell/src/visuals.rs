@@ -456,7 +456,7 @@ pub fn render_assistant_content(
         let Some(start) = rest.find(fence) else { break };
         let before = &rest[..start];
         if !before.trim().is_empty() {
-            parts.push(el().key(format!("{key}-seg{seg}")).child(rune_kit::Markdown::new(before.to_string()).build(k)).into());
+            parts.push(el().key(format!("{key}-seg{seg}")).child(rune_kit::Markdown::new(before.to_string()).build(k).w(704.0)).into());
             seg += 1;
         }
         let after = &rest[start + fence.len()..];
@@ -473,10 +473,10 @@ pub fn render_assistant_content(
         rest = &trimmed[end..].trim_start_matches('`');
     }
     if !rest.trim().is_empty() {
-        parts.push(el().key(format!("{key}-seg{seg}")).child(rune_kit::Markdown::new(rest.to_string()).build(k)).into());
+        parts.push(el().key(format!("{key}-seg{seg}")).child(rune_kit::Markdown::new(rest.to_string()).build(k).w(704.0)).into());
     }
     if parts.is_empty() {
-        parts.push(el().key(format!("{key}-segx")).child(rune_kit::Markdown::new(body.to_string()).build(k)).into());
+        parts.push(el().key(format!("{key}-segx")).child(rune_kit::Markdown::new(body.to_string()).build(k).w(704.0)).into());
     }
     let mut wrap = col().key(format!("{key}-content")).gap(6.0).w(704.0);
     for (pi, p) in parts.into_iter().enumerate() {
