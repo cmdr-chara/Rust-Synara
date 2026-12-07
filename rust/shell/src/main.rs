@@ -848,6 +848,14 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                     .truncate(),
             ),
         )
+        .child(if t.pinned && !_project.is_empty() {
+            text(format!(" {}", _project))
+                .font(type_::LABEL)
+                .color(k.c.text_faint)
+                .into()
+        } else {
+            el().key(format!("tps-{}", t.id)).w(0.0).into()
+        })
         .child(el().key(format!("tsp-{}", t.id)).grow(1.0))
         .child(
             el().key(format!("tstatus-{}", t.id)).w(15.0).center().child(
@@ -1007,6 +1015,18 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                             .color(k.c.text_base),
                     ),
             );
+            // upstream: project threads nest under the project row in the
+            // 32px glyph gutter (pl-8).
+            for t in s.threads.iter().filter(|t| t.project_id == p.id && !t.pinned) {
+                let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
+                let tid = t.id.clone();
+                list = list.child(
+                    row().key(format!("pnest-{}", t.id))
+                        .w_full()
+                        .child(el().key(format!("pgut-{}", t.id)).w(24.0))
+                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0)),
+                );
+            }
         }
     }
     // upstream: pinned threads surface in their own "Pinned" section above Chats.
@@ -1074,7 +1094,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        for t in s.threads.iter().filter(|t| !t.pinned) {
+        for t in s.threads.iter().filter(|t| !t.pinned && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id))) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = s
