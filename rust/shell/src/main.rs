@@ -1305,7 +1305,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     let pill_bg = crate::theme::c(if s.dark_theme { "#282828" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
-        .pt(42.0)
+        .pt(50.0)
         .pb(8.0)
         .gap(6.0)
         .items_center()
@@ -1507,7 +1507,7 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
         let pane_w = 910.0f64;
-        let pane_h = 764.0f64;
+        let pane_h = 756.0f64;
         // quiet zones (pane-relative logical px): hero text block, banner, composer card.
         let zones = vec![
             hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
@@ -1581,7 +1581,8 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
             // reliably in real windows, so centering needs a real box. window minus
             // the 36pt tab strip, sponsor banner (~62) and composer wrap (~112).
             col().key("hero-inner")
-                .h((win_h - 306.0).max(120.0))
+                .h((win_h - 280.0).max(120.0))
+                .pt(36.0)
                 .w_full()
                 .center()
                 .child(
@@ -1604,7 +1605,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream: thread tabs across the top of the chat surface ("❀ title ✕" + new-tab +)
     let mut bar = row().key("tab-bar")
         .w_full()
-        .h(36.0)
+        .h(44.0)
         .px(8.0)
         .gap(4.0)
         .items_center()
