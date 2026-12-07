@@ -464,6 +464,20 @@ fn chat_markdown(src: String) -> rune_kit::Markdown {
     rune_kit::Markdown::new(src).text_links("paths", path_links)
 }
 
+/// Upstream transcript tables are open: no outline, no header fill, muted
+/// normal-weight header, hairline row rules. Everything else keeps the
+/// kit-derived style the markdown builder already uses.
+fn chat_md(src: String, k: &rune_kit::Kit, dark: bool) -> rune::El {
+    let t = crate::theme::of(dark);
+    let style = rune_kit::markdown::MarkdownStyle::from_kit(k)
+        .table_outline(None)
+        // transcript surface: white in light, app background in dark
+        .table_header_fill(if dark { t.background } else { crate::theme::c("#ffffff") })
+        .table_header_text(t.muted_foreground)
+        .table_header_weight(400.0);
+    chat_markdown(src).style(style).build(k).w(704.0)
+}
+
 /// Assistant message body with ```synara-visual fences expanded into their
 /// rendered visuals. A visual whose id never appears in the body is placed
 /// above the text, matching upstream's unplaced-visual rule.
@@ -492,7 +506,7 @@ pub fn render_assistant_content(
         let Some(start) = rest.find(fence) else { break };
         let before = &rest[..start];
         if !before.trim().is_empty() {
-            parts.push(el().key(format!("{key}-seg{seg}")).child(chat_markdown(before.to_string()).build(k).w(704.0)).into());
+            parts.push(el().key(format!("{key}-seg{seg}")).child(chat_md(before.to_string(), k, s.dark_theme)).into());
             seg += 1;
         }
         let after = &rest[start + fence.len()..];
@@ -509,10 +523,10 @@ pub fn render_assistant_content(
         rest = &trimmed[end..].trim_start_matches('`');
     }
     if !rest.trim().is_empty() {
-        parts.push(el().key(format!("{key}-seg{seg}")).child(chat_markdown(rest.to_string()).build(k).w(704.0)).into());
+        parts.push(el().key(format!("{key}-seg{seg}")).child(chat_md(rest.to_string(), k, s.dark_theme)).into());
     }
     if parts.is_empty() {
-        parts.push(el().key(format!("{key}-segx")).child(chat_markdown(body.to_string()).build(k).w(704.0)).into());
+        parts.push(el().key(format!("{key}-segx")).child(chat_md(body.to_string(), k, s.dark_theme)).into());
     }
     let mut wrap = col().key(format!("{key}-content")).gap(6.0).w(704.0);
     for (pi, p) in parts.into_iter().enumerate() {
