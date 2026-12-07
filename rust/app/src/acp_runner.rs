@@ -1671,17 +1671,16 @@ fn discover_acp_config_models_for_instance(
                 json!({"cwd": if cwd.is_empty() { "." } else { cwd }, "mcpServers": []}),
             )
         };
+        // discovery is non-interactive: never trigger `authenticate` here — for
+        // oauth providers like antigravity that makes the CLI open a browser
+        // login window, and because discovery reruns on every provider refresh
+        // it spammed the user with endless Google sign-in tabs. authentication
+        // belongs to the user-initiated turn path only.
         let setup_result = match setup(&mut rpc) {
             Ok(result) => result,
-            Err(e) if is_auth_required_error(&e) && !auth_methods.is_empty() => {
-                let Some(method) = select_auth_method(provider, &auth_methods) else {
-                    return Err(e);
-                };
-                rpc.call("authenticate", json!({"methodId": method}))?;
-                setup(&mut rpc)?
-            }
             Err(e) => return Err(e),
         };
+        let _ = &auth_methods;
         let session_id = setup_result
             .get("sessionId")
             .and_then(Value::as_str)
@@ -2793,20 +2792,12 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
                 json!({"cwd": if cwd.is_empty() { "." } else { cwd }, "mcpServers": []}),
             )
         };
+        // non-interactive discovery must not authenticate (see antigravity note)
         let setup_result = match setup(&mut rpc) {
             Ok(result) => result,
-            Err(e) if is_auth_required_error(&e) && !auth_methods.is_empty() => {
-                let Some(method) = select_auth_method("cursor", &auth_methods) else {
-                    return Err(e);
-                };
-                rpc.call(
-                    "authenticate",
-                    json!({"methodId": method, "_meta": {"headless": true}}),
-                )?;
-                setup(&mut rpc)?
-            }
             Err(e) => return Err(e),
         };
+        let _ = &auth_methods;
         let session_id = setup_result
             .get("sessionId")
             .and_then(Value::as_str)
@@ -2932,17 +2923,12 @@ pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Val
                 json!({"cwd": if cwd.is_empty() { "." } else { cwd }, "mcpServers": []}),
             )
         };
+        // non-interactive discovery must not authenticate (see antigravity note)
         let setup_result = match setup(&mut rpc) {
             Ok(result) => result,
-            Err(e) if is_auth_required_error(&e) && !auth_methods.is_empty() => {
-                let Some(method) = select_auth_method(provider, &auth_methods) else {
-                    return Err(e);
-                };
-                rpc.call("authenticate", json!({"methodId": method}))?;
-                setup(&mut rpc)?
-            }
             Err(e) => return Err(e),
         };
+        let _ = &auth_methods;
         let commands = setup_result
             .get("availableCommands")
             .and_then(Value::as_array)
