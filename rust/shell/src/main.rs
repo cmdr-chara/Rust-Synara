@@ -7084,18 +7084,12 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 s.thread_menu = None;
             }),
     );
-    col().key("thread-menu-layer")
+    el().key("thread-menu-layer")
         .w_full()
         .h_full()
-        .child(
-            el().key("thread-menu-backdrop")
-                .w_full()
-                .h_full()
-                .grow(1.0)
-                .on_press(|s: &mut ShellState| {
-                    s.thread_menu = None;
-                }),
-        )
+        .on_press(|s: &mut ShellState| {
+            s.thread_menu = None;
+        })
         .child(panel)
         .into()
 }
