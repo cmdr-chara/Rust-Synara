@@ -253,12 +253,12 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .px(14.0)
         .pt(10.0)
         .pb(8.0)
-        .h(96.0)
+        .h(78.0)
         .items_start()
         .child(input_editor(s, t, "Do anything in Synara"));
 
     let footer = row().key("composer-footer")
-        .px(8.0)
+        .px(14.0)
         .py(6.0)
         .gap(10.0)
         .items_center()
