@@ -22,7 +22,14 @@ mod ws_client;
 
 use rune::tok::{space, type_};
 use chrono::Timelike;
-use rune::{App, AppSpec, Color, Cx, El, col, el, row, text, text_input, TextEdit};
+use rune::{App, AppSpec, Color, Cx, El, col, el, row, text_input, TextEdit};
+
+// CSS-like ink placement experiment: upstream positions glyph ink at the top of the
+// line box plus half-leading; rune's default Relative mode centers differently and
+// leaves every label a few px lower than the Electron reference. TopAligned matches.
+fn text(body: impl Into<String>) -> El {
+    rune::text(body.into()).line_height_mode(rune::LineHeightMode::TopAligned)
+}
 use rune_kit::Kit;
 
 fn tour_marker_path() -> std::path::PathBuf {
