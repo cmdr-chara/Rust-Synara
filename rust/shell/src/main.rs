@@ -169,6 +169,7 @@ mod state {
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
         pub user_msg_expanded: Option<String>,
+    pub hover_user_msg: Option<String>,
         pub prompt: TextEdit,
         pub model_name: String,
         pub model_slug: String,
@@ -449,6 +450,7 @@ mod state {
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
             user_msg_expanded: None,
+            hover_user_msg: None,
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 effort: 2,
@@ -2147,12 +2149,26 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .center()
                         .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(k.c.text_faint)),
                 );
+            let ukey = m.created_at.clone();
+            let ukey2 = ukey.clone();
+            let ufoot = if s.hover_user_msg.as_deref() == Some(ukey.as_str()) {
+                ufooter.into()
+            } else {
+                el().key(format!("msg-{i}-ufooter-none")).h(0.0).into()
+            };
             list = list.child(
                 col().key(format!("msg-{i}"))
                     .w_full()
                     .items_end()
+                    .on_hover_change(move |s: &mut ShellState, inside: bool, _tx: &mut rune::Tx| {
+                        if inside {
+                            s.hover_user_msg = Some(ukey2.clone());
+                        } else if s.hover_user_msg.as_deref() == Some(ukey2.as_str()) {
+                            s.hover_user_msg = None;
+                        }
+                    })
                     .child(bubble)
-                    .child(ufooter),
+                    .child(ufoot),
             );
         } else {
             let time_label = {
