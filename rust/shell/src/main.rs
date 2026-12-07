@@ -1912,11 +1912,11 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
         );
     }
     col().key("transcript")
-        .grow(1.0)
         .fill(k.c.bg_base)
         .min_h(0.0)
         .w_full()
         .items_center()
+        .shrink()
         .scroll(rune::ScrollSpec::stick_bottom())
         .child(col().key("transcript-column").w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
@@ -8145,9 +8145,12 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
     } else {
         col().key("main")
             .grow(1.0)
+            .min_h(0.0)
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                 col().key("transcript-col")
-                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .w_full()
                     .child(transcript(s, &k))
                     .into()
             } else {
@@ -8178,6 +8181,8 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                         .into()
                 };
     col().key("root")
+        .w_full()
+        .h_full()
         .fill(chrome)
         .child(
             row().key("body")
@@ -8186,10 +8191,12 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                 .child(
                     col().key("right-of-rail")
                         .grow(1.0)
+                        .min_h(0.0)
                         .child(tab_bar(s, &k))
                         .child(
                             row().key("below-tabs")
                                 .grow(1.0)
+                                .min_h(0.0)
                                 .child(if s.surface == "chat" && !s.sidebar_hidden {
                                     // upstream: the thread sidebar only mounts on chat thread routes;
                                     // inbox/tasks are full-width, other surfaces render their own sub-panels.
@@ -8200,6 +8207,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 .child(
                                     col().key("content-card")
                                         .grow(1.0)
+                                        .min_h(0.0)
                                         .fill(card_fill)
                                         .corners([10.0, 10.0, 0.0, 0.0])
                                         .border_sides([1.0, 1.0, 1.0, 0.0], card_border)

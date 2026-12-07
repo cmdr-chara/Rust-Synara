@@ -9457,20 +9457,26 @@ pub fn recover_orphaned_turns() -> Vec<String> {
     // Any session that still looks active is orphaned for the same reason,
     // even when its turn row is missing or already settled (crash between
     // finalize steps).
-    let stuck_sessions: Vec<(String, Option<String>)> = conn
+    let stuck_sessions: Vec<(String, Option<String>, Option<String>)> = conn
         .prepare(
-            "SELECT thread_id, runtime_mode FROM projection_thread_sessions              WHERE status IN ('starting', 'running')                 OR (status != 'error' AND active_turn_id IS NOT NULL)",
+            "SELECT thread_id, runtime_mode, provider_name FROM projection_thread_sessions              WHERE status IN ('starting', 'running')                 OR (status != 'error' AND active_turn_id IS NOT NULL)",
         )
         .and_then(|mut stmt| {
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
                 .filter_map(|row| row.ok())
                 .collect::<Vec<_>>();
             Ok(rows)
         })
         .unwrap_or_default();
     let detail = "Synara restarted while this turn was running.";
-    for (thread_id, runtime_mode) in &stuck_sessions {
+    for (thread_id, runtime_mode, provider_name) in &stuck_sessions {
         let _ = conn.execute(
             "UPDATE projection_thread_sessions              SET status = 'interrupted', active_turn_id = NULL, last_error = ?2, updated_at = ?3              WHERE thread_id = ?1",
             params![thread_id, detail, now],
@@ -9486,6 +9492,7 @@ pub fn recover_orphaned_turns() -> Vec<String> {
                 "session": {
                     "threadId": thread_id,
                     "status": "interrupted",
+                    "providerName": provider_name,
                     "activeTurnId": null,
                     "runtimeMode": runtime_mode,
                     "lastError": detail,
