@@ -1962,6 +1962,16 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
     wrap
 }
 
+fn parse_iso(ts: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%.f")
+                .map(|d| d.and_utc().timestamp())
+                .unwrap_or(0)
+        })
+}
+
 fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // upstream MessagesTimeline: user rows are right-aligned bubbles
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
@@ -1988,7 +1998,55 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             }
             if tool_idx > batch_start {
                 let batch: Vec<usize> = (batch_start..tool_idx).collect();
-                list = emit_tool_batch(list, s, k, &batch);
+                // upstream: the whole turn's work collapses into one row —
+                // "Working for Ns" live, "Worked for Ns v" once settled.
+                let is_live = s.working && i + 1 == s.messages.len();
+                let start_ts = parse_iso(&m.created_at);
+                let end_ts = if is_live {
+                    chrono::Utc::now().timestamp()
+                } else {
+                    batch.iter().map(|&ti| parse_iso(&s.tools[ti].created_at)).max().unwrap_or(start_ts)
+                };
+                let secs = (end_ts - start_ts).max(0);
+                let dur = if secs >= 60 {
+                    format!("{}m {}s", secs / 60, secs % 60)
+                } else {
+                    format!("{}s", secs)
+                };
+                let tkey = format!("turn-{}", m.created_at);
+                let expanded = is_live || s.expanded_turns.contains(&tkey);
+                let label = if is_live {
+                    format!("Working for {}", dur)
+                } else {
+                    format!("Worked for {}", dur)
+                };
+                let chev = if expanded && !is_live { "⌄" } else { "›" };
+                let label_text = if is_live { label.clone() } else { format!("{} {}", label, chev) };
+                let tk = tkey.clone();
+                let row_el = row().key(format!("{tkey}-row"))
+                    .h(20.0)
+                    .items_center()
+                    .child(text(label_text).font(type_::LABEL).color(k.c.text_muted));
+                if is_live {
+                    list = list.child(el().key(tkey.clone()).child(row_el));
+                } else {
+                    list = list.child(
+                        el().key(tkey.clone())
+                            .role("button")
+                            .label(label.clone())
+                            .on_press(move |s: &mut crate::state::ShellState| {
+                                if s.expanded_turns.contains(&tk) {
+                                    s.expanded_turns.remove(&tk);
+                                } else {
+                                    s.expanded_turns.insert(tk.clone());
+                                }
+                            })
+                            .child(row_el),
+                    );
+                }
+                if expanded {
+                    list = emit_tool_batch(list, s, k, &batch);
+                }
             }
         }
         let mut turn_visuals: Vec<crate::state::VisualRow> = Vec::new();
