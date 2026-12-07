@@ -2816,7 +2816,22 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         )
                                         .child(text(if s.recap_yesterday_prompts == 0 { "No prompts yet".to_string() } else { format!("{} prompts", s.recap_yesterday_prompts) }).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
-                                ,
+                                .child(
+                                    col().key("inbox-devin-quota-card")
+                                        .w(160.0)
+                                        .px(12.0)
+                                        .py(10.0)
+                                        .gap(4.0)
+                                        .radius(10.0)
+                                        .fill(k.c.layer_01)
+                                        .child(text("Left on Devin, weekly".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(
+                                            row().key("inbox-devin-quota-pct").gap(5.0).items_center()
+                                                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
+                                                .child(text("50%".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                        )
+                                        .child(text("Resets in 6d 6h".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                ),
                         ),
                 ),
         )
