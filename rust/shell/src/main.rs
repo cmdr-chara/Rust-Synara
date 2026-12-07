@@ -1246,7 +1246,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             list = list.child(thread_card(t, proj, selected, tid, k, kbd_index));
         }
     }
-    let sidebar_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
+    let sidebar_border = crate::theme::c(if s.dark_theme { "#2a2a2a" } else { "#e0e0e0" });
+    let sidebar_icon_muted = crate::theme::c(if s.dark_theme { "#6f6f6f" } else { "#71717a" });
     col().key("sidebar")
         .w(256.0)
         .h_full()
@@ -1260,15 +1261,15 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .pb(8.0)
                 .gap(5.0)
                 .items_center()
-                .child(text("Synara").font(rune::TextStyle::new(17.0, 700.0).lh(22.0)).color(k.c.text_base))
+                .child(text("Synara").font(rune::TextStyle::new(17.0, 700.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
                 .child(
                     rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
-                        .color(k.c.text_muted),
+                        .color(sidebar_icon_muted),
                 )
                 .child(el().key("sh-spacer").grow(1.0))
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 13.0)
-                        .color(k.c.text_muted),
+                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0)
+                        .color(sidebar_icon_muted),
                 )
                 .child(el().key("sh-gap").w(8.0))
                 .child(
@@ -1279,8 +1280,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .center()
                         .radius(6.0)
                         .child(
-                            rune::icon(&rune_theme_opencode::icons::ARCHIVE, 13.0)
-                                .color(k.c.text_muted),
+                            rune::icon(&crate::central_icons::CI_NOTES, 15.0)
+                                .color(sidebar_icon_muted),
                         )
                         .on_press(|s: &mut ShellState| {
                             s.surface = "inbox".into();
@@ -1295,9 +1296,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_PENCIL, 14.0).color(k.c.text_base),
+                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
                 )
-                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(k.c.text_base))
+                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
@@ -1308,7 +1309,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 fn rail(s: &ShellState, k: &Kit) -> El {
     // upstream far-left narrow icon rail (aligned below 36px top chrome bar, seamless #1d1d1d frame)
     let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let pill_bg = crate::theme::c(if s.dark_theme { "#282828" } else { "#f0f0f0" });
+    let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
         .pt(9.5)
@@ -1593,14 +1594,14 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .center()
                 .child(
                     rune::icon(&crate::logo::SYNARA_LOGO, 40.0)
-                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
+                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
                     // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
                         .font(rune::TextStyle::new(30.0, 400.0).lh(34.5))
-                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
+                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
                 ),
         )
         // upstream: the dither is full-bleed — the composer floats over it.
@@ -1629,7 +1630,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                         .size(28.0, 28.0)
                         .center()
                         .radius(6.0)
-                        .child(rune::icon(&rune_theme_opencode::icons::SIDEBAR, 14.0).color(k.c.text_muted))
+                        .child(rune::icon(&crate::central_icons::CI_SIDEBAR_LEFT, 16.0).color(if s.dark_theme { crate::theme::c("#707070") } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
                             s.sidebar_hidden = !s.sidebar_hidden;
                         }),
@@ -1787,9 +1788,10 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream top-right cluster: bottom & right panel toggles on chat/synbot surfaces.
     if s.surface == "chat" || s.surface == "synbot" {
         let icons: [&'static rune::Icon; 2] = [
-            &rune_theme_opencode::icons::LAYOUT_BOTTOM_PARTIAL,
-            &rune_theme_opencode::icons::LAYOUT_RIGHT_PARTIAL,
+            &crate::central_icons::CI_SIDEBAR_BOTTOM,
+            &crate::central_icons::CI_SIDEBAR_RIGHT,
         ];
+        let right_icon_color = if s.dark_theme { crate::theme::c("#9f9f9f") } else { k.c.text_muted };
         for (i, ic) in icons.iter().enumerate() {
             let toggle = i == 1;
             bar = bar.child(
@@ -1799,7 +1801,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     .size(28.0, 28.0)
                     .center()
                     .radius(6.0)
-                    .child(rune::icon(*ic, 14.0).color(k.c.text_muted))
+                    .child(rune::icon(*ic, 16.0).color(right_icon_color))
                     .on_press(move |s: &mut ShellState| {
                         if toggle {
                             s.env_panel_open = !s.env_panel_open;
