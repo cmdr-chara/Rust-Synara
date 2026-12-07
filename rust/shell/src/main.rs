@@ -953,6 +953,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
         .on_press(move |_s: &mut ShellState| {
             crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
         })
+        .pointer_buttons([rune::PointerButton::Secondary])
         .on_secondary_press(move |s: &mut ShellState, press, _tx| {
             s.thread_menu = Some((tid2.clone(), press.x, press.y));
         })
@@ -7046,7 +7047,7 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
-        .pin(Some(y), None, None, Some(x));
+        .pin(Some(x), Some(y), None, None);
     fn tmenu_row(key: &str, label: &str, k: &Kit) -> El {
         row().key(format!("tm-{key}"))
             .role("button")
@@ -7085,8 +7086,7 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
             }),
     );
     el().key("thread-menu-layer")
-        .w_full()
-        .h_full()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|s: &mut ShellState| {
             s.thread_menu = None;
         })
