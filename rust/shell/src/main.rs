@@ -2588,7 +2588,23 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     let tok_total = if s.recap_total_tokens >= 1000 { format!("{}k", s.recap_total_tokens / 1000) } else { s.recap_total_tokens.to_string() };
                                     let mins = s.recap_agent_ms / 60000;
                                     let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
-                                    let agent_detail = if s.recap_failed_turns == 0 { "Nothing failed".to_string() } else { format!("{} failed", s.recap_failed_turns) };
+                                    // upstream detail: "Mostly {morning|afternoon|evening}{, N failed}" / "Nothing failed"
+                                    let dominant_slot = {
+                                        // hour buckets start at 4am: morning = idx 0..8 (4am-noon),
+                                        // afternoon = idx 8..14, evening = idx 14..end
+                                        let sum = |r: std::ops::Range<usize>| -> i64 {
+                                            s.recap_hour_tokens.iter().enumerate().filter(|(i, _)| r.contains(i)).map(|(_, v)| *v).sum()
+                                        };
+                                        let m = sum(0..8);
+                                        let a = sum(8..14);
+                                        let e = sum(14..24);
+                                        if m >= a && m >= e { "morning" } else if a >= e { "afternoon" } else { "evening" }
+                                    };
+                                    let agent_detail = if s.recap_failed_turns == 0 {
+                                        if s.recap_agent_ms > 0 { format!("Mostly {dominant_slot}, nothing failed") } else { "Nothing failed".to_string() }
+                                    } else {
+                                        format!("Mostly {dominant_slot}, {} failed", s.recap_failed_turns)
+                                    };
                                     row().key("inbox-tiles-row2")
                                         .w_full()
                                         .gap(12.0)
