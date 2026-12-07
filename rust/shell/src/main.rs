@@ -1931,7 +1931,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
             bar = bar.child(
                 el().key(format!("tab-right-{i}"))
                     .role("button")
-                    .label(if toggle { "Toggle environment panel" } else { "Toggle bottom panel" })
+                    .label(if toggle { "Toggle environment panel" } else { "Toggle dock panel" })
                     .size(28.0, 28.0)
                     .center()
                     .radius(6.0)
@@ -1939,6 +1939,12 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     .on_press(move |s: &mut ShellState| {
                         if toggle {
                             s.env_panel_open = !s.env_panel_open;
+                        } else if s.dock_panes.is_empty() {
+                            s.dock_panes = vec!["browser".to_string(), "terminal".to_string()];
+                            s.dock_active = "browser".to_string();
+                        } else {
+                            s.dock_panes.clear();
+                            s.dock_active.clear();
                         }
                     }),
             );
@@ -3198,7 +3204,17 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         })
                         .child(
                             if !has_digest {
-                                el().key("inbox-tiles-none").h(0.0).into()
+                                row().key("inbox-tiles-no-digest")
+                                    .w_full()
+                                    .gap(12.0)
+                                    .child(inbox_tile(
+                                        "inbox-tile-devin",
+                                        s.quota_title.clone(),
+                                        s.quota_value.clone(),
+                                        s.quota_detail.clone(),
+                                        k,
+                                    ))
+                                    .into()
                             } else if s.recap_today_prompts == 0 {
                                 // upstream empty-day: "Yesterday you used" + "Left on Devin, weekly" tiles only
                                 let yt = if s.recap_yesterday_tokens >= 1000 {
@@ -3214,7 +3230,14 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         row().key("inbox-tiles-empty")
                                             .w_full()
                                             .gap(12.0)
-                                            .child(inbox_tile("inbox-tile-yesterday", "Yesterday you used".to_string(), yt, detail, k)),
+                                            .child(inbox_tile("inbox-tile-yesterday", "Yesterday you used".to_string(), yt, detail, k))
+                                            .child(inbox_tile(
+                                                "inbox-tile-devin",
+                                                s.quota_title.clone(),
+                                                s.quota_value.clone(),
+                                                s.quota_detail.clone(),
+                                                k,
+                                            )),
                                     )
                                     .into()
                             } else {
@@ -7648,7 +7671,7 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     }
     let mut panel = motion::popover_motion(
         col().key("extras-menu")
-            .w(230.0)
+            .w(268.0)
             .py(4.0)
             .px(4.0)
             .gap(1.0)
@@ -7715,7 +7738,8 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .items_center()
             .child(rune::icon(icon, 13.0).color(k.c.text_muted))
             .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
-            .child(text(hint.to_string()).font(type_::LABEL).color(k.c.text_faint))
+            .child(el().key(format!("extras-hint-sp-{key}")).grow(1.0))
+            .child(text(hint.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
     }
     panel = panel.child(
         text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
@@ -7745,7 +7769,7 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             }),
     );
     panel = panel.child(
-        menu_hint_row("attach-window", &rune_theme_opencode::icons::WORKSPACE, "Attach a window", "Capture an open app window", k)
+        menu_hint_row("attach-window", &rune_theme_opencode::icons::WORKSPACE, "Attach a window", "Capture", k)
             .on_press(|s: &mut ShellState| {
                 s.extras_view = "windows".to_string();
             }),

@@ -1058,7 +1058,13 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                             }),
                                     ),
                             )
-                            .child(text(cmt.text.clone()).font(type_::LABEL).color(k.c.text_base)),
+                            .child(
+                                text(cmt.text.clone())
+                                    .w(188.0)
+                                    .wrap()
+                                    .font(type_::LABEL)
+                                    .color(k.c.text_base),
+                            ),
                     );
                 }
             }
