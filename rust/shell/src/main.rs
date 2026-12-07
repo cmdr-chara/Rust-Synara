@@ -2934,7 +2934,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             );
                                             if !s.recap_proj_title.is_empty() && !s.recap_top_model.is_empty() {
                                                 sentence.push_str(&format!(
-                                                    " Most of it went into **{}**, with **{}** doing most of the work.",
+                                                    " Most of it went into **{}**, with ✿ **{}** doing the work.",
                                                     s.recap_proj_title,
                                                     s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model),
                                                 ));
@@ -2979,6 +2979,12 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             let title = if s.recap_proj_title.is_empty() { "—".to_string() } else { s.recap_proj_title.clone() };
                                             inbox_tile("inbox-tile-project", "You worked most on".to_string(), title, detail, k)
                                         })
+                                        .child({
+                                            let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
+                                            let cache_detail = if s.recap_cache_tokens > 0 { format!("{} from cache", fmt_tok(s.recap_cache_tokens)) } else { "Cache reads included".to_string() };
+                                            let tok_total = if s.recap_total_tokens >= 1000 { format!("{}k", s.recap_total_tokens / 1000) } else { s.recap_total_tokens.to_string() };
+                                            inbox_tile("inbox-tile-tokens", "You used".to_string(), format!("{tok_total} tokens"), cache_detail, k)
+                                        })
                                 })
                                 .child({
                                     let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
@@ -3006,48 +3012,14 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     row().key("inbox-tiles-row2")
                                         .w_full()
                                         .gap(12.0)
-                                        .child(inbox_tile("inbox-tile-tokens", "You used".to_string(), format!("{tok_total} tokens"), cache_detail, k))
                                         .child(inbox_tile("inbox-tile-agents", "Your agents worked for".to_string(), dur, agent_detail, k))
+                                        .child({
+                                            let _ = dominant_slot;
+                                            inbox_tile("inbox-tile-devin", "Left on Devin, weekly".to_string(), "50%".to_string(), "Resets in 6d 6h".to_string(), k)
+                                        })
                                 }),
                         )
-                        .child(
-                            row().key("inbox-mini-cards")
-                                .w_full()
-                                .gap(12.0)
-                                .child(
-                                    col().key("inbox-yesterday-card")
-                                        .w(160.0)
-                                        .px(12.0)
-                                        .py(10.0)
-                                        .gap(4.0)
-                                        .radius(10.0)
-                                        .fill(k.c.layer_01)
-                                        .child(text("Yesterday you used".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
-                                        .child(
-                                            row().key("inbox-yesterday-tokens").gap(5.0).items_center()
-                                                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
-                                                .child(text(format!("{} tokens", if s.recap_yesterday_tokens >= 1000 { format!("{}k", s.recap_yesterday_tokens / 1000) } else { s.recap_yesterday_tokens.to_string() })).font(type_::LABEL).color(k.c.text_base)),
-                                        )
-                                        .child(text(if s.recap_yesterday_prompts == 0 { "No prompts yet".to_string() } else { format!("{} prompts", s.recap_yesterday_prompts) }).font(type_::MONO_CAPTION).color(k.c.text_faint)),
-                                )
-                                .child(
-                                    col().key("inbox-devin-quota-card")
-                                        .w(160.0)
-                                        .px(12.0)
-                                        .py(10.0)
-                                        .gap(4.0)
-                                        .radius(10.0)
-                                        .fill(k.c.layer_01)
-                                        .child(text("Left on Devin, weekly".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
-                                        .child(
-                                            row().key("inbox-devin-quota-pct").gap(5.0).items_center()
-                                                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
-                                                .child(text("50%".to_string()).font(type_::LABEL).color(k.c.text_base)),
-                                        )
-                                        .child(text("Resets in 6d 6h".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
-                                ),
-                        ),
-                ),
+                                        ),
         )
         .child(el().key("inbox-gap-4").h(24.0))
         .child(
@@ -3078,7 +3050,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
 // text-ui-xl medium tabular value), tone-colored truncated detail row.
 fn inbox_tile(key: &str, lead: String, value: String, detail: String, k: &Kit) -> El {
     col().key(key.to_string())
-        .w(354.0)
+        .grow(1.0)
+        .w_full()
         .px(12.0)
         .py(10.0)
         .gap(4.0)
