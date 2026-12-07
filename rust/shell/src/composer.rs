@@ -52,9 +52,10 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             .role("button")
             .label("Model picker")
             .h(CAPSULE_H)
-            .px(6.0)
+            .px(10.0)
             .gap(6.0)
             .radius(8.0)
+            .border(1.0, if s.dark_theme { crate::theme::c("#ffffff10") } else { t.border })
             .items_center()
             .child(if s.model_explicit {
                 el().key("model-chip-name-explicit").into()
@@ -137,13 +138,17 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .fill(if has_text {
             t.foreground
         } else {
-            // measured upstream disabled prominent circle ≈ #cdcdcd light / #4a4a4a dark
-            crate::theme::c(if s.dark_theme { "#4a4a4a" } else { "#cdcdcd" })
+            // measured upstream disabled prominent circle: #3a3a3a dark / #cdcdcd light
+            crate::theme::c(if s.dark_theme { "#3a3a3a" } else { "#cdcdcd" })
         })
         .press_scale(0.94)
         .press_motion(crate::motion::press_in(), crate::motion::press_out())
         .child(
-            rune::icon(&ARROW_UP, 14.0).color(if has_text { t.background } else { crate::theme::c("#ffffff") }),
+            rune::icon(&ARROW_UP, 14.0).color(if has_text {
+                t.background
+            } else {
+                crate::theme::c(if s.dark_theme { "#141414" } else { "#ffffff" })
+            }),
         )
         .on_press(|s: &mut ShellState| {
             let text = s.prompt.text.clone();
@@ -183,11 +188,16 @@ fn plus_button(t: &Synara) -> El {
 }
 
 fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize, max_lines: usize) -> El {
+    let placeholder_color = if s.dark_theme {
+        crate::theme::c("#666666")
+    } else {
+        t.muted_foreground
+    };
     let field = text_input(&s.prompt, type_::BODY)
         .key("prompt")
         .label("Message composer")
         .w_full()
-        .placeholder(placeholder, t.muted_foreground)
+        .placeholder(placeholder, placeholder_color)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
@@ -307,15 +317,21 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // accessibility label, never visible text.
     let editor = row().key("composer-editor")
         .px(14.0)
-        .pt(10.0)
-        .pb(8.0)
-        .min_h(78.0)
+        .pt(12.0)
+        .pb(6.0)
+        .min_h(74.0)
         .items_start()
         .child(input_editor(s, t, "Do anything in Synara", 2, 8));
 
+    let runtime_color = if s.dark_theme {
+        crate::theme::c("#e07b42")
+    } else {
+        t.accent_orange
+    };
     let footer = row().key("composer-footer")
-        .px(14.0)
-        .py(6.0)
+        .px(12.0)
+        .pt(4.0)
+        .pb(10.0)
         .gap(10.0)
         .items_center()
         .child(
@@ -323,11 +339,14 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 el().key("composer-plus")
                     .role("button")
                     .label("Add attachment")
-                    .size(30.0, 30.0)
+                    .size(28.0, 28.0)
                     .center()
-                    .fill(t.chip_fill)
+                    .fill(if s.dark_theme { crate::theme::c("#242424") } else { t.chip_fill })
                     .radius(9999.0)
-                    .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(t.muted_foreground)),
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::PLUS, 13.0)
+                            .color(if s.dark_theme { crate::theme::c("#d4d4d4") } else { t.muted_foreground }),
+                    ),
                 t.button_secondary_hover,
             )
             .on_press(|s: &mut ShellState| {
@@ -344,10 +363,18 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                     .radius(7.0)
                     .gap(5.0)
                     .items_center()
-                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
-                    .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
+                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 13.0).color(runtime_color))
                     .child(
-                        rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 8.0).color(t.accent_orange),
+                        text(if s.runtime_mode == "approval-required" {
+                            "Approval required".to_string()
+                        } else {
+                            "Full access".to_string()
+                        })
+                        .font(type_::LABEL)
+                        .color(runtime_color),
+                    )
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(runtime_color),
                     ),
                 t.chip_fill,
             )
@@ -394,19 +421,44 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .child(text("Temporary".to_string()).font(type_::LABEL).color(t.muted_foreground))
                 .into()
         });
+    let outer_fill = if s.dark_theme {
+        crate::theme::c("#151515")
+    } else {
+        t.composer_outer_fill(false)
+    };
+    let outer_border = if s.dark_theme {
+        crate::theme::c("#ffffff12")
+    } else {
+        t.border
+    };
+    let inner_border = if s.dark_theme {
+        crate::theme::c("#ffffff0e")
+    } else {
+        t.border
+    };
+    // Electron two-layer concentric home composer: outer #151515 shell (radius 20)
+    // holding the project header + inner elevated #171717 editor card (radius 15, inset 5px).
     col().key("composer-column")
         .w_full()
         .child(
-            col().key("composer-surface")
+            col().key("composer-outer")
                 .w_full()
-                .fill(t.card)
-                .border(1.0, t.border)
+                .fill(outer_fill)
+                .border(1.0, outer_border)
                 .radius(COMPOSER_RADIUS)
+                .px(5.0)
+                .pb(5.0)
                 .child(proj_chip)
-                .child(el().key("composer-proj-divider").w_full().h(1.0).fill(t.border))
-                .child(attach_row)
-                .child(editor)
-                .child(footer),
+                .child(
+                    col().key("composer-surface")
+                        .w_full()
+                        .fill(t.card)
+                        .border(1.0, inner_border)
+                        .radius(15.0)
+                        .child(attach_row)
+                        .child(editor)
+                        .child(footer),
+                ),
         )
 }
 
