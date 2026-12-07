@@ -1037,7 +1037,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
                 .gap(4.0)
                 .items_center()
                 .child(
-                    text("Spaces".to_string()).font(type_::TITLE).color(k.c.text_base),
+                    text("Spaces".to_string()).font(display_font(17.0)).color(k.c.text_base),
                 ),
         )
         .child(
@@ -3431,7 +3431,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(
                             el().key("cr-title").grow(1.0).child(
-                                text("Code review").font(type_::TITLE).color(k.c.text_base),
+                                text("Code review").font(display_font(17.0)).color(k.c.text_base),
                             ),
                         )
                         .child(
@@ -4181,7 +4181,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .gap(6.0)
                         .child(rune::icon(&rune_theme_opencode::icons::BRANCH, 20.0).color(k.c.text_faint))
-                        .child(text("Select a pull request or issue").font(type_::TITLE).color(k.c.text_base))
+                        .child(text("Select a pull request or issue").font(display_font(17.0)).color(k.c.text_base))
                         .child(
                             text("Choose one from the sidebar to review it")
                                 .font(type_::LABEL)
@@ -4226,7 +4226,7 @@ fn list_section_surface(
             el().key(format!("{key}-icon-none")).h(0.0).into()
         })
         .child(el().key(format!("{key}-icon-gap")).h(4.0))
-        .child(text(main_title.to_string()).font(type_::TITLE).color(k.c.text_base))
+        .child(text(main_title.to_string()).font(display_font(17.0)).color(k.c.text_base))
         .child(
             text(main_body.to_string()).font(type_::LABEL).color(k.c.text_muted).w(340.0).wrap().align(rune::Align::Center),
         );
@@ -4824,7 +4824,7 @@ fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
                             row().key("automations-title-row")
                                 .gap(4.0)
                                 .items_center()
-                                .child(text("Automations".to_string()).font(type_::TITLE).color(k.c.text_base))
+                                .child(text("Automations".to_string()).font(display_font(17.0)).color(k.c.text_base))
                                 .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
                         )
                         .child(el().key("automations-header-spacer").grow(1.0))
