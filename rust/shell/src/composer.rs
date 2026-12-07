@@ -196,8 +196,9 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .pr(6.0)
         .gap(6.0)
         .items_center()
-        .fill(t.chip_fill)
+        .fill(t.card)
         .radius(9999.0)
+        .border(1.0, t.border)
         .child(plus_button(t))
         .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }).grow(1.0))
         .child(send_button(s, t));
@@ -225,10 +226,22 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .child(model_chip(s, t))
                 .child(context_meter(t)),
         );
+    // upstream: the pill and the strip both live inside one outer surface card
+    // (near-white fill, hairline border, large radius); the pill itself is a
+    // lighter inset.
     col().key("composer-column")
         .w_full()
-        .child(row().key("pill-row").child(pill))
-        .child(strip)
+        .child(
+            col().key("composer-outer")
+                .w_full()
+                .fill(t.composer_outer_fill(s.dark_theme))
+                .border(1.0, t.border)
+                .radius(22.0)
+                .px(6.0)
+                .py(6.0)
+                .child(row().key("pill-row").child(pill))
+                .child(strip),
+        )
 }
 
 fn block_composer(s: &ShellState, t: &Synara) -> El {
@@ -316,8 +329,34 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         )
         .child(send_button(s, t));
 
+    // upstream home composer: a slim project-chip card sits above the input
+    // card — folder icon plus "Work in a project" or the picked project and path.
+    let proj0 = s.projects.first().map(|p| (p.name.clone(), p.root.clone()));
+    let (pname, proot) = proj0.clone().unwrap_or_default();
+    let proj_chip = row().key("composer-projchip")
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(t.card)
+        .border(1.0, t.border)
+        .radius(12.0)
+        .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
+        .child(
+            text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
+                .font(type_::LABEL)
+                .color(if pname.is_empty() { t.muted_foreground } else { t.foreground }),
+        )
+        .child(if pname.is_empty() {
+            el().key("projchip-none").w(0.0).into()
+        } else {
+            text(proot.clone()).font(type_::LABEL).color(t.muted_foreground).into()
+        });
     col().key("composer-column")
         .w_full()
+        .child(proj_chip)
+        .child(el().key("composer-chip-gap").h(8.0))
         .child(
             col().key("composer-surface")
                 .w_full()

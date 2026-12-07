@@ -71,3 +71,10 @@ pub fn of(dark_theme: bool) -> Synara {
         light()
     }
 }
+
+impl Synara {
+    /// upstream composer outer container: a near-white gray inset behind the input pill.
+    pub fn composer_outer_fill(&self, dark: bool) -> Color {
+        c(if dark { "#232323" } else { "#f5f5f5" })
+    }
+}
