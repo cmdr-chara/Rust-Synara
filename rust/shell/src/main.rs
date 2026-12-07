@@ -2953,7 +2953,24 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(crate::inbox_slots::slot_columns(s, k)),
                         )
                         .child(
-                            col().key("inbox-tile-grid")
+                            {
+                            if s.recap_today_prompts == 0 {
+                                // upstream empty-day: "Yesterday you used" + "Left on Devin, weekly" tiles only
+                                let yt = if s.recap_yesterday_tokens >= 1000 { format!("{}k tokens", s.recap_yesterday_tokens / 1000) } else { format!("{} tokens", s.recap_yesterday_tokens) };
+                                let detail = if s.recap_yesterday_prompts == 0 { "No prompts".to_string() } else { format!("{} prompts, mostly {}", s.recap_yesterday_prompts, if s.recap_top_model.is_empty() { "Adaptive".to_string() } else { s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model).to_string() }) };
+                                col().key("inbox-tile-grid")
+                                    .w_full()
+                                    .gap(12.0)
+                                    .child(
+                                        row().key("inbox-tiles-empty")
+                                            .w_full()
+                                            .gap(12.0)
+                                            .child(inbox_tile("inbox-tile-yesterday", "Yesterday you used".to_string(), yt, detail, k))
+                                            .child(inbox_tile("inbox-tile-devin", "Left on Devin, weekly".to_string(), "22%".to_string(), "Resets in 5d 19h".to_string(), k)),
+                                    )
+                                    .into()
+                            } else {
+                                                            col().key("inbox-tile-grid")
                                 .w_full()
                                 .gap(12.0)
                                 .child({
@@ -3010,7 +3027,9 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             let _ = dominant_slot;
                                             inbox_tile("inbox-tile-devin", "Left on Devin, weekly".to_string(), "50%".to_string(), "Resets in 6d 6h".to_string(), k)
                                         })
-                                }),
+                                }).into()
+                            }
+                            }
                         )
                                         ),
         )
