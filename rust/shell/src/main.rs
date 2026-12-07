@@ -158,7 +158,8 @@ mod state {
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub tools: Vec<ToolRow>,
-        pub visuals: Vec<VisualRow>,
+        pub expanded_turns: std::collections::HashSet<String>,
+    pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
         pub expanded_tool: Option<String>,
         pub tools_overflow_open: bool,
@@ -432,6 +433,7 @@ mod state {
                 selected_thread: None,
                 messages: Vec::new(),
             tools: Vec::new(),
+            expanded_turns: std::collections::HashSet::new(),
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
             expanded_tool: None,
@@ -1724,7 +1726,84 @@ fn user_bubble_fill(dark: bool) -> Color {
 
 // upstream: an inline work block shows at most 4 rows; the rest fold behind a
 // muted "more tool calls (N)" toggle that flips to "Show less" when expanded.
+fn tool_kind_group(tool_name: &str) -> String {
+    let t = tool_name.to_lowercase();
+    if t.contains("shell") || t.contains("bash") || t.contains("terminal") || t.contains("command") || t.contains("exec") {
+        "shell".to_string()
+    } else if t.contains("read") {
+        "read".to_string()
+    } else if t.contains("write") || t.contains("edit") {
+        "write".to_string()
+    } else {
+        t
+    }
+}
+
+fn tool_group_verb(kind: &str, n: usize) -> String {
+    let pl = if n == 1 { "" } else { "s" };
+    match kind {
+        "shell" | "bash" | "terminal" | "command" => format!("Ran {} command{}", n, pl),
+        "read" | "file_read" | "read_file" => format!("Read {} file{}", n, pl),
+        "write" | "edit" | "file_write" | "write_file" => format!("Edited {} file{}", n, pl),
+        _ => format!("{} tool call{}", n, pl),
+    }
+}
+
 fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
+    // upstream groups consecutive same-kind tools into one collapsible row
+    // ("Ran 3 commands >"); singletons render as individual rows.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for &ti in batch {
+        let kind = tool_kind_group(&s.tools[ti].tool_name);
+        if let Some(last) = groups.last_mut() {
+            if tool_kind_group(&s.tools[last[0]].tool_name) == kind {
+                last.push(ti);
+                continue;
+            }
+        }
+        groups.push(vec![ti]);
+    }
+    let mut gi = 0usize;
+    for group in &groups {
+        let gkey = format!("tg-{}-{}", batch[0], gi);
+        gi += 1;
+        if group.len() == 1 {
+            list = list.child(tool_row(&s.tools[group[0]], k, 1000 + group[0], s));
+            continue;
+        }
+        let verb = tool_group_verb(&tool_kind_group(&s.tools[group[0]].tool_name), group.len());
+        let open = s.expanded_tool.as_deref() == Some(gkey.as_str());
+        let gk = gkey.clone();
+        let chev = if open { "⌄" } else { "›" };
+        let grow = row().key(format!("{gkey}-row"))
+            .h(20.0)
+            .items_center()
+            .gap(6.0)
+            .child(text(verb.clone()).font(type_::LABEL).color(k.c.text_muted))
+            .child(text(chev.to_string()).font(type_::LABEL).color(k.c.text_faint));
+        list = list.child(
+            el().key(gkey.clone())
+                .role("button")
+                .label(verb.clone())
+                .on_press(move |s: &mut crate::state::ShellState| {
+                    if s.expanded_tool.as_deref() == Some(gk.as_str()) {
+                        s.expanded_tool = None;
+                    } else {
+                        s.expanded_tool = Some(gk.clone());
+                    }
+                })
+                .child(grow),
+        );
+        if open {
+            for &ti in group {
+                list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
+            }
+        }
+    }
+    list
+}
+
+fn emit_tool_batch_old(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
     let show_all = s.tools_overflow_open;
     // upstream: collapsed inline lists show the FIRST 4 entries once settled, but
     // the LAST 4 while the turn is still in flight.
