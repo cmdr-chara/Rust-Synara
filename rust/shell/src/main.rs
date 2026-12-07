@@ -898,9 +898,9 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
         .w_full()
         .h(28.0)
         .px(8.0)
-        .gap(6.0)
+        .gap(8.0)
         .items_center()
-        .radius(7.0)
+        .radius(6.0)
         .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
         .child(
             rune::icon(provider_glyph(&t.provider), 12.0)
@@ -910,7 +910,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             el().key(format!("tt-{}", t.id)).shrink().child(
                 text(t.title.clone())
                     .font(type_::LABEL)
-                    .color(if selected { k.c.text_base } else { k.c.text_muted })
+                    .color(k.c.text_base)
                     .truncate(),
             ),
         )
@@ -943,7 +943,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                     el().key(format!("trun-{}", t.id))
                         .size(5.0, 5.0)
                         .radius(2.5)
-                        .fill(crate::theme::c("#f2612d"))
+                        .fill(crate::theme::c("#0ea5e9"))
                         .into()
                 } else if unread_done {
                     el().key(format!("tdot-{}", t.id))
