@@ -149,8 +149,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     continue;
                                 }
                                 term_handle.update(move |s, _tx| {
-                                    s.terminal_output.push_str(&data);
-                                    trim_terminal_scrollback(&mut s.terminal_output, 200_000);
+                                    s.append_terminal_output(&data);
                                 });
                             } else if kind == "started" || kind == "restarted" {
                                 let history = ev
@@ -160,11 +159,11 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .unwrap_or("")
                                     .to_string();
                                 term_handle.update(move |s, _tx| {
-                                    s.terminal_output = history.clone();
+                                    s.set_terminal_output(history.clone());
                                 });
                             } else if kind == "cleared" {
                                 term_handle.update(|s, _tx| {
-                                    s.terminal_output.clear();
+                                    s.clear_terminal_output();
                                 });
                             }
                         }

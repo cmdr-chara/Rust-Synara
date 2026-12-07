@@ -222,7 +222,7 @@ fn prop_ansi_segments_bounded_and_cache_coherent() {
 
     // Random fuzzing + cache coherence
     let mut rng = Rng::new(0x1337_c0de);
-    for _ in 0..250 {
+    for rev in 1u64..=250 {
         let s = rng.gen_utf8_string(300);
         let direct = ansi_segments(&s);
         let expected_tail = if direct.len() > 200 {
@@ -230,8 +230,8 @@ fn prop_ansi_segments_bounded_and_cache_coherent() {
         } else {
             &direct[..]
         };
-        let cached1 = ansi_segments_cached(&s);
-        let cached2 = ansi_segments_cached(&s);
+        let cached1 = ansi_segments_cached(rev, &s);
+        let cached2 = ansi_segments_cached(rev, &s);
         assert_eq!(cached1.as_slice(), expected_tail);
         assert_eq!(cached2.as_slice(), expected_tail);
         for line in &direct {
@@ -340,18 +340,24 @@ fn bench_ansi_segments_200kb() {
     while buf.len() < 200_000 {
         buf.push_str(line);
     }
+    let rev = 999_999u64;
     let t_cold = std::time::Instant::now();
-    let r1 = ansi_segments_cached(&buf);
+    let r1 = ansi_segments_cached(rev, &buf);
     let dt_cold = t_cold.elapsed();
 
+    let iters = 10_000u32;
     let t_warm = std::time::Instant::now();
-    let r2 = ansi_segments_cached(&buf);
-    let dt_warm = t_warm.elapsed();
+    let mut r2 = ansi_segments_cached(rev, &buf);
+    for _ in 1..iters {
+        r2 = std::hint::black_box(ansi_segments_cached(rev, std::hint::black_box(&buf)));
+    }
+    let dt_warm = t_warm.elapsed() / iters;
 
     eprintln!(
-        "BENCH ansi_segments_cached 200KB: cold={:?}, warm={:?}, lines={}",
+        "BENCH ansi_segments_cached 200KB: cold={:?}, warm={:?}/call ({} iters), lines={}",
         dt_cold,
         dt_warm,
+        iters,
         r1.len()
     );
     assert_eq!(r1.len(), 200);

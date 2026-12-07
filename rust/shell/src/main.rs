@@ -164,6 +164,7 @@ mod state {
         pub recap_yesterday_prompts: i64,
         pub recap_yesterday_tokens: i64,
         pub terminal_output: String,
+        pub terminal_output_rev: u64,
         pub terminal_active: bool,
         pub terminal_input: TextEdit,
         pub selected_thread: Option<String>,
@@ -447,6 +448,7 @@ mod state {
             recap_yesterday_prompts: 0,
             recap_yesterday_tokens: 0,
             terminal_output: String::new(),
+            terminal_output_rev: 1,
             terminal_active: false,
             terminal_input: TextEdit::new(""),
                 selected_thread: None,
@@ -695,6 +697,22 @@ mod state {
             .map(|st| st == "running" || st == "queued" || st == "pending")
             .unwrap_or(false);
         s.working = streaming_message || turn_running;
+    }
+
+    impl ShellState {
+        pub fn set_terminal_output(&mut self, next: String) {
+            self.terminal_output = next;
+            self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+        }
+        pub fn append_terminal_output(&mut self, data: &str) {
+            self.terminal_output.push_str(data);
+            crate::bridge::trim_terminal_scrollback(&mut self.terminal_output, 200_000);
+            self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+        }
+        pub fn clear_terminal_output(&mut self) {
+            self.terminal_output.clear();
+            self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+        }
     }
 
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
@@ -8625,17 +8643,12 @@ fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
 
 type CachedTermLines = std::sync::Arc<Vec<Vec<(String, [u8; 3], bool)>>>;
 
-fn ansi_segments_cached(input: &str) -> CachedTermLines {
+fn ansi_segments_cached(rev: u64, input: &str) -> CachedTermLines {
     use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(usize, u64, CachedTermLines)>> = OnceLock::new();
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in input.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
+    static CACHE: OnceLock<Mutex<(u64, usize, CachedTermLines)>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new((0, 0, Arc::new(Vec::new()))));
     if let Ok(guard) = cell.lock() {
-        if guard.0 == input.len() && guard.1 == h {
+        if guard.0 == rev && guard.1 == input.len() {
             return Arc::clone(&guard.2);
         }
     }
@@ -8647,7 +8660,7 @@ fn ansi_segments_cached(input: &str) -> CachedTermLines {
     };
     let arc = Arc::new(tail);
     if let Ok(mut guard) = cell.lock() {
-        *guard = (input.len(), h, Arc::clone(&arc));
+        *guard = (rev, input.len(), Arc::clone(&arc));
     }
     arc
 }
@@ -8673,7 +8686,7 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
     if output.is_empty() {
         view = view.child(text("$ ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
     } else {
-        let parsed = ansi_segments_cached(output);
+        let parsed = ansi_segments_cached(s.terminal_output_rev, output);
         const DEFAULT_RGB: [u8; 3] = [229, 229, 229];
         for (i, line) in parsed.iter().enumerate() {
             let mut joined = String::new();

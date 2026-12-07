@@ -1255,7 +1255,7 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             .to_string();
         handle.update(move |s, _tx| {
             s.terminal_active = true;
-            s.terminal_output = history.clone();
+            s.set_terminal_output(history.clone());
         });
     } else {
         // already open or error: mark active anyway so output events render.
