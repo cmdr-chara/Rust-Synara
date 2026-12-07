@@ -839,6 +839,41 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
     });
 }
 
+
+/// Fetch any visual spec the transcript has not loaded yet. Cheap: visuals are
+/// content-addressed, so each id is fetched once and cached in state.
+fn fetch_missing_visual_specs(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    tid: &str,
+) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx2| {
+        let missing: Vec<String> = s
+            .visuals
+            .iter()
+            .filter(|v| v.spec.is_none())
+            .map(|v| v.visual_id.clone())
+            .collect();
+        let _ = tx.send(missing);
+    });
+    let missing = rx.recv().unwrap_or_default();
+    for vid in missing {
+        let payload = json!({"threadId": tid, "visualId": vid});
+        if let Some(res) = client.call("orchestration.getInlineVisual", payload) {
+            if let Some(html) = res.get("html").and_then(Value::as_str) {
+                let spec = html.to_string();
+                let vid2 = vid.clone();
+                handle.update(move |s, _tx2| {
+                    if let Some(v) = s.visuals.iter_mut().find(|v| v.visual_id == vid2) {
+                        v.spec = Some(spec.clone());
+                    }
+                });
+            }
+        }
+    }
+}
+
 fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     handle.update({
         let tid = tid.clone();
@@ -863,6 +898,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             }
         });
     }
+    fetch_missing_visual_specs(&client, &handle, &tid);
     // Safety net: upstream subscription events can be missed entirely when the
     // turn starts and finishes before subscribeThread is live, leaving the
     // transcript frozen at the pre-stream state. Poll the detail snapshot while
@@ -897,6 +933,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                             crate::state::apply_thread_detail(s, &detail);
                         }
                     });
+                    fetch_missing_visual_specs(&client, &handle, tid);
                 }
                 if !still_selected.1 && iter >= 4 {
                     // turn settled (after the startup grace window); stop polling.

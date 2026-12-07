@@ -11,6 +11,7 @@ mod composer;
 mod picker;
 mod theme;
 mod inbox_slots;
+mod visuals;
 mod commands;
 mod backend;
 mod bridge;
@@ -157,6 +158,8 @@ mod state {
         pub selected_thread: Option<String>,
         pub messages: Vec<MessageRow>,
         pub tools: Vec<ToolRow>,
+        pub visuals: Vec<VisualRow>,
+        pub visual_tab_active: std::collections::HashMap<String, usize>,
         pub expanded_tool: Option<String>,
         pub tools_overflow_open: bool,
         pub user_msg_expanded: Option<String>,
@@ -298,6 +301,16 @@ mod state {
     }
 
     #[derive(Clone)]
+    pub struct VisualRow {
+        pub visual_id: String,
+        pub format: String,
+        pub title: String,
+        pub height: i64,
+        pub spec: Option<String>,
+        pub created_at: String,
+    }
+
+    #[derive(Clone)]
     pub struct ToolRow {
         pub tool_call_id: String,
         pub tool_name: String,
@@ -419,6 +432,8 @@ mod state {
                 selected_thread: None,
                 messages: Vec::new(),
             tools: Vec::new(),
+            visuals: Vec::new(),
+            visual_tab_active: std::collections::HashMap::new(),
             expanded_tool: None,
             tools_overflow_open: false,
             user_msg_expanded: None,
@@ -605,6 +620,35 @@ mod state {
         }
         tools.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         s.tools = tools;
+        // visual.shown activities: keep any spec already fetched, merge by id.
+        if let Some(acts) = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+        {
+            for a in acts {
+                if a.get("kind").and_then(Value::as_str) != Some("visual.shown") {
+                    continue;
+                }
+                let pl = a.get("payload").cloned().unwrap_or(serde_json::json!({}));
+                let vid = pl.get("visualId").and_then(Value::as_str).unwrap_or("").to_string();
+                if vid.is_empty() {
+                    continue;
+                }
+                if s.visuals.iter().any(|v| v.visual_id == vid) {
+                    continue;
+                }
+                s.visuals.push(VisualRow {
+                    visual_id: vid,
+                    format: pl.get("format").and_then(Value::as_str).unwrap_or("components").to_string(),
+                    title: pl.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                    height: pl.get("height").and_then(Value::as_i64).unwrap_or(0),
+                    spec: None,
+                    created_at: a.get("createdAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                });
+            }
+            s.visuals.sort_by(|x, y| x.created_at.cmp(&y.created_at));
+        }
         s.messages = merged;
         let streaming_message = detail
             .get("thread")
@@ -1868,6 +1912,24 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 list = emit_tool_batch(list, s, k, &batch);
             }
         }
+        let mut turn_visuals: Vec<crate::state::VisualRow> = Vec::new();
+        if m.role == "assistant" {
+            let next_user_v = s.messages[i + 1..]
+                .iter()
+                .find(|n| n.role == "user")
+                .map(|n| n.created_at.clone())
+                .unwrap_or_else(|| "\u{10ffff}".to_string());
+            let prev_user_v = s.messages[..i]
+                .iter()
+                .rev()
+                .find(|n| n.role == "user")
+                .map(|n| n.created_at.clone())
+                .unwrap_or_default();
+            turn_visuals = s.visuals.iter()
+                .filter(|v| v.created_at >= prev_user_v && v.created_at < next_user_v)
+                .cloned()
+                .collect();
+        }
         if m.role == "user" {
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
@@ -2023,7 +2085,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 col().key(format!("msg-{i}"))
                     .w_full()
                     .gap(2.0)
-                    .child(rune_kit::Markdown::new(m.body.clone()).build(k))
+                    .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("msg-{i}"), s, k))
                     .child(actions),
             );
         }
