@@ -1539,12 +1539,27 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
     } else {
         tl.tool_name.clone()
     };
+    // upstream kind order: file-read / search / terminal / pencil / web / agent glyphs.
+    let kind_icon: &rune::Icon = if tl.tool_name.contains("read") || tl.tool_name.contains("file_read") {
+        &crate::central_icons::CI_FILE_READ
+    } else if tl.tool_name.contains("edit") || tl.tool_name.contains("write") {
+        &crate::central_icons::CI_PENCIL
+    } else if tl.tool_name.contains("search") {
+        &rune_theme_opencode::icons::MAGNIFYING_GLASS
+    } else {
+        &rune_theme_opencode::icons::TERMINAL
+    };
+    let mut label_text = label;
+    if failed {
+        label_text = format!("{} · Failed", label_text);
+    }
+    let label = label_text;
     let mut r = row().key(format!("tool-{i}"))
         .gap(6.0)
         .items_center()
         .h(20.0)
         .child(
-            rune::icon(&rune_theme_opencode::icons::TERMINAL, 11.0)
+            rune::icon(kind_icon, 11.0)
                 .color(if failed { crate::theme::c("#e5534b") } else { k.c.text_muted }),
         )
         .child(
@@ -1564,6 +1579,15 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
             text("\u{2026}".to_string())
                 .font(type_::BODY)
                 .color(k.c.text_muted),
+        );
+    }
+    // upstream DisclosureChevron inline after the label when details exist
+    if !tl.output.is_empty() {
+        let open = s.expanded_tool.as_deref() == Some(tl.tool_call_id.as_str());
+        r = r.child(
+            text(if open { "⌄" } else { "›" }.to_string())
+                .font(type_::LABEL)
+                .color(k.c.text_faint),
         );
     }
     let expanded = s.expanded_tool.as_deref() == Some(tl.tool_call_id.as_str()) && !tl.output.is_empty();
