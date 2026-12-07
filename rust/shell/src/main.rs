@@ -735,6 +735,7 @@ mod state {
             let notification_key = key_parts.join(",");
             if !s.seen_provider_toast_keys.contains(&notification_key)
                 && !s.toasts.iter().any(|t| t.provider_actions)
+                && std::env::var("SYNARA_NO_UPDATE_TOAST").is_err()
             {
                 s.seen_provider_toast_keys.insert(notification_key);
                 let n = updates.len();
@@ -2782,8 +2783,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .grow(1.0)
         .w_full()
         .fill(k.c.bg_base)
-        .px(28.0)
-        .py(20.0)
+        .px(42.0)
+        .py(50.0)
         .gap(6.0)
         .child(
             row().key("inbox-header")
@@ -2861,26 +2862,26 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(
                     col().key("inbox-right-col")
-                        .w(720.0)
+                        .grow(1.0)
                         .gap(12.0)
-                        .child(
-                            // upstream: "Your day so far" is the section header OUTSIDE
-                            // the recap card, the update time on its right.
-                            row().key("inbox-day-section-header")
-                                .w_full()
-                                .items_center()
-                                .child(text("Your day so far".to_string()).font(type_::LABEL).color(k.c.text_base))
-                                .child(el().key("inbox-day-sec-spacer").grow(1.0))
-                                .child(text(format!("Updated {}", chrono::Local::now().format("%I:%M %p"))).font(type_::MONO_CAPTION).color(k.c.text_faint)),
-                        )
                         .child(
                             col().key("inbox-recap-card")
                                 .w_full()
-                                .px(14.0)
-                                .py(12.0)
-                                .gap(8.0)
-                                .radius(10.0)
-                                .fill(k.c.layer_01)
+                                .px(28.0)
+                                .py(24.0)
+                                .gap(20.0)
+                                .radius(16.0)
+                                .fill(k.c.layer_02)
+                                .child(
+                                    // upstream DigestCard: header row INSIDE the tile,
+                                    // small muted, "Updated HH:MM" tabular on the right.
+                                    row().key("inbox-day-section-header")
+                                        .w_full()
+                                        .items_center()
+                                        .child(text("Your day so far".to_string()).font(type_::LABEL).color(k.c.text_muted))
+                                        .child(el().key("inbox-day-sec-spacer").grow(1.0))
+                                        .child(text(format!("Updated {}", chrono::Local::now().format("%I:%M %p"))).font(type_::LABEL).color(k.c.text_faint)),
+                                )
                                 .child(
                                     el().key("inbox-recap-text").child({
                                         let fmt_tokens = |n: i64| -> String {
@@ -2939,13 +2940,43 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                                 sentence.push_str(&format!(" Your agents ran for **{dur}**{failed_bit}"));
                                             }
                                         }
-                                        let (pre, val, post) = (sentence, String::new(), String::new());
                                         let _ = bold;
                                         let _ = fmt_tokens;
-                                        let md = pre;
-                                        let _ = (val, post);
-                                        el().key("inbox-recap-md").w(680.0).child(
-                                            rune_kit::Markdown::new(md).build(k)
+                                        // upstream copy: text-ui-xl (~20px) leading-relaxed, muted,
+                                        // facts bold in the foreground color. rendered as one
+                                        // wrapping text with bold spans over the **-marked ranges.
+                                        let mut plain = String::new();
+                                        let mut spans: Vec<rune::Span> = Vec::new();
+                                        let mut rest = sentence.as_str();
+                                        let mut bold_on = false;
+                                        loop {
+                                            match rest.find("**") {
+                                                Some(i) => {
+                                                    let chunk = &rest[..i];
+                                                    let start = plain.len();
+                                                    plain.push_str(chunk);
+                                                    if bold_on && !chunk.is_empty() {
+                                                        spans.push(rune::Span::new(start, plain.len()).bold().color(k.c.text_base));
+                                                    }
+                                                    bold_on = !bold_on;
+                                                    rest = &rest[i + 2..];
+                                                }
+                                                None => {
+                                                    let start = plain.len();
+                                                    plain.push_str(rest);
+                                                    if bold_on && !rest.is_empty() {
+                                                        spans.push(rune::Span::new(start, plain.len()).bold().color(k.c.text_base));
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        el().key("inbox-recap-md").w(900.0).child(
+                                            text(plain)
+                                                .font(rune::TextStyle::new(20.0, 400.0))
+                                                .color(k.c.text_muted)
+                                                .spans(spans)
+                                                .wrap(),
                                         ).into()
                                     }),
                                 )
@@ -3061,21 +3092,46 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
 // upstream recap tile anatomy: quiet truncated lead, value row (18px glyph +
 // text-ui-xl medium tabular value), tone-colored truncated detail row.
 fn inbox_tile(key: &str, lead: String, value: String, detail: String, k: &Kit) -> El {
+    // upstream CompactTile: rounded-2xl bg-muted, min-h 104px, justify-between,
+    // value text-ui-xl (~20px) font-medium tabular, glyph 18px, detail sm muted.
     col().key(key.to_string())
         .grow(1.0)
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(4.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
+        .h(104.0)
+        .px(16.0)
+        .py(14.0)
+        .justify_between()
+        .radius(16.0)
+        .fill(k.c.layer_02)
         .child(text(lead).font(type_::LABEL).color(k.c.text_muted).truncate())
         .child(
-            row().key(format!("{key}-value")).gap(5.0).items_center()
-                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
-                .child(text(value).font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base)),
+            row().key(format!("{key}-value")).gap(8.0).items_center()
+                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 18.0).color(k.c.text_base))
+                .child(text(value).font(rune::TextStyle::new(20.0, 500.0)).color(k.c.text_base)),
         )
-        .child(text(detail).font(type_::MONO_CAPTION).color(k.c.text_faint).truncate())
+        .child(
+            row().key(format!("{key}-detail-row")).gap(8.0).items_center()
+                .child(
+                    if key.contains("devin") {
+                        // upstream UsageProgressTrack: h-1 w-14 rounded track with the
+                        // orange used-portion fill (quota tiles only).
+                        el().key(format!("{key}-track"))
+                            .size(56.0, 4.0)
+                            .radius(2.0)
+                            .fill(k.c.border_base)
+                            .child(
+                                el().key(format!("{key}-track-fill"))
+                                    .size(12.0, 4.0)
+                                    .radius(2.0)
+                                    .fill(rune::color::hex("#f97316").unwrap_or(rune::Color::TRANSPARENT)),
+                            )
+                            .into()
+                    } else {
+                        el().key(format!("{key}-no-track")).size(0.0, 0.0).into()
+                    },
+                )
+                .child(text(detail).font(type_::LABEL).color(k.c.text_muted).truncate()),
+        )
 }
 
 fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {
@@ -4831,23 +4887,120 @@ fn hubs_surface(dark: bool, k: &Kit) -> El {
     )
 }
 
+fn synbot_avatar_pixels() -> &'static rune::Pixels {
+    use std::sync::OnceLock;
+    static P: OnceLock<rune::Pixels> = OnceLock::new();
+    P.get_or_init(|| {
+        let raw = include_bytes!("../assets/synbot-avatar.png").as_slice();
+        let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("synbot avatar png");
+        rune::Pixels::from_rgba(w, h, rgba)
+    })
+}
+
 fn synbot_surface(k: &Kit) -> El {
-    // upstream: SynBot is a chat-like view, not a sidebar surface — the rail entry
-    // opens what renders as a conversation with the SynBot. intro is a gray bubble
-    // left-aligned in the centered transcript column; composer at the bottom.
-    col().key("synbot")
+    // upstream synbot: left sidebar (title + Beta badge, avatar tile, My bots section,
+    // create row, "+ New bot" footer) + main conversation column with the intro bubble.
+    let sidebar = col().key("synbot-sidebar")
+        .w(256.0)
+        .h_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row().key("synbot-sb-header")
+                .w_full()
+                .items_center()
+                .child(
+                    el().key("synbot-sb-title").grow(1.0).child(
+                        text("SynBot".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base),
+                    ),
+                )
+                .child(
+                    el().key("synbot-beta")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(k.c.layer_02)
+                        .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                ),
+        )
+        .child(
+            col().key("synbot-avatar-tile")
+                .w_full()
+                .items_center()
+                .px(12.0)
+                .py(14.0)
+                .gap(8.0)
+                .radius(12.0)
+                .fill(k.c.layer_02)
+                .child(
+                    el().key("synbot-avatar-img")
+                        .size(56.0, 56.0)
+                        .radius(14.0)
+                        .pixels_fit(synbot_avatar_pixels(), rune::SurfaceFit::Fill),
+                )
+                .child(text("SynBot".to_string()).font(type_::LABEL).color(k.c.text_base)),
+        )
+        .child(el().key("synbot-sb-gap1").h(10.0))
+        .child(text("My bots".to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(
+            text("No bots yet. Create one, or start with a ready-made team of bots.".to_string())
+                .font(type_::LABEL)
+                .color(k.c.text_faint)
+                .w(220.0)
+                .wrap(),
+        )
+        .child(
+            el().key("synbot-create-team")
+                .role("button")
+                .label("Create a team of bots".to_string())
+                .w_fit()
+                .px(10.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(k.c.layer_02)
+                .child(text("Create a team of bots".to_string()).font(type_::LABEL).color(k.c.text_base)),
+        )
+        .child(el().key("synbot-sb-flex").grow(1.0))
+        .child(
+            row().key("synbot-new-bot")
+                .role("button")
+                .label("New bot".to_string())
+                .w_fit()
+                .px(10.0)
+                .py(5.0)
+                .radius(7.0)
+                .items_center()
+                .gap(5.0)
+                .border(1.0, k.c.border_base)
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_muted))
+                .child(text("New bot".to_string()).font(type_::LABEL).color(k.c.text_base)),
+        );
+
+    let main = col().key("synbot-main")
         .grow(1.0)
-        .w_full()
+        .h_full()
         .fill(k.c.bg_base)
         .child(el().key("synbot-topgap").h(18.0))
         .child(
             row().key("synbot-transcript-row")
                 .w_full()
-                .center()
                 .child(
                     col().key("synbot-col")
-                        .w(736.0)
-                        .px(20.0)
+                        .w_full()
+                        .px(24.0)
+                        .gap(4.0)
+                        .child(
+                            row().key("synbot-intro-ts-row")
+                                .w_full()
+                                .justify_end()
+                                .child(
+                                    text("3:47 AM".to_string())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(k.c.text_faint),
+                                ),
+                        )
                         .child(
                             el().key("synbot-intro")
                                 .max_w(470.0)
@@ -4869,11 +5022,11 @@ fn synbot_surface(k: &Kit) -> El {
         .child(
             row().key("synbot-composer-row")
                 .w_full()
-                .center()
+                .px(24.0)
                 .pb(14.0)
                 .child(
                     row().key("synbot-composer")
-                        .w(696.0)
+                        .w(774.0)
                         .px(12.0)
                         .py(10.0)
                         .radius(19.2)
@@ -4902,10 +5055,16 @@ fn synbot_surface(k: &Kit) -> El {
                                 .child(rune::icon(&rune_theme_opencode::icons::ARROW_UP, 12.0).color(k.c.text_muted)),
                         ),
                 ),
-        )
+        );
+
+    row().key("synbot")
+        .grow(1.0)
+        .w_full()
+        .fill(k.c.bg_base)
+        .child(sidebar)
+        .child(main)
         .into()
 }
-
 fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     // upstream defaults visible in the Layout reference capture.
     let mut m = std::collections::HashMap::new();
