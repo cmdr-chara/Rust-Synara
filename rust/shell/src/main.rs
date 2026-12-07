@@ -67,6 +67,7 @@ mod state {
         pub sidebar_hidden: bool,
         pub sidebar_chats_open: bool,
         pub runtime_mode: String,
+        pub interaction_mode: String,
         pub runtime_menu_open: bool,
         pub rail_pins: Vec<String>,
         pub extras_menu_open: bool,
@@ -342,6 +343,7 @@ mod state {
                 sidebar_hidden: false,
                 sidebar_chats_open: false,
                 runtime_mode: "full-access".into(),
+                interaction_mode: "default".into(),
                 runtime_menu_open: false,
                 rail_pins: Vec::new(),
                 extras_menu_open: false,
@@ -6982,6 +6984,12 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
             }),
     );
     panel = panel.child(
+        menu_hint_row("attach-window", &rune_theme_opencode::icons::WORKSPACE, "Attach a window", "Capture an open app window", k)
+            .on_press(|s: &mut ShellState| {
+                s.extras_view = "windows".to_string();
+            }),
+    );
+    panel = panel.child(
         menu_hint_row("goal", &rune_theme_opencode::icons::DOT_GRID, "Goal", "Set a goal to keep pursuing", k)
             .on_press(|s: &mut ShellState| {
                 if s.prompt.text.is_empty() {
@@ -6992,15 +7000,19 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 s.extras_menu_open = false;
             }),
     );
+    let plan_on = s.interaction_mode == "plan";
+    let debug_on = s.interaction_mode == "debug";
     panel = panel.child(
-        menu_hint_row("plan", &rune_theme_opencode::icons::FILE_DOCUMENT, "Plan mode", "Turn plan mode on", k)
+        menu_hint_row("plan", &rune_theme_opencode::icons::FILE_DOCUMENT, "Plan mode", if plan_on { "Turn plan mode off" } else { "Turn plan mode on" }, k)
             .on_press(|s: &mut ShellState| {
+                s.interaction_mode = if s.interaction_mode == "plan" { "default".into() } else { "plan".into() };
                 s.extras_menu_open = false;
             }),
     );
     panel = panel.child(
-        menu_hint_row("debug", &rune_theme_opencode::icons::OUTLINE_DOTS, "Debug mode", "Turn debug mode on", k)
+        menu_hint_row("debug", &rune_theme_opencode::icons::OUTLINE_DOTS, "Debug mode", if debug_on { "Turn debug mode off" } else { "Turn debug mode on" }, k)
             .on_press(|s: &mut ShellState| {
+                s.interaction_mode = if s.interaction_mode == "debug" { "default".into() } else { "debug".into() };
                 s.extras_menu_open = false;
             }),
     );

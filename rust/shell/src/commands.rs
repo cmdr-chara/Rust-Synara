@@ -393,7 +393,7 @@ fn create_automation(client: &Arc<Client>, handle: &AppHandle<ShellState>, proje
         "enabled": true,
         "modelSelection": {"provider": "commandcode", "model": model},
         "runtimeMode": runtime,
-        "interactionMode": "default",
+        "interactionMode": interaction_mode(handle),
         "worktreeMode": worktree_mode,
         "mode": mode,
         "stopAfterConsecutiveFailures": 3,
@@ -999,6 +999,14 @@ fn runtime_mode(handle: &AppHandle<ShellState>) -> String {
     rx.recv().unwrap_or_else(|_| "full-access".into())
 }
 
+fn interaction_mode(handle: &AppHandle<ShellState>) -> String {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx.send(s.interaction_mode.clone());
+    });
+    rx.recv().unwrap_or_else(|_| "default".into())
+}
+
 fn model_selection(handle: &AppHandle<ShellState>) -> Value {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
@@ -1036,7 +1044,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             "attachments": [],
         },
         "runtimeMode": runtime_mode(handle),
-        "interactionMode": "default",
+        "interactionMode": interaction_mode(handle),
         "modelSelection": model_selection(handle),
         "createdAt": now_iso(),
     });
@@ -1113,7 +1121,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
         "projectId": pid,
         "title": title,
         "runtimeMode": runtime_mode(handle),
-        "interactionMode": "default",
+        "interactionMode": interaction_mode(handle),
         "envMode": "local",
         "createdAt": now_iso(),
     });
