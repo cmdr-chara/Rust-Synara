@@ -2826,7 +2826,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .w_full()
         .fill(k.c.bg_base)
         .px(42.0)
-        .pt(56.0)
+        .pt(48.5)
         .pb(50.0)
         .gap(6.0)
         .child(
@@ -2853,39 +2853,41 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         .child(inbox_threads_card(s, k))
                         .child(
                     col().key("inbox-card")
-                        .px(14.0)
-                        .py(10.0)
-                        .gap(10.0)
-                        .radius(10.0)
-                        .fill(k.c.layer_01)
+                        .px(20.0)
+                        .py(12.0)
+                        .gap(4.0)
+                        .radius(16.0)
+                        .fill(if s.dark_theme { k.c.layer_01 } else { crate::theme::c("#f6f6f6") })
                         .child(
                             row().key("inbox-tabs")
                                 .w_full()
+                                .h(28.0)
                                 .items_center()
                                 .child(
                                     row().key("inbox-tab-today")
                                         .gap(6.0)
-                                        .child(text("Today's tasks").font(type_::LABEL).color(k.c.text_base))
-                                        .child(text(format!("{}", s.todos.iter().filter(|(_, _, d)| !d).count())).font(type_::LABEL).color(k.c.text_muted)),
+                                        .child(text("Today's tasks").font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted))
+                                        .child(text(format!("{}", s.todos.iter().filter(|(_, _, d)| !d).count())).font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted)),
                                 )
                                 .child(el().key("inbox-tabs-spacer").grow(1.0))
-                                .child(text("All tasks").font(type_::LABEL).color(k.c.text_muted)),
+                                .child(text("All tasks").font(rune::TextStyle::new(12.0, 400.0).lh(18.0)).color(k.c.text_muted)),
                         )
                         .child(
                             row().key("inbox-add")
                                 .w_full()
-                                .py(6.0)
-                                .gap(8.0)
+                                .h(42.0)
+                                .gap(12.0)
                                 .items_center()
                                 .child(
                                     el().key("inbox-add-circle")
-                                        .size(14.0, 14.0)
-                                        .radius(7.0)
-                                        .border(1.0, k.c.border_base),
+                                        .size(18.0, 18.0)
+                                        .radius(9.0)
+                                        .border(1.5, k.c.text_faint),
                                 )
                                 .child(
                                     el().key("inbox-add-text").shrink().grow(1.0).child(
-                                        rune::text_input(&s.inbox_input, type_::LABEL)
+                                        rune::text_input(&s.inbox_input, rune::TextStyle::new(13.0, 400.0))
+                                            .single_line()
                                             .key("inbox-task-input")
                                             .grow(1.0)
                                             .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_muted)
