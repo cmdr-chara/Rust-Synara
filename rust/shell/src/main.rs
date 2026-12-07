@@ -7068,7 +7068,21 @@ fn rename_overlay(s: &ShellState, k: &Kit) -> El {
                         .color(k.c.text_base)
                         .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
                         .placeholder("Thread title", k.c.text_muted)
-                        .on_edit(|s: &mut ShellState| &mut s.rename_input),
+                        .autofocus()
+                        .on_edit(|s: &mut ShellState| &mut s.rename_input)
+                        .on_submit({
+                            let tid = tid.clone();
+                            move |s: &mut ShellState, _tx| {
+                                let title = s.rename_input.text.clone();
+                                if !title.trim().is_empty() {
+                                    crate::commands::send(crate::commands::ShellCommand::RenameThread(tid.clone(), title.clone()));
+                                    if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+                                        t.title = title;
+                                    }
+                                }
+                                s.rename_thread = None;
+                            }
+                        }),
                 ),
         )
         .child(
