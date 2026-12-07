@@ -4903,7 +4903,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                             // upstream EmptyMedia variant icon: a card stack — two
                             // smaller cards peeking out behind the main 36px one.
                             el().key("design-icon-stack")
-                                .size(56.0, 44.0)
+                                .size(48.0, 36.0)
                                 .child(
                                     el().key("design-icon-back-l")
                                         .size(30.0, 30.0)
@@ -4931,29 +4931,29 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                                         .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 18.0).color(k.c.text_base)),
                                 ),
                         )
-                        .child(el().key("design-gap").h(20.0))
+                        .child(el().key("design-gap").h(24.0))
                         .child(
                             text("Synara Design is part of Synara Alto (Pro)".to_string())
-                                .font(display_font(14.0))
+                                .font(rune::TextStyle::new(14.0, 600.0).lh(21.0))
                                 .color(k.c.text_base),
                         )
                         .child(el().key("design-gap-td").h(4.0))
                         .child(
-                            text("Design with your agents beside the chat. Your designs stay saved and come back when Alto (Pro) is active on this computer\u{2019}s account.".to_string())
-                                .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
+                            text("Design with your agents beside the chat. Your\ndesigns stay saved and come back when Alto\n(Pro) is active on this computer\u{2019}s account.".to_string())
+                                .font(rune::TextStyle::new(13.0, 400.0).lh(17.9))
                                 .color(k.c.text_muted)
-                                .w(320.0)
+                                .w(384.0)
                                 .wrap()
                                 .align(rune::Align::Center),
                         )
-                        .child(el().key("design-gap2").h(16.0))
+                        .child(el().key("design-gap2").h(24.0))
                         .child(
                             el().key("design-upgrade")
                                 .role("button")
                                 .label("Upgrade to Alto (Pro)".to_string())
                                 .px(12.0)
                                 .py(5.0)
-                                .radius(7.0)
+                                .radius(10.0)
                                 .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
                                 .child(
                                     text("Upgrade to Alto (Pro)".to_string())
@@ -9220,7 +9220,7 @@ fn main() {
         // upstream fonts: the UI renders in the platform system face (SF on macOS);
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
         fonts: FONTS,
-        families: ("Inter", "ui-monospace"),
+        families: (".AppleSystemUIFont", "ui-monospace"),
         ..AppSpec::new("Synara", (1200.0, 800.0), ShellState::default, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
