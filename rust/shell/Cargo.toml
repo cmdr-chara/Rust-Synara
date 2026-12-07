@@ -40,3 +40,9 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "89db607c546
 [profile.dev]
 debug = 0
 strip = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

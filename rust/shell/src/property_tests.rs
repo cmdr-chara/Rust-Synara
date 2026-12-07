@@ -721,3 +721,24 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     assert!(rt.presented("dock-browser-url-input").is_some());
     assert!(rt.presented("dock-browser-open-ext").is_some());
 }
+
+#[test]
+fn transcript_tail_window_bounds_2000_messages() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("long-2k".into());
+    for i in 0..2000 {
+        s.messages.push(crate::state::MessageRow {
+            role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+            body: format!("Message #{i}: Reviewing Rust diff.\nfn step_{i}(x: usize) -> usize {{ x + {i} }}"),
+            created_at: "2026-12-08T00:00:00Z".into(),
+        });
+    }
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("transcript-load-earlier").is_some());
+    assert!(rt.presented("msg-1999").is_some());
+    assert!(rt.presented("msg-0").is_none());
+}

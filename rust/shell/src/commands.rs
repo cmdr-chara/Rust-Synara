@@ -800,6 +800,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     handle.update(|s, _tx| {
                         s.selected_thread = None;
                         s.messages.clear();
+            s.transcript_visible_limit = 80;
                     });
                 }
                 ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
@@ -991,6 +992,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
         move |s, _tx| {
             s.selected_thread = Some(tid);
             s.messages.clear();
+            s.transcript_visible_limit = 80;
             s.status = "loading thread…".into();
             // upstream navigates to the thread route regardless of origin surface
             s.surface = "chat".into();
@@ -1245,6 +1247,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
             handle.update(move |s, _tx| {
                 s.selected_thread = Some(tid2);
                 s.messages.clear();
+            s.transcript_visible_limit = 80;
             });
             // pick up live streaming for the new thread
             crate::commands::send(ShellCommand::OpenThread(tid.clone()));

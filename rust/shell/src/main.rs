@@ -239,6 +239,7 @@ mod state {
         pub dark_theme: bool,
         pub theme_mode: String,
         pub tour_step: i32,
+        pub transcript_visible_limit: usize,
     }
 
 
@@ -547,6 +548,7 @@ mod state {
                 dark_theme: crate::system_dark_mode(),
                 theme_mode: "system".to_string(),
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
+                transcript_visible_limit: 80,
             }
         }
     }
@@ -2173,8 +2175,46 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
     // full-width markdown with no role label, in the same 736px chat column as the composer.
     let mut list = col().key("transcript-list").gap(28.0).px(16.0).pt(16.0).pb(24.0).w_full();
+    let total_msgs = s.messages.len();
+    let visible_limit = s.transcript_visible_limit.max(40);
+    let start_idx = total_msgs.saturating_sub(visible_limit);
     let mut tool_idx = 0usize;
-    for (i, m) in s.messages.iter().enumerate() {
+    if start_idx > 0 {
+        if let Some(first_visible_ts) = s.messages[start_idx..]
+            .iter()
+            .find(|m| !m.created_at.is_empty())
+            .map(|m| m.created_at.as_str())
+        {
+            while tool_idx < s.tools.len() && s.tools[tool_idx].created_at.as_str() < first_visible_ts {
+                tool_idx += 1;
+            }
+        }
+        list = list.child(
+            row().key("transcript-load-earlier-row")
+                .w_full()
+                .justify_center()
+                .child(
+                    el().key("transcript-load-earlier")
+                        .role("button")
+                        .label(format!("Load earlier messages ({start_idx} hidden)"))
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(999.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_base)
+                        .hover_fill(k.c.layer_02)
+                        .child(
+                            text(format!("Load earlier messages ({start_idx} hidden)"))
+                                .font(type_::MONO_CAPTION)
+                                .color(k.c.text_muted),
+                        )
+                        .on_press(|s: &mut crate::state::ShellState| {
+                            s.transcript_visible_limit = s.transcript_visible_limit.saturating_add(120);
+                        }),
+                ),
+        );
+    }
+    for (i, m) in s.messages.iter().enumerate().skip(start_idx) {
         if m.role == "assistant" {
             // turn-anchored ordering: the assistant message is created when its
             // turn STARTS streaming, so plain timestamp ordering would drop the
