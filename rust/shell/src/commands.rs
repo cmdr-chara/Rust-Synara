@@ -40,6 +40,7 @@ pub enum ShellCommand {
     ToggleTodo(String, bool),
     StopTurn,
     ArchiveThread(String),
+    PinThread(String, bool),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -772,6 +773,16 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::PinThread(tid, pinned) => {
+                    let cmd = json!({
+                        "type": "thread.meta.update",
+                        "commandId": uuid(),
+                        "threadId": tid,
+                        "isPinned": pinned,
+                        "createdAt": now_iso(),
+                    });
+                    let _ = client.call_result("orchestration.dispatchCommand", cmd);
+                }
                 ShellCommand::ArchiveThread(tid) => {
                     let cmd = json!({
                         "type": "thread.archive",

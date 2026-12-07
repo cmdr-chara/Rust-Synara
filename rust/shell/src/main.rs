@@ -7065,6 +7065,7 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .on_press(move |s: &mut ShellState| {
                 if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid_pin) {
                     t.pinned = !t.pinned;
+                    crate::commands::send(crate::commands::ShellCommand::PinThread(tid_pin.clone(), t.pinned));
                 }
                 s.thread_menu = None;
             }),
