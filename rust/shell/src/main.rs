@@ -11,6 +11,7 @@ mod composer;
 mod picker;
 mod theme;
 mod inbox_slots;
+mod hero_scene;
 mod visuals;
 mod commands;
 mod backend;
@@ -1439,18 +1440,34 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     use std::sync::OnceLock;
     static DARK: OnceLock<rune::Pixels> = OnceLock::new();
     static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
-    // pre-dithered upstream temple scene (halftone dots on transparent),
-    // generated offline from apps/web/public/chat/empty-chat-scene.jpg;
-    // the light variant recolors dots dark-amber for contrast on light surfaces.
+    // upstream EmptyChatBackdrop "temple" ported exactly: the scene jpeg dithered
+    // per-cell through the upstream pipeline (hero_scene.rs). generated at pane size
+    // (window minus the 50pt rail) with quiet zones behind the hero text, the
+    // sponsor banner and the composer, approximating the upstream DOM-measured rects.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
-        let raw = if dark {
-            include_bytes!("../assets/hero-dots.png").as_slice()
-        } else {
-            include_bytes!("../assets/hero-dots-light.png").as_slice()
-        };
-        let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
-        rune::Pixels::from_rgba(w, h, rgba)
+        if dark {
+            // dark mode port pending: fall back to the static capture for now.
+            let raw = include_bytes!("../assets/hero-dots.png").as_slice();
+            let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
+            return rune::Pixels::from_rgba(w, h, rgba);
+        }
+        // pane logical size for the 1200x800 window minus rail
+        let pane_w = 1150.0f64;
+        let pane_h = 800.0f64;
+        // quiet zones (pane-relative logical px): hero text block, sponsor banner,
+        // composer card. approximated from the upstream layout; upstream measures
+        // the DOM rects of the quiet-marked elements.
+        let zones = vec![
+            // sponsor banner: centered w360 at top
+            hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
+            // hero text block: centered column ~w736 around vertical center
+            hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
+            // composer card at bottom
+            hero_scene::QuietZone { left: pane_w / 2.0 - 388.0, top: 640.0, right: pane_w / 2.0 + 388.0, bottom: 790.0 },
+        ];
+        let scene = hero_scene::build_hero_scene(pane_w, pane_h, (0xc7, 0x46, 0x14), &zones);
+        rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
     })
 }
 
@@ -2793,7 +2810,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .w_full()
         .fill(k.c.bg_base)
         .px(42.0)
-        .py(50.0)
+        .pt(56.0)
+        .pb(50.0)
         .gap(6.0)
         .child(
             row().key("inbox-header")
@@ -5052,7 +5070,7 @@ fn synbot_surface(k: &Kit) -> El {
                 .pb(14.0)
                 .child(
                     row().key("synbot-composer")
-                        .w(774.0)
+                        .w(702.0)
                         .px(12.0)
                         .py(10.0)
                         .radius(19.2)

@@ -51,7 +51,7 @@ pub fn slot_columns(s: &ShellState, k: &Kit) -> El {
         let mut bars = row().key(format!("slot-bars-{}", slot.label))
             .w_full()
             .h(28.0)
-            .gap(3.0)
+            .justify_between()
             .items_end();
         for off in slot.start..slot.end {
             let tok = s.recap_hour_tokens.get(off).copied().unwrap_or(0);
@@ -71,8 +71,7 @@ pub fn slot_columns(s: &ShellState, k: &Kit) -> El {
             };
             bars = bars.child(
                 el().key(format!("slot-bar-{}-{off}", slot.label))
-                    .grow(1.0)
-                    .max_w(8.0)
+                    .w(8.0)
                     .h(h)
                     .radius(2.0)
                     .fill(fill),
