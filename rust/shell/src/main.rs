@@ -7171,14 +7171,13 @@ fn sidebar_surface_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     s.sidebar_surface_menu_open = false;
                 }),
         );
-    el().key("sidebar-surface-menu-backdrop")
-        .w_full()
-        .h_full()
-        .on_press(|s: &mut ShellState| {
-            s.sidebar_surface_menu_open = false;
-        })
-        .child(panel.pin(Some(60.0), Some(84.0), None, None))
-        .into()
+    rune_kit::popover::anchored(
+        k,
+        panel,
+        "sh-surface-btn",
+        rune_kit::Placement::BottomStart,
+        6.0,
+    )
 }
 
 fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
@@ -9367,6 +9366,13 @@ fn main() {
             st.surface = surf.into();
             save(&format!("{surf}-dark"), st);
         }
+        let mut s_menu = base(true);
+        s_menu.sidebar_surface_menu_open = true;
+        save("surface-menu-dark", s_menu);
+        let mut s_alto = base(true);
+        s_alto.surface = "settings".into();
+        s_alto.settings_section = "alto".into();
+        save("settings-alto-dark", s_alto);
         return;
     }
 
