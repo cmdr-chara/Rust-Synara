@@ -1545,13 +1545,14 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .w_full()
                 .center()
                 .child(
-                    rune::icon(&crate::logo::SYNARA_LOGO, 30.0)
+                    rune::icon(&crate::logo::SYNARA_LOGO, 40.0)
                         .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
+                    // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
-                        .font(rune::TextStyle::new(20.0, 500.0))
+                        .font(rune::TextStyle::new(30.0, 400.0).lh(34.5))
                         .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
                 ),
         )

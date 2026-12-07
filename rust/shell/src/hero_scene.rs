@@ -400,3 +400,235 @@ pub fn build_hero_scene(
         rgba,
     }
 }
+
+// ---------------------------------------------------------------------------
+// gradient style: port of upstream EmptyChatBackdrop "gradient" — soft accent
+// glow along the top broken into drifting patches by value noise, wave bands
+// rolling through. This is what the empty-chat home surface actually renders;
+// the temple scene above is onboarding-only upstream.
+
+const GRADIENT_BLOBS: [(f64, f64, f64, f64); 3] = [
+    (0.15, -0.05, 0.45, 0.9),
+    (0.6, 0.0, 0.4, 0.75),
+    (1.0, 0.15, 0.32, 0.6),
+];
+const GRADIENT_PATCH_PX: f64 = 260.0;
+const GRADIENT_DETAIL_PX: f64 = 110.0;
+const GRADIENT_PATCHINESS: f64 = 0.85;
+const GRADIENT_FLOOR_Y: f64 = 0.6;
+const GRADIENT_MAX_DENSITY: f64 = 0.62;
+const GRADIENT_MIN_OPACITY: f64 = 0.2;
+const GRADIENT_HAZE_PERCENT: f64 = 18.0;
+const GRADIENT_SEED: i32 = 17;
+const GRADIENT_LATTICE_CELLS: usize = 6;
+const GRADIENT_WAVE_LENGTH_PX: f64 = 95.0;
+const GRADIENT_WAVE_SPEED: f64 = 0.55;
+const GRADIENT_WAVE_DEPTH: f64 = 0.38;
+const GRADIENT_PATCH_DRIFT: (f64, f64) = (0.035, -0.02);
+const GRADIENT_DETAIL_DRIFT: (f64, f64) = (-0.06, 0.03);
+
+fn hash2(x: i32, y: i32) -> f64 {
+    let mut h: i32 = x
+        .wrapping_mul(374761393)
+        .wrapping_add(y.wrapping_mul(668265263))
+        .wrapping_add(GRADIENT_SEED);
+    h = (h ^ ((h as u32 >> 13) as i32)).wrapping_mul(1274126177);
+    let h2 = (h ^ ((h as u32 >> 16) as i32)) as u32;
+    h2 as f64 / 4294967296.0
+}
+
+fn value_noise(x: f64, y: f64) -> f64 {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = smoothstep(0.0, 1.0, x - x0 as f64);
+    let fy = smoothstep(0.0, 1.0, y - y0 as f64);
+    let top = hash2(x0, y0) + (hash2(x0 + 1, y0) - hash2(x0, y0)) * fx;
+    let bottom = hash2(x0, y0 + 1) + (hash2(x0 + 1, y0 + 1) - hash2(x0, y0 + 1)) * fx;
+    top + (bottom - top) * fy
+}
+
+
+/// Render the gradient backdrop for one representative animation frame.
+/// `seconds` picks the frame; the upstream pattern drifts slowly so any frame
+/// is statistically equivalent.
+pub fn build_gradient_scene(
+    pane_w: f64,
+    pane_h: f64,
+    accent: (u8, u8, u8),
+    zones: &[QuietZone],
+    seconds: f64,
+) -> HeroScene {
+    let cols = (pane_w / CELL_PX).ceil() as usize;
+    let rows = (pane_h / CELL_PX).ceil() as usize;
+    let width = cols as f64 * CELL_PX;
+    let height = rows as f64 * CELL_PX;
+
+    // base: blob glow * vertical falloff * quiet zones
+    let diag_sq = width * width + height * height;
+    let blobs: Vec<(f64, f64, f64, f64)> = GRADIENT_BLOBS
+        .iter()
+        .map(|b| (b.0 * width, b.1 * height, -1.6 / (b.2 * b.2 * diag_sq), b.3))
+        .collect();
+    let mut base = vec![0f64; cols * rows];
+    let mut active_rows = 0usize;
+    for row in 0..rows {
+        let y = row as f64 * CELL_PX + CELL_PX / 2.0;
+        let falloff = 1.0 - smoothstep(0.0, height * GRADIENT_FLOOR_Y, y);
+        if falloff == 0.0 {
+            break;
+        }
+        active_rows = row + 1;
+        for col in 0..cols {
+            let x = col as f64 * CELL_PX + CELL_PX / 2.0;
+            let mut glow = 0f64;
+            for b in &blobs {
+                let dx = x - b.0;
+                let dy = y - b.1;
+                glow += b.3 * ((dx * dx + dy * dy) * b.2).exp();
+            }
+            let quiet = if zones.is_empty() { 1.0 } else { quiet_factor(x, y, zones) };
+            base[row * cols + col] = glow.min(1.0) * falloff * quiet;
+        }
+    }
+
+    // lattice: rotated noise patches * wave bands
+    let step = GRADIENT_LATTICE_CELLS;
+    let lattice_cols = cols / step + 2;
+    let lattice_rows = active_rows / step + 2;
+    let mut lattice = vec![0f64; lattice_cols * lattice_rows];
+    let cos06 = 0.6f64.cos();
+    let sin06 = 0.6f64.sin();
+    let patch_dx = seconds * GRADIENT_PATCH_DRIFT.0;
+    let patch_dy = seconds * GRADIENT_PATCH_DRIFT.1;
+    let detail_dx = seconds * GRADIENT_DETAIL_DRIFT.0;
+    let detail_dy = seconds * GRADIENT_DETAIL_DRIFT.1;
+    let wave_phase = seconds * GRADIENT_WAVE_SPEED;
+    for ly in 0..lattice_rows {
+        let y = ly as f64 * step as f64 * CELL_PX;
+        for lx in 0..lattice_cols {
+            let x = lx as f64 * step as f64 * CELL_PX;
+            let u = x * cos06 - y * sin06;
+            let v = x * sin06 + y * cos06;
+            let noise = 0.65 * value_noise(u / GRADIENT_PATCH_PX + patch_dx, v / GRADIENT_PATCH_PX + patch_dy)
+                + 0.35 * value_noise(u / GRADIENT_DETAIL_PX + 31.0 + detail_dx, v / GRADIENT_DETAIL_PX + 7.0 + detail_dy);
+            let patch = 1.0 - GRADIENT_PATCHINESS + GRADIENT_PATCHINESS * smoothstep(0.3, 0.72, noise);
+            let band = 0.5 + 0.5 * (u / GRADIENT_WAVE_LENGTH_PX - wave_phase + noise * 4.0).sin();
+            lattice[ly * lattice_cols + lx] = patch * (1.0 - GRADIENT_WAVE_DEPTH + GRADIENT_WAVE_DEPTH * band);
+        }
+    }
+
+    // density per cell
+    let mut density = vec![0u8; cols * rows];
+    for row in 0..active_rows {
+        let ly = row / step;
+        let fy = (row - ly * step) as f64 / step as f64;
+        let top = ly * lattice_cols;
+        let bottom = (ly + 1).min(lattice_rows - 1) * lattice_cols;
+        for col in 0..cols {
+            let index = row * cols + col;
+            let level = base[index];
+            if level == 0.0 {
+                continue;
+            }
+            let lx = col / step;
+            let fx = (col - lx * step) as f64 / step as f64;
+            let lx1 = (lx + 1).min(lattice_cols - 1);
+            let upper = lattice[top + lx] + (lattice[top + lx1] - lattice[top + lx]) * fx;
+            let lower = lattice[bottom + lx] + (lattice[bottom + lx1] - lattice[bottom + lx]) * fx;
+            let motion = upper + (lower - upper) * fy;
+            density[index] = (255.0 * GRADIENT_MAX_DENSITY * level * motion).round() as u8;
+        }
+    }
+
+    // render: 4 device px per cell, transparent base; haze + dots carry alpha
+    let scale = 4usize;
+    let out_w = cols * scale;
+    let out_h = rows * scale;
+    let mut rgba = vec![0u8; out_w * out_h * 4];
+
+    // haze: soft radial accent glow behind the dots, vertical fade to 70%
+    let ar = accent.0 as f64;
+    let ag = accent.1 as f64;
+    let ab = accent.2 as f64;
+    for py in 0..out_h {
+        let y = py as f64 / scale as f64; // logical px
+        let vfade = 1.0 - (y / (height * 0.7)).min(1.0);
+        if vfade <= 0.0 {
+            continue;
+        }
+        for px in 0..out_w {
+            let x = px as f64 / scale as f64;
+            let mut haze = 0f64;
+            for (bx, by, br, bs) in GRADIENT_BLOBS {
+                let cx = bx * width;
+                let cy = by * height;
+                // css radial-gradient ellipse: radius*140% x radius*120% of the element diag-ish;
+                // approximate with isotropic falloff at 70% transparent edge
+                let rx = br * 1.4 * width.max(height) / 2.0;
+                let ry = br * 1.2 * width.max(height) / 2.0;
+                let dx = (x - cx) / rx;
+                let dy = (y - cy) / ry;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < 1.0 {
+                    haze += bs * (1.0 - smoothstep(0.0, 0.7, d));
+                }
+            }
+            let alpha = (GRADIENT_HAZE_PERCENT / 100.0) * haze.min(1.0) * vfade;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let i = (py * out_w + px) * 4;
+            rgba[i] = ar as u8;
+            rgba[i + 1] = ag as u8;
+            rgba[i + 2] = ab as u8;
+            rgba[i + 3] = (alpha * 255.0).round().min(255.0) as u8;
+        }
+    }
+
+    // dots: bayer-dithered, alpha per fadeOpacityFor
+    let dot_r = 2.0f64;
+    for row in 0..rows {
+        for col in 0..cols {
+            let index = row * cols + col;
+            let d = density[index];
+            if d == 0 || (d as u32) <= (bayer(col, row) as u32) {
+                continue;
+            }
+            let level = (d as f64 / (255.0 * GRADIENT_MAX_DENSITY)).min(1.0);
+            let opacity = GRADIENT_MIN_OPACITY + (1.0 - GRADIENT_MIN_OPACITY) * level;
+            let cx = col as f64 * scale as f64 + scale as f64 / 2.0;
+            let cy = row as f64 * scale as f64 + scale as f64 / 2.0;
+            for oy in 0..scale {
+                for ox in 0..scale {
+                    let px = col * scale + ox;
+                    let py = row * scale + oy;
+                    let dxp = px as f64 + 0.5 - cx;
+                    let dyp = py as f64 + 0.5 - cy;
+                    let dist = (dxp * dxp + dyp * dyp).sqrt();
+                    let cov = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let a = cov * opacity;
+                    let i = (py * out_w + px) * 4;
+                    // dot ink over whatever the haze left: source-over
+                    let dst_a = rgba[i + 3] as f64 / 255.0;
+                    let out_a = a + dst_a * (1.0 - a);
+                    if out_a <= 0.0 {
+                        continue;
+                    }
+                    rgba[i] = ((ar * a + rgba[i] as f64 * dst_a * (1.0 - a)) / out_a).round() as u8;
+                    rgba[i + 1] = ((ag * a + rgba[i + 1] as f64 * dst_a * (1.0 - a)) / out_a).round() as u8;
+                    rgba[i + 2] = ((ab * a + rgba[i + 2] as f64 * dst_a * (1.0 - a)) / out_a).round() as u8;
+                    rgba[i + 3] = (out_a * 255.0).round() as u8;
+                }
+            }
+        }
+    }
+
+    HeroScene {
+        width: out_w as u32,
+        height: out_h as u32,
+        rgba,
+    }
+}
