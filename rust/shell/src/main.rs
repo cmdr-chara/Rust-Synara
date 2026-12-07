@@ -2815,6 +2815,10 @@ pub fn inbox_greeting() -> String {
 fn inbox_surface(s: &ShellState, k: &Kit) -> El {
     // upstream inbox: greeting header, task tabs, add-task row, sign-in banner
     let _ = s;
+    // upstream: the digest card renders only when buildInboxDigest yields sentences —
+    // anything to say about today or yesterday. with no usage at all the section is a
+    // single plain tile line, and the tiles grid disappears with it.
+    let has_digest = s.recap_today_prompts > 0 || s.recap_yesterday_prompts > 0;
     col().key("inbox")
         .grow(1.0)
         .w_full()
@@ -2901,7 +2905,21 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                     col().key("inbox-right-col")
                         .grow(1.0)
                         .gap(12.0)
-                        .child(
+                        .child(if !has_digest {
+                            // upstream empty digest: bare tile, one muted line, nothing else
+                            col().key("inbox-recap-empty")
+                                .w_full()
+                                .px(20.0)
+                                .py(18.0)
+                                .radius(16.0)
+                                .fill(k.c.layer_02)
+                                .child(
+                                    text("Nothing ran yet today. This fills in as your agents work.".to_string())
+                                        .font(rune::TextStyle::new(14.0, 400.0))
+                                        .color(k.c.text_muted),
+                                )
+                                .into()
+                        } else {
                             col().key("inbox-recap-card")
                                 .w_full()
                                 .px(28.0)
@@ -3030,11 +3048,13 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                     }),
                                 )
                                 .child(el().key("inbox-recap-divider").w_full().h(1.0).fill(k.c.border_base))
-                                .child(crate::inbox_slots::slot_columns(s, k)),
-                        )
+                                .child(crate::inbox_slots::slot_columns(s, k))
+                                .into()
+                        })
                         .child(
-                            {
-                            if s.recap_today_prompts == 0 {
+                            if !has_digest {
+                                el().key("inbox-tiles-none").h(0.0).into()
+                            } else if s.recap_today_prompts == 0 {
                                 // upstream empty-day: "Yesterday you used" + "Left on Devin, weekly" tiles only
                                 let yt = if s.recap_yesterday_tokens >= 1000 {
                                     let v = s.recap_yesterday_tokens as f64 / 1000.0;
@@ -3049,8 +3069,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         row().key("inbox-tiles-empty")
                                             .w_full()
                                             .gap(12.0)
-                                            .child(inbox_tile("inbox-tile-yesterday", "Yesterday you used".to_string(), yt, detail, k))
-                                            .child(inbox_tile("inbox-tile-devin", "Left on Devin, weekly".to_string(), "22%".to_string(), "Resets in 5d 19h".to_string(), k)),
+                                            .child(inbox_tile("inbox-tile-yesterday", "Yesterday you used".to_string(), yt, detail, k)),
                                     )
                                     .into()
                             } else {
@@ -3112,7 +3131,6 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             inbox_tile("inbox-tile-devin", "Left on Devin, weekly".to_string(), "50%".to_string(), "Resets in 6d 6h".to_string(), k)
                                         })
                                 }).into()
-                            }
                             }
                         )
                                         ),
