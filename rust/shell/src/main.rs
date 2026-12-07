@@ -4873,29 +4873,53 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                         .items_center()
                         .gap(8.0)
                         .child(
-                            el().key("design-icon")
-                                .size(40.0, 40.0)
-                                .radius(10.0)
-                                .border(1.0, k.c.border_base)
-                                .fill(k.c.layer_01)
-                                .center()
-                                .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 18.0).color(k.c.text_base)),
+                            // upstream EmptyMedia variant icon: a card stack — two
+                            // smaller cards peeking out behind the main 36px one.
+                            el().key("design-icon-stack")
+                                .size(56.0, 44.0)
+                                .child(
+                                    el().key("design-icon-back-l")
+                                        .size(30.0, 30.0)
+                                        .radius(7.0)
+                                        .border(1.0, k.c.border_base)
+                                        .fill(k.c.layer_01)
+                                        .pin(Some(4.0), Some(13.0), None, None),
+                                )
+                                .child(
+                                    el().key("design-icon-back-r")
+                                        .size(30.0, 30.0)
+                                        .radius(7.0)
+                                        .border(1.0, k.c.border_base)
+                                        .fill(k.c.layer_01)
+                                        .pin(Some(22.0), Some(13.0), None, None),
+                                )
+                                .child(
+                                    el().key("design-icon")
+                                        .size(36.0, 36.0)
+                                        .radius(8.0)
+                                        .border(1.0, k.c.border_base)
+                                        .fill(k.c.layer_01)
+                                        .center()
+                                        .pin(Some(10.0), Some(0.0), None, None)
+                                        .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 18.0).color(k.c.text_base)),
+                                ),
                         )
-                        .child(el().key("design-gap").h(4.0))
+                        .child(el().key("design-gap").h(20.0))
                         .child(
                             text("Synara Design is part of Synara Alto (Pro)".to_string())
-                                .font(type_::TITLE)
+                                .font(rune::TextStyle::new(14.0, 600.0))
                                 .color(k.c.text_base),
                         )
+                        .child(el().key("design-gap-td").h(4.0))
                         .child(
-                            text("Design with your agents beside the chat. Your designs stay saved and come back when Alto (Pro) is active on this computer's account.".to_string())
+                            text("Design with your agents beside the chat. Your designs stay saved and come back when Alto (Pro) is active on this computer\u{2019}s account.".to_string())
                                 .font(type_::LABEL)
                                 .color(k.c.text_muted)
-                                .w(420.0)
+                                .w(300.0)
                                 .wrap()
                                 .align(rune::Align::Center),
                         )
-                        .child(el().key("design-gap2").h(4.0))
+                        .child(el().key("design-gap2").h(16.0))
                         .child(
                             el().key("design-upgrade")
                                 .role("button")
@@ -4975,11 +4999,8 @@ fn synbot_surface(k: &Kit) -> El {
             col().key("synbot-avatar-tile")
                 .w_full()
                 .items_center()
-                .px(12.0)
-                .py(14.0)
-                .gap(8.0)
-                .radius(12.0)
-                .fill(k.c.layer_02)
+                .py(8.0)
+                .gap(6.0)
                 .child(
                     el().key("synbot-avatar-img")
                         .size(56.0, 56.0)
@@ -4988,7 +5009,7 @@ fn synbot_surface(k: &Kit) -> El {
                 )
                 .child(text("SynBot".to_string()).font(type_::LABEL).color(k.c.text_base)),
         )
-        .child(el().key("synbot-sb-gap1").h(10.0))
+        .child(el().key("synbot-sb-gap1").h(6.0))
         .child(text("My bots".to_string()).font(type_::LABEL).color(k.c.text_muted))
         .child(
             text("No bots yet. Create one, or start with a ready-made team of bots.".to_string())
@@ -5028,7 +5049,7 @@ fn synbot_surface(k: &Kit) -> El {
         .grow(1.0)
         .h_full()
         .fill(k.c.bg_base)
-        .child(el().key("synbot-topgap").h(18.0))
+        .child(el().key("synbot-topgap").h(46.0))
         .child(
             row().key("synbot-transcript-row")
                 .w_full()
@@ -5036,7 +5057,6 @@ fn synbot_surface(k: &Kit) -> El {
                 .child(
                     col().key("synbot-col")
                         .w(736.0)
-                        .px(20.0)
                         .gap(4.0)
                         .child(
                             row().key("synbot-intro-ts-row")
@@ -5050,16 +5070,16 @@ fn synbot_surface(k: &Kit) -> El {
                         )
                         .child(
                             el().key("synbot-intro")
-                                .max_w(470.0)
+                                .max_w(600.0)
                                 .px(13.0)
                                 .py(9.0)
                                 .radius(14.0)
                                 .fill(k.c.layer_02)
                                 .child(
                                     text("I'm SynBot. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.".to_string())
-                                        .font(type_::LABEL)
+                                        .font(rune::TextStyle { size: 13.0, weight: 400.0, line_height: 20.0, ..rune::TextStyle::new(13.0, 400.0) })
                                         .color(k.c.text_base)
-                                        .w(440.0)
+                                        .w(574.0)
                                         .wrap(),
                                 ),
                         ),
