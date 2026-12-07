@@ -1261,7 +1261,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .pb(8.0)
                 .gap(5.0)
                 .items_center()
-                .child(text("Synara").font(rune::TextStyle::new(17.0, 700.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
                 .child(
                     rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                         .color(sidebar_icon_muted),
@@ -1600,7 +1600,7 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .child(
                     // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
-                        .font(rune::TextStyle::new(30.0, 400.0).lh(34.5))
+                        .font(rune::TextStyle::new(30.0, 400.0).lh(34.5).tracking(-0.45))
                         .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
                 ),
         )
@@ -9150,6 +9150,11 @@ fn main() {
         let save = |name: &str, s: ShellState| {
             let dark = s.dark_theme;
             let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(dark, 2.0));
+            rt.add_font(include_bytes!("../assets/cal-sans.ttf").as_slice());
+            rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
+            rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
+            rt.add_font(include_bytes!("../assets/Inter-SemiBold.ttf").as_slice());
+            rt.set_font_families(".AppleSystemUIFont", "ui-monospace");
             rt.frame(0.0);
             rt.frame(0.35);
             match rt.capture_subtree_pixels("kit-root") {
