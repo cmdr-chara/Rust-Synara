@@ -83,6 +83,23 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 
 fn send_button(s: &ShellState, t: &Synara) -> El {
     let has_text = !s.prompt.text.trim().is_empty();
+    if s.working {
+        // upstream: while a turn runs the send circle becomes a stop control —
+        // prominent fill with a small filled square glyph inside
+        return el().key("send-button")
+            .role("button")
+            .label("Stop turn")
+            .size(28.0, 28.0)
+            .radius(9999.0)
+            .center()
+            .fill(t.foreground)
+            .child(
+                el().size(9.0, 9.0).radius(1.5).fill(t.background),
+            )
+            .on_press(|_s: &mut ShellState| {
+                crate::commands::send(crate::commands::ShellCommand::StopTurn);
+            });
+    }
     el().key("send-button")
         .role("button")
         .label("Send message")
