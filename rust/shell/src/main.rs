@@ -2370,14 +2370,14 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         }
         stack = stack.child(
             row().key(format!("toast-{id}"))
-                .w(420.0)
-                .px(14.0)
-                .py(12.0)
+                .w(432.0)
+                .px(16.0)
+                .py(16.0)
                 .gap(8.0)
                 .items_start()
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_base)
-                .radius(10.0)
+                .radius(16.0)
                 .child(
                     el().key(format!("toast-icon-{id}"))
                         .size(16.0, 16.0)
@@ -2405,7 +2405,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         );
     }
     el().key("toast-overlay")
-        .pin(Some(0.0), Some(12.0), Some(0.0), None)
+        .pin(Some(0.0), Some(27.0), Some(0.0), None)
         .center()
         .child(stack)
         .into()
