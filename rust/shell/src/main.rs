@@ -146,6 +146,7 @@ mod state {
         pub messages: Vec<MessageRow>,
         pub tools: Vec<ToolRow>,
         pub expanded_tool: Option<String>,
+        pub tools_overflow_open: bool,
         pub prompt: TextEdit,
         pub model_name: String,
         pub model_slug: String,
@@ -388,6 +389,7 @@ mod state {
                 messages: Vec::new(),
             tools: Vec::new(),
             expanded_tool: None,
+            tools_overflow_open: false,
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 effort: 2,
@@ -1507,6 +1509,43 @@ fn user_bubble_fill(dark: bool) -> Color {
     }
 }
 
+// upstream: an inline work block shows at most 4 rows; the rest fold behind a
+// muted "more tool calls (N)" toggle that flips to "Show less" when expanded.
+fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
+    let show_all = s.tools_overflow_open;
+    let visible = if show_all { batch.len() } else { batch.len().min(4) };
+    for &ti in batch.iter().take(visible) {
+        list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
+    }
+    if batch.len() > 4 {
+        let label = if show_all {
+            "Show less".to_string()
+        } else {
+            format!("more tool calls ({})", batch.len() - 4)
+        };
+        list = list.child(
+            el().key(format!("tool-overflow-{}", batch[0]))
+                .role("button")
+                .label(label.clone())
+                .on_press(|s: &mut crate::state::ShellState| {
+                    s.tools_overflow_open = !s.tools_overflow_open;
+                })
+                .child(
+                    row().key(format!("tool-overflow-row-{}", batch[0]))
+                        .h(20.0)
+                        .items_center()
+                        .child(
+                            text(label)
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint)
+                                .pl(20.0),
+                        ),
+                ),
+        );
+    }
+    list
+}
+
 fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState) -> El {
     // upstream work rows: compact single line — small glyph + truncated sentence,
     // muted; in-progress rows read as the working state, failures tint destructive.
@@ -1642,21 +1681,29 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .find(|n| n.role == "user")
                 .map(|n| n.created_at.clone())
                 .unwrap_or_else(|| "\u{10ffff}".to_string());
+            let batch_start = tool_idx;
             while tool_idx < s.tools.len() && s.tools[tool_idx].created_at < next_user {
-                list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx, s));
                 tool_idx += 1;
                 emitted += 1;
+            }
+            if tool_idx > batch_start {
+                let batch: Vec<usize> = (batch_start..tool_idx).collect();
+                list = emit_tool_batch(list, s, k, &batch);
             }
         }
         if m.role == "user" {
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
+                .w_fit()
                 .max_w(448.0)
                 .fill(user_bubble_fill(s.dark_theme))
                 .radius(16.0)
                 .px(14.0)
                 .py(10.0)
-                .child(text(m.body.clone()).font(type_::BODY).color(k.c.text_base).max_w(420.0).wrap());
+                .child({
+                let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
+                if m.body.chars().count() as f32 * 7.0 > 420.0 { t.w(420.0) } else { t }
+            });
             // upstream user footer: right-aligned row under the bubble —
             // timestamp then Copy / Edit / Revert, hover-revealed upstream (always
             // visible here: rune rows cannot yet track group hover).
@@ -1774,10 +1821,11 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
             );
         }
     }
-    while tool_idx < s.tools.len() {
-        list = list.child(tool_row(&s.tools[tool_idx], k, 1000 + tool_idx, s));
-        tool_idx += 1;
-        emitted += 1;
+    if tool_idx < s.tools.len() {
+        let batch: Vec<usize> = (tool_idx..s.tools.len()).collect();
+        emitted += batch.len();
+        tool_idx = s.tools.len();
+        list = emit_tool_batch(list, s, k, &batch);
     }
     let _ = emitted;
     if s.working {
