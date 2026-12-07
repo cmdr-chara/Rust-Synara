@@ -217,63 +217,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // upstream home/empty-state composer: three rows inside the card —
     // project/branch + workspace row, editor row with change-model hint,
     // footer row with + / full-access / model chip / send.
-    let project_name = s.projects.first().map(|p| p.name.clone()).unwrap_or_default();
-    let header = row().key("composer-header")
-        .px(12.0)
-        .pt(10.0)
-        .pb(4.0)
-        .gap(14.0)
-        .items_center()
-        .child(
-            row().key("composer-project")
-                .gap(6.0)
-                .items_center()
-                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(t.muted_foreground))
-                .child(
-                    text(if project_name.is_empty() { "Work in a project".to_string() } else { project_name.clone() })
-                        .font(type_::LABEL)
-                        .color(if project_name.is_empty() { t.muted_foreground } else { t.foreground }),
-                )
-                .child(if project_name.is_empty() {
-                    text("\u{203a}".to_string()).font(type_::LABEL).color(t.muted_foreground)
-                } else {
-                    text("".to_string()).font(type_::LABEL).color(t.muted_foreground)
-                }),
-        )
-        .child(if project_name.is_empty() {
-            el().key("composer-branch-none")
-        } else {
-            row().key("composer-branch")
-                .gap(6.0)
-                .items_center()
-                .child(rune::icon(&rune_theme_opencode::icons::BRANCH, 12.0).color(t.muted_foreground))
-                .child(text("Select branch".to_string()).font(type_::LABEL).color(t.muted_foreground))
-        })
-        .child(el().key("composer-header-spacer").grow(1.0))
-        .child(if project_name.is_empty() {
-            el().key("composer-temporary-none")
-        } else {
-            row().key("composer-temporary")
-                .gap(6.0)
-                .items_center()
-                .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_WORKTREE, 12.0).color(t.muted_foreground))
-                .child(text("Temporary".to_string()).font(type_::LABEL).color(t.muted_foreground))
-        })
-        .child(if project_name.is_empty() {
-            el().key("composer-worktree-none")
-        } else {
-            row().key("composer-worktree")
-                .gap(6.0)
-                .items_center()
-                .child(text("Worktree".to_string()).font(type_::LABEL).color(t.foreground))
-                .child(
-                    el().key("composer-worktree-check")
-                        .size(12.0, 12.0)
-                        .radius(3.0)
-                        .border(1.0, t.border),
-                )
-        });
-
     let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
     let mut has_chips = false;
     for (i, name) in s.attachments.iter().enumerate() {
@@ -359,7 +302,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .fill(t.card)
                 .border(1.0, t.border)
                 .radius(COMPOSER_RADIUS)
-                .child(header)
                 .child(attach_row)
         .child(editor)
                 .child(footer),
