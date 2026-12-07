@@ -1452,9 +1452,11 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
             let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
             return rune::Pixels::from_rgba(w, h, rgba);
         }
-        // pane logical size for the 1200x800 window minus rail
-        let pane_w = 1150.0f64;
-        let pane_h = 800.0f64;
+        // pane logical size: measured in the upstream DOM — canvas rect x308 y44
+        // w890 h666 in a 1200-wide window (rail + sidebar leave 890pt). height
+        // uses the full shell pane (800 less the 44pt strip upstream reserves).
+        let pane_w = 890.0f64;
+        let pane_h = 756.0f64;
         // quiet zones (pane-relative logical px): hero text block, sponsor banner,
         // composer card. approximated from the upstream layout; upstream measures
         // the DOM rects of the quiet-marked elements.
@@ -1463,8 +1465,9 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
             hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
             // hero text block: centered column ~w736 around vertical center
             hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
-            // composer card at bottom
-            hero_scene::QuietZone { left: pane_w / 2.0 - 388.0, top: 640.0, right: pane_w / 2.0 + 388.0, bottom: 790.0 },
+            // composer row: upstream measured pane-relative x76 y516 w736 h36
+            // (in a 666pt pane) — rescaled to this pane height.
+            hero_scene::QuietZone { left: 76.0, top: 570.0, right: 812.0, bottom: 660.0 },
         ];
         let scene = hero_scene::build_hero_scene(pane_w, pane_h, (0xc7, 0x46, 0x14), &zones);
         rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
