@@ -142,6 +142,7 @@ fn plus_button(t: &Synara) -> El {
         .size(28.0, 28.0)
         .radius(9999.0)
         .center()
+        .fill(t.button_secondary_hover)
         .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
         .on_press(|s: &mut ShellState| {
             s.extras_menu_open = !s.extras_menu_open;
@@ -177,7 +178,7 @@ fn footer_strip(s: &ShellState, t: &Synara) -> El {
                 .label("Runtime mode")
                 .gap(4.0)
                 .items_center()
-                .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.muted_foreground))
+                .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.muted_foreground))
                 .child(text("Full access".to_string()).font(type_::LABEL).color(t.muted_foreground))
                 .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
         )
@@ -211,7 +212,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .label("Runtime mode")
                 .gap(4.0)
                 .items_center()
-                .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.accent_orange))
+                .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
                 .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
                 .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange))
                 .on_press(|s: &mut ShellState| {
@@ -298,7 +299,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .label("Runtime mode")
                 .gap(5.0)
                 .items_center()
-                .child(rune::icon(&rune_kit::glyphs::WARNING, 11.0).color(t.accent_orange))
+                .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
                 .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
                 .child(
                     rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 8.0).color(t.accent_orange),
