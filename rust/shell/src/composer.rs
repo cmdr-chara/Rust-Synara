@@ -209,15 +209,8 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         );
     col().key("composer-column")
         .w_full()
-        .child(
-            col().key("composer-surface")
-                .w_full()
-                .fill(t.card)
-                .border(1.0, t.border)
-                .radius(COMPOSER_RADIUS)
-                .child(row().key("pill-row").px(8.0).pt(8.0).child(pill))
-                .child(strip),
-        )
+        .child(row().key("pill-row").child(pill))
+        .child(strip)
 }
 
 fn block_composer(s: &ShellState, t: &Synara) -> El {
