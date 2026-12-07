@@ -1506,44 +1506,16 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     // sponsor banner and the composer, approximating the upstream DOM-measured rects.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
-        if dark {
-            // Remap the baked #1d1d1d sky of hero-dots.png down to Electron's exact #111111 canvas
-            // while preserving the vivid coral dither dots.
-            let raw = include_bytes!("../assets/hero-dots.png").as_slice();
-            let (w, h, mut rgba) = rune_image::png_rgba_bytes(raw).expect("hero png");
-            for px in rgba.chunks_exact_mut(4) {
-                let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
-                // Measure how close this pixel is to neutral dark gray #1d1d1d (29,29,29)
-                // vs saturated coral dot (r >> b).
-                let sat = (r - b).max(0.0);
-                if sat < 24.0 && r <= 42.0 && g <= 42.0 && b <= 42.0 {
-                    let t = (sat / 24.0).clamp(0.0, 1.0);
-                    let shift = 12.0 * (1.0 - t);
-                    px[0] = (r - shift).max(17.0) as u8;
-                    px[1] = (g - shift).max(17.0) as u8;
-                    px[2] = (b - shift).max(17.0) as u8;
-                }
-            }
-            return rune::Pixels::from_rgba(w, h, rgba);
-        }
-        // pane logical size: measured in the upstream DOM — canvas rect x308 y44
-        // w890 h666 in a 1200-wide window (rail + sidebar leave 890pt). height
-        // uses the full shell pane (800 less the 44pt strip upstream reserves).
-        let pane_w = 890.0f64;
-        let pane_h = 756.0f64;
-        // quiet zones (pane-relative logical px): hero text block, sponsor banner,
-        // composer card. approximated from the upstream layout; upstream measures
-        // the DOM rects of the quiet-marked elements.
+        let pane_w = 910.0f64;
+        let pane_h = 764.0f64;
+        // quiet zones (pane-relative logical px): hero text block, banner, composer card.
         let zones = vec![
-            // sponsor banner: centered w360 at top
             hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
-            // hero text block: centered column ~w736 around vertical center
             hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
-            // composer row: upstream measured pane-relative x76 y516 w736 h36
-            // (in a 666pt pane) — rescaled to this pane height.
-            hero_scene::QuietZone { left: 76.0, top: 570.0, right: 812.0, bottom: 660.0 },
+            hero_scene::QuietZone { left: 76.0, top: 570.0, right: 834.0, bottom: 660.0 },
         ];
-        let scene = hero_scene::build_hero_scene(pane_w, pane_h, (0xc7, 0x46, 0x14), &zones);
+        let accent = if dark { (0xf2, 0x61, 0x2d) } else { (0xc7, 0x46, 0x14) };
+        let scene = hero_scene::build_hero_scene_themed(pane_w, pane_h, accent, &zones, dark);
         rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
     })
 }

@@ -200,11 +200,10 @@ pub(crate) fn blur_luma(data: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32
     out
 }
 
-/// Precomputed 4x4 antialiased circle coverage for a dot of radius 2 device px
+/// Precomputed 4x4 antialiased circle coverage for a dot of radius `dot_r` device px
 /// centered in a 4x4 cell.
-fn dot_coverage_lut() -> [f32; 16] {
+fn dot_coverage_lut(dot_r: f64) -> [f32; 16] {
     let mut lut = [0f32; 16];
-    let dot_r = 2.0f64;
     for oy in 0..4usize {
         for ox in 0..4usize {
             let dxp = ox as f64 + 0.5 - 2.0;
@@ -222,15 +221,34 @@ pub struct HeroScene {
     pub rgba: Vec<u8>,
 }
 
-/// Build the hero backdrop bitmap at 2x logical resolution for a pane of
-/// `pane_w` x `pane_h` logical px. `accent` is the raw theme accent (light: #c74614).
-/// `zones` are quiet zones in pane logical px.
+/// Build the light-mode hero backdrop bitmap at 2x logical resolution.
+#[allow(dead_code)]
 pub fn build_hero_scene(
     pane_w: f64,
     pane_h: f64,
     accent: (u8, u8, u8),
     zones: &[QuietZone],
 ) -> HeroScene {
+    build_hero_scene_themed(pane_w, pane_h, accent, zones, false)
+}
+
+/// Build the hero backdrop bitmap at 2x logical resolution for either dark or light mode,
+/// porting upstream `EmptyChatBackdrop.tsx` `SCENE_LEVELS.dark` / `SCENE_LEVELS.light` 1:1.
+pub fn build_hero_scene_themed(
+    pane_w: f64,
+    pane_h: f64,
+    accent: (u8, u8, u8),
+    zones: &[QuietZone],
+    dark: bool,
+) -> HeroScene {
+    let (low, high, max_cov, thin_from, thin_to, blur_sigma, sharpen_amt, thin_right_amt, invert, dot_r) =
+        if dark {
+            // upstream SCENE_LEVELS.dark
+            (0.14, 0.90, 0.85, 1.0, 1.0, 0.6, 0.0, 0.0, false, 1.6)
+        } else {
+            // upstream SCENE_LEVELS.light
+            (LOW, HIGH, MAX, THIN_FROM, THIN_TO, BLUR, SHARPEN, THIN_RIGHT, true, 2.0)
+        };
     if !pane_w.is_finite() || !pane_h.is_finite() || pane_w <= 0.0 || pane_h <= 0.0 {
         return HeroScene {
             width: 0,
@@ -304,8 +322,12 @@ pub fn build_hero_scene(
         }
     }
 
-    let blurred = blur_luma(&luma, cols, rows, BLUR);
-    let wide = blur_luma(&luma, cols, rows, SHARPEN_RADIUS_CELLS);
+    let blurred = blur_luma(&luma, cols, rows, blur_sigma);
+    let wide = if sharpen_amt > 0.0 {
+        blur_luma(&luma, cols, rows, SHARPEN_RADIUS_CELLS)
+    } else {
+        Vec::new()
+    };
 
     // precompute column-dependent horizontal terms
     let mut col_right_step = Vec::with_capacity(cols);
@@ -327,30 +349,40 @@ pub fn build_hero_scene(
     let ground_cy = height * GROUND_Y;
     for row in 0..rows {
         let y = row as f64 * CELL_PX + CELL_PX / 2.0;
-        let thin = 1.0 - (1.0 - THIN_TO) * smoothstep(height * THIN_FROM, height, y);
+        let thin = 1.0 - (1.0 - thin_to) * smoothstep(height * thin_from, height, y);
         let row_bottom = smoothstep(height * 0.45, height * 0.8, y);
-        let sharpen = SHARPEN
-            * smoothstep(
-                top + scene_h * SHARPEN_FROM,
-                top + scene_h * SHARPEN_TO,
-                y,
-            );
+        let sharpen = if sharpen_amt > 0.0 {
+            sharpen_amt
+                * smoothstep(
+                    top + scene_h * SHARPEN_FROM,
+                    top + scene_h * SHARPEN_TO,
+                    y,
+                )
+        } else {
+            0.0
+        };
         let fade = smoothstep(fade_start, fade_end, y) * thin;
         if fade == 0.0 {
             continue;
         }
         let gy = (y - ground_cy) * inv_ground_ry;
         let gy_sq = gy * gy;
-        let right_scale = THIN_RIGHT * row_bottom;
-        let base_scale = 255.0 * MAX * 1.5 * fade;
+        let right_scale = thin_right_amt * row_bottom;
+        // upstream: dark uses intensity = 1.0 (or default 100%), light uses 1.5
+        let intensity_mult = if dark { 1.0 } else { 1.5 };
+        let base_scale = 255.0 * max_cov * intensity_mult * fade;
         let row_off = row * cols;
         let bayer_row = (row & 7) << 3;
         for col in 0..cols {
             let index = row_off + col;
             let lum_b = blurred[index] as f64;
-            let lum_w = wide[index] as f64;
-            let luminance = lum_b + sharpen * (lum_b - lum_w);
-            let tone = smoothstep(LOW, HIGH, 1.0 - luminance);
+            let luminance = if sharpen > 0.0 {
+                lum_b + sharpen * (lum_b - wide[index] as f64)
+            } else {
+                lum_b
+            };
+            let level_in = if invert { 1.0 - luminance } else { luminance };
+            let tone = smoothstep(low, high, level_in);
             if tone == 0.0 {
                 continue;
             }
@@ -398,82 +430,97 @@ pub fn build_hero_scene(
         }
     }
 
-    // ink color: accent softened toward white
-    let ink = (
-        (accent.0 as f64 + (255.0 - accent.0 as f64) * LIGHT_INK_SOFTEN).round() as u8,
-        (accent.1 as f64 + (255.0 - accent.1 as f64) * LIGHT_INK_SOFTEN).round() as u8,
-        (accent.2 as f64 + (255.0 - accent.2 as f64) * LIGHT_INK_SOFTEN).round() as u8,
-    );
+    // ink color: raw accent in dark mode, softened toward white in light mode
+    let ink = if dark {
+        accent
+    } else {
+        (
+            (accent.0 as f64 + (255.0 - accent.0 as f64) * LIGHT_INK_SOFTEN).round() as u8,
+            (accent.1 as f64 + (255.0 - accent.1 as f64) * LIGHT_INK_SOFTEN).round() as u8,
+            (accent.2 as f64 + (255.0 - accent.2 as f64) * LIGHT_INK_SOFTEN).round() as u8,
+        )
+    };
 
-    // render at 2x logical resolution: each cell is 4x4 device px, dot radius 2 device px
+    // render at 2x logical resolution: each cell is 4x4 device px
     let scale = 4usize;
     let out_w = cols * scale;
     let out_h = rows * scale;
     let mut rgba = vec![0u8; out_w * out_h * 4];
 
-    // paper wash: vertical gradient accent 3% -> 9% at 55% of height.
-    fn srgb_to_linear(c: f64) -> f64 {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+    if dark {
+        // Electron dark inner canvas: #111111
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[17, 17, 17, 255]);
         }
-    }
-    fn linear_to_srgb(c: f64) -> f64 {
-        if c <= 0.0031308 {
-            12.92 * c
-        } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
+    } else {
+        // paper wash: vertical gradient accent 3% -> 9% at 55% of height.
+        fn srgb_to_linear(c: f64) -> f64 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
         }
-    }
-    let ar = srgb_to_linear(accent.0 as f64 / 255.0);
-    let ag = srgb_to_linear(accent.1 as f64 / 255.0);
-    let ab = srgb_to_linear(accent.2 as f64 / 255.0);
-    let l = (0.4122214708 * ar + 0.5363325363 * ag + 0.0514459929 * ab).cbrt();
-    let m = (0.2119034982 * ar + 0.6806995451 * ag + 0.1073969566 * ab).cbrt();
-    let s_ = (0.0883024619 * ar + 0.2817188376 * ag + 0.6299787005 * ab).cbrt();
-    let lab_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s_;
-    let lab_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s_;
-    let lab_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s_;
-    let wash_rgb = |pct: f64| -> [u8; 4] {
-        let mix = pct / 100.0;
-        let ll = lab_l * mix;
-        let aa = lab_a * mix;
-        let bb = lab_b * mix;
-        let l_ = ll + 0.3963377774 * aa + 0.2158037573 * bb;
-        let m_ = ll - 0.1055613458 * aa - 0.0638541729 * bb;
-        let s2 = ll - 0.0894841775 * aa - 1.2914855480 * bb;
-        let (l_, m_, s2) = (l_ * l_ * l_, m_ * m_ * m_, s2 * s2 * s2);
-        let rr = 4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s2;
-        let gg = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s2;
-        let bb2 = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s2;
-        let comp = |clin: f64| -> u8 {
-            let cs = linear_to_srgb(clin.clamp(0.0, 1.0)) * 255.0;
-            (cs * mix + 255.0 * (1.0 - mix)).round().clamp(0.0, 255.0) as u8
+        fn linear_to_srgb(c: f64) -> f64 {
+            if c <= 0.0031308 {
+                12.92 * c
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            }
+        }
+        let ar = srgb_to_linear(accent.0 as f64 / 255.0);
+        let ag = srgb_to_linear(accent.1 as f64 / 255.0);
+        let ab = srgb_to_linear(accent.2 as f64 / 255.0);
+        let l = (0.4122214708 * ar + 0.5363325363 * ag + 0.0514459929 * ab).cbrt();
+        let m = (0.2119034982 * ar + 0.6806995451 * ag + 0.1073969566 * ab).cbrt();
+        let s_ = (0.0883024619 * ar + 0.2817188376 * ag + 0.6299787005 * ab).cbrt();
+        let lab_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s_;
+        let lab_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s_;
+        let lab_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s_;
+        let wash_rgb = |pct: f64| -> [u8; 4] {
+            let mix = pct / 100.0;
+            let ll = lab_l * mix;
+            let aa = lab_a * mix;
+            let bb = lab_b * mix;
+            let l_ = ll + 0.3963377774 * aa + 0.2158037573 * bb;
+            let m_ = ll - 0.1055613458 * aa - 0.0638541729 * bb;
+            let s2 = ll - 0.0894841775 * aa - 1.2914855480 * bb;
+            let (l_, m_, s2) = (l_ * l_ * l_, m_ * m_ * m_, s2 * s2 * s2);
+            let rr = 4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s2;
+            let gg = -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s2;
+            let bb2 = -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s2;
+            let comp = |clin: f64| -> u8 {
+                let cs = linear_to_srgb(clin.clamp(0.0, 1.0)) * 255.0;
+                (cs * mix + 255.0 * (1.0 - mix)).round().clamp(0.0, 255.0) as u8
+            };
+            [comp(rr), comp(gg), comp(bb2), 255]
         };
-        [comp(rr), comp(gg), comp(bb2), 255]
-    };
-    let mut prev_frac = -1.0f64;
-    let mut prev_px = [255u8; 4];
-    for y in 0..out_h {
-        let frac = (y as f64 / out_h as f64 / 0.55).min(1.0);
-        if frac != prev_frac {
-            let pct = (LIGHT_PAPER_PERCENT / 3.0)
-                + (LIGHT_PAPER_PERCENT - LIGHT_PAPER_PERCENT / 3.0) * frac;
-            prev_px = wash_rgb(pct);
-            prev_frac = frac;
-        }
-        let row_slice = &mut rgba[y * out_w * 4..(y + 1) * out_w * 4];
-        for px in row_slice.chunks_exact_mut(4) {
-            px.copy_from_slice(&prev_px);
+        let mut prev_frac = -1.0f64;
+        let mut prev_px = [255u8; 4];
+        for y in 0..out_h {
+            let frac = (y as f64 / out_h as f64 / 0.55).min(1.0);
+            if frac != prev_frac {
+                let pct = (LIGHT_PAPER_PERCENT / 3.0)
+                    + (LIGHT_PAPER_PERCENT - LIGHT_PAPER_PERCENT / 3.0) * frac;
+                prev_px = wash_rgb(pct);
+                prev_frac = frac;
+            }
+            let row_slice = &mut rgba[y * out_w * 4..(y + 1) * out_w * 4];
+            for px in row_slice.chunks_exact_mut(4) {
+                px.copy_from_slice(&prev_px);
+            }
         }
     }
 
-    // dots: precomputed 4x4 antialiased circle coverage + per-row sky mask
-    let cov_lut = dot_coverage_lut();
-    let sky_lut: Vec<f32> = (0..out_h)
-        .map(|py| ((py as f64 / out_h as f64) / 0.42).min(1.0) as f32)
-        .collect();
+    // dots: precomputed 4x4 antialiased circle coverage + per-row sky mask (light only)
+    let cov_lut = dot_coverage_lut(dot_r);
+    let sky_lut: Vec<f32> = if dark {
+        vec![1.0f32; out_h]
+    } else {
+        (0..out_h)
+            .map(|py| ((py as f64 / out_h as f64) / 0.42).min(1.0) as f32)
+            .collect()
+    };
     let ink_r = ink.0 as f32;
     let ink_g = ink.1 as f32;
     let ink_b = ink.2 as f32;
