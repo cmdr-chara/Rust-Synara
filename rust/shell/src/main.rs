@@ -2904,7 +2904,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             .single_line()
                                             .key("inbox-task-input")
                                             .grow(1.0)
-                                            .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_muted)
+                                            .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_faint)
                                             .on_edit(|s: &mut ShellState| &mut s.inbox_input)
                                             .on_submit(|s: &mut ShellState, _tx| {
                                                 let t = s.inbox_input.text.clone();
@@ -3331,7 +3331,7 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
                 rune::text_input(&s.task_input, type_::LABEL)
                     .key("task-input")
                     .grow(1.0)
-                    .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_muted)
+                    .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_faint)
                     .on_edit(|s: &mut ShellState| &mut s.task_input)
                     .on_submit(|s: &mut ShellState, _tx| {
                         let t = s.task_input.text.clone();
@@ -4209,8 +4209,8 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     col().key("cr-main-inner")
                         .items_center()
                         .gap(6.0)
-                        .child(rune::icon(&rail_icons::RAIL_CODEREVIEW, 22.0).color(k.c.text_faint))
-                        .child(text("Select a pull request or issue").font(display_font(17.0)).color(k.c.text_base))
+                        .child(rune::icon(&rail_icons::RAIL_CODEREVIEW, 20.0).color(k.c.text_faint))
+                        .child(text("Select a pull request or issue").font(rune::TextStyle::new(13.5, 600.0)).color(k.c.text_base))
                         .child(
                             text("Choose one from the sidebar to review it")
                                 .font(type_::LABEL)
@@ -4244,20 +4244,21 @@ fn list_section_surface(
     let light_btn_text = if dark { "#0e0e0e" } else { "#f5f5f5" };
     let mut main_col = col().key(format!("{key}-main-inner"))
         .items_center()
+        .pb(48.0)
         .gap(6.0)
         .child(if let Some(ic) = main_icon {
-            // upstream: plain large muted glyph, no circle (automations empty state)
+            // upstream: plain muted glyph, no circle (automations empty state)
             el().key(format!("{key}-icon-plain"))
                 .center()
-                .child(rune::icon(ic, 30.0).color(k.c.text_muted))
+                .child(rune::icon(ic, 24.0).color(k.c.text_muted))
                 .into()
         } else {
             el().key(format!("{key}-icon-none")).h(0.0).into()
         })
-        .child(el().key(format!("{key}-icon-gap")).h(4.0))
-        .child(text(main_title.to_string()).font(display_font(17.0)).color(k.c.text_base))
+        .child(el().key(format!("{key}-icon-gap")).h(2.0))
+        .child(text(main_title.to_string()).font(rune::TextStyle::new(14.0, 600.0)).color(k.c.text_base))
         .child(
-            text(main_body.to_string()).font(type_::LABEL).color(k.c.text_muted).w(340.0).wrap().align(rune::Align::Center),
+            text(main_body.to_string()).font(type_::LABEL).color(k.c.text_muted).w(310.0).wrap().align(rune::Align::Center),
         );
     if let Some(btn) = main_button {
         main_col = main_col
@@ -4287,37 +4288,26 @@ fn list_section_surface(
             col().key(format!("{key}-sidebar"))
                 .w(240.0)
                 .h_full()
+                .fill(if dark { crate::theme::c("#151515") } else { crate::theme::c("#f7f7f7") })
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .px(10.0)
-                .py(10.0)
-                .gap(6.0)
+                .px(14.0)
+                .py(14.0)
+                .gap(10.0)
                 .child(
                     row().key(format!("{key}-header"))
                         .w_full()
                         .items_center()
                         .child(
-                            row().key(format!("{key}-title-row"))
-                                .gap(4.0)
-                                .items_center()
-                                .child(
-                                    text(title.to_string()).font(type_::TITLE).color(k.c.text_base),
-                                )
-                                .child(
-                                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted),
-                                ),
-                        )
-                        .child(el().key(format!("{key}-header-spacer")).grow(1.0))
-                        .child(
-                            rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_muted),
+                            text(title.to_string()).font(rune::TextStyle::new(14.0, 600.0)).color(k.c.text_base),
                         ),
                 )
                 .child(
                     row().key(format!("{key}-new"))
                         .role("button")
-                        .gap(6.0)
+                        .gap(8.0)
                         .items_center()
-                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_base))
-                        .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
+                        .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_muted)),
                 )
                 .child(el().key(format!("{key}-gap")).h(6.0))
                 .child(if empty_sidebar.is_empty() {
@@ -4915,6 +4905,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                 .child(
                     col().key("design-empty")
                         .w(460.0)
+                        .pb(40.0)
                         .items_center()
                         .gap(8.0)
                         .child(
@@ -4949,7 +4940,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                                         .child(rune::icon(&crate::central_icons::CI_COLOR_PALETTE, 18.0).color(k.c.text_base)),
                                 ),
                         )
-                        .child(el().key("design-gap").h(24.0))
+                        .child(el().key("design-gap").h(12.0))
                         .child(
                             text("Synara Design is part of Synara Alto (Pro)".to_string())
                                 .font(rune::TextStyle::new(14.0, 600.0).lh(21.0))
@@ -4964,7 +4955,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                                 .wrap()
                                 .align(rune::Align::Center),
                         )
-                        .child(el().key("design-gap2").h(24.0))
+                        .child(el().key("design-gap2").h(14.0))
                         .child(
                             el().key("design-upgrade")
                                 .role("button")
@@ -8447,6 +8438,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         k.c.layer_01 = crate::theme::c("#141414");
         k.c.layer_02 = crate::theme::c("#1d1d1d");
         k.c.border_base = crate::theme::c("#ffffff12");
+        k.c.text_muted = crate::theme::c("#8a8a8a");
+        k.c.text_faint = crate::theme::c("#5e5e5e");
     }
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
