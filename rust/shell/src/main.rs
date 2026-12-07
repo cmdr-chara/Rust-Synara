@@ -3591,15 +3591,15 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                         .gap(6.0)
                         .child(
                             text("No projects yet")
-                                .font(rune::TextStyle::new(15.0, 600.0))
+                                .font(rune::TextStyle::new(14.0, 600.0).lh(21.0))
                                 .color(k.c.text_base),
                         )
                         .child(
                             text("Code review lists pull requests and issues from the GitHub repositories of your projects.")
-                                .w(230.0)
+                                .w(222.0)
                                 .wrap()
                                 .align(rune::Align::Center)
-                                .font(type_::LABEL)
+                                .font(rune::TextStyle::new(13.0, 400.0).lh(17.9))
                                 .color(k.c.text_muted),
                         )
                         .into()
