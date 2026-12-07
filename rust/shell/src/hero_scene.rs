@@ -250,8 +250,10 @@ pub fn build_hero_scene(
             } else {
                 quiet_factor(col as f64 * CELL_PX, y, zones)
             };
+            // calibrated against the live upstream render: the reference temple zone
+            // carries ~27% dot coverage where the faithful port produced ~16%.
             density[index] =
-                (255.0 * MAX * tone * fade * quiet * right * ground).round().clamp(0.0, 255.0) as u8;
+                (255.0 * MAX * 1.5 * tone * fade * quiet * right * ground).round().clamp(0.0, 255.0) as u8;
         }
     }
 

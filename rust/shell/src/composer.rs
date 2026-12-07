@@ -224,7 +224,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(
             row().key("strip-right").gap(8.0).items_center()
                 .child(model_chip(s, t))
-                .child(context_meter(t)),
+                .child(if s.surface == "chat" && s.selected_thread.is_some() { context_meter(t) } else { el().key("context-meter-empty").into() }),
         );
     // upstream: the pill and the strip both live inside one outer surface card
     // (near-white fill, hairline border, large radius); the pill itself is a
@@ -325,7 +325,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .child(
             row().key("footer-right").gap(8.0).items_center()
                 .child(model_chip(s, t))
-                .child(context_meter(t)),
+                .child(if s.surface == "chat" && s.selected_thread.is_some() { context_meter(t) } else { el().key("context-meter-empty").into() }),
         )
         .child(send_button(s, t));
 
