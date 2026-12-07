@@ -150,6 +150,7 @@ mod state {
         pub recap_total_tokens: i64,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_hour_prompts: Vec<i64>,
+        pub account_state: String,
         pub recap_today_prompts: i64,
         pub recap_today_tokens: i64,
         pub recap_yesterday_prompts: i64,
@@ -432,6 +433,7 @@ mod state {
             recap_total_tokens: 0,
             recap_hour_tokens: Vec::new(),
             recap_hour_prompts: Vec::new(),
+            account_state: String::new(),
             recap_today_prompts: 0,
             recap_today_tokens: 0,
             recap_yesterday_prompts: 0,
@@ -1319,7 +1321,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                     } else {
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
-                        if surface == "inbox" {
+                        if surface == "inbox" || surface == "synbot" {
                             crate::commands::send(crate::commands::ShellCommand::FetchRecap);
                         }
                         if surface == "tasks" || surface == "inbox" {
@@ -4992,7 +4994,10 @@ fn synbot_avatar_pixels() -> &'static rune::Pixels {
     })
 }
 
-fn synbot_surface(k: &Kit) -> El {
+fn synbot_surface(s: &ShellState, k: &Kit) -> El {
+    // upstream: while the account is signed out the main pane is the Alto gate —
+    // mascot, title with Beta badge, description, Sign in / View Alto plans.
+    let gated = s.account_state == "signed-out";
     // upstream synbot: left sidebar (title + Beta badge, avatar tile, My bots section,
     // create row, "+ New bot" footer) + main conversation column with the intro bubble.
     let sidebar = col().key("synbot-sidebar")
@@ -5070,7 +5075,89 @@ fn synbot_surface(k: &Kit) -> El {
                 .child(text("New bot".to_string()).font(type_::LABEL).color(k.c.text_base)),
         );
 
-    let main = col().key("synbot-main")
+    let gate = col().key("synbot-gate")
+        .grow(1.0)
+        .h_full()
+        .fill(k.c.bg_base)
+        .center()
+        .child(
+            col().key("synbot-gate-col")
+                .w(420.0)
+                .items_center()
+                .gap(10.0)
+                .child(
+                    el().key("synbot-gate-mascot")
+                        .size(48.0, 48.0)
+                        .radius(12.0)
+                        .pixels_fit(synbot_avatar_pixels(), rune::SurfaceFit::Fill),
+                )
+                .child(el().key("synbot-gate-gap1").h(4.0))
+                .child(
+                    row().key("synbot-gate-title-row")
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text("SynBot requires Synara Alto (Pro)".to_string())
+                                .font(rune::TextStyle::new(14.0, 500.0))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            el().key("synbot-gate-beta")
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .fill(k.c.layer_02)
+                                .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                        ),
+                )
+                .child(
+                    text("Create coding bots that hand work to each other, run tasks in their own worktrees and report back to you. Included with Synara Alto (Pro).".to_string())
+                        .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
+                        .color(k.c.text_muted)
+                        .w(400.0)
+                        .wrap()
+                        .align(rune::Align::Center),
+                )
+                .child(el().key("synbot-gate-gap2").h(6.0))
+                .child(
+                    row().key("synbot-gate-actions")
+                        .gap(10.0)
+                        .items_center()
+                        .child(
+                            el().key("synbot-gate-signin")
+                                .role("button")
+                                .label("Sign in".to_string())
+                                .px(16.0)
+                                .py(7.0)
+                                .radius(16.0)
+                                .fill(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") })
+                                .child(
+                                    text("Sign in".to_string())
+                                        .font(rune::TextStyle::new(13.0, 500.0))
+                                        .color(if s.dark_theme { crate::theme::c("#171717") } else { crate::theme::c("#f5f5f5") }),
+                                ),
+                        )
+                        .child(
+                            el().key("synbot-gate-plans")
+                                .role("button")
+                                .label("View Alto plans".to_string())
+                                .px(16.0)
+                                .py(7.0)
+                                .radius(16.0)
+                                .border(1.0, k.c.border_base)
+                                .child(
+                                    text("View Alto plans".to_string())
+                                        .font(rune::TextStyle::new(13.0, 500.0))
+                                        .color(k.c.text_base),
+                                ),
+                        ),
+                ),
+        );
+
+    let main = if gated {
+        gate
+    } else {
+    col().key("synbot-main")
         .grow(1.0)
         .h_full()
         .fill(k.c.bg_base)
@@ -5147,7 +5234,8 @@ fn synbot_surface(k: &Kit) -> El {
                                 .child(rune::icon(&rune_theme_opencode::icons::ARROW_UP, 12.0).color(k.c.text_muted)),
                         ),
                 ),
-        );
+        )
+    };
 
     row().key("synbot")
         .grow(1.0)
@@ -8967,7 +9055,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
             "automations" => automations_surface(s, s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
             "design" => design_surface(s.dark_theme, &k),
-            "synbot" => synbot_surface(&k),
+            "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
             other => placeholder_surface(other, &k),
         }

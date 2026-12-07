@@ -638,6 +638,18 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let mk_hourly = |from: &str, to: &str, edges: &[String]| serde_json::json!({"from": from, "to": to, "slotBoundaries": edges});
     let today_r = client.call_result("stats.getRecap", mk_hourly(&today_from, &tomorrow_from, &hour_edges));
     let yesterday_r = client.call_result("stats.getRecap", mk(&yesterday_from, &today_from));
+    let account_raw = client.call_result("account.status", serde_json::json!({}));
+    let account_state = account_raw
+        .as_ref()
+        .ok()
+        .cloned()
+        .flatten()
+        .and_then(|v| v.get("state").and_then(|x| x.as_str()).map(|x| x.to_string()))
+        .unwrap_or_default();
+    let _ = std::fs::write("/tmp/account-debug.json", serde_json::json!({
+        "ok": account_raw.as_ref().ok().cloned(),
+        "err": account_raw.as_ref().err().cloned(),
+    }).to_string());
     let _ = std::fs::write("/tmp/recap-debug.json", serde_json::json!({
         "today_arg": mk(&today_from, &tomorrow_from),
         "today": today_r.as_ref().map(|o| o.clone()).unwrap_or(None),
@@ -737,6 +749,9 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             + tk.get("agent").and_then(serde_json::Value::as_i64).unwrap_or(0)
     };
     handle.update(move |s, _tx| {
+        if !account_state.is_empty() {
+            s.account_state = account_state.clone();
+        }
         s.recap_today_prompts = tp;
         s.recap_today_tokens = tt;
         s.recap_yesterday_prompts = yp;
