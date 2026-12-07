@@ -163,6 +163,7 @@ mod state {
     pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
         pub expanded_tool: Option<String>,
+        pub thread_menu: Option<(String, f32, f32)>,
         pub tools_overflow_open: bool,
         pub user_msg_expanded: Option<String>,
         pub prompt: TextEdit,
@@ -439,6 +440,7 @@ mod state {
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
             expanded_tool: None,
+            thread_menu: None,
             tools_overflow_open: false,
             user_msg_expanded: None,
                 prompt: TextEdit::new(""),
@@ -883,6 +885,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
     // turn and a spinner-ish dot while running.
     let running = matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started");
     let unread_done = t.turn_status == "completed" && !selected;
+    let tid2 = tid.clone();
     row().key(format!("thread-{}", t.id))
         .role("button")
         .label(t.title.clone())
@@ -949,6 +952,9 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
         )
         .on_press(move |_s: &mut ShellState| {
             crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
+        })
+        .on_secondary_press(move |s: &mut ShellState, press, _tx| {
+            s.thread_menu = Some((tid2.clone(), press.x, press.y));
         })
         .into()
 }
@@ -7025,6 +7031,75 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream thread-row context menu: pin, copy id, archive. Positioned at the
+    // secondary-press point; a backdrop press dismisses.
+    let Some((tid, x, y)) = s.thread_menu.clone() else {
+        return el().key("thread-menu-none");
+    };
+    let pinned = s.threads.iter().find(|t| t.id == tid).map(|t| t.pinned).unwrap_or(false);
+    let mut panel = col().key("thread-menu")
+        .w(200.0)
+        .py(4.0)
+        .px(4.0)
+        .gap(1.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .pin(Some(y), None, None, Some(x));
+    fn tmenu_row(key: &str, label: &str, k: &Kit) -> El {
+        row().key(format!("tm-{key}"))
+            .role("button")
+            .label(label.to_string())
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .radius(6.0)
+            .items_center()
+            .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+    }
+    let tid_pin = tid.clone();
+    panel = panel.child(
+        tmenu_row("pin", if pinned { "Unpin" } else { "Pin" }, k)
+            .on_press(move |s: &mut ShellState| {
+                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid_pin) {
+                    t.pinned = !t.pinned;
+                }
+                s.thread_menu = None;
+            }),
+    );
+    let tid_copy = tid.clone();
+    panel = panel.child(
+        tmenu_row("copy-id", "Copy thread ID", k)
+            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                tx.copy(tid_copy.clone());
+                s.thread_menu = None;
+            }),
+    );
+    let tid_arch = tid.clone();
+    panel = panel.child(
+        tmenu_row("archive", "Archive", k)
+            .on_press(move |s: &mut ShellState| {
+                crate::commands::send(crate::commands::ShellCommand::ArchiveThread(tid_arch.clone()));
+                s.thread_menu = None;
+            }),
+    );
+    col().key("thread-menu-layer")
+        .w_full()
+        .h_full()
+        .child(
+            el().key("thread-menu-backdrop")
+                .w_full()
+                .h_full()
+                .grow(1.0)
+                .on_press(|s: &mut ShellState| {
+                    s.thread_menu = None;
+                }),
+        )
+        .child(panel)
+        .into()
+}
+
 fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream composer permission picker: rows for the two runtime modes.
     if !s.runtime_menu_open {
@@ -7962,7 +8037,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_merge = cr_merge_menu_overlay(s, &k);
     let cr_detail = cr_detail_menu_overlay(s, &k);
     let cr_more = cr_more_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail]);
+    let thread_menu = thread_menu_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
