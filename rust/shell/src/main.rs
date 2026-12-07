@@ -2601,7 +2601,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         if m >= a && m >= e { "morning" } else if a >= e { "afternoon" } else { "evening" }
                                     };
                                     let agent_detail = if s.recap_failed_turns == 0 {
-                                        if s.recap_agent_ms > 0 { format!("Mostly {dominant_slot}, nothing failed") } else { "Nothing failed".to_string() }
+                                        "Nothing failed".to_string()
                                     } else {
                                         format!("Mostly {dominant_slot}, {} failed", s.recap_failed_turns)
                                     };
