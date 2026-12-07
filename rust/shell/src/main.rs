@@ -7082,6 +7082,7 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
         tmenu_row("archive", "Archive", k)
             .on_press(move |s: &mut ShellState| {
                 crate::commands::send(crate::commands::ShellCommand::ArchiveThread(tid_arch.clone()));
+                s.threads.retain(|t| t.id != tid_arch);
                 s.thread_menu = None;
             }),
     );
