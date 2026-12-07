@@ -1517,29 +1517,6 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
                 ),
         )
-        // upstream: "Work in a project" chip row sits above the composer.
-        .child(
-            row().key("work-in-project")
-                .role("button")
-                .label("Work in a project")
-                .w_full()
-                .px(24.0)
-                .pb(6.0)
-                .child(
-                    row().key("wip-chip")
-                        .gap(6.0)
-                        .items_center()
-                        .child(
-                            rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            text("Work in a project".to_string())
-                                .font(type_::LABEL)
-                                .color(k.c.text_muted),
-                        ),
-                ),
-        )
         // upstream: the dither is full-bleed — the composer floats over it.
         .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
 }

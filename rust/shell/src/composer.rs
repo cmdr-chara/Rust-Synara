@@ -332,7 +332,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // upstream home composer: a slim project-chip card sits above the input
     // card — folder icon plus "Work in a project" or the picked project and path.
     let proj0 = s.projects.first().map(|p| (p.name.clone(), p.root.clone()));
-    let (pname, proot) = proj0.clone().unwrap_or_default();
+    let (pname, _proot) = proj0.clone().unwrap_or_default();
     let proj_chip = row().key("composer-projchip")
         .w_full()
         .h(38.0)
@@ -345,13 +345,21 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
         .child(
             text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
-                .font(type_::LABEL)
+                .font(if pname.is_empty() { type_::LABEL } else { rune::TextStyle::new(13.0, 600.0) })
                 .color(if pname.is_empty() { t.muted_foreground } else { t.foreground }),
         )
         .child(if pname.is_empty() {
             el().key("projchip-none").w(0.0).into()
         } else {
-            text(proot.clone()).font(type_::LABEL).color(t.muted_foreground).into()
+            // upstream trailing: clock glyph + "Temporary" (the default thread mode)
+            row().key("projchip-mode")
+                .grow(1.0)
+                .items_center()
+                .justify_end()
+                .gap(5.0)
+                .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(t.muted_foreground))
+                .child(text("Temporary".to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .into()
         });
     col().key("composer-column")
         .w_full()
