@@ -12,7 +12,7 @@ latest Electron app. Branch `Rune` on github.com/cmdr-chara/Rust-Synara.
 - **Rich composer**: `rune::auto_grow` multiline editing (1–6 / 2–8 lines), attachment chips, clipboard image paste (`⌘V` / `+` menu → `~/.synara/paste-cache/`), inline `@` file/project mentions popover, model picker 1:1 with effort slider & fast-mode.
 - **Synara Design (Paper-style canvas)**: native infinite pan/zoom canvas (`0.05×–8×`), frame drag + stage pan + wheel/pinch zoom, nested CSS layer renderer, Layers/Pages/Comments panels, Inspector, `canvas.*` WS-RPCs (`list`, `get`, `layout`, live `canvas.subscribe`), and 2× Retina PNG export.
 - **Billing & Cloud Quota**: real WS-RPCs (`account.billingStatus`, `account.billingCheckout`, `account.billingPortal` with URL validation) and live `server.listProviderUsage` wiring for the Inbox "Left on Devin" quota card.
-- **Browser dock pane**: URL bar with Back/Forward/Reload history, localhost dev presets, live HTTP fetch preview, and native browser handoff (`↗`).
+- **Browser dock pane**: URL bar with Back/Forward/Reload history, localhost dev presets, live HTTP fetch preview, and native macOS `WKWebView` companion window (`rust/native/webview/SynaraWebView.swift`, with Web Inspector enabled and system browser fallback).
 - **Temple hero texture**: full upstream procedural pipeline ported for both dark and light mode (blur, unsharp, Bayer dither, quiet zones, dot mask), cached JPEG→luma (`OnceLock`, ~8ms `--release`).
 - **Performance & invariants**: `ansi_segments` O(1) revision cache (`166 ns` warm hit), UTF-8 safe terminal scrollback trimming, bounded CSI expansion, 51 unit/property/layout tests.
 

@@ -5609,6 +5609,8 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                 s.settings_section = idstr.clone();
                 if idstr == "alto" {
                     crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+                } else if idstr == "usage" {
+                    crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
                 }
             }));
         }

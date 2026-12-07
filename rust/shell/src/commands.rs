@@ -867,7 +867,13 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::BrowserNavigate(url) => browser_navigate(&handle, url),
                 ShellCommand::BrowserOpenNative(url) => {
                     if url.starts_with("https://") || url.starts_with("http://") {
-                        let _ = std::process::Command::new("open").arg(&url).spawn();
+                        let helper = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../native/webview/synara-webview");
+                        let launched = helper.is_file()
+                            && std::process::Command::new(&helper).arg(&url).spawn().is_ok();
+                        if !launched {
+                            let _ = std::process::Command::new("open").arg(&url).spawn();
+                        }
                     }
                 }
                 ShellCommand::TerminalOpen => terminal_open(&client, &handle),
