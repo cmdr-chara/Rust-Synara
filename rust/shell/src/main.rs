@@ -1703,13 +1703,13 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                         ),
                 )
                 .child(
-                    el().key(format!("retry-{i}"))
+                    el().key(format!("pin-msg-{i}"))
                         .role("button")
-                        .label("Retry message")
+                        .label("Pin message")
                         .size(16.0, 16.0)
                         .center()
                         .child(
-                            rune::icon(&crate::central_icons::CI_STAR, 12.0)
+                            rune::icon(&crate::central_icons::CI_PIN, 12.0)
                                 .color(k.c.text_muted),
                         ),
                 )
