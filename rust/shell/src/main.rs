@@ -1246,22 +1246,28 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             list = list.child(thread_card(t, proj, selected, tid, k, kbd_index));
         }
     }
+    let sidebar_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
     col().key("sidebar")
-        .w(240.0)
+        .w(256.0)
+        .h_full()
         .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" }))
+        .corners([10.0, 0.0, 0.0, 0.0])
+        .border_sides([1.0, 1.0, 0.0, 0.0], sidebar_border)
         .child(
             row().key("sidebar-header")
-                .padding(space::S3)
-                .gap(4.0)
+                .px(16.0)
+                .pt(14.0)
+                .pb(8.0)
+                .gap(5.0)
                 .items_center()
-                .child(text("Synara").font(display_font(17.0)).color(k.c.text_base))
+                .child(text("Synara").font(rune::TextStyle::new(17.0, 700.0).lh(22.0)).color(k.c.text_base))
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0)
+                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                         .color(k.c.text_muted),
                 )
                 .child(el().key("sh-spacer").grow(1.0))
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0)
+                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 13.0)
                         .color(k.c.text_muted),
                 )
                 .child(el().key("sh-gap").w(8.0))
@@ -1273,7 +1279,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .center()
                         .radius(6.0)
                         .child(
-                            rune::icon(&rune_theme_opencode::icons::ARCHIVE, 12.0)
+                            rune::icon(&rune_theme_opencode::icons::ARCHIVE, 13.0)
                                 .color(k.c.text_muted),
                         )
                         .on_press(|s: &mut ShellState| {
@@ -1285,13 +1291,13 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .child(
             row().key("new-thread-row")
                 .px(16.0)
-                .py(4.0)
-                .gap(6.0)
+                .py(8.0)
+                .gap(8.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_PENCIL, 12.0).color(k.c.text_base),
+                    rune::icon(&crate::central_icons::CI_PENCIL, 14.0).color(k.c.text_base),
                 )
-                .child(text("New thread").font(type_::BODY).color(k.c.text_base))
+                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(k.c.text_base))
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
@@ -1305,9 +1311,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     let pill_bg = crate::theme::c(if s.dark_theme { "#282828" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
-        .pt(50.0)
+        .pt(9.5)
         .pb(8.0)
-        .gap(6.0)
+        .gap(5.5)
         .items_center()
         .fill(chrome_bg);
     // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
@@ -1602,25 +1608,44 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
 }
 
 fn tab_bar(s: &ShellState, k: &Kit) -> El {
-    // upstream: thread tabs across the top of the chat surface ("❀ title ✕" + new-tab +)
+    // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
+    // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
+    // and right-aligned bottom/right dock toggles.
     let mut bar = row().key("tab-bar")
         .w_full()
         .h(44.0)
-        .px(8.0)
+        .pr(12.0)
         .gap(4.0)
         .items_center()
         .child(
-            el().key("sidebar-toggle")
-                .role("button")
-                .label("Toggle sidebar")
-                .size(24.0, 24.0)
+            el().key("sidebar-toggle-slot")
+                .w(50.0)
+                .h_full()
                 .center()
-                .radius(6.0)
-                .child(rune::icon(&rune_theme_opencode::icons::SIDEBAR, 12.0).color(k.c.text_muted))
-                .on_press(|s: &mut ShellState| {
-                    s.sidebar_hidden = !s.sidebar_hidden;
-                }),
+                .child(
+                    el().key("sidebar-toggle")
+                        .role("button")
+                        .label("Toggle sidebar")
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::SIDEBAR, 14.0).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.sidebar_hidden = !s.sidebar_hidden;
+                        }),
+                ),
         );
+    if s.surface == "chat" && !s.sidebar_hidden {
+        bar = bar
+            .child(el().key("tab-sidebar-spacer").w(248.0))
+            .child(
+                el().key("tab-sidebar-divider")
+                    .w(1.0)
+                    .h(16.0)
+                    .fill(k.c.border_base),
+            )
+            .child(el().key("tab-after-divider-gap").w(8.0));
+    }
     if s.surface == "design" {
         // upstream /canvas: the chrome row carries the palette glyph + bold title
         bar = bar.child(
@@ -1759,23 +1784,22 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 ),
         );
     }
-    // upstream top-right cluster: layout/panel toggles only on chat/synbot surfaces.
+    // upstream top-right cluster: bottom & right panel toggles on chat/synbot surfaces.
     if s.surface == "chat" || s.surface == "synbot" {
-        let icons: [&'static rune::Icon; 3] = [
-            &rune_theme_opencode::icons::LAYOUT_LEFT_PARTIAL,
+        let icons: [&'static rune::Icon; 2] = [
             &rune_theme_opencode::icons::LAYOUT_BOTTOM_PARTIAL,
             &rune_theme_opencode::icons::LAYOUT_RIGHT_PARTIAL,
         ];
         for (i, ic) in icons.iter().enumerate() {
-            let toggle = i == 2;
+            let toggle = i == 1;
             bar = bar.child(
                 el().key(format!("tab-right-{i}"))
                     .role("button")
-                    .label(if toggle { "Toggle environment panel" } else { "Panel" })
-                    .size(24.0, 24.0)
+                    .label(if toggle { "Toggle environment panel" } else { "Toggle bottom panel" })
+                    .size(28.0, 28.0)
                     .center()
                     .radius(6.0)
-                    .child(rune::icon(*ic, 13.0).color(k.c.text_muted))
+                    .child(rune::icon(*ic, 14.0).color(k.c.text_muted))
                     .on_press(move |s: &mut ShellState| {
                         if toggle {
                             s.env_panel_open = !s.env_panel_open;
@@ -2812,7 +2836,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .w_full()
         .fill(k.c.bg_base)
         .px(42.0)
-        .pt(48.5)
+        .pt(41.0)
         .pb(50.0)
         .gap(6.0)
         .child(
@@ -3421,12 +3445,13 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
         .fill(k.c.bg_base)
         .child(
             col().key("cr-sidebar")
-                .w(280.0)
+                .w(304.0)
                 .h_full()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .px(10.0)
-                .py(10.0)
-                .gap(8.0)
+                .px(14.0)
+                .pt(18.0)
+                .pb(10.0)
+                .gap(10.0)
                 .child(
                     row().key("cr-header")
                         .items_center()
@@ -4878,7 +4903,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                 .child(
                     col().key("design-empty")
                         .w(460.0)
-                        .pb(40.0)
+                        .pb(22.0)
                         .items_center()
                         .gap(8.0)
                         .child(
@@ -9052,28 +9077,25 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
         .w_full()
         .h_full()
         .fill(chrome)
+        .child(tab_bar(s, &k))
         .child(
             row().key("body")
                 .grow(1.0)
+                .min_h(0.0)
                 .child(rail(s, &k))
                 .child(
-                    col().key("right-of-rail")
+                    row().key("below-tabs")
                         .grow(1.0)
                         .min_h(0.0)
-                        .child(tab_bar(s, &k))
+                        .child(if s.surface == "chat" && !s.sidebar_hidden {
+                            // upstream: the thread sidebar only mounts on chat thread routes;
+                            // inbox/tasks are full-width, other surfaces render their own sub-panels.
+                            motion::panel_width_slide(motion::sidebar_surface_enter(sidebar(s, &k)))
+                        } else {
+                            motion::panel_width_slide(el().key("sidebar-hidden").w(0.0))
+                        })
                         .child(
-                            row().key("below-tabs")
-                                .grow(1.0)
-                                .min_h(0.0)
-                                .child(if s.surface == "chat" && !s.sidebar_hidden {
-                                    // upstream: the thread sidebar only mounts on chat thread routes;
-                                    // inbox/tasks are full-width, other surfaces render their own sub-panels.
-                                    motion::panel_width_slide(motion::sidebar_surface_enter(sidebar(s, &k)))
-                                } else {
-                                    motion::panel_width_slide(el().key("sidebar-hidden").w(0.0))
-                                })
-                                .child(
-                                    col().key("content-card")
+                            col().key("content-card")
                                         .grow(1.0)
                                         .min_h(0.0)
                                         .fill(card_fill)
@@ -9099,7 +9121,6 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                 } else {
                                     motion::dock_width_slide(el().key("env-closed").w(0.0))
                                 }),
-                        ),
                 ),
         )
 
