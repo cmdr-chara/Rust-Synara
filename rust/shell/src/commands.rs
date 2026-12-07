@@ -43,6 +43,9 @@ pub enum ShellCommand {
     PinThread(String, bool),
     DeleteThread(String),
     RenameThread(String, String),
+    FetchBillingStatus,
+    BillingCheckout(String),
+    BillingPortal,
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -828,6 +831,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
+                ShellCommand::FetchBillingStatus => fetch_billing_status(&client, &handle),
+                ShellCommand::BillingCheckout(interval) => billing_redirect(&client, &handle, "account.billingCheckout", json!({ "interval": interval }), "Opened checkout in browser"),
+                ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
                 ShellCommand::TerminalOpen => terminal_open(&client, &handle),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data) => {
@@ -1284,6 +1290,109 @@ fn capture_window(handle: &AppHandle<ShellState>) {
             });
         }
     });
+}
+
+pub(crate) fn parse_billing_status(v: &Value) -> (bool, String, bool, bool, bool, String, Vec<crate::state::BillingPlan>) {
+    let available = v.get("available").and_then(Value::as_bool).unwrap_or(false);
+    let access = v.get("access").and_then(Value::as_str).unwrap_or("none").to_string();
+    let can_checkout = v.get("canCheckout").and_then(Value::as_bool).unwrap_or(false);
+    let can_manage = v.get("canManage").and_then(Value::as_bool).unwrap_or(false);
+    let cancel_at_period_end = v.get("cancelAtPeriodEnd").and_then(Value::as_bool).unwrap_or(false);
+    let valid_until = v.get("validUntil").and_then(Value::as_str).unwrap_or("").to_string();
+    let plans = v
+        .get("plans")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let interval = p.get("interval")?.as_str()?.to_string();
+                    let amount_minor = p.get("amountMinor")?.as_i64()?;
+                    let currency = p.get("currency").and_then(Value::as_str).unwrap_or("USD").to_string();
+                    Some(crate::state::BillingPlan { interval, amount_minor, currency })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (available, access, can_checkout, can_manage, cancel_at_period_end, valid_until, plans)
+}
+
+fn fetch_billing_status(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    handle.update(|s, _tx| {
+        s.billing_status = "loading".into();
+        s.billing_error.clear();
+    });
+    match client.call_result("account.billingStatus", json!({})) {
+        Ok(Some(v)) => {
+            let (available, access, can_checkout, can_manage, cancel_at_period_end, valid_until, plans) =
+                parse_billing_status(&v);
+            handle.update(move |s, _tx| {
+                s.billing_status = "loaded".into();
+                s.billing_available = available;
+                s.billing_access = access;
+                s.billing_can_checkout = can_checkout;
+                s.billing_can_manage = can_manage;
+                s.billing_cancel_at_period_end = cancel_at_period_end;
+                s.billing_valid_until = valid_until;
+                s.billing_plans = plans;
+                s.billing_error.clear();
+            });
+        }
+        Ok(None) => {
+            handle.update(|s, _tx| {
+                s.billing_status = "error".into();
+                s.billing_error = "Empty billing response from server".into();
+            });
+        }
+        Err(err) => {
+            handle.update(move |s, _tx| {
+                s.billing_status = "error".into();
+                s.billing_error = err;
+            });
+        }
+    }
+}
+
+fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &str, payload: Value, ok_msg: &str) {
+    handle.update(|s, _tx| {
+        s.billing_busy = true;
+        s.billing_error.clear();
+    });
+    match client.call_result(tag, payload) {
+        Ok(Some(v)) => {
+            let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let _ = std::process::Command::new("open").arg(&url).spawn();
+                let msg = ok_msg.to_string();
+                handle.update(move |s, _tx| {
+                    s.billing_busy = false;
+                    s.billing_error.clear();
+                    s.toasts.push(crate::state::ToastRow {
+                        id: s.toasts.len() as u64 + 1,
+                        title: "Synara Alto (Pro)".into(),
+                        body: msg,
+                        provider_actions: false,
+                    });
+                });
+            } else {
+                handle.update(|s, _tx| {
+                    s.billing_busy = false;
+                    s.billing_error = "Invalid checkout redirect URL".into();
+                });
+            }
+        }
+        Ok(None) => {
+            handle.update(|s, _tx| {
+                s.billing_busy = false;
+                s.billing_error = "No redirect URL returned".into();
+            });
+        }
+        Err(err) => {
+            handle.update(move |s, _tx| {
+                s.billing_busy = false;
+                s.billing_error = err;
+            });
+        }
+    }
 }
 
 // upstream sort-aware rendering hooks: expose the ISO helpers to the view layer.

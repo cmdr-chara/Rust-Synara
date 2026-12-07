@@ -59,6 +59,13 @@ mod state {
     use rune::TextEdit;
     use serde_json::Value;
 
+    #[derive(Clone, Debug, Default)]
+    pub struct BillingPlan {
+        pub interval: String,
+        pub amount_minor: i64,
+        pub currency: String,
+    }
+
     pub struct ShellState {
         pub status: String,
         pub threads: Vec<ThreadRow>,
@@ -67,6 +74,17 @@ mod state {
         pub more_menu_open: bool,
         pub sidebar_surface_menu_open: bool,
         pub sidebar_search_open: bool,
+        pub sidebar_search_input: rune::TextEdit,
+        pub billing_status: String,
+        pub billing_available: bool,
+        pub billing_access: String,
+        pub billing_can_checkout: bool,
+        pub billing_can_manage: bool,
+        pub billing_cancel_at_period_end: bool,
+        pub billing_valid_until: String,
+        pub billing_plans: Vec<BillingPlan>,
+        pub billing_error: String,
+        pub billing_busy: bool,
         pub cr_sort_menu_open: bool,
         pub review_sort: String,
         pub review_kind_tab: String,
@@ -353,6 +371,17 @@ mod state {
                 more_menu_open: false,
                 sidebar_surface_menu_open: false,
                 sidebar_search_open: false,
+                sidebar_search_input: rune::TextEdit::default(),
+                billing_status: String::new(),
+                billing_available: false,
+                billing_access: "none".into(),
+                billing_can_checkout: false,
+                billing_can_manage: false,
+                billing_cancel_at_period_end: false,
+                billing_valid_until: String::new(),
+                billing_plans: Vec::new(),
+                billing_error: String::new(),
+                billing_busy: false,
                 cr_sort_menu_open: false,
                 review_sort: "newest".into(),
                 review_kind_tab: "all".into(),
@@ -1153,7 +1182,14 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             );
             // upstream: project threads nest under the project row in the
             // 32px glyph gutter (pl-8).
-            for t in s.threads.iter().filter(|t| t.project_id == p.id && !t.pinned) {
+            let q = s.sidebar_search_input.text.trim().to_ascii_lowercase();
+            for t in s.threads.iter().filter(|t| {
+                t.project_id == p.id
+                    && !t.pinned
+                    && (q.is_empty()
+                        || t.title.to_ascii_lowercase().contains(&q)
+                        || t.preview.to_ascii_lowercase().contains(&q))
+            }) {
                 let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
                 let tid = t.id.clone();
                 list = list.child(
@@ -1166,7 +1202,13 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         }
     }
     // upstream: pinned threads surface in their own "Pinned" section above Chats.
-    let pinned: Vec<&state::ThreadRow> = s.threads.iter().filter(|t| t.pinned).collect();
+    let q_pin = s.sidebar_search_input.text.trim().to_ascii_lowercase();
+    let pinned: Vec<&state::ThreadRow> = s.threads.iter().filter(|t| {
+        t.pinned
+            && (q_pin.is_empty()
+                || t.title.to_ascii_lowercase().contains(&q_pin)
+                || t.preview.to_ascii_lowercase().contains(&q_pin))
+    }).collect();
     if !pinned.is_empty() {
         list = list.child(
             row().key("pinned-header")
@@ -1333,6 +1375,45 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
         )
+        .child(if s.sidebar_search_open {
+            row().key("sidebar-search-bar")
+                .mx(12.0)
+                .mb(6.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .items_center()
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0)
+                        .color(sidebar_icon_muted),
+                )
+                .child(
+                    rune::text_input(&s.sidebar_search_input, type_::LABEL)
+                        .key("sidebar-search-input")
+                        .grow(1.0)
+                        .placeholder("Filter threads…", k.c.text_faint)
+                        .color(k.c.text_base)
+                        .on_edit(|s: &mut ShellState| &mut s.sidebar_search_input),
+                )
+                .child(if !s.sidebar_search_input.text.is_empty() {
+                    el().key("sidebar-search-clear")
+                        .role("button")
+                        .label("Clear search")
+                        .px(4.0)
+                        .child(text("\u{00d7}").font(type_::LABEL).color(k.c.text_muted))
+                        .on_press(|s: &mut ShellState| {
+                            s.sidebar_search_input = rune::TextEdit::default();
+                        })
+                } else {
+                    el().key("sidebar-search-clear-empty").w(0.0)
+                })
+                .into()
+        } else {
+            el().key("sidebar-search-closed").h(0.0)
+        })
         .child(list)
 }
 
@@ -5002,6 +5083,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                                 .on_press(|s: &mut ShellState| {
                                     s.surface = "settings".into();
                                     s.settings_section = "alto".into();
+                                    crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
                                 }),
                         ),
                 ),
@@ -5468,6 +5550,9 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             }
             nav = nav.child(rowel.on_press(move |s: &mut ShellState| {
                 s.settings_section = idstr.clone();
+                if idstr == "alto" {
+                    crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+                }
             }));
         }
     }
@@ -5536,7 +5621,11 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .color(k.c.text_muted),
                                 )
                                 .child(el().key("settings-gap").h(14.0))
-                                .child(settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows)),
+                                .child(if s.settings_section == "alto" {
+                                    settings_alto_body(s, k)
+                                } else {
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows)
+                                }),
                         ),
                 ),
         )
@@ -6537,43 +6626,6 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("Claude token totals use verifiable records. Older history and other providers are estimates.", k),
             ]))
             .into(),
-        "alto" => col().key("sb-alto")
-            .gap(8.0)
-            .child(set_subhead("Synara Alto (Pro)", k))
-            .child(set_card("sb-alto-intro", k, vec![
-                settings_caption("Everything on this computer stays free. Alto adds Remote, Synara Design, and Pro features so your agents can reach you anywhere.", k),
-                settings_row("Monthly", "$20 / month · Billed by Polar", k),
-                settings_row("Annual", "$16 / month · Save 20%", k),
-            ]))
-            .child(set_card("sb-alto-features", k, vec![
-                settings_row("Synara Design", "Visual canvas & design pages beside your chat", k),
-                settings_row("Remote & Devices", "Control agents from any computer or phone", k),
-                settings_row("Hubs", "Coordinated multi-repo workspaces", k),
-            ]))
-            .child(set_card("sb-alto-action", k, vec![
-                row().key("sb-alto-cta-row")
-                    .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .items_center()
-                    .child(text("Sign in to subscribe").font(type_::LABEL).color(k.c.text_base))
-                    .child(el().key("sb-alto-spacer").grow(1.0))
-                    .child(
-                        el().key("sb-alto-signin-btn")
-                            .role("button")
-                            .label("Sign in")
-                            .px(12.0)
-                            .py(5.0)
-                            .radius(8.0)
-                            .fill(k.c.text_base)
-                            .child(text("Sign in").font(type_::LABEL).color(k.c.bg_base))
-                            .on_press(|s: &mut ShellState| {
-                                s.account_popover_open = true;
-                            }),
-                    )
-                    .into(),
-            ]))
-            .into(),
         "accounts" => col().key("sb-accounts")
             .gap(4.0)
             .child(set_subhead("Accounts", k))
@@ -7109,6 +7161,237 @@ fn cr_sort_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+pub(crate) fn format_minor_price(amount_minor: i64, currency: &str) -> String {
+    let sym = match currency {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        _ => "",
+    };
+    let major = amount_minor / 100;
+    let minor = (amount_minor % 100).abs();
+    let num = if minor == 0 {
+        format!("{major}")
+    } else {
+        format!("{major}.{minor:02}")
+    };
+    if sym.is_empty() {
+        format!("{num} {currency}")
+    } else {
+        format!("{sym}{num}")
+    }
+}
+
+fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
+    let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
+    let mut plan_rows: Vec<El> = vec![
+        settings_caption(
+            "Everything on this computer stays free. Alto adds Remote, Synara Design, and Pro features so your agents can reach you anywhere.",
+            k,
+        ),
+    ];
+
+    if s.billing_status == "loading" {
+        plan_rows.push(settings_row("Plans", "Loading plans…", k));
+    } else if !s.billing_plans.is_empty() {
+        for plan in &s.billing_plans {
+            let interval = plan.interval.clone();
+            let title = if interval == "year" { "Annual" } else { "Monthly" };
+            let suffix = if interval == "year" { "/ year" } else { "/ month" };
+            let price = format!("{} {suffix} · Billed by Polar", format_minor_price(plan.amount_minor, &plan.currency));
+            let interval_click = interval.clone();
+            plan_rows.push(
+                row().key(format!("sb-alto-plan-{interval}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        col().key(format!("sb-alto-plan-{interval}-txt"))
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .child(text(price).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                    )
+                    .child(
+                        el().key(format!("sb-alto-sub-{interval}"))
+                            .role("button")
+                            .label(format!("Subscribe {title}"))
+                            .px(12.0)
+                            .py(5.0)
+                            .radius(8.0)
+                            .fill(k.c.text_base)
+                            .child(
+                                text(if s.billing_busy { "Opening…" } else { "Subscribe" }.to_string())
+                                    .font(type_::LABEL)
+                                    .color(k.c.bg_base),
+                            )
+                            .on_press(move |_s: &mut ShellState| {
+                                crate::commands::send(crate::commands::ShellCommand::BillingCheckout(interval_click.clone()));
+                            }),
+                    )
+                    .into(),
+            );
+        }
+    } else {
+        for (interval, title, desc) in [
+            ("month", "Monthly", "$20 / month · Billed by Polar"),
+            ("year", "Annual", "$16 / month · Save 20%"),
+        ] {
+            let interval_click = interval.to_string();
+            plan_rows.push(
+                row().key(format!("sb-alto-plan-{interval}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        col().key(format!("sb-alto-plan-{interval}-txt"))
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(text(title.to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .child(text(desc.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                    )
+                    .child(
+                        el().key(format!("sb-alto-sub-{interval}"))
+                            .role("button")
+                            .label(format!("Subscribe {title}"))
+                            .px(12.0)
+                            .py(5.0)
+                            .radius(8.0)
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_base)
+                            .child(
+                                text(if s.billing_busy { "Opening…" } else { "Subscribe" }.to_string())
+                                    .font(type_::LABEL)
+                                    .color(k.c.text_base),
+                            )
+                            .on_press(move |_s: &mut ShellState| {
+                                crate::commands::send(crate::commands::ShellCommand::BillingCheckout(interval_click.clone()));
+                            }),
+                    )
+                    .into(),
+            );
+        }
+    }
+
+    if !s.billing_error.is_empty() {
+        plan_rows.push(settings_row("Status", &s.billing_error, k));
+    }
+
+    let cta_row: El = if s.billing_access == "granted" {
+        let status_copy = if s.billing_valid_until.is_empty() {
+            "Synara Alto (Pro) is active".to_string()
+        } else if s.billing_cancel_at_period_end {
+            format!("Cancels on {}", s.billing_valid_until)
+        } else {
+            format!("Active · Renews {}", s.billing_valid_until)
+        };
+        row().key("sb-alto-cta-row")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .items_center()
+            .child(text(status_copy).font(type_::LABEL).color(k.c.text_base))
+            .child(el().key("sb-alto-spacer").grow(1.0))
+            .child(
+                el().key("sb-alto-manage-btn")
+                    .role("button")
+                    .label("Manage billing")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(k.c.text_base)
+                    .child(text("Manage billing").font(type_::LABEL).color(k.c.bg_base))
+                    .on_press(|_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::BillingPortal);
+                    }),
+            )
+            .into()
+    } else if !signed_in {
+        row().key("sb-alto-cta-row")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .items_center()
+            .child(text("Sign in to subscribe").font(type_::LABEL).color(k.c.text_base))
+            .child(el().key("sb-alto-spacer").grow(1.0))
+            .child(
+                el().key("sb-alto-refresh-btn")
+                    .role("button")
+                    .label("Refresh")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(k.c.layer_02)
+                    .child(text("Refresh").font(type_::LABEL).color(k.c.text_muted))
+                    .on_press(|_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+                    }),
+            )
+            .child(
+                el().key("sb-alto-signin-btn")
+                    .role("button")
+                    .label("Sign in")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(k.c.text_base)
+                    .child(text("Sign in").font(type_::LABEL).color(k.c.bg_base))
+                    .on_press(|s: &mut ShellState| {
+                        s.account_popover_open = true;
+                    }),
+            )
+            .into()
+    } else {
+        row().key("sb-alto-cta-row")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(if s.billing_status == "loaded" && !s.billing_available {
+                    "Billing is not configured on this server"
+                } else {
+                    "Check live subscription status"
+                })
+                .font(type_::LABEL)
+                .color(k.c.text_base),
+            )
+            .child(el().key("sb-alto-spacer").grow(1.0))
+            .child(
+                el().key("sb-alto-refresh-btn")
+                    .role("button")
+                    .label("Refresh status")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(k.c.text_base)
+                    .child(text("Refresh").font(type_::LABEL).color(k.c.bg_base))
+                    .on_press(|_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+                    }),
+            )
+            .into()
+    };
+
+    col().key("sb-alto")
+        .gap(8.0)
+        .child(set_subhead("Synara Alto (Pro)", k))
+        .child(set_card("sb-alto-intro", k, plan_rows))
+        .child(set_card("sb-alto-features", k, vec![
+            settings_row("Synara Design", "Visual canvas & design pages beside your chat", k),
+            settings_row("Remote & Devices", "Control agents from any computer or phone", k),
+            settings_row("Hubs", "Coordinated multi-repo workspaces", k),
+        ]))
+        .child(set_card("sb-alto-action", k, vec![cta_row]))
+        .into()
+}
+
 fn sidebar_surface_menu_overlay(s: &ShellState, k: &Kit) -> El {
     if !s.sidebar_surface_menu_open {
         return el().key("sidebar-surface-menu-none");
@@ -7169,6 +7452,7 @@ fn sidebar_surface_menu_overlay(s: &ShellState, k: &Kit) -> El {
                     s.surface = "settings".into();
                     s.settings_section = "alto".into();
                     s.sidebar_surface_menu_open = false;
+                    crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
                 }),
         );
     rune_kit::popover::anchored(
@@ -9047,6 +9331,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
                             .on_press(|s: &mut ShellState| {
                                 s.surface = "settings".into();
                                 s.settings_section = "alto".into();
+                                crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
                             }),
                     ),
             )

@@ -434,3 +434,124 @@ fn prop_motion_builders_and_headless_frame_layout() {
         status
     );
 }
+
+#[test]
+fn billing_status_parser_and_price_formatter() {
+    let raw = serde_json::json!({
+        "provider": "polar",
+        "environment": "production",
+        "available": true,
+        "access": "none",
+        "subscriptionStatus": null,
+        "validUntil": null,
+        "cancelAtPeriodEnd": false,
+        "checkedAt": "2026-12-07T22:00:00Z",
+        "canCheckout": true,
+        "canManage": false,
+        "plans": [
+            { "interval": "month", "amountMinor": 2000, "currency": "USD" },
+            { "interval": "year", "amountMinor": 19200, "currency": "USD" }
+        ]
+    });
+    let (avail, access, can_co, can_mgr, cancel, until, plans) = crate::commands::parse_billing_status(&raw);
+    assert!(avail);
+    assert_eq!(access, "none");
+    assert!(can_co);
+    assert!(!can_mgr);
+    assert!(!cancel);
+    assert!(until.is_empty());
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].interval, "month");
+    assert_eq!(plans[0].amount_minor, 2000);
+    assert_eq!(crate::format_minor_price(2000, "USD"), "$20");
+    assert_eq!(crate::format_minor_price(1999, "USD"), "$19.99");
+    assert_eq!(crate::format_minor_price(1500, "EUR"), "€15");
+    assert_eq!(crate::format_minor_price(500, "JPY"), "5 JPY");
+
+    // Malformed payload must never panic.
+    let (avail2, access2, _, _, _, _, plans2) = crate::commands::parse_billing_status(&serde_json::json!({}));
+    assert!(!avail2);
+    assert_eq!(access2, "none");
+    assert!(plans2.is_empty());
+}
+
+#[test]
+fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.sidebar_surface_menu_open = true;
+    s.sidebar_search_open = true;
+    s.sidebar_search_input = rune::TextEdit::new("ansi");
+    s.projects = vec![crate::state::ProjectRow {
+        id: "p1".into(),
+        name: "Rust-Synara".into(),
+        root: "/tmp/repo".into(),
+        kind: "project".into(),
+    }];
+    s.threads = vec![
+        crate::state::ThreadRow {
+            id: "t1".into(),
+            title: "Frontend 1:1 parity".into(),
+            project_id: "p1".into(),
+            preview: "layout".into(),
+            needs_you: false,
+            needs_reason: String::new(),
+            turn_status: "completed".into(),
+            time_display: "1m".into(),
+            provider: "claude".into(),
+            pinned: false,
+            has_worktree: false,
+            has_fork: false,
+            has_handoff: false,
+            has_pr: false,
+        },
+        crate::state::ThreadRow {
+            id: "t2".into(),
+            title: "Benchmark ANSI cache".into(),
+            project_id: "p1".into(),
+            preview: "166 ns".into(),
+            needs_you: false,
+            needs_reason: String::new(),
+            turn_status: "completed".into(),
+            time_display: "2m".into(),
+            provider: "claude".into(),
+            pinned: false,
+            has_worktree: false,
+            has_fork: false,
+            has_handoff: false,
+            has_pr: false,
+        },
+    ];
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+
+    assert!(rt.presented("sidebar-surface-menu").is_some(), "Synara v popover must render");
+    assert!(rt.presented("ssm-synara").is_some());
+    assert!(rt.presented("ssm-hubs").is_some());
+    assert!(rt.presented("ssm-alto").is_some());
+    assert!(rt.presented("sidebar-search-bar").is_some(), "sidebar search bar must render");
+    assert!(rt.presented("pnest-t1").is_none(), "non-matching thread must be filtered out");
+    assert!(rt.presented("pnest-t2").is_some(), "matching thread must stay visible");
+
+    // Now verify Settings › Synara Alto (Pro) with live Polar plans renders Subscribe buttons.
+    let mut s2 = crate::state::ShellState::default();
+    s2.dark_theme = true;
+    s2.tour_step = -1;
+    s2.surface = "settings".into();
+    s2.settings_section = "alto".into();
+    s2.billing_status = "loaded".into();
+    s2.billing_available = true;
+    s2.billing_can_checkout = true;
+    s2.billing_plans = vec![
+        crate::state::BillingPlan { interval: "month".into(), amount_minor: 2000, currency: "USD".into() },
+        crate::state::BillingPlan { interval: "year".into(), amount_minor: 19200, currency: "USD".into() },
+    ];
+    let mut rt2 = rune::Runtime::new(s2, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt2.frame(0.0);
+    rt2.frame(0.35);
+    assert!(rt2.presented("sb-alto").is_some());
+    assert!(rt2.presented("sb-alto-sub-month").is_some());
+    assert!(rt2.presented("sb-alto-sub-year").is_some());
+}
