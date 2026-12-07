@@ -181,7 +181,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .fill(t.chip_fill)
         .radius(9999.0)
         .child(plus_button(t))
-        .child(input_editor(s, t, "Do anything in Synara").grow(1.0))
+        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }).grow(1.0))
         .child(send_button(s, t));
     let strip = row().key("composer-strip")
         .w_full()
