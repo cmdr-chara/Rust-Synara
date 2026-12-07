@@ -65,6 +65,8 @@ mod state {
         pub projects: Vec<ProjectRow>,
         pub spaces: Vec<(String, String)>,
         pub more_menu_open: bool,
+        pub sidebar_surface_menu_open: bool,
+        pub sidebar_search_open: bool,
         pub cr_sort_menu_open: bool,
         pub review_sort: String,
         pub review_kind_tab: String,
@@ -349,6 +351,8 @@ mod state {
                 projects: Vec::new(),
                 spaces: Vec::new(),
                 more_menu_open: false,
+                sidebar_surface_menu_open: false,
+                sidebar_search_open: false,
                 cr_sort_menu_open: false,
                 review_sort: "newest".into(),
                 review_kind_tab: "all".into(),
@@ -1261,15 +1265,41 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .pb(8.0)
                 .gap(5.0)
                 .items_center()
-                .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
-                        .color(sidebar_icon_muted),
+                    row().key("sh-surface-btn")
+                        .role("button")
+                        .label("Switch sidebar surface")
+                        .gap(5.0)
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(6.0)
+                        .items_center()
+                        .hover_fill(k.c.layer_01)
+                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
+                                .color(sidebar_icon_muted),
+                        )
+                        .on_press(|s: &mut ShellState| {
+                            s.sidebar_surface_menu_open = !s.sidebar_surface_menu_open;
+                        }),
                 )
                 .child(el().key("sh-spacer").grow(1.0))
                 .child(
-                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0)
-                        .color(sidebar_icon_muted),
+                    el().key("sh-search-btn")
+                        .role("button")
+                        .label("Search threads")
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(6.0)
+                        .hover_fill(k.c.layer_01)
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0)
+                                .color(if s.sidebar_search_open { k.c.text_base } else { sidebar_icon_muted }),
+                        )
+                        .on_press(|s: &mut ShellState| {
+                            s.sidebar_search_open = !s.sidebar_search_open;
+                        }),
                 )
                 .child(el().key("sh-gap").w(8.0))
                 .child(
@@ -4968,7 +4998,11 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                                     text("Upgrade to Alto (Pro)".to_string())
                                         .font(type_::LABEL)
                                         .color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
-                                ),
+                                )
+                                .on_press(|s: &mut ShellState| {
+                                    s.surface = "settings".into();
+                                    s.settings_section = "alto".into();
+                                }),
                         ),
                 ),
         )
@@ -5320,6 +5354,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         ("", &[
             ("profile", "Profile", "Your stats.", &crate::central_icons::CI_USER, false),
             ("accounts", "Accounts", "Agent sign-ins.", &crate::central_icons::CI_PEOPLE_ID_CARD, false),
+            ("alto", "Synara Alto (Pro)", "Remote, Design, and Pro plan.", &crate::central_icons::CI_SHIELD, false),
         ]),
         ("Synara", &[
             ("general", "General", "Defaults for new chats, power, time, and getting started.", &crate::central_icons::CI_SETTINGS_GEAR_4, false),
@@ -6502,6 +6537,43 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("Claude token totals use verifiable records. Older history and other providers are estimates.", k),
             ]))
             .into(),
+        "alto" => col().key("sb-alto")
+            .gap(8.0)
+            .child(set_subhead("Synara Alto (Pro)", k))
+            .child(set_card("sb-alto-intro", k, vec![
+                settings_caption("Everything on this computer stays free. Alto adds Remote, Synara Design, and Pro features so your agents can reach you anywhere.", k),
+                settings_row("Monthly", "$20 / month · Billed by Polar", k),
+                settings_row("Annual", "$16 / month · Save 20%", k),
+            ]))
+            .child(set_card("sb-alto-features", k, vec![
+                settings_row("Synara Design", "Visual canvas & design pages beside your chat", k),
+                settings_row("Remote & Devices", "Control agents from any computer or phone", k),
+                settings_row("Hubs", "Coordinated multi-repo workspaces", k),
+            ]))
+            .child(set_card("sb-alto-action", k, vec![
+                row().key("sb-alto-cta-row")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .items_center()
+                    .child(text("Sign in to subscribe").font(type_::LABEL).color(k.c.text_base))
+                    .child(el().key("sb-alto-spacer").grow(1.0))
+                    .child(
+                        el().key("sb-alto-signin-btn")
+                            .role("button")
+                            .label("Sign in")
+                            .px(12.0)
+                            .py(5.0)
+                            .radius(8.0)
+                            .fill(k.c.text_base)
+                            .child(text("Sign in").font(type_::LABEL).color(k.c.bg_base))
+                            .on_press(|s: &mut ShellState| {
+                                s.account_popover_open = true;
+                            }),
+                    )
+                    .into(),
+            ]))
+            .into(),
         "accounts" => col().key("sb-accounts")
             .gap(4.0)
             .child(set_subhead("Accounts", k))
@@ -7035,6 +7107,78 @@ fn cr_sort_menu_overlay(s: &ShellState, k: &Kit) -> El {
         rune_kit::Placement::BottomEnd,
         4.0,
     )
+}
+
+fn sidebar_surface_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    if !s.sidebar_surface_menu_open {
+        return el().key("sidebar-surface-menu-none");
+    }
+    let item = |key: &str, title: &str, desc: &str, active: bool| {
+        row().key(key)
+            .role("button")
+            .label(title.to_string())
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(8.0)
+            .radius(8.0)
+            .items_center()
+            .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+            .hover_fill(k.c.layer_02)
+            .child(
+                col().key(format!("{key}-copy"))
+                    .grow(1.0)
+                    .gap(2.0)
+                    .child(text(title.to_string()).font(rune::TextStyle::new(13.5, 500.0)).color(k.c.text_base))
+                    .child(text(desc.to_string()).font(rune::TextStyle::new(11.5, 400.0)).color(k.c.text_muted)),
+            )
+            .child(if active {
+                text("\u{2713}".to_string()).font(type_::LABEL).color(k.c.text_base)
+            } else {
+                el().key(format!("{key}-chk-empty")).w(10.0)
+            })
+    };
+    let panel = motion::popover_motion(
+        col().key("sidebar-surface-menu")
+            .w(248.0)
+            .px(5.0)
+            .py(5.0)
+            .gap(2.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    )
+        .child(
+            item("ssm-synara", "Synara", "Build, debug, ship", s.surface == "chat")
+                .on_press(|s: &mut ShellState| {
+                    s.surface = "chat".into();
+                    s.sidebar_surface_menu_open = false;
+                }),
+        )
+        .child(
+            item("ssm-hubs", "Hubs", "Coordinated across repos", s.surface == "hubs")
+                .on_press(|s: &mut ShellState| {
+                    s.surface = "hubs".into();
+                    s.sidebar_surface_menu_open = false;
+                }),
+        )
+        .child(el().key("ssm-div").w_full().h(1.0).fill(k.c.border_base))
+        .child(
+            item("ssm-alto", "Synara Alto (Pro)", "Design, Remote & Pro plan", s.surface == "settings" && s.settings_section == "alto")
+                .on_press(|s: &mut ShellState| {
+                    s.surface = "settings".into();
+                    s.settings_section = "alto".into();
+                    s.sidebar_surface_menu_open = false;
+                }),
+        );
+    el().key("sidebar-surface-menu-backdrop")
+        .w_full()
+        .h_full()
+        .on_press(|s: &mut ShellState| {
+            s.sidebar_surface_menu_open = false;
+        })
+        .child(panel.pin(Some(60.0), Some(84.0), None, None))
+        .into()
 }
 
 fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
@@ -8444,6 +8588,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
     let more = more_menu_overlay(s, &k);
+    let surface_menu = sidebar_surface_menu_overlay(s, &k);
     let runtime = runtime_menu_overlay(s, &k);
     let extras = extras_menu_overlay(s, &k);
     let account = account_popover(s, &k);
@@ -8458,7 +8603,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
+    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -8899,7 +9044,11 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
                                 text("Upgrade to Alto (Pro)".to_string())
                                     .font(type_::LABEL)
                                     .color(crate::theme::c("#0e0e0e")),
-                            ),
+                            )
+                            .on_press(|s: &mut ShellState| {
+                                s.surface = "settings".into();
+                                s.settings_section = "alto".into();
+                            }),
                     ),
             )
             .into(),
@@ -9260,6 +9409,8 @@ fn main() {
             let mut closed = false;
             if s.picker_open { s.picker_open = false; closed = true; }
             if s.more_menu_open { s.more_menu_open = false; closed = true; }
+            if s.sidebar_surface_menu_open { s.sidebar_surface_menu_open = false; closed = true; }
+            if s.sidebar_search_open { s.sidebar_search_open = false; closed = true; }
             if s.runtime_menu_open { s.runtime_menu_open = false; closed = true; }
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
             if s.account_popover_open { s.account_popover_open = false; closed = true; }
