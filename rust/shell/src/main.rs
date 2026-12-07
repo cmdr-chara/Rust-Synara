@@ -4939,7 +4939,7 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                                 .font(rune::TextStyle::new(14.0, 600.0).lh(21.0))
                                 .color(k.c.text_base),
                         )
-                        .child(el().key("design-gap-td").h(4.0))
+                        .child(el().key("design-gap-td").h(0.0))
                         .child(
                             text("Design with your agents beside the chat. Your\ndesigns stay saved and come back when Alto\n(Pro) is active on this computer\u{2019}s account.".to_string())
                                 .font(rune::TextStyle::new(13.0, 400.0).lh(17.9))
