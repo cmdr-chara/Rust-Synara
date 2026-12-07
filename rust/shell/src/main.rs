@@ -243,6 +243,7 @@ mod state {
         pub id: String,
         pub name: String,
         pub root: String,
+        pub kind: String,
     }
 
     #[derive(Clone)]
@@ -778,6 +779,11 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            kind: r
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("project")
+                                .to_string(),
                         })
                     })
                     .collect()
@@ -1071,7 +1077,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     .color(k.c.text_faint),
             ),
     );
-    if s.projects.is_empty() {
+    let sidebar_projects: Vec<_> = s.projects.iter().filter(|p| p.kind == "project").collect();
+    if sidebar_projects.is_empty() {
         list = list.child(
             row().key("projects-empty")
                 .w_full()
@@ -1084,7 +1091,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 ),
         );
     } else {
-        for p in &s.projects {
+        for p in &sidebar_projects {
             list = list.child(
                 row().key(format!("proj-row-{}", p.id))
                     .w_full()
@@ -1450,7 +1457,9 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
 fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // upstream empty-state: full-bleed dithered temple backdrop, centered logo
     // glyph + project-aware prompt.
-    let project = s.projects.first().map(|p| p.name.clone());
+    // upstream: the prompt names the active workspace project — pseudo-projects
+    // (kind "chat"/"group" backing threads and bots) never qualify.
+    let project = s.projects.iter().find(|p| p.kind == "project").map(|p| p.name.clone());
     let question = match project.as_deref() {
         Some(name) if !name.is_empty() => format!("What should we do in {name}?"),
         _ => "What should we work on?".to_string(),
@@ -2801,11 +2810,11 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
         .child(
             row().key("inbox-grid")
                 .w_full()
-                .gap(12.0)
+                .gap(18.0)
                 .items_start()
                 .child(
                     col().key("inbox-left-col")
-                        .w(300.0)
+                        .w(342.0)
                         .gap(12.0)
                         .child(inbox_threads_card(s, k))
                         .child(
@@ -2885,13 +2894,21 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(
                                     el().key("inbox-recap-text").child({
                                         let fmt_tokens = |n: i64| -> String {
-                                            if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
+                                            if n >= 1000 {
+                                                let v = n as f64 / 1000.0;
+                                                let r = (v * 10.0).round() / 10.0;
+                                                if r == r.trunc() { format!("{}k", r as i64) } else { format!("{r:.1}k") }
+                                            } else { format!("{n}") }
                                         };
                                         // upstream digest copy: composed sentences — prompts across chats with a
                                         // yesterday delta, where the work went, agent time with failures.
                                         let bold = type_::BODY;
                                         let fmt_tokens = |n: i64| -> String {
-                                            if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
+                                            if n >= 1000 {
+                                                let v = n as f64 / 1000.0;
+                                                let r = (v * 10.0).round() / 10.0;
+                                                if r == r.trunc() { format!("{}k", r as i64) } else { format!("{r:.1}k") }
+                                            } else { format!("{n}") }
                                         };
                                         let plural = |n: i64, one: &str, many: &str| -> String {
                                             if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
@@ -2899,7 +2916,10 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         let mut sentence = String::new();
                                         if s.recap_today_prompts == 0 && s.recap_today_tokens == 0 {
                                             if s.recap_yesterday_prompts > 0 {
-                                                let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
+                                                let model_bit = {
+                                                    let m = if s.recap_top_model.is_empty() { "Adaptive" } else { s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model) };
+                                                    format!(", mostly with **{m}**.")
+                                                };
                                                 sentence = format!(
                                                     "Nothing ran yet today. Yesterday you sent **{}** and used **{} tokens**{}",
                                                     plural(s.recap_yesterday_prompts, "prompt", "prompts"),
@@ -2971,11 +2991,12 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                                 }
                                             }
                                         }
-                                        el().key("inbox-recap-md").w(900.0).child(
+                                        el().key("inbox-recap-md").w_full().child(
                                             text(plain)
-                                                .font(rune::TextStyle::new(20.0, 400.0))
+                                                .font(rune::TextStyle { size: 20.0, weight: 400.0, line_height: 32.0, ..rune::TextStyle::new(20.0, 400.0) })
                                                 .color(k.c.text_muted)
                                                 .spans(spans)
+                                                .w(650.0)
                                                 .wrap(),
                                         ).into()
                                     }),
@@ -2987,7 +3008,11 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                             {
                             if s.recap_today_prompts == 0 {
                                 // upstream empty-day: "Yesterday you used" + "Left on Devin, weekly" tiles only
-                                let yt = if s.recap_yesterday_tokens >= 1000 { format!("{}k tokens", s.recap_yesterday_tokens / 1000) } else { format!("{} tokens", s.recap_yesterday_tokens) };
+                                let yt = if s.recap_yesterday_tokens >= 1000 {
+                                    let v = s.recap_yesterday_tokens as f64 / 1000.0;
+                                    let r = (v * 10.0).round() / 10.0;
+                                    if r == r.trunc() { format!("{}k tokens", r as i64) } else { format!("{r:.1}k tokens") }
+                                } else { format!("{} tokens", s.recap_yesterday_tokens) };
                                 let detail = if s.recap_yesterday_prompts == 0 { "No prompts".to_string() } else { format!("{} prompts, mostly {}", s.recap_yesterday_prompts, if s.recap_top_model.is_empty() { "Adaptive".to_string() } else { s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model).to_string() }) };
                                 col().key("inbox-tile-grid")
                                     .w_full()
@@ -3097,7 +3122,7 @@ fn inbox_tile(key: &str, lead: String, value: String, detail: String, k: &Kit) -
     col().key(key.to_string())
         .grow(1.0)
         .w_full()
-        .h(104.0)
+        .h(115.0)
         .px(16.0)
         .py(14.0)
         .justify_between()
@@ -4986,15 +5011,16 @@ fn synbot_surface(k: &Kit) -> El {
         .child(
             row().key("synbot-transcript-row")
                 .w_full()
+                .center()
                 .child(
                     col().key("synbot-col")
-                        .w_full()
-                        .px(24.0)
+                        .w(736.0)
+                        .px(20.0)
                         .gap(4.0)
                         .child(
                             row().key("synbot-intro-ts-row")
                                 .w_full()
-                                .justify_end()
+                                .justify_center()
                                 .child(
                                     text("3:47 AM".to_string())
                                         .font(type_::MONO_CAPTION)
@@ -5022,7 +5048,7 @@ fn synbot_surface(k: &Kit) -> El {
         .child(
             row().key("synbot-composer-row")
                 .w_full()
-                .px(24.0)
+                .center()
                 .pb(14.0)
                 .child(
                     row().key("synbot-composer")

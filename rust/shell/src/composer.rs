@@ -331,7 +331,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
 
     // upstream home composer: a slim project-chip card sits above the input
     // card — folder icon plus "Work in a project" or the picked project and path.
-    let proj0 = s.projects.first().map(|p| (p.name.clone(), p.root.clone()));
+    // upstream: the composer chip targets the active workspace project —
+    // pseudo-projects (kind chat/group) never qualify.
+    let proj0 = s.projects.iter().find(|p| p.kind == "project").map(|p| (p.name.clone(), p.root.clone()));
     let (pname, _proot) = proj0.clone().unwrap_or_default();
     let proj_chip = row().key("composer-projchip")
         .w_full()
