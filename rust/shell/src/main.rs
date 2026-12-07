@@ -1912,11 +1912,10 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
         );
     }
     col().key("transcript")
-        .fill(k.c.bg_base)
+        .shrink()
         .min_h(0.0)
         .w_full()
         .items_center()
-        .shrink()
         .scroll(rune::ScrollSpec::stick_bottom())
         .child(col().key("transcript-column").w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
@@ -8147,12 +8146,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
-                col().key("transcript-col")
-                    .shrink()
-                    .min_h(0.0)
-                    .w_full()
-                    .child(transcript(s, &k))
-                    .into()
+                transcript(s, &k)
             } else {
                 hero(s, &k)
             })
@@ -8172,6 +8166,11 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 )
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
+                        })
+                        .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
+                            el().key("thread-spacer").grow(1.0).min_h(0.0).into()
+                        } else {
+                            el().key("thread-spacer-none").h(0.0).into()
                         })
                         .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                             composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
@@ -8246,6 +8245,23 @@ pub fn system_dark_mode() -> bool {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--probe") {
+        let mut s = ShellState::default();
+        s.surface = "chat".into();
+        s.selected_thread = Some("t1".into());
+        s.messages = vec![
+            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into() },
+            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into() },
+        ];
+        s.working = true;
+        let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        for key in ["root","body","right-of-rail","below-tabs","content-card","main","transcript","transcript-column","transcript-list","composer-wrap","composer-column","composer-surface","msg-0-bubble","statusbar-empty"] {
+            println!("{key}: {:?}", rt.presented(key).map(|p| p.0));
+        }
+        return;
+    }
 
     let spec = AppSpec::<ShellState> {
         scenes: &[("default", |_| {})],
