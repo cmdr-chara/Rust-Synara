@@ -46,6 +46,8 @@ pub enum ShellCommand {
     FetchBillingStatus,
     BillingCheckout(String),
     BillingPortal,
+    CanvasList,
+    CanvasGet(String),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -834,6 +836,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchBillingStatus => fetch_billing_status(&client, &handle),
                 ShellCommand::BillingCheckout(interval) => billing_redirect(&client, &handle, "account.billingCheckout", json!({ "interval": interval }), "Opened checkout in browser"),
                 ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
+                ShellCommand::CanvasList => canvas_list(&client, &handle),
+                ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::TerminalOpen => terminal_open(&client, &handle),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data) => {
@@ -1390,6 +1394,47 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
             handle.update(move |s, _tx| {
                 s.billing_busy = false;
                 s.billing_error = err;
+            });
+        }
+    }
+}
+
+fn canvas_list(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    match client.call_result("canvas.list", json!({})) {
+        Ok(Some(v)) => {
+            let works = crate::design_canvas::parse_canvas_list(&v);
+            let first_id = works.first().map(|w| w.id.clone());
+            handle.update(move |s, _tx| {
+                s.canvas.pro_locked = false;
+                if !works.is_empty() {
+                    s.canvas.works = works;
+                }
+            });
+            if let Some(wid) = first_id {
+                canvas_get(client, handle, wid);
+            }
+        }
+        Err(err) if err.contains("PRO_REQUIRED") => {
+            handle.update(|s, _tx| {
+                s.canvas.pro_locked = true;
+            });
+        }
+        _ => {}
+    }
+}
+
+fn canvas_get(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: String) {
+    if let Ok(Some(v)) = client.call_result("canvas.get", json!({ "id": id })) {
+        if let Some((title, pages)) = crate::design_canvas::parse_canvas_work(&v) {
+            handle.update(move |s, _tx| {
+                s.canvas.active_work_id = id;
+                s.canvas.active_work_title = title;
+                if !pages.is_empty() {
+                    s.canvas.pages = pages;
+                    s.canvas.active_page_idx = 0;
+                    s.canvas.selected_frame_id =
+                        s.canvas.pages[0].frames.first().map(|f| f.id.clone());
+                }
             });
         }
     }

@@ -555,3 +555,68 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
     assert!(rt2.presented("sb-alto-sub-month").is_some());
     assert!(rt2.presented("sb-alto-sub-year").is_some());
 }
+
+#[test]
+fn design_canvas_camera_parser_and_headless_editor_render() {
+    use crate::design_canvas::{
+        DesignViewport, fit_design_canvas, parse_canvas_list, parse_canvas_work, zoom_design_canvas,
+    };
+
+    // Camera zoom invariants: anchor point stays invariant in world space & zoom stays clamped.
+    let vp = DesignViewport { x: 40.0, y: 50.0, zoom: 1.0 };
+    let z2 = zoom_design_canvas(&vp, 140.0, 150.0, 2.0);
+    assert!((z2.zoom - 2.0).abs() < 1e-6);
+    assert!((z2.x - (-60.0)).abs() < 1e-6);
+    assert!((z2.y - (-50.0)).abs() < 1e-6);
+    let clamped = zoom_design_canvas(&vp, 0.0, 0.0, 999.0);
+    assert_eq!(clamped.zoom, 8.0);
+    let clamped_min = zoom_design_canvas(&vp, 0.0, 0.0, -5.0);
+    assert_eq!(clamped_min.zoom, 0.05);
+
+    // Parser round-trip against upstream canvas.list / canvas.get shapes.
+    let works = parse_canvas_list(&serde_json::json!({
+        "works": [{ "id": "w1", "title": "Landing", "pageCount": 2, "frameCount": 3 }]
+    }));
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].title, "Landing");
+    let (title, pages) = parse_canvas_work(&serde_json::json!({
+        "work": {
+            "title": "Landing",
+            "pages": [{
+                "id": "p1",
+                "title": "Home",
+                "viewport": { "x": 10.0, "y": 20.0, "zoom": 0.75 },
+                "frames": [{
+                    "id": "f1",
+                    "title": "Hero",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "width": 400.0,
+                    "height": 300.0,
+                    "revision": 1,
+                    "style": "background:#161616;",
+                    "layers": { "roots": [], "nodes": [] }
+                }]
+            }]
+        }
+    })).expect("valid work parses");
+    assert_eq!(title, "Landing");
+    assert_eq!(pages.len(), 1);
+    let fit = fit_design_canvas(&pages[0].frames, 800.0, 600.0, 48.0);
+    assert!(fit.zoom >= 0.05 && fit.zoom <= 1.5);
+
+    // Headless render of the full Synara Design editor surface.
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "design".into();
+    s.canvas.unlocked_local = true;
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert!(rt.presented("design-editor").is_some());
+    assert!(rt.presented("dc-frame-frame-hero").is_some());
+    assert!(rt.presented("dc-frame-frame-card").is_some());
+    assert!(rt.presented("dc-inspector").is_some());
+    assert!(rt.presented("dc-floating-toolbar").is_some());
+}

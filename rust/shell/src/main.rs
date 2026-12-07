@@ -8,6 +8,7 @@ mod provider_icons;
 mod rail_icons;
 mod logo;
 mod composer;
+mod design_canvas;
 mod motion;
 mod picker;
 mod theme;
@@ -85,6 +86,7 @@ mod state {
         pub billing_plans: Vec<BillingPlan>,
         pub billing_error: String,
         pub billing_busy: bool,
+        pub canvas: crate::design_canvas::CanvasEditorState,
         pub cr_sort_menu_open: bool,
         pub review_sort: String,
         pub review_kind_tab: String,
@@ -382,6 +384,7 @@ mod state {
                 billing_plans: Vec::new(),
                 billing_error: String::new(),
                 billing_busy: false,
+                canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 cr_sort_menu_open: false,
                 review_sort: "newest".into(),
                 review_kind_tab: "all".into(),
@@ -5001,7 +5004,10 @@ fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
 }
 
 
-fn design_surface(dark: bool, k: &Kit) -> El {
+fn design_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
+    if s.billing_access == "granted" || s.canvas.unlocked_local {
+        return crate::design_canvas::design_editor_surface(s, k);
+    }
     // upstream /canvas: empty state bottom-centered — palette glyph in a rounded
     // square, bold Alto (Pro) line, caption, black upgrade button. no sidebar.
     col().key("design")
@@ -5068,23 +5074,48 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                         )
                         .child(el().key("design-gap2").h(14.0))
                         .child(
-                            el().key("design-upgrade")
-                                .role("button")
-                                .label("Upgrade to Alto (Pro)".to_string())
-                                .px(12.0)
-                                .py(5.0)
-                                .radius(10.0)
-                                .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
+                            row().key("design-actions")
+                                .gap(8.0)
+                                .items_center()
                                 .child(
-                                    text("Upgrade to Alto (Pro)".to_string())
-                                        .font(type_::LABEL)
-                                        .color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
+                                    el().key("design-upgrade")
+                                        .role("button")
+                                        .label("Upgrade to Alto (Pro)".to_string())
+                                        .px(12.0)
+                                        .py(5.0)
+                                        .radius(10.0)
+                                        .fill(crate::theme::c(if dark { "#f5f5f5" } else { "#0e0e0e" }))
+                                        .child(
+                                            text("Upgrade to Alto (Pro)".to_string())
+                                                .font(type_::LABEL)
+                                                .color(crate::theme::c(if dark { "#0e0e0e" } else { "#f5f5f5" })),
+                                        )
+                                        .on_press(|s: &mut ShellState| {
+                                            s.surface = "settings".into();
+                                            s.settings_section = "alto".into();
+                                            crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+                                        }),
                                 )
-                                .on_press(|s: &mut ShellState| {
-                                    s.surface = "settings".into();
-                                    s.settings_section = "alto".into();
-                                    crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
-                                }),
+                                .child(
+                                    el().key("design-open-local")
+                                        .role("button")
+                                        .label("Open local canvas".to_string())
+                                        .px(12.0)
+                                        .py(5.0)
+                                        .radius(10.0)
+                                        .fill(k.c.layer_01)
+                                        .border(1.0, k.c.border_base)
+                                        .hover_fill(k.c.layer_02)
+                                        .child(
+                                            text("Open local canvas".to_string())
+                                                .font(type_::LABEL)
+                                                .color(k.c.text_muted),
+                                        )
+                                        .on_press(|s: &mut ShellState| {
+                                            s.canvas.unlocked_local = true;
+                                            crate::commands::send(crate::commands::ShellCommand::CanvasList);
+                                        }),
+                                ),
                         ),
                 ),
         )
@@ -9470,7 +9501,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
             "codereview" => codereview_surface(s, &k),
             "automations" => automations_surface(s, s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
-            "design" => design_surface(s.dark_theme, &k),
+            "design" => design_surface(s, s.dark_theme, &k),
             "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
             other => placeholder_surface(other, &k),
@@ -9658,6 +9689,10 @@ fn main() {
         s_alto.surface = "settings".into();
         s_alto.settings_section = "alto".into();
         save("settings-alto-dark", s_alto);
+        let mut s_design_ed = base(true);
+        s_design_ed.surface = "design".into();
+        s_design_ed.canvas.unlocked_local = true;
+        save("design-editor-dark", s_design_ed);
         return;
     }
 
