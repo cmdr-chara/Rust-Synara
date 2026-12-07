@@ -372,12 +372,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     let proj_chip = row().key("composer-projchip")
         .w_full()
         .h(38.0)
-        .px(12.0)
+        .px(14.0)
         .gap(8.0)
         .items_center()
-        .fill(t.card)
-        .border(1.0, t.border)
-        .radius(12.0)
         .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
         .child(
             text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
@@ -399,16 +396,16 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         });
     col().key("composer-column")
         .w_full()
-        .child(proj_chip)
-        .child(el().key("composer-chip-gap").h(8.0))
         .child(
             col().key("composer-surface")
                 .w_full()
                 .fill(t.card)
                 .border(1.0, t.border)
                 .radius(COMPOSER_RADIUS)
+                .child(proj_chip)
+                .child(el().key("composer-proj-divider").w_full().h(1.0).fill(t.border))
                 .child(attach_row)
-        .child(editor)
+                .child(editor)
                 .child(footer),
         )
 }

@@ -1300,19 +1300,20 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 }
 
 fn rail(s: &ShellState, k: &Kit) -> El {
-    // upstream far-left narrow icon rail
-    let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    // upstream far-left narrow icon rail (aligned below 36px top chrome bar)
+    let chrome_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#f7f7f7" });
     let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
-        .py(8.0)
+        .pt(42.0)
+        .pb(8.0)
         .gap(6.0)
         .items_center()
         .fill(chrome_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base);
-    // upstream rail: home, threads, folder, pin, branch, kanban, activity;
-    // bottom cluster: settings, help, account. Best-match glyphs from the kit.
-    let top: [&'static rune::Icon; 10] = [
+    // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
+    // bottom cluster: help, account.
+    let top: [&'static rune::Icon; 9] = [
         &rail_icons::RAIL_HOME,
         &rail_icons::RAIL_INBOX,
         &rail_icons::RAIL_CANVAS,
@@ -1321,10 +1322,10 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         &rail_icons::RAIL_CODEREVIEW,
         &rail_icons::RAIL_AUTOMATIONS,
         &rail_icons::RAIL_HUBS,
-        &rail_icons::RAIL_SYNBOT,
         &rail_icons::RAIL_MORE,
     ];
-    let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "synbot", "more"];
+    let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
+    let any_auto_running = s.automations.iter().any(|a| a.status == "running");
     for (i, ic) in top.iter().enumerate() {
         let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
         let active = s.surface == surface;
@@ -1341,9 +1342,8 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .press_scale(0.95)
                 .press_motion(motion::press_in(), motion::press_out())
                 .child(rune::icon(*ic, 19.0).color(if active { k.c.text_base } else { k.c.text_muted }))
-                .child(if surface == "automations" {
-                    // upstream: the automations rail glyph carries a small coral
-                    // activity dot at its top-right corner.
+                .child(if surface == "automations" && any_auto_running {
+                    // upstream: coral activity dot only when an automation is actively running
                     el().key("rail-auto-dot")
                         .pin(None, Some(5.0), Some(5.0), None)
                         .w(5.0)
@@ -1773,29 +1773,30 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 ),
         );
     }
-    // upstream top-right cluster: layout/panel toggles; the last one toggles
-    // the Environment panel (upstream: environment icon button).
-    let icons: [&'static rune::Icon; 3] = [
-        &rune_theme_opencode::icons::LAYOUT_LEFT_PARTIAL,
-        &rune_theme_opencode::icons::LAYOUT_BOTTOM_PARTIAL,
-        &rune_theme_opencode::icons::LAYOUT_RIGHT_PARTIAL,
-    ];
-    for (i, ic) in icons.iter().enumerate() {
-        let toggle = i == 2;
-        bar = bar.child(
-            el().key(format!("tab-right-{i}"))
-                .role("button")
-                .label(if toggle { "Toggle environment panel" } else { "Panel" })
-                .size(24.0, 24.0)
-                .center()
-                .radius(6.0)
-                .child(rune::icon(*ic, 13.0).color(k.c.text_muted))
-                .on_press(move |s: &mut ShellState| {
-                    if toggle {
-                        s.env_panel_open = !s.env_panel_open;
-                    }
-                }),
-        );
+    // upstream top-right cluster: layout/panel toggles only on chat/synbot surfaces.
+    if s.surface == "chat" || s.surface == "synbot" {
+        let icons: [&'static rune::Icon; 3] = [
+            &rune_theme_opencode::icons::LAYOUT_LEFT_PARTIAL,
+            &rune_theme_opencode::icons::LAYOUT_BOTTOM_PARTIAL,
+            &rune_theme_opencode::icons::LAYOUT_RIGHT_PARTIAL,
+        ];
+        for (i, ic) in icons.iter().enumerate() {
+            let toggle = i == 2;
+            bar = bar.child(
+                el().key(format!("tab-right-{i}"))
+                    .role("button")
+                    .label(if toggle { "Toggle environment panel" } else { "Panel" })
+                    .size(24.0, 24.0)
+                    .center()
+                    .radius(6.0)
+                    .child(rune::icon(*ic, 13.0).color(k.c.text_muted))
+                    .on_press(move |s: &mut ShellState| {
+                        if toggle {
+                            s.env_panel_open = !s.env_panel_open;
+                        }
+                    }),
+            );
+        }
     }
     bar
 }
@@ -2856,7 +2857,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         .py(12.0)
                         .gap(4.0)
                         .radius(16.0)
-                        .fill(if s.dark_theme { k.c.layer_01 } else { crate::theme::c("#f6f6f6") })
+                        .fill(if s.dark_theme { crate::theme::c("#141414") } else { crate::theme::c("#f6f6f6") })
+                        .border(1.0, if s.dark_theme { crate::theme::c("#ffffff08") } else { k.c.border_base })
                         .child(
                             row().key("inbox-tabs")
                                 .w_full()
@@ -2915,7 +2917,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .px(20.0)
                                 .py(18.0)
                                 .radius(16.0)
-                                .fill(k.c.layer_02)
+                                .fill(if s.dark_theme { crate::theme::c("#141414") } else { k.c.layer_02 })
+                                .border(1.0, if s.dark_theme { crate::theme::c("#ffffff08") } else { k.c.border_base })
                                 .child(
                                     text("Nothing ran yet today. This fills in as your agents work.".to_string())
                                         .font(rune::TextStyle::new(14.0, 400.0))
@@ -3576,7 +3579,8 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     col().key("cr-empty")
                         .w_full()
                         .grow(1.0)
-                        .center()
+                        .pt(76.0)
+                        .items_center()
                         .gap(6.0)
                         .child(
                             text("No projects yet")
@@ -4192,7 +4196,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                     col().key("cr-main-inner")
                         .items_center()
                         .gap(6.0)
-                        .child(rune::icon(&rune_theme_opencode::icons::BRANCH, 20.0).color(k.c.text_faint))
+                        .child(rune::icon(&rail_icons::RAIL_CODEREVIEW, 22.0).color(k.c.text_faint))
                         .child(text("Select a pull request or issue").font(display_font(17.0)).color(k.c.text_base))
                         .child(
                             text("Choose one from the sidebar to review it")
@@ -4789,7 +4793,7 @@ fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
             "Automations",
             "Pick an automation in the panel to see its runs, or schedule a new one.",
             Some("New automation"),
-            false,
+            true,
             dark,
             k,
         );
@@ -9009,9 +9013,9 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
     // sidebar is #151515 and every content surface lives inside a rounded-top
     // card #111111 with a 1px #262626 border, flush with the window bottom.
-    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    let chrome = crate::theme::c(if s.dark_theme { "#151515" } else { "#f7f7f7" });
     let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
-    let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
+    let card_border = crate::theme::c(if s.dark_theme { "#222222" } else { "#e0e0e0" });
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
