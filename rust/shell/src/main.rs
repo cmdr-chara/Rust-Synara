@@ -2480,7 +2480,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .items_center()
                                 .child(text("Your day so far".to_string()).font(type_::LABEL).color(k.c.text_base))
                                 .child(el().key("inbox-day-sec-spacer").grow(1.0))
-                                .child(text("Updated just now".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                                .child(text(format!("Updated {}", chrono::Local::now().format("%I:%M %p"))).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                         )
                         .child(
                             col().key("inbox-recap-card")
@@ -2509,7 +2509,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             if s.recap_yesterday_prompts > 0 {
                                                 let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
                                                 sentence = format!(
-                                                    "Nothing ran yet today. Yesterday you sent {} and used {} tokens{}",
+                                                    "Nothing ran yet today. Yesterday you sent **{}** and used **{} tokens**{}",
                                                     plural(s.recap_yesterday_prompts, "prompt", "prompts"),
                                                     fmt_tokens(s.recap_yesterday_tokens),
                                                     model_bit,
@@ -2529,14 +2529,14 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                                 String::new()
                                             };
                                             sentence = format!(
-                                                "You sent {} across {}{}.",
+                                                "You sent **{}** across **{}{}**.",
                                                 plural(s.recap_today_prompts, "prompt", "prompts"),
                                                 plural(s.recap_chats.max(1), "chat", "chats"),
                                                 delta,
                                             );
                                             if !s.recap_proj_title.is_empty() && !s.recap_top_model.is_empty() {
                                                 sentence.push_str(&format!(
-                                                    " Most of it went into {}, with {} doing most of the work.",
+                                                    " Most of it went into **{}**, with **{}** doing most of the work.",
                                                     s.recap_proj_title,
                                                     s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model),
                                                 ));
@@ -2544,26 +2544,18 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             if s.recap_agent_ms > 0 {
                                                 let mins = s.recap_agent_ms / 60000;
                                                 let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
-                                                let failed_bit = if s.recap_failed_turns == 0 { ".".to_string() } else { format!(", and {} failed.", plural(s.recap_failed_turns, "turn", "turns")) };
-                                                sentence.push_str(&format!(" Your agents ran for {dur}{failed_bit}"));
+                                                let failed_bit = if s.recap_failed_turns == 0 { ".".to_string() } else { format!(", and **{}** failed.", plural(s.recap_failed_turns, "turn", "turns")) };
+                                                sentence.push_str(&format!(" Your agents ran for **{dur}**{failed_bit}"));
                                             }
                                         }
                                         let (pre, val, post) = (sentence, String::new(), String::new());
                                         let _ = bold;
                                         let _ = fmt_tokens;
-                                        if val.is_empty() {
-                                            text(pre).font(type_::BODY).color(k.c.text_base).w(440.0).wrap().into()
-                                        } else {
-                                            row().key("inbox-recap-line").w(440.0).items_center()
-                                                .child(
-                                                    text(format!("{pre}{val}{post}"))
-                                                        .font(bold)
-                                                        .color(k.c.text_base)
-                                                        .w(440.0)
-                                                        .wrap(),
-                                                )
-                                                .into()
-                                        }
+                                        let md = pre;
+                                        let _ = (val, post);
+                                        el().key("inbox-recap-md").w(680.0).child(
+                                            rune_kit::Markdown::new(md).build(k)
+                                        ).into()
                                     }),
                                 )
                                 .child(el().key("inbox-recap-divider").w_full().h(1.0).fill(k.c.border_base))
