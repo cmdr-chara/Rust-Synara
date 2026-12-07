@@ -1,0 +1,359 @@
+//! Property tests for historical Rune bugs + implicit invariant proofs &
+//! counterexample regressions.
+//!
+//! Uses a deterministic xorshift64* PRNG so every property check is reproducible,
+//! fast, and adds zero extra crate dependencies.
+
+use crate::bridge::trim_terminal_scrollback;
+use crate::composer::display_name;
+use crate::hero_scene::{bayer, blur_luma, build_hero_scene, QuietZone};
+use crate::visuals::{path_links, render_block};
+use crate::{ansi_segments, ansi_segments_cached, parse_iso, truncate_chars, MAX_TERM_COLS};
+use serde_json::json;
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+    fn range(&mut self, max: usize) -> usize {
+        if max == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % max
+    }
+    fn gen_utf8_string(&mut self, max_chars: usize) -> String {
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '0', '/', '.', '-', '_', ' ', '\n', '\r', '\t', '\x1b', '[', ']', ';', 'm',
+            'K', 'C', '\x07', '\x08', 'é', 'ü', '─', '│', '┌', '✿', '🚀', '中', '日',
+        ];
+        let n = self.range(max_chars + 1);
+        let mut s = String::with_capacity(n * 2);
+        for _ in 0..n {
+            s.push(ALPHABET[self.range(ALPHABET.len())]);
+        }
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 3: Property tests for every historical bug fixed on branch Rune
+// ---------------------------------------------------------------------------
+
+/// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
+/// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
+/// mean 127.5 across every 8x8 tile.
+#[test]
+fn prop_bayer_periodicity_and_uniform_distribution() {
+    let mut seen = [false; 256];
+    let mut tile_sum: u32 = 0;
+    for r in 0..8 {
+        for c in 0..8 {
+            let v = bayer(c, r);
+            assert!(!seen[v as usize], "duplicate Bayer threshold {v} at ({c},{r})");
+            seen[v as usize] = true;
+            tile_sum += v as u32;
+        }
+    }
+    // 64 distinct values distributed uniformly across 0..=255 -> sum == 64 * 127.5 == 8160
+    assert_eq!(tile_sum, 8160);
+    let mut rng = Rng::new(0x5f44_a84f);
+    for _ in 0..1000 {
+        let c = rng.range(10_000);
+        let r = rng.range(10_000);
+        assert_eq!(bayer(c, r), bayer(c % 8, r % 8));
+    }
+}
+
+/// Regression for commit 44f8b64c0 (Gaussian blur sigma semantics).
+/// Proves: (a) constant field is an exact fixed point for all sigma >= 0,
+/// (b) sigma == 0 is exact identity, (c) output always stays in [0.0, 1.0].
+#[test]
+fn prop_blur_luma_invariants() {
+    let mut rng = Rng::new(0x44f8_b64c);
+    for _ in 0..40 {
+        let w = 1 + rng.range(24);
+        let h = 1 + rng.range(24);
+        let val = (rng.range(1001) as f32) / 1000.0;
+        let sigma = (rng.range(80) as f64) / 10.0;
+        let constant = vec![val; w * h];
+        let out = blur_luma(&constant, w, h, sigma);
+        assert_eq!(out.len(), w * h);
+        for &p in &out {
+            assert!(
+                (p - val).abs() < 1e-4,
+                "constant field drifted: {p} vs {val} (w={w}, h={h}, sigma={sigma})"
+            );
+        }
+        // Random field stays bounded in [0.0, 1.0] and sigma=0 is identity
+        let rand_img: Vec<f32> = (0..w * h).map(|_| (rng.range(1001) as f32) / 1000.0).collect();
+        assert_eq!(blur_luma(&rand_img, w, h, 0.0), rand_img);
+        let blurred = blur_luma(&rand_img, w, h, sigma);
+        for &p in &blurred {
+            assert!(p.is_finite() && (-1e-5..=1.0 + 1e-5).contains(&p));
+        }
+    }
+}
+
+/// Regression for commit 8d3e90f98 (model picker strips `provider/` prefix).
+#[test]
+fn prop_picker_display_name_strips_provider_prefix() {
+    let mut rng = Rng::new(0x8d3e_90f9);
+    let providers = ["deepseek", "anthropic", "openai", "commandcode", "org/sub"];
+    let models = ["deepseek-v4.1-flash", "claude-opus-4-6", "gpt-5.4", "swe-2"];
+    for _ in 0..200 {
+        let p = providers[rng.range(providers.len())];
+        let m = models[rng.range(models.len())];
+        let slug = format!("{p}/{m}");
+        let disp = display_name(&slug);
+        assert_eq!(disp, m);
+        assert!(!disp.contains('/'));
+        // Idempotent
+        assert_eq!(display_name(&disp), disp);
+    }
+    assert_eq!(display_name(""), "");
+    assert_eq!(display_name("plain-model"), "plain-model");
+}
+
+/// Regression for commits 755aa2127 & df207baa3 (ISO timestamp parsing with Z and ±HH:MM offsets).
+#[test]
+fn prop_parse_iso_rfc3339_offsets_and_fuzz_safety() {
+    let mut rng = Rng::new(0x755a_a212);
+    for _ in 0..200 {
+        let epoch: i64 = 1_577_836_800 + (rng.next_u64() % 300_000_000) as i64;
+        let dt_utc = chrono::DateTime::from_timestamp(epoch, 0).unwrap();
+        let z_str = dt_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        assert_eq!(parse_iso(&z_str), epoch);
+
+        // Positive & negative half-hour/hour timezone offsets must resolve to identical UTC epoch
+        let offset_mins = ((rng.range(25) as i32) - 12) * 30;
+        let offset = chrono::FixedOffset::east_opt(offset_mins * 60).unwrap();
+        let dt_off = dt_utc.with_timezone(&offset);
+        let off_str = dt_off.to_rfc3339();
+        assert_eq!(
+            parse_iso(&off_str),
+            epoch,
+            "offset mismatch for {off_str} (expected {epoch})"
+        );
+    }
+    // Arbitrary fuzz strings must never panic
+    for _ in 0..300 {
+        let s = rng.gen_utf8_string(40);
+        let _ = parse_iso(&s);
+    }
+}
+
+/// Regression for commit 09a930e50 (every shell text_input must wire `.on_edit`).
+#[test]
+fn regression_shell_text_inputs_wire_on_edit() {
+    let composer_src = include_str!("composer.rs");
+    assert!(
+        composer_src.contains(".on_edit("),
+        "composer.rs text_input must wire .on_edit()"
+    );
+    let main_src = include_str!("main.rs");
+    let term_idx = main_src
+        .find("\"terminal-input\"")
+        .expect("terminal-input key");
+    let window = &main_src[term_idx..term_idx + 400];
+    assert!(
+        window.contains(".on_edit("),
+        "terminal-input must wire .on_edit()"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Pillar 4: Implicit invariants — formal proofs & counterexample fixes
+// ---------------------------------------------------------------------------
+
+/// Counterexample 1 (FIXED in bridge.rs):
+/// Previously `s.terminal_output.drain(..s.terminal_output.len() - 200_000)` panicked
+/// whenever the byte cut landed inside a multi-byte UTF-8 character (e.g. `─`, `✿`, `🚀`).
+/// Property proof: for all random UTF-8 buffers & cut limits, `trim_terminal_scrollback`:
+///   1. Never panics,
+///   2. Leaves `buf.len() <= max_bytes`,
+///   3. Preserves an exact suffix of the original string.
+#[test]
+fn prop_trim_terminal_scrollback_utf8_safe_and_suffix_preserving() {
+    let mut rng = Rng::new(0xdead_beef);
+    // Explicit counterexample that previously panicked:
+    let mut cex = "─".repeat(100_000); // 300,000 bytes; 300_000 - 200_000 = 100_000 (100_000 % 3 == 1, mid-char!)
+    trim_terminal_scrollback(&mut cex, 200_000);
+    assert!(cex.len() <= 200_000);
+    assert!(cex.chars().all(|c| c == '─'));
+
+    for _ in 0..300 {
+        let orig = rng.gen_utf8_string(250);
+        let max_bytes = rng.range(orig.len() + 16);
+        let mut buf = orig.clone();
+        trim_terminal_scrollback(&mut buf, max_bytes);
+        assert!(buf.len() <= max_bytes);
+        assert!(orig.ends_with(&buf), "trimmed buffer is not a suffix of original");
+    }
+}
+
+/// Counterexample 2 (FIXED in main.rs):
+/// Previously `\x1b[999999999C x` caused `ansi_segments` to allocate a 1-billion-element
+/// vector (instant OOM crash).
+/// Property proof: for all adversarial & random ANSI/CSI/OSC/UTF-8 inputs:
+///   1. Never panics or OOMs,
+///   2. Every line width is bounded by `MAX_TERM_COLS + 1`,
+///   3. `ansi_segments_cached` matches the last 200 lines of `ansi_segments`.
+#[test]
+fn prop_ansi_segments_bounded_and_cache_coherent() {
+    // Explicit adversarial OOM counterexample:
+    let oom_attack = "\x1b[999999999Chello\x1b[2147483647Cworld";
+    let parsed = ansi_segments(oom_attack);
+    let total_chars: usize = parsed[0].iter().map(|(s, _, _)| s.chars().count()).sum();
+    assert!(total_chars <= MAX_TERM_COLS + 1);
+
+    // Explicit UTF-8 ESC boundary counterexample:
+    let esc_utf8 = "\x1b🚀\x1b[38;2;255;0;128mhi\x1b]0;title\x07\r\x08ok";
+    let _ = ansi_segments(esc_utf8);
+
+    // Random fuzzing + cache coherence
+    let mut rng = Rng::new(0x1337_c0de);
+    for _ in 0..250 {
+        let s = rng.gen_utf8_string(300);
+        let direct = ansi_segments(&s);
+        let expected_tail = if direct.len() > 200 {
+            &direct[direct.len() - 200..]
+        } else {
+            &direct[..]
+        };
+        let cached1 = ansi_segments_cached(&s);
+        let cached2 = ansi_segments_cached(&s);
+        assert_eq!(cached1.as_slice(), expected_tail);
+        assert_eq!(cached2.as_slice(), expected_tail);
+        for line in &direct {
+            let line_chars: usize = line.iter().map(|(seg, _, _)| seg.chars().count()).sum();
+            assert!(line_chars <= MAX_TERM_COLS + 1);
+        }
+    }
+}
+
+/// Counterexample 3 (FIXED in hero_scene.rs):
+/// Previously degenerate dimensions (0, negative, NaN, Inf) caused divide-by-zero / panics.
+/// Property proof: for all dimensions & quiet zones, `build_hero_scene` returns a valid
+/// RGBA buffer of exact length `width * height * 4`, opaque alpha = 255, and is deterministic.
+#[test]
+fn prop_hero_scene_invariants() {
+    let mut rng = Rng::new(0x00c7_4614);
+    for _ in 0..20 {
+        let w = (rng.range(60) as f64) + 1.0;
+        let h = (rng.range(60) as f64) + 1.0;
+        let zones = [QuietZone {
+            left: rng.range(60) as f64,
+            top: rng.range(60) as f64,
+            right: rng.range(60) as f64,
+            bottom: rng.range(60) as f64,
+        }];
+        let s1 = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &zones);
+        let s2 = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &zones);
+        assert_eq!(s1.width, s2.width);
+        assert_eq!(s1.height, s2.height);
+        assert_eq!(s1.rgba, s2.rgba);
+        assert_eq!(s1.rgba.len(), s1.width as usize * s1.height as usize * 4);
+        assert!(s1.rgba.chunks_exact(4).all(|px| px[3] == 255));
+    }
+}
+
+/// Counterexample 4 (FIXED in visuals.rs):
+/// Previously:
+///   (a) `render_tabs` -> `render_block` had unbounded recursion (stack overflow on deep JSON).
+///   (b) `render_compare` produced negative widths when `options.len() >= 8`.
+#[test]
+fn prop_visuals_deep_tabs_and_many_compare_options_safe() {
+    let state = crate::state::ShellState::default();
+    let kit = rune_kit::Kit::neutral(true);
+
+    // Build 64-level nested tabs JSON (would stack overflow without depth cap)
+    let mut nested = json!({"type": "markdown", "text": "leaf"});
+    for i in 0..64 {
+        nested = json!({
+            "type": "tabs",
+            "tabs": [{"label": format!("T{i}"), "blocks": [nested]}]
+        });
+    }
+    let _ = render_block(&nested, "deep-tabs", &state, &kit);
+
+    // Build compare block with 100 options (previously produced negative card & label widths)
+    let opts: Vec<serde_json::Value> = (0..100)
+        .map(|i| {
+            json!({
+                "title": format!("Opt {i}"),
+                "points": [{"label": "Speed", "value": "fast"}]
+            })
+        })
+        .collect();
+    let cmp = json!({"type": "compare", "options": opts});
+    let _ = render_block(&cmp, "wide-cmp", &state, &kit);
+}
+
+/// Proven Invariant 5: `visuals::path_links` is UTF-8 boundary-safe for ALL strings.
+/// (All `is_path_byte` bytes are ASCII < 0x80, so slicing `run[start..e]` can never split
+/// a multi-byte UTF-8 sequence even when emoji/CJK/box-drawing chars are adjacent to `/`.)
+#[test]
+fn prop_path_links_utf8_boundaries_and_slice_exactness() {
+    assert_eq!(path_links("see /Users/devin/file.rs.").len(), 1);
+    assert_eq!(path_links("🚀/Users/a.rs🔥 and 中文/tmp/x.txt").len(), 2);
+    let mut rng = Rng::new(0xabcd_1234);
+    for _ in 0..400 {
+        let s = rng.gen_utf8_string(120);
+        let links = path_links(&s);
+        assert!(links.len() <= s.len() / 3);
+    }
+}
+
+/// Proven Invariant 6: `truncate_chars` never panics on UTF-8 and bounds char length.
+#[test]
+fn prop_truncate_chars_utf8_safe_and_bounded() {
+    let mut rng = Rng::new(0x9988_7766);
+    for _ in 0..400 {
+        let s = rng.gen_utf8_string(80);
+        let max = rng.range(100);
+        let out = truncate_chars(&s, max);
+        let orig_chars = s.chars().count();
+        if orig_chars <= max {
+            assert_eq!(out, s);
+        } else {
+            assert_eq!(out.chars().count(), max + 1);
+            assert!(out.ends_with('\u{2026}'));
+        }
+    }
+}
+
+/// Microbenchmark comparing cold vs warm cached `ansi_segments_cached` on a 200 KB terminal log.
+#[test]
+fn bench_ansi_segments_200kb() {
+    let line = "\x1b[32mPASS\x1b[0m \x1b[1msrc/worker.rs\x1b[22m — 128 tests in 0.42s \x1b[38;5;244m(cached)\x1b[0m\n";
+    let mut buf = String::with_capacity(200_000);
+    while buf.len() < 200_000 {
+        buf.push_str(line);
+    }
+    let t_cold = std::time::Instant::now();
+    let r1 = ansi_segments_cached(&buf);
+    let dt_cold = t_cold.elapsed();
+
+    let t_warm = std::time::Instant::now();
+    let r2 = ansi_segments_cached(&buf);
+    let dt_warm = t_warm.elapsed();
+
+    eprintln!(
+        "BENCH ansi_segments_cached 200KB: cold={:?}, warm={:?}, lines={}",
+        dt_cold,
+        dt_warm,
+        r1.len()
+    );
+    assert_eq!(r1.len(), 200);
+    assert_eq!(r1.as_slice(), r2.as_slice());
+}

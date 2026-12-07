@@ -11,9 +11,7 @@ pub struct Synara {
     pub background: Color,
     pub foreground: Color,
     pub card: Color,
-    pub popover: Color,
     pub muted_foreground: Color,
-    pub faint: Color,
     pub border: Color,
     pub input_border: Color,
     pub accent_blue: Color,
@@ -30,10 +28,8 @@ pub fn dark() -> Synara {
         foreground: c("#f5f5f5"),
         // card: background 99% + white 1% ≈ #131313
         card: c("#131313"),
-        popover: c("#141414"),
         // neutral-500 90% + white ≈ #a8a8a8
         muted_foreground: c("#a8a8a8"),
-        faint: c("#6b6b6b"),
         // white 4%
         border: c("#ffffff0a"),
         // white 5%
@@ -52,9 +48,7 @@ pub fn light() -> Synara {
         background: c("#fafafa"),
         foreground: c("#171717"),
         card: c("#ffffff"),
-        popover: c("#ffffff"),
         muted_foreground: c("#525252"),
-        faint: c("#a3a3a3"),
         border: c("#00000014"),
         input_border: c("#0000001a"),
         accent_blue: c("#c74614"),

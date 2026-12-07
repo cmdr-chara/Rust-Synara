@@ -231,7 +231,9 @@ fn render_callout(block: &Value, key: &str, k: &Kit) -> El {
 fn render_compare(block: &Value, key: &str, k: &Kit) -> El {
     let mut wrap = row().key(format!("{key}-compare")).gap(12.0).py(4.0);
     if let Some(options) = block.get("options").and_then(Value::as_array) {
-        let w = (690.0 - 12.0 * (options.len().max(1) as f32 - 1.0)) / options.len().max(1) as f32;
+        let n = options.len().max(1) as f32;
+        let w = ((690.0 - 12.0 * (n - 1.0)) / n).max(1.0);
+        let label_w = (w - 80.0).max(0.0);
         for (oi, opt) in options.iter().enumerate() {
             let title = opt.get("title").and_then(Value::as_str).unwrap_or("");
             let subtitle = opt.get("subtitle").and_then(Value::as_str).unwrap_or("");
@@ -259,7 +261,7 @@ fn render_compare(block: &Value, key: &str, k: &Kit) -> El {
                         .or_else(|| p.get("value").map(|v| fmt_cell(v))).unwrap_or_default();
                     card = card.child(
                         row().key(format!("{key}-cmp-{oi}-p{pi}")).w_full().items_center()
-                            .child(el().w(w - 80.0).child(text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()))
+                            .child(el().w(label_w).child(text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()))
                             .child(text(value).font(type_::MONO_CAPTION).color(k.c.text_base)),
                     );
                 }
@@ -342,12 +344,19 @@ fn render_calculator(block: &Value, key: &str, k: &Kit) -> El {
     card.into()
 }
 
-fn render_tabs(block: &Value, key: &str, s: &ShellState, k: &Kit) -> El {
+const MAX_VISUAL_DEPTH: usize = 16;
+
+fn render_tabs(block: &Value, key: &str, s: &ShellState, k: &Kit, depth: usize) -> El {
     let active_key = format!("visual-tab-{}", key);
-    let active = s.visual_tab_active.get(&active_key).cloned().unwrap_or(0usize);
     let mut wrap = col().key(format!("{key}-tabs")).py(2.0);
     let empty: Vec<Value> = Vec::new();
     let tabs: &Vec<Value> = block.get("tabs").and_then(Value::as_array).unwrap_or(&empty);
+    let active = s
+        .visual_tab_active
+        .get(&active_key)
+        .copied()
+        .unwrap_or(0usize)
+        .min(tabs.len().saturating_sub(1));
     let mut bar = row().key(format!("{key}-tabbar")).gap(2.0).pb(4.0);
     for (ti, tab) in tabs.iter().enumerate() {
         let label = tab.get("label").and_then(Value::as_str).unwrap_or("");
@@ -368,10 +377,12 @@ fn render_tabs(block: &Value, key: &str, s: &ShellState, k: &Kit) -> El {
         );
     }
     wrap = wrap.child(bar);
-    if let Some(tab) = tabs.get(active) {
-        if let Some(blocks) = tab.get("blocks").and_then(Value::as_array) {
-            for (bi, b) in blocks.iter().enumerate() {
-                wrap = wrap.child(render_block(b, &format!("{key}-t{active}-{bi}"), s, k));
+    if depth < MAX_VISUAL_DEPTH {
+        if let Some(tab) = tabs.get(active) {
+            if let Some(blocks) = tab.get("blocks").and_then(Value::as_array) {
+                for (bi, b) in blocks.iter().enumerate() {
+                    wrap = wrap.child(render_block_depth(b, &format!("{key}-t{active}-{bi}"), s, k, depth + 1));
+                }
             }
         }
     }
@@ -379,6 +390,10 @@ fn render_tabs(block: &Value, key: &str, s: &ShellState, k: &Kit) -> El {
 }
 
 pub fn render_block(block: &Value, key: &str, s: &ShellState, k: &Kit) -> El {
+    render_block_depth(block, key, s, k, 0)
+}
+
+fn render_block_depth(block: &Value, key: &str, s: &ShellState, k: &Kit, depth: usize) -> El {
     let ty = block.get("type").and_then(Value::as_str).unwrap_or("");
     match ty {
         "markdown" => render_markdown(block, key, k),
@@ -391,7 +406,7 @@ pub fn render_block(block: &Value, key: &str, s: &ShellState, k: &Kit) -> El {
         "compare" => render_compare(block, key, k),
         "calculator" => render_calculator(block, key, k),
         "choices" => render_choices(block, key, k),
-        "tabs" => render_tabs(block, key, s, k),
+        "tabs" => render_tabs(block, key, s, k, depth),
         _ => el().key(format!("{key}-unknown"))
             .child(text(format!("Unsupported visual block: {ty}")).font(type_::MONO_CAPTION).color(k.c.text_faint))
             .into(),
@@ -434,7 +449,7 @@ fn is_path_byte(b: u8) -> bool {
 }
 
 /// upstream renders absolute paths in chat text as inline link chips.
-fn path_links(run: &str) -> Vec<rune_kit::markdown::TextLink> {
+pub(crate) fn path_links(run: &str) -> Vec<rune_kit::markdown::TextLink> {
     let bytes = run.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -491,14 +506,12 @@ pub fn render_assistant_content(
     let fence = "```synara-visual";
     let mut parts: Vec<El> = Vec::new();
     let mut rest = body;
-    let mut placed: Vec<String> = Vec::new();
     let mut seg = 0usize;
     // unplaced visuals go above the reply text
     for v in visuals {
-        if !body.contains(v.visual_id.as_str()) {
+        if v.visual_id.is_empty() || !body.contains(v.visual_id.as_str()) {
             if let Some(spec) = &v.spec {
                 parts.push(render_visual(spec, &v.format, &format!("{key}-unplaced-{}", v.visual_id), s, k));
-                placed.push(v.visual_id.clone());
             }
         }
     }
@@ -518,7 +531,6 @@ pub fn render_assistant_content(
             if let Some(spec) = &v.spec {
                 parts.push(render_visual(spec, &v.format, &format!("{key}-vis{seg}"), s, k));
             }
-            placed.push(vid.clone());
         }
         rest = &trimmed[end..].trim_start_matches('`');
     }

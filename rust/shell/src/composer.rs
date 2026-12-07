@@ -165,27 +165,6 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str) -> El {
         .into()
 }
 
-fn footer_strip(s: &ShellState, t: &Synara) -> El {
-    // upstream started-thread strip BELOW the pill: runtime mode left, model chip right
-    row().key("composer-strip")
-        .w_full()
-        .px(8.0)
-        .pt(4.0)
-        .items_center()
-        .child(
-            row().key("runtime-mode-chip")
-                .role("button")
-                .label("Runtime mode")
-                .gap(4.0)
-                .items_center()
-                .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.muted_foreground))
-                .child(text("Full access".to_string()).font(type_::LABEL).color(t.muted_foreground))
-                .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
-        )
-        .child(el().key("strip-spacer").grow(1.0))
-        .child(model_chip(s, t))
-}
-
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // upstream in-thread composer: ONE card contains both the input pill row and
     // the strip below (runtime mode accent left, model chip right).

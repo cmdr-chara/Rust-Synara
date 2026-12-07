@@ -19,10 +19,11 @@ mod bridge;
 mod desktop_identity;
 mod reliability;
 mod ws_client;
+#[cfg(test)]
+mod property_tests;
 
 use rune::tok::{space, type_};
-use chrono::Timelike;
-use rune::{App, AppSpec, Color, Cx, El, col, el, row, text_input, TextEdit};
+use rune::{App, AppSpec, Color, Cx, El, col, el, row, TextEdit};
 
 // CSS-like ink placement experiment: upstream positions glyph ink at the top of the
 // line box plus half-leading; rune's default Relative mode centers differently and
@@ -1843,49 +1844,6 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
     list
 }
 
-fn emit_tool_batch_old(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
-    let show_all = s.tools_overflow_open;
-    // upstream: collapsed inline lists show the FIRST 4 entries once settled, but
-    // the LAST 4 while the turn is still in flight.
-    let visible_batch: &[usize] = if show_all || batch.len() <= 4 {
-        batch
-    } else if s.working {
-        &batch[batch.len() - 4..]
-    } else {
-        &batch[..4]
-    };
-    for &ti in visible_batch {
-        list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
-    }
-    if batch.len() > 4 {
-        let label = if show_all {
-            "Show less".to_string()
-        } else {
-            format!("more tool calls ({})", batch.len() - 4)
-        };
-        list = list.child(
-            el().key(format!("tool-overflow-{}", batch[0]))
-                .role("button")
-                .label(label.clone())
-                .on_press(|s: &mut crate::state::ShellState| {
-                    s.tools_overflow_open = !s.tools_overflow_open;
-                })
-                .child(
-                    row().key(format!("tool-overflow-row-{}", batch[0]))
-                        .h(20.0)
-                        .items_center()
-                        .child(
-                            text(label)
-                                .font(type_::LABEL)
-                                .color(k.c.text_faint)
-                                .pl(20.0),
-                        ),
-                ),
-        );
-    }
-    list
-}
-
 fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState) -> El {
     // upstream work rows: compact single line — small glyph + truncated sentence,
     // muted; in-progress rows read as the working state, failures tint destructive.
@@ -2018,7 +1976,6 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // full-width markdown with no role label, in the same 736px chat column as the composer.
     let mut list = col().key("transcript-list").gap(28.0).px(16.0).pt(16.0).pb(24.0).w_full();
     let mut tool_idx = 0usize;
-    let mut emitted = 0usize;
     for (i, m) in s.messages.iter().enumerate() {
         if m.role == "assistant" {
             // turn-anchored ordering: the assistant message is created when its
@@ -2029,12 +1986,11 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             let next_user = s.messages[i + 1..]
                 .iter()
                 .find(|n| n.role == "user")
-                .map(|n| n.created_at.clone())
-                .unwrap_or_else(|| "\u{10ffff}".to_string());
+                .map(|n| n.created_at.as_str())
+                .unwrap_or("\u{10ffff}");
             let batch_start = tool_idx;
-            while tool_idx < s.tools.len() && s.tools[tool_idx].created_at < next_user {
+            while tool_idx < s.tools.len() && s.tools[tool_idx].created_at.as_str() < next_user {
                 tool_idx += 1;
-                emitted += 1;
             }
             if tool_idx > batch_start {
                 let batch: Vec<usize> = (batch_start..tool_idx).collect();
@@ -2088,24 +2044,6 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     list = emit_tool_batch(list, s, k, &batch);
                 }
             }
-        }
-        let mut turn_visuals: Vec<crate::state::VisualRow> = Vec::new();
-        if m.role == "assistant" {
-            let next_user_v = s.messages[i + 1..]
-                .iter()
-                .find(|n| n.role == "user")
-                .map(|n| n.created_at.clone())
-                .unwrap_or_else(|| "\u{10ffff}".to_string());
-            let prev_user_v = s.messages[..i]
-                .iter()
-                .rev()
-                .find(|n| n.role == "user")
-                .map(|n| n.created_at.clone())
-                .unwrap_or_default();
-            turn_visuals = s.visuals.iter()
-                .filter(|v| v.created_at >= prev_user_v && v.created_at < next_user_v)
-                .cloned()
-                .collect();
         }
         if m.role == "user" {
             let bubble = col()
@@ -2283,11 +2221,8 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     }
     if tool_idx < s.tools.len() {
         let batch: Vec<usize> = (tool_idx..s.tools.len()).collect();
-        emitted += batch.len();
-        tool_idx = s.tools.len();
         list = emit_tool_batch(list, s, k, &batch);
     }
-    let _ = emitted;
     if s.working {
         // upstream: plain shimmering text, text-ui-lg font-medium muted — no icon prefix
         list = list.child(
@@ -2318,13 +2253,6 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
         .child(col().key("transcript-column").w(crate::composer::CHAT_COLUMN_MAX).child(list))
 }
 
-
-fn env_section_header(label: &str, k: &Kit) -> El {
-    text(label.to_string())
-        .font(type_::SECTION)
-        .color(k.c.text_faint)
-        .into()
-}
 
 fn env_row(icon: &'static rune::Icon, label: &str, trailing: &str, k: &Kit) -> El {
     let mut r = row().key(format!("env-row-{label}"))
@@ -2689,7 +2617,7 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
         .gap(8.0)
         .radius(10.0)
         .fill(k.c.layer_01);
-    let mut group = |card: El, label: &str, rows: Vec<&crate::state::ThreadRow>, key: &str, k: &Kit| -> El {
+    let group = |card: El, label: &str, rows: Vec<&crate::state::ThreadRow>, key: &str, k: &Kit| -> El {
         if rows.is_empty() { return card; }
         let mut g = col().key(format!("inbox-group-{key}")).w_full().gap(2.0);
         g = g.child(
@@ -2725,7 +2653,7 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
                     .items_center()
                     .gap(8.0)
                     .py(3.0)
-                    .on_press(move |s: &mut ShellState| {
+                    .on_press(move |_s: &mut ShellState| {
                         crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
                     })
                     .child(rune::icon(icon, 13.0).color(icon_color))
@@ -2950,13 +2878,6 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 )
                                 .child(
                                     el().key("inbox-recap-text").child({
-                                        let fmt_tokens = |n: i64| -> String {
-                                            if n >= 1000 {
-                                                let v = n as f64 / 1000.0;
-                                                let r = (v * 10.0).round() / 10.0;
-                                                if r == r.trunc() { format!("{}k", r as i64) } else { format!("{r:.1}k") }
-                                            } else { format!("{n}") }
-                                        };
                                         // upstream digest copy: composed sentences — prompts across chats with a
                                         // yesterday delta, where the work went, agent time with failures.
                                         let bold = type_::BODY;
@@ -2970,7 +2891,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         let plural = |n: i64, one: &str, many: &str| -> String {
                                             if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
                                         };
-                                        let mut sentence = String::new();
+                                        let mut sentence;
                                         if s.recap_today_prompts == 0 && s.recap_today_tokens == 0 {
                                             if s.recap_yesterday_prompts > 0 {
                                                 let model_bit = {
@@ -3111,9 +3032,6 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         })
                                 })
                                 .child({
-                                    let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
-                                    let cache_detail = if s.recap_cache_tokens > 0 { format!("{} from cache", fmt_tok(s.recap_cache_tokens)) } else { "Cache reads included".to_string() };
-                                    let tok_total = if s.recap_total_tokens >= 1000 { format!("{}k", s.recap_total_tokens / 1000) } else { s.recap_total_tokens.to_string() };
                                     let mins = s.recap_agent_ms / 60000;
                                     let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
                                     // upstream detail: "Mostly {morning|afternoon|evening}{, N failed}" / "Nothing failed"
@@ -3810,7 +3728,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .py(4.0)
                                         .radius(12.0)
                                         .border(1.0, k.c.border_base)
-                                        .on_press(move |s: &mut ShellState| {
+                                        .on_press(move |_s: &mut ShellState| {
                                             let parts: Vec<&str> = sel2.splitn(3, ':').collect();
                                             if parts.len() == 3 {
                                                 if let Ok(num) = parts[2].parse::<i64>() {
@@ -3861,7 +3779,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .py(4.0)
                                         .radius(12.0)
                                         .fill(if s.dark_theme { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
-                                        .on_press(move |s: &mut ShellState| {
+                                        .on_press(move |_s: &mut ShellState| {
                                             let parts: Vec<&str> = sel.splitn(3, ':').collect();
                                             if parts.len() == 3 {
                                                 if let Ok(num) = parts[2].parse::<i64>() {
@@ -6553,93 +6471,6 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("Add a skill folder containing a SKILL.md to the Synara skills folder above, or install skills for any supported provider.", k),
             ]))
             .into(),
-        "archive" => col().key("sb-archive")
-            .gap(4.0)
-            .child(
-                col().key("sb-archive-empty")
-                    .w_full()
-                    .py(28.0)
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        el().key("sb-archive-icon")
-                            .w(28.0).h(28.0).center()
-                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 15.0).color(k.c.text_faint)),
-                    )
-                    .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
-                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
-            )
-            .child(set_subhead("Automatic archiving", k))
-            .child(set_card("sb-archive-auto", k, vec![
-                set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, toggles),
-            ]))
-            .into(),
-        "profile" => col().key("sb-profile")
-            .gap(4.0)
-            .child(set_subhead("Synara account", k))
-            .child(set_card("sb-profile-account", k, vec![
-                settings_row("Account", "Not signed in", k),
-                settings_caption("Sign in to sync your profile and share your stats.", k),
-            ]))
-            .child(set_subhead("Activity insights", k))
-            .child(set_card("sb-profile-stats", k, vec![
-                settings_row("Lifetime tokens", "\u{2014}", k),
-                settings_row("Total prompts", "\u{2014}", k),
-                settings_row("Current streak", "\u{2014}", k),
-                settings_row("Longest streak", "\u{2014}", k),
-                settings_row("Peak day", "\u{2014}", k),
-                settings_row("Most used provider", "\u{2014}", k),
-                settings_row("Total threads", "\u{2014}", k),
-                settings_row("Total skills used", "\u{2014}", k),
-                settings_caption("Claude token totals use verifiable records. Older history and other providers are estimates.", k),
-            ]))
-            .into(),
-        "accounts" => col().key("sb-accounts")
-            .gap(4.0)
-            .child(set_subhead("Accounts", k))
-            .child(set_card("sb-accounts-main", k, vec![
-                settings_row("Command Code", "Connected", k),
-                settings_row("Codex", "Not installed", k),
-                settings_row("Claude", "Not installed", k),
-                settings_caption("Enable an agent under Providers to add its accounts. Not installed agents can be installed under Providers to add their accounts.", k),
-            ]))
-            .child(set_card("sb-accounts-footnote", k, vec![
-                settings_caption("A chat stays on the account it started with. Pick the account for a new chat in the model picker.", k),
-            ]))
-            .into(),
-        "models" => {
-            let mut rows: Vec<El> = Vec::new();
-            for m in s_models.iter().take(20) {
-                rows.push(settings_row(&m.slug, &m.provider, k));
-            }
-            if s_models.is_empty() {
-                rows.push(settings_row("No models", "Connect a provider", k));
-            }
-            col().key("sb-models-wrap")
-                .gap(4.0)
-                .child(set_subhead("Generation defaults", k))
-                .child(set_card("sb-models-gen", k, vec![
-                    set_row_control("Source control writing style", "In each project, matches recent change descriptions and change request titles.", "Repository conventions", k),
-                    set_tog("models-attribution", "Add Synara attribution", "Adds a \"Created with Synara\" link to the end of pull request descriptions that Synara creates. Commits and branch names are never changed.", k, toggles),
-                    set_row_control("Git writing model", "Used for generated commit messages, PR titles, and branch names.", "GPT-6 Luna", k),
-                ]))
-                .child(set_subhead("Custom models", k))
-                .child(set_card("sb-models-custom", k, vec![
-                    set_row_control("Saved model slugs", "Add custom model slugs for supported providers.", "+ Add", k),
-                ]))
-                .child(set_subhead("Available models", k))
-                .child(set_card("sb-models-card", k, rows))
-                .into()
-        }
-        "skills" => col().key("sb-skills")
-            .gap(4.0)
-            .child(set_subhead("Portable skills", k))
-            .child(set_card("sb-skills-main", k, vec![
-                settings_row("Synara skills folder", "~/.synara/skills", k),
-                settings_caption("Skills are markdown instructions the agent can invoke. Drop a SKILL.md folder here to make it available in every thread.", k),
-                settings_row("Skills enabled", "0 of 0", k),
-            ]))
-            .into(),
         "privacy" => col().key("sb-privacy")
             .gap(4.0)
             .child(set_subhead("Privacy", k))
@@ -6761,7 +6592,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
             .into(),
     };
     let kind_owned = kind.to_string();
-    let mut card = el().key(format!("tt-card-{kind}"))
+    let card = el().key(format!("tt-card-{kind}"))
         .role("button")
         .label(format!("{kind} theme"))
         .on_press(move |s: &mut ShellState| {
@@ -6791,26 +6622,6 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
     )
 }
 
-fn theme_choice(label: &str, dark: bool, current_dark: bool, k: &Kit) -> El {
-    let active = dark == current_dark;
-    el().key(format!("theme-choice-{label}"))
-        .role("button")
-        .label(label)
-        .px(10.0)
-        .py(4.0)
-        .radius(6.0)
-        .border(1.0, if active { crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" }) } else { k.c.border_base })
-        .child(
-            text(label.to_string())
-                .font(type_::LABEL)
-                .color(if active { crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" }) } else { k.c.text_muted }),
-        )
-        .on_press(move |s: &mut ShellState| {
-            s.dark_theme = dark;
-        })
-        .into()
-}
-
 fn settings_row(label: &str, value: &str, k: &Kit) -> El {
     row().key(format!("sr-{label}"))
         .w_full()
@@ -6823,17 +6634,6 @@ fn settings_row(label: &str, value: &str, k: &Kit) -> El {
         )
         .child(
             text(value.to_string()).font(type_::LABEL).color(k.c.text_muted),
-        )
-        .into()
-}
-
-fn settings_group_header(label: &str, k: &Kit) -> El {
-    el().key(format!("sgh-{label}"))
-        .w_full()
-        .pt(14.0)
-        .pb(4.0)
-        .child(
-            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
         )
         .into()
 }
@@ -8637,158 +8437,174 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
 // terminal output. Handles the common cases (color/bold/reset, 256-color, rgb)
 // that shell tools emit; full-screen cursor-addressed apps still degrade to
 // plain order, which is correct for scrollback-style output.
-fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
-    fn idx_color(i: u8) -> [u8; 3] {
-        const BASIC: [[u8; 3]; 16] = [
-            [0, 0, 0], [205, 49, 49], [13, 188, 121], [229, 229, 16],
-            [36, 114, 200], [188, 63, 188], [17, 168, 205], [229, 229, 229],
-            [102, 102, 102], [241, 76, 76], [35, 209, 139], [245, 245, 67],
-            [59, 142, 234], [214, 112, 214], [41, 184, 219], [255, 255, 255],
-        ];
-        if i < 16 {
-            BASIC[i as usize]
-        } else if i >= 232 {
-            let v = 8 + (i - 232) * 10;
-            [v, v, v]
-        } else {
-            let c = i - 16;
-            let r = c / 36;
-            let g = (c % 36) / 6;
-            let b = c % 6;
-            let lv = |x: u8| if x == 0 { 0 } else { 55 + x * 40 };
-            [lv(r), lv(g), lv(b)]
-        }
+/// Upper bound on terminal column cursor to prevent untrusted CSI `C` sequences
+/// (e.g. `\x1b[999999999C`) from causing unbounded memory allocation / OOM.
+const MAX_TERM_COLS: usize = 4096;
+
+fn ansi_idx_color(i: u8) -> [u8; 3] {
+    const BASIC: [[u8; 3]; 16] = [
+        [0, 0, 0], [205, 49, 49], [13, 188, 121], [229, 229, 16],
+        [36, 114, 200], [188, 63, 188], [17, 168, 205], [229, 229, 229],
+        [102, 102, 102], [241, 76, 76], [35, 209, 139], [245, 245, 67],
+        [59, 142, 234], [214, 112, 214], [41, 184, 219], [255, 255, 255],
+    ];
+    if i < 16 {
+        BASIC[i as usize]
+    } else if i >= 232 {
+        let v = 8 + (i - 232) * 10;
+        [v, v, v]
+    } else {
+        let c = i - 16;
+        let r = c / 36;
+        let g = (c % 36) / 6;
+        let b = c % 6;
+        let lv = |x: u8| if x == 0 { 0 } else { 55 + x * 40 };
+        [lv(r), lv(g), lv(b)]
     }
-    let default_color = [229, 229, 229];
-    // character-cell grid per line: \r returns to column 0 and later cells overwrite.
-    let mut grid: Vec<Vec<(char, [u8; 3], bool)>> = vec![vec![]];
+}
+
+fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
+    const DEFAULT_COLOR: [u8; 3] = [229, 229, 229];
+    let mut grid: Vec<Vec<(char, [u8; 3], bool)>> = vec![Vec::new()];
     let mut colpos = 0usize;
     let mut fg: Option<[u8; 3]> = None;
     let mut bold = false;
-    let bytes: Vec<char> = input.chars().collect();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == '\u{1b}' && i + 1 < bytes.len() && bytes[i + 1] == '[' {
-            let mut j = i + 2;
-            let mut params = String::new();
-            while j < bytes.len() {
-                let fc = bytes[j];
-                if fc.is_ascii_alphabetic() || fc == '@' || fc == '`' {
-                    break;
+    let mut codes = [0u32; 16];
+    while i < len {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 < len && bytes[i + 1] == b'[' {
+                let mut j = i + 2;
+                let mut ncodes = 0usize;
+                let mut cur: u32 = 0;
+                let mut has_digit = false;
+                while j < len {
+                    let fb = bytes[j];
+                    if fb.is_ascii_alphabetic() || fb == b'@' || fb == b'`' {
+                        break;
+                    }
+                    if fb.is_ascii_digit() {
+                        cur = cur.saturating_mul(10).saturating_add((fb - b'0') as u32);
+                        has_digit = true;
+                    } else if fb == b';' {
+                        if has_digit && ncodes < codes.len() {
+                            codes[ncodes] = cur;
+                            ncodes += 1;
+                        }
+                        cur = 0;
+                        has_digit = false;
+                    }
+                    j += 1;
                 }
-                if fc.is_ascii_digit() || fc == ';' {
-                    params.push(fc);
+                if has_digit && ncodes < codes.len() {
+                    codes[ncodes] = cur;
+                    ncodes += 1;
                 }
-                j += 1;
-            }
-            let fin = bytes.get(j).copied().unwrap_or(' ');
-            if fin == 'm' {
-                let codes: Vec<u32> = params
-                    .split(';')
-                    .filter(|p| !p.is_empty())
-                    .filter_map(|p| p.parse().ok())
-                    .collect();
-                if codes.is_empty() {
-                    fg = None;
-                    bold = false;
-                }
-                let mut k = 0usize;
-                while k < codes.len() {
-                    match codes[k] {
-                        0 => { fg = None; bold = false; }
-                        1 => bold = true,
-                        22 => bold = false,
-                        30..=37 => fg = Some(idx_color((codes[k] - 30) as u8)),
-                        90..=97 => fg = Some(idx_color((codes[k] - 90 + 8) as u8)),
-                        39 => fg = None,
-                        38 => {
-                            if codes.get(k + 1) == Some(&5) {
-                                if let Some(&n) = codes.get(k + 2) {
-                                    fg = Some(idx_color(n as u8));
+                let fin = bytes.get(j).copied().unwrap_or(b' ');
+                if fin == b'm' {
+                    if ncodes == 0 {
+                        fg = None;
+                        bold = false;
+                    }
+                    let mut k = 0usize;
+                    while k < ncodes {
+                        match codes[k] {
+                            0 => { fg = None; bold = false; }
+                            1 => bold = true,
+                            22 => bold = false,
+                            30..=37 => fg = Some(ansi_idx_color((codes[k] - 30) as u8)),
+                            90..=97 => fg = Some(ansi_idx_color((codes[k] - 90 + 8) as u8)),
+                            39 => fg = None,
+                            38 => {
+                                if k + 2 < ncodes && codes[k + 1] == 5 {
+                                    fg = Some(ansi_idx_color(codes[k + 2] as u8));
                                     k += 2;
-                                }
-                            } else if codes.get(k + 1) == Some(&2) {
-                                if let (Some(&r), Some(&g), Some(&b)) = (codes.get(k + 2), codes.get(k + 3), codes.get(k + 4)) {
-                                    fg = Some([r as u8, g as u8, b as u8]);
+                                } else if k + 4 < ncodes && codes[k + 1] == 2 {
+                                    fg = Some([codes[k + 2] as u8, codes[k + 3] as u8, codes[k + 4] as u8]);
                                     k += 4;
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                        k += 1;
                     }
-                    k += 1;
+                } else if fin == b'K' {
+                    grid.last_mut().unwrap().truncate(colpos);
+                } else if fin == b'C' {
+                    let n = if ncodes > 0 { codes[0] as usize } else { 1 };
+                    colpos = colpos.saturating_add(n.max(1)).min(MAX_TERM_COLS);
                 }
-            } else if fin == 'K' {
-                // erase in line: clear from cursor to end
-                let line = grid.last_mut().unwrap();
-                line.truncate(colpos);
-            } else if fin == 'C' {
-                // cursor forward
-                let n: usize = params.parse().unwrap_or(1);
-                colpos += n.max(1);
+                i = (j + 1).min(len);
+                continue;
             }
-            i = j + 1;
-            continue;
-        }
-        if c == '\u{1b}' && i + 1 < bytes.len() && bytes[i + 1] == ']' {
-            // OSC: consume until BEL or ST
-            let mut j = i + 2;
-            while j < bytes.len() {
-                if bytes[j] == '\u{7}' {
+            if i + 1 < len && bytes[i + 1] == b']' {
+                let mut j = i + 2;
+                while j < len {
+                    if bytes[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                        j += 2;
+                        break;
+                    }
                     j += 1;
-                    break;
                 }
-                if bytes[j] == '\u{1b}' && bytes.get(j + 1) == Some(&'\\') {
-                    j += 2;
-                    break;
-                }
-                j += 1;
+                i = j;
+                continue;
             }
-            i = j;
+            i = (i + 2).min(len);
+            while i < len && !input.is_char_boundary(i) {
+                i += 1;
+            }
             continue;
         }
-        if c == '\u{1b}' {
-            i += 2;
-            continue;
-        }
-        if c == '\n' {
-            grid.push(vec![]);
+        if b == b'\n' {
+            grid.push(Vec::new());
             colpos = 0;
             i += 1;
             continue;
         }
-        if c == '\r' {
+        if b == b'\r' {
             colpos = 0;
             i += 1;
             continue;
         }
-        if c == '\u{7}' || c == '\u{8}' {
-            if c == '\u{8}' {
+        if b == 0x07 || b == 0x08 {
+            if b == 0x08 {
                 colpos = colpos.saturating_sub(1);
             }
             i += 1;
             continue;
         }
-        if (c as u32) < 0x20 {
+        if b < 0x20 {
             i += 1;
             continue;
         }
-        let color = fg.unwrap_or(default_color);
+        let c = if b < 0x80 {
+            i += 1;
+            b as char
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            ch
+        };
+        let color = fg.unwrap_or(DEFAULT_COLOR);
         let line = grid.last_mut().unwrap();
         if colpos < line.len() {
             line[colpos] = (c, color, bold);
         } else {
-            while line.len() < colpos {
-                line.push((' ', color, false));
+            if line.len() < colpos {
+                line.resize(colpos, (' ', color, false));
             }
             line.push((c, color, bold));
         }
-        colpos += 1;
-        i += 1;
+        colpos = (colpos + 1).min(MAX_TERM_COLS);
     }
-    // collapse grid cells into (text, color, bold) segments
-    let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = Vec::new();
+    let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = Vec::with_capacity(grid.len());
     for cells in grid {
         let mut segs: Vec<(String, [u8; 3], bool)> = Vec::new();
         for (ch, color, b) in cells {
@@ -8798,45 +8614,58 @@ fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
                     continue;
                 }
             }
-            segs.push((ch.to_string(), color, b));
+            let mut s = String::with_capacity(16);
+            s.push(ch);
+            segs.push((s, color, b));
         }
         lines.push(segs);
     }
     lines
 }
 
-fn strip_ansi(input: &str) -> String {
-    // drop CSI/OSC escape sequences so the scrollback renders as plain text.
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    for c2 in chars.by_ref() {
-                        if c2.is_ascii_alphabetic() || c2 == '@' || c2 == '`' {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    let mut prev = '\0';
-                    for c2 in chars.by_ref() {
-                        if c2 == '\u{7}' || (prev == '\u{1b}' && c2 == '\\') {
-                            break;
-                        }
-                        prev = c2;
-                    }
-                }
-                _ => {}
-            }
-        } else if c != '\u{7}' {
-            out.push(c);
+type CachedTermLines = std::sync::Arc<Vec<Vec<(String, [u8; 3], bool)>>>;
+
+fn ansi_segments_cached(input: &str) -> CachedTermLines {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(usize, u64, CachedTermLines)>> = OnceLock::new();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in input.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let cell = CACHE.get_or_init(|| Mutex::new((0, 0, Arc::new(Vec::new()))));
+    if let Ok(guard) = cell.lock() {
+        if guard.0 == input.len() && guard.1 == h {
+            return Arc::clone(&guard.2);
         }
     }
-    out
+    let parsed = ansi_segments(input);
+    let tail = if parsed.len() > 200 {
+        parsed[parsed.len() - 200..].to_vec()
+    } else {
+        parsed
+    };
+    let arc = Arc::new(tail);
+    if let Ok(mut guard) = cell.lock() {
+        *guard = (input.len(), h, Arc::clone(&arc));
+    }
+    arc
+}
+
+#[inline]
+fn rgb_to_color(rgb: [u8; 3]) -> Color {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [
+        b'#',
+        HEX[(rgb[0] >> 4) as usize],
+        HEX[(rgb[0] & 0xf) as usize],
+        HEX[(rgb[1] >> 4) as usize],
+        HEX[(rgb[1] & 0xf) as usize],
+        HEX[(rgb[2] >> 4) as usize],
+        HEX[(rgb[2] & 0xf) as usize],
+    ];
+    let s = std::str::from_utf8(&buf).unwrap_or("#e5e5e5");
+    crate::theme::c(s)
 }
 
 fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
@@ -8844,10 +8673,9 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
     if output.is_empty() {
         view = view.child(text("$ ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
     } else {
-        let parsed = ansi_segments(output);
-        let pstart = parsed.len().saturating_sub(200);
-        let default_rgb: [u8; 3] = [0xdd, 0xdd, 0xdd];
-        for (i, line) in parsed[pstart..].iter().enumerate() {
+        let parsed = ansi_segments_cached(output);
+        const DEFAULT_RGB: [u8; 3] = [229, 229, 229];
+        for (i, line) in parsed.iter().enumerate() {
             let mut joined = String::new();
             let mut spans: Vec<rune::Span> = Vec::new();
             for (seg, rgb, bold) in line.iter() {
@@ -8858,11 +8686,8 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
                     continue;
                 }
                 let mut sp = rune::Span::new(start, end);
-                if *rgb != default_rgb {
-                    sp = sp.color(crate::theme::c(&format!(
-                        "#{:02x}{:02x}{:02x}",
-                        rgb[0], rgb[1], rgb[2]
-                    )));
+                if *rgb != DEFAULT_RGB {
+                    sp = sp.color(rgb_to_color(*rgb));
                 }
                 if *bold {
                     sp = sp.bold();
@@ -9086,7 +8911,6 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // sidebar is #151515 and every content surface lives inside a rounded-top
     // card #111111 with a 1px #262626 border, flush with the window bottom.
     let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let sidebar_fill = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
     let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
     let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
     let surface_content: El = if !chat_surface {

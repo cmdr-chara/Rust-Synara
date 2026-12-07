@@ -207,7 +207,7 @@ impl BackendIssueDetector {
                 return;
             }
             if !self.oversized && self.line.starts_with("SYNARA_DIAGNOSTIC_ISSUE ") {
-                if let Ok(issue) = serde_json::from_str::<serde_json::Value>(
+                if let Ok(_issue) = serde_json::from_str::<serde_json::Value>(
                     &self.line["SYNARA_DIAGNOSTIC_ISSUE ".len()..],
                 ) {
                 }

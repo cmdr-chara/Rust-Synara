@@ -6,7 +6,7 @@ use crate::state::ShellState;
 use crate::ws_client::Client;
 use rune::AppHandle;
 use serde_json::{Value, json};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
 

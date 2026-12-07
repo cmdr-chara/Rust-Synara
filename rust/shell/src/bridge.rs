@@ -3,22 +3,26 @@
 //! snapshot, subscribe to shell events, refetch on each event, reconnect on
 //! drop. Mutations reach the UI through `AppHandle::update`.
 
-fn provider_display(p: &str) -> &str {
-    match p {
-        "commandcode" => "Command Code",
-        "codex" => "Codex",
-        "devin" => "Devin",
-        "claudeAgent" => "Claude Agent",
-        other => other,
-    }
-}
-
 use crate::state::{self, ShellState};
 use crate::ws_client::Client;
 use rune::AppHandle;
 use serde_json::json;
 use std::sync::mpsc::channel;
 use std::time::Duration;
+
+/// Trim the front of `buf` so its byte length stays `<= max_bytes`, advancing
+/// to the next valid UTF-8 char boundary so `drain(..cut)` can never panic on
+/// multi-byte terminal output (box drawing, emoji, accented text).
+pub(crate) fn trim_terminal_scrollback(buf: &mut String, max_bytes: usize) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut cut = buf.len() - max_bytes;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+}
 
 pub fn start(handle: AppHandle<ShellState>) {
     std::thread::spawn(move || {
@@ -146,10 +150,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                 }
                                 term_handle.update(move |s, _tx| {
                                     s.terminal_output.push_str(&data);
-                                    if s.terminal_output.len() > 200_000 {
-                                        let cut = s.terminal_output.len() - 200_000;
-                                        s.terminal_output.drain(..cut);
-                                    }
+                                    trim_terminal_scrollback(&mut s.terminal_output, 200_000);
                                 });
                             } else if kind == "started" || kind == "restarted" {
                                 let history = ev
@@ -171,6 +172,8 @@ pub fn start(handle: AppHandle<ShellState>) {
                 });
             }
             while rx.recv().is_ok() {
+                // Coalesce bursts of shell notifications into a single snapshot RPC.
+                while rx.try_recv().is_ok() {}
                 let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) else {
                     continue;
                 };
