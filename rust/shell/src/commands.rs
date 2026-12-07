@@ -41,6 +41,8 @@ pub enum ShellCommand {
     StopTurn,
     ArchiveThread(String),
     PinThread(String, bool),
+    DeleteThread(String),
+    RenameThread(String, String),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -773,6 +775,25 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::RenameThread(tid, title) => {
+                    let cmd = json!({
+                        "type": "thread.meta.update",
+                        "commandId": uuid(),
+                        "threadId": tid,
+                        "title": title,
+                        "createdAt": now_iso(),
+                    });
+                    let _ = client.call_result("orchestration.dispatchCommand", cmd);
+                }
+                ShellCommand::DeleteThread(tid) => {
+                    let cmd = json!({
+                        "type": "thread.delete",
+                        "commandId": uuid(),
+                        "threadId": tid,
+                        "createdAt": now_iso(),
+                    });
+                    let _ = client.call_result("orchestration.dispatchCommand", cmd);
+                }
                 ShellCommand::PinThread(tid, pinned) => {
                     let cmd = json!({
                         "type": "thread.meta.update",

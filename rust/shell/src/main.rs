@@ -164,6 +164,9 @@ mod state {
         pub visual_tab_active: std::collections::HashMap<String, usize>,
         pub expanded_tool: Option<String>,
         pub thread_menu: Option<(String, f32, f32)>,
+        pub thread_menu_delete_confirm: Option<String>,
+        pub rename_thread: Option<String>,
+        pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
         pub user_msg_expanded: Option<String>,
         pub prompt: TextEdit,
@@ -441,6 +444,9 @@ mod state {
             visual_tab_active: std::collections::HashMap::new(),
             expanded_tool: None,
             thread_menu: None,
+            thread_menu_delete_confirm: None,
+            rename_thread: None,
+            rename_input: TextEdit::default(),
             tools_overflow_open: false,
             user_msg_expanded: None,
                 prompt: TextEdit::new(""),
@@ -7032,6 +7038,93 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn rename_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream rename dialog: centered card with the title input and Save/Cancel.
+    let Some(tid) = s.rename_thread.clone() else {
+        return el().key("rename-none").w(0.0).h(0.0).into();
+    };
+    let card = col().key("rename-card")
+        .w(400.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .px(16.0)
+        .py(16.0)
+        .gap(12.0)
+        .child(
+            text("Rename thread".to_string()).font(type_::TITLE).color(k.c.text_base),
+        )
+        .child(
+            row().key("rename-input-row")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .radius(7.0)
+                .border(1.0, k.c.border_base)
+                .child(
+                    rune::text_input(&s.rename_input, rune::TextStyle::new(13.0, 400.0))
+                        .key("rename-input")
+                        .grow(1.0)
+                        .color(k.c.text_base)
+                        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                        .placeholder("Thread title", k.c.text_muted)
+                        .on_edit(|s: &mut ShellState| &mut s.rename_input),
+                ),
+        )
+        .child(
+            row().key("rename-buttons")
+                .w_full()
+                .gap(8.0)
+                .child(el().key("rename-spacer").grow(1.0))
+                .child(
+                    el().key("rename-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.rename_thread = None;
+                        }),
+                )
+                .child(
+                    el().key("rename-save")
+                        .role("button")
+                        .label("Save")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(k.c.text_accent)
+                        .child(text("Save".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .on_press(move |s: &mut ShellState| {
+                            let title = s.rename_input.text.clone();
+                            if !title.trim().is_empty() {
+                                crate::commands::send(crate::commands::ShellCommand::RenameThread(tid.clone(), title.clone()));
+                                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+                                    t.title = title;
+                                }
+                            }
+                            s.rename_thread = None;
+                        }),
+                ),
+        );
+    el().key("rename-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().key("rename-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(crate::theme::c("#000000").alpha(0.4))
+                .on_press(|s: &mut ShellState| {
+                    s.rename_thread = None;
+                }),
+        )
+        .child(card)
+        .into()
+}
+
 fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream thread-row context menu: pin, copy id, archive. Positioned at the
     // secondary-press point; a backdrop press dismisses.
@@ -7048,20 +7141,36 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
         .pin(Some(x), Some(y), None, None);
-    fn tmenu_row(key: &str, label: &str, k: &Kit) -> El {
+    // upstream row: leading 12px icon + label; destructive rows red.
+    fn tmenu_row2(key: &str, icon: &'static rune::Icon, label: &str, destructive: bool, k: &Kit) -> El {
         row().key(format!("tm-{key}"))
             .role("button")
             .label(label.to_string())
             .w_full()
             .px(8.0)
             .py(5.0)
+            .gap(8.0)
             .radius(6.0)
             .items_center()
-            .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+            .child(rune::icon(icon, 12.0).color(if destructive { crate::theme::c("#e5484d") } else { k.c.text_muted }))
+            .child(text(label.to_string()).font(type_::LABEL).color(if destructive { crate::theme::c("#e5484d") } else { k.c.text_base }))
     }
+    fn tmenu_sep(key: &str, k: &Kit) -> El {
+        el().key(format!("tm-sep-{key}")).h(1.0).w_full().my(3.0).fill(k.c.border_base).into()
+    }
+    let tid_ren = tid.clone();
+    let ren_title = s.threads.iter().find(|t| t.id == tid).map(|t| t.title.clone()).unwrap_or_default();
+    panel = panel.child(
+        tmenu_row2("rename", &crate::central_icons::CI_PENCIL, "Rename", false, k)
+            .on_press(move |s: &mut ShellState| {
+                s.rename_input = TextEdit::new(&ren_title);
+                s.rename_thread = Some(tid_ren.clone());
+                s.thread_menu = None;
+            }),
+    );
     let tid_pin = tid.clone();
     panel = panel.child(
-        tmenu_row("pin", if pinned { "Unpin" } else { "Pin" }, k)
+        tmenu_row2("pin", &crate::central_icons::CI_PIN, if pinned { "Unpin" } else { "Pin" }, false, k)
             .on_press(move |s: &mut ShellState| {
                 if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid_pin) {
                     t.pinned = !t.pinned;
@@ -7070,21 +7179,48 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 s.thread_menu = None;
             }),
     );
+    let tid_unread = tid.clone();
+    panel = panel.child(
+        tmenu_row2("mark-unread", &rune_theme_opencode::icons::EYE, "Mark unread", false, k)
+            .on_press(move |s: &mut ShellState| {
+                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid_unread) {
+                    t.turn_status = "completed".into();
+                }
+                s.thread_menu = None;
+            }),
+    );
+    panel = panel.child(tmenu_sep("copy", k));
     let tid_copy = tid.clone();
     panel = panel.child(
-        tmenu_row("copy-id", "Copy thread ID", k)
+        tmenu_row2("copy-id", &rune_theme_opencode::icons::COPY, "Copy thread ID", false, k)
             .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                 tx.copy(tid_copy.clone());
                 s.thread_menu = None;
             }),
     );
+    panel = panel.child(tmenu_sep("act", k));
     let tid_arch = tid.clone();
     panel = panel.child(
-        tmenu_row("archive", "Archive", k)
+        tmenu_row2("archive", &crate::central_icons::CI_ARCHIVE, "Archive", false, k)
             .on_press(move |s: &mut ShellState| {
                 crate::commands::send(crate::commands::ShellCommand::ArchiveThread(tid_arch.clone()));
                 s.threads.retain(|t| t.id != tid_arch);
                 s.thread_menu = None;
+            }),
+    );
+    let tid_del = tid.clone();
+    let confirming = s.thread_menu_delete_confirm.as_deref() == Some(tid.as_str());
+    panel = panel.child(
+        tmenu_row2("delete", &crate::central_icons::CI_TRASH_CAN_SIMPLE, if confirming { "Confirm delete" } else { "Delete" }, true, k)
+            .on_press(move |s: &mut ShellState| {
+                if s.thread_menu_delete_confirm.as_deref() == Some(tid_del.as_str()) {
+                    crate::commands::send(crate::commands::ShellCommand::DeleteThread(tid_del.clone()));
+                    s.threads.retain(|t| t.id != tid_del);
+                    s.thread_menu_delete_confirm = None;
+                    s.thread_menu = None;
+                } else {
+                    s.thread_menu_delete_confirm = Some(tid_del.clone());
+                }
             }),
     );
     el().key("thread-menu-layer")
@@ -8034,7 +8170,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_detail = cr_detail_menu_overlay(s, &k);
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu]);
+    let rename = rename_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
