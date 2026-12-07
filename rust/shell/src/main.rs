@@ -1442,7 +1442,7 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
             // reliably in real windows, so centering needs a real box. window minus
             // the 36pt tab strip, sponsor banner (~62) and composer wrap (~112).
             col().key("hero-inner")
-                .h((win_h - 210.0).max(120.0))
+                .h((win_h - 250.0).max(120.0))
                 .w_full()
                 .center()
                 .child(
