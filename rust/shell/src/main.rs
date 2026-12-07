@@ -341,7 +341,7 @@ mod state {
             cr_detail_menu_open: false,
                 cr_filter_state: "open".into(),
                 sidebar_hidden: false,
-                sidebar_chats_open: false,
+                sidebar_chats_open: true,
                 runtime_mode: "full-access".into(),
                 interaction_mode: "default".into(),
                 runtime_menu_open: false,
