@@ -1717,14 +1717,14 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
-                .max_w(448.0)
+                .max_w(588.0)
                 .fill(user_bubble_fill(s.dark_theme))
                 .radius(16.0)
                 .px(14.0)
                 .py(10.0)
                 .child({
                 let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
-                if m.body.chars().count() as f32 * 7.0 > 420.0 { t.w(420.0) } else { t }
+                if m.body.chars().count() as f32 * 7.0 > 560.0 { t.w(560.0) } else { t }
             });
             // upstream user footer: right-aligned row under the bubble —
             // timestamp then Copy / Edit / Revert, hover-revealed upstream (always
