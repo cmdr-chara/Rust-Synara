@@ -21,6 +21,169 @@ const CAPSULE_H: f32 = 28.0;
 
 pub const EFFORTS: [&str; 5] = ["Minimal", "Low", "Medium", "High", "Max"];
 
+/// Extract an active `@query` mention at the end of the composer text.
+/// Returns `(byte_start_of_at, query_without_at)` if `@` starts the buffer
+/// or follows whitespace and has no spaces after it.
+pub fn active_mention_query(input: &str) -> Option<(usize, &str)> {
+    let at = input.rfind('@')?;
+    if at > 0 {
+        let prev = input[..at].chars().next_back()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let query = &input[at + 1..];
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((at, query))
+}
+
+/// Replace the active `@query` starting at `at_byte` with `@{insert} `.
+pub fn apply_mention_completion(input: &str, at_byte: usize, insert: &str) -> String {
+    let prefix = input.get(..at_byte).unwrap_or("");
+    format!("{prefix}@{insert} ")
+}
+
+/// Collect up to 6 `@` mention candidates from the active project directory and known projects.
+pub fn mention_candidates(s: &ShellState, query: &str) -> Vec<(String, String)> {
+    let q = query.to_ascii_lowercase();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let root = s
+        .projects
+        .first()
+        .map(|p| std::path::PathBuf::from(&p.root))
+        .filter(|p| p.is_dir());
+
+    if let Some(root_dir) = root {
+        let mut stack = vec![(root_dir.clone(), 0usize)];
+        let mut scanned = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 3 || scanned > 200 || out.len() >= 6 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                if out.len() >= 6 || scanned > 200 {
+                    break;
+                }
+                scanned += 1;
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(&root_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string();
+                if path.is_dir() {
+                    if depth < 3 {
+                        stack.push((path, depth + 1));
+                    }
+                } else if q.is_empty() || rel.to_ascii_lowercase().contains(&q) {
+                    out.push((rel.clone(), rel));
+                }
+            }
+        }
+    }
+    for p in &s.projects {
+        if out.len() >= 6 {
+            break;
+        }
+        if q.is_empty() || p.name.to_ascii_lowercase().contains(&q) {
+            if !out.iter().any(|(_, v)| v == &p.name) {
+                out.push((format!("project: {}", p.name), p.name.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Capture an image from the macOS pasteboard (PNG/TIFF) into `~/.synara/paste-cache/`
+/// and return the saved file path if the clipboard contains an image.
+pub fn paste_clipboard_image() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let dir = std::path::PathBuf::from(home).join(".synara").join("paste-cache");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = chrono::Utc::now().timestamp_millis();
+    let out = dir.join(format!("paste-{ts}.png"));
+    let script = format!(
+        "try\nset img to the clipboard as «class PNGf»\nset fp to open for access POSIX file \"{}\" with write permission\nwrite img to fp\nclose access fp\nreturn \"ok\"\non error\nreturn \"none\"\nend try",
+        out.display()
+    );
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.trim() != "ok" {
+        let _ = std::fs::remove_file(&out);
+        return None;
+    }
+    let bytes = std::fs::read(&out).ok()?;
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some(out.file_name()?.to_string_lossy().to_string())
+    } else {
+        let _ = std::fs::remove_file(&out);
+        None
+    }
+}
+
+fn mentions_popover(s: &ShellState, t: &Synara) -> El {
+    let Some((at_byte, query)) = active_mention_query(&s.prompt.text) else {
+        return el().key("composer-mentions-none");
+    };
+    let items = mention_candidates(s, query);
+    if items.is_empty() {
+        return el().key("composer-mentions-empty");
+    }
+    let mut list = col()
+        .key("composer-mentions-popover")
+        .w_full()
+        .mb(6.0)
+        .px(4.0)
+        .py(4.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(t.card)
+        .border(1.0, t.border);
+    for (idx, (label, insert)) in items.into_iter().enumerate() {
+        let ins = insert.clone();
+        list = list.child(
+            crate::motion::interactive_row(
+                row()
+                    .key(format!("composer-mention-{idx}"))
+                    .role("button")
+                    .label(format!("Mention {label}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .items_center()
+                    .child(text("@").font(type_::MONO_CAPTION).color(t.accent_orange))
+                    .child(text(label).font(type_::LABEL).color(t.foreground)),
+                t.chip_fill,
+            )
+            .on_press(move |s: &mut ShellState| {
+                let next = apply_mention_completion(&s.prompt.text, at_byte, &ins);
+                s.prompt = rune::TextEdit::new(next);
+                let tag = format!("@{ins}");
+                if !s.attachments.contains(&tag) {
+                    s.attachments.push(tag);
+                }
+            }),
+        );
+    }
+    list.into()
+}
+
 fn effort_bars(t: &Synara, effort: usize) -> El {
     let mut bars = row().key("effort-bars").gap(1.0).items_end().h(12.0);
     for i in 0..4 {
@@ -261,6 +424,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // lighter inset.
     col().key("composer-column")
         .w_full()
+        .child(mentions_popover(s, t))
         .child(
             col().key("composer-outer")
                 .w_full()
@@ -440,6 +604,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // holding the project header + inner elevated #171717 editor card (radius 15, inset 5px).
     col().key("composer-column")
         .w_full()
+        .child(mentions_popover(s, t))
         .child(
             col().key("composer-outer")
                 .w_full()

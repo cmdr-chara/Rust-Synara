@@ -87,6 +87,16 @@ mod state {
         pub billing_error: String,
         pub billing_busy: bool,
         pub canvas: crate::design_canvas::CanvasEditorState,
+        pub browser_url_input: rune::TextEdit,
+        pub browser_current_url: String,
+        pub browser_history: Vec<String>,
+        pub browser_history_idx: usize,
+        pub browser_title: String,
+        pub browser_status: String,
+        pub browser_preview_text: String,
+        pub quota_title: String,
+        pub quota_value: String,
+        pub quota_detail: String,
         pub cr_sort_menu_open: bool,
         pub review_sort: String,
         pub review_kind_tab: String,
@@ -385,6 +395,16 @@ mod state {
                 billing_error: String::new(),
                 billing_busy: false,
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
+                browser_url_input: rune::TextEdit::new(""),
+                browser_current_url: String::new(),
+                browser_history: Vec::new(),
+                browser_history_idx: 0,
+                browser_title: String::new(),
+                browser_status: String::new(),
+                browser_preview_text: String::new(),
+                quota_title: "Left on Devin, weekly".into(),
+                quota_value: "50%".into(),
+                quota_detail: "Resets in 6d 6h".into(),
                 cr_sort_menu_open: false,
                 review_sort: "newest".into(),
                 review_kind_tab: "all".into(),
@@ -3250,7 +3270,13 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .child(inbox_tile("inbox-tile-agents", "Your agents worked for".to_string(), dur, agent_detail, k))
                                         .child({
                                             let _ = dominant_slot;
-                                            inbox_tile("inbox-tile-devin", "Left on Devin, weekly".to_string(), "50%".to_string(), "Resets in 6d 6h".to_string(), k)
+                                            inbox_tile(
+                                                "inbox-tile-devin",
+                                                s.quota_title.clone(),
+                                                s.quota_value.clone(),
+                                                s.quota_detail.clone(),
+                                                k,
+                                            )
                                         })
                                 }).into()
                             }
@@ -7693,6 +7719,13 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
     );
     panel = panel.child(
+        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", "⌘V", k)
+            .on_press(|s: &mut ShellState| {
+                s.extras_menu_open = false;
+                crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
+            }),
+    );
+    panel = panel.child(
         menu_hint_row("files", &rune_theme_opencode::icons::FILE_DOCUMENT, "Files and folders", "", k)
             .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
                 s.extras_menu_open = false;
@@ -9374,12 +9407,233 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
                 dock_terminal(output, k, s)
             }
         }
-        "browser" => dock_empty("browser", "No browser open", "Open a browser pane from a thread to preview pages here.", k),
+        "browser" => dock_browser(s, k),
         "explorer" => dock_explorer(s, k),
         "sidechat" => dock_empty("sidechat", "No side chats", "Side chats let you ask quick questions alongside a thread.", k),
         "device" => dock_empty("device", "No iOS Simulator", "Attach an iOS Simulator to preview your app here.", k),
         other => dock_empty(other, "Panel", "", k),
     }
+}
+
+fn normalize_browser_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
+        Some(format!("http://{trimmed}"))
+    } else if trimmed.contains('.') && !trimmed.contains(' ') {
+        Some(format!("https://{trimmed}"))
+    } else {
+        None
+    }
+}
+
+fn dock_browser(s: &ShellState, k: &Kit) -> El {
+    let can_back = s.browser_history_idx > 0;
+    let can_fwd = !s.browser_history.is_empty() && s.browser_history_idx + 1 < s.browser_history.len();
+    let cur_url = s.browser_current_url.clone();
+    let cur_url_open = s.browser_current_url.clone();
+
+    let toolbar = row().key("dock-browser-bar")
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(5.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+        .child(
+            el().key("dock-browser-back")
+                .role("button")
+                .label("Back")
+                .px(6.0)
+                .py(3.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text("←").font(type_::LABEL).color(if can_back { k.c.text_base } else { k.c.text_faint }))
+                .on_press(|s: &mut ShellState| {
+                    if s.browser_history_idx > 0 {
+                        s.browser_history_idx -= 1;
+                        if let Some(u) = s.browser_history.get(s.browser_history_idx).cloned() {
+                            s.browser_current_url = u.clone();
+                            s.browser_url_input = rune::TextEdit::new(u.clone());
+                            s.browser_status = "Loading…".into();
+                            crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(u));
+                        }
+                    }
+                }),
+        )
+        .child(
+            el().key("dock-browser-fwd")
+                .role("button")
+                .label("Forward")
+                .px(6.0)
+                .py(3.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text("→").font(type_::LABEL).color(if can_fwd { k.c.text_base } else { k.c.text_faint }))
+                .on_press(|s: &mut ShellState| {
+                    if s.browser_history_idx + 1 < s.browser_history.len() {
+                        s.browser_history_idx += 1;
+                        if let Some(u) = s.browser_history.get(s.browser_history_idx).cloned() {
+                            s.browser_current_url = u.clone();
+                            s.browser_url_input = rune::TextEdit::new(u.clone());
+                            s.browser_status = "Loading…".into();
+                            crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(u));
+                        }
+                    }
+                }),
+        )
+        .child(
+            el().key("dock-browser-reload")
+                .role("button")
+                .label("Reload")
+                .px(6.0)
+                .py(3.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text("↻").font(type_::LABEL).color(k.c.text_muted))
+                .on_press(move |s: &mut ShellState| {
+                    if !cur_url.is_empty() {
+                        s.browser_status = "Loading…".into();
+                        crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(cur_url.clone()));
+                    }
+                }),
+        )
+        .child(
+            row().key("dock-browser-url-wrap")
+                .grow(1.0)
+                .px(8.0)
+                .py(3.0)
+                .radius(7.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .items_center()
+                .child(
+                    rune::text_input(&s.browser_url_input, type_::MONO_CAPTION)
+                        .key("dock-browser-url-input")
+                        .grow(1.0)
+                        .placeholder("http://localhost:3000", k.c.text_faint)
+                        .color(k.c.text_base)
+                        .on_edit(|s: &mut ShellState| &mut s.browser_url_input)
+                        .on_submit(|s: &mut ShellState, _tx| {
+                            if let Some(url) = normalize_browser_url(&s.browser_url_input.text) {
+                                s.browser_current_url = url.clone();
+                                s.browser_url_input = rune::TextEdit::new(url.clone());
+                                if s.browser_history_idx + 1 < s.browser_history.len() {
+                                    s.browser_history.truncate(s.browser_history_idx + 1);
+                                }
+                                s.browser_history.push(url.clone());
+                                s.browser_history_idx = s.browser_history.len().saturating_sub(1);
+                                s.browser_status = "Loading…".into();
+                                crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(url));
+                            }
+                        }),
+                ),
+        )
+        .child(
+            el().key("dock-browser-open-ext")
+                .role("button")
+                .label("Open in external browser")
+                .px(7.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .child(text("↗").font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |_s: &mut ShellState| {
+                    if !cur_url_open.is_empty() {
+                        crate::commands::send(crate::commands::ShellCommand::BrowserOpenNative(cur_url_open.clone()));
+                    }
+                }),
+        );
+
+    let body: El = if s.browser_current_url.is_empty() {
+        let mut presets = row().key("dock-browser-presets").gap(6.0).items_center();
+        for preset in ["http://localhost:3000", "http://localhost:5173", "http://localhost:8080"] {
+            let u = preset.to_string();
+            presets = presets.child(
+                el().key(format!("dock-br-pre-{preset}"))
+                    .role("button")
+                    .label(preset)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(7.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base)
+                    .hover_fill(k.c.layer_02)
+                    .child(text(preset.trim_start_matches("http://")).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .on_press(move |s: &mut ShellState| {
+                        s.browser_current_url = u.clone();
+                        s.browser_url_input = rune::TextEdit::new(u.clone());
+                        s.browser_history.push(u.clone());
+                        s.browser_history_idx = s.browser_history.len().saturating_sub(1);
+                        s.browser_status = "Loading…".into();
+                        crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(u.clone()));
+                    }),
+            );
+        }
+        col().key("dock-browser-empty")
+            .grow(1.0)
+            .w_full()
+            .center()
+            .gap(8.0)
+            .child(text("Preview local dev servers or URLs").font(type_::LABEL).color(k.c.text_base))
+            .child(text("Enter a URL above or pick a common dev port. Use ↗ for full WebView.").font(type_::MONO_CAPTION).color(k.c.text_muted))
+            .child(presets)
+            .into()
+    } else {
+        col().key("dock-browser-content")
+            .grow(1.0)
+            .w_full()
+            .px(12.0)
+            .py(12.0)
+            .gap(8.0)
+            .child(
+                row().key("dock-browser-meta")
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(if s.browser_title.is_empty() { s.browser_current_url.clone() } else { s.browser_title.clone() })
+                            .font(rune::TextStyle::new(13.0, 600.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(el().key("dock-br-sp").grow(1.0))
+                    .child(text(s.browser_status.clone()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+            )
+            .child(
+                col().key("dock-browser-preview")
+                    .grow(1.0)
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(
+                        text(if s.browser_preview_text.is_empty() {
+                            "Waiting for response…".to_string()
+                        } else {
+                            s.browser_preview_text.clone()
+                        })
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                    ),
+            )
+            .into()
+    };
+
+    col().key("dock-browser")
+        .grow(1.0)
+        .w_full()
+        .h_full()
+        .child(toolbar)
+        .child(body)
+        .into()
 }
 
 fn explorer_rows(dir: &std::path::Path, depth: usize, expanded: &[String], k: &Kit, rows: &mut Vec<El>, budget: &mut usize) {
@@ -9779,6 +10033,10 @@ fn main() {
                     }
                 }
             }
+        }
+        if ev.is_command('v') && s.surface == "chat" {
+            crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
+            return false;
         }
         if ev.is_command('n') {
             crate::commands::send(crate::commands::ShellCommand::NewThread);

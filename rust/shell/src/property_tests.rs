@@ -656,3 +656,68 @@ fn design_canvas_camera_parser_and_headless_editor_render() {
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     let _ = std::fs::remove_file(&out_png);
 }
+
+#[test]
+fn rich_composer_mentions_browser_dock_and_provider_quota() {
+    // 1. Composer @ mention extraction & completion
+    assert_eq!(crate::composer::active_mention_query("fix @src/ma"), Some((4, "src/ma")));
+    assert_eq!(crate::composer::active_mention_query("@Cargo"), Some((0, "Cargo")));
+    assert_eq!(crate::composer::active_mention_query("email@example.com"), None);
+    assert_eq!(crate::composer::active_mention_query("hello @done now"), None);
+    assert_eq!(
+        crate::composer::apply_mention_completion("check @ma", 6, "src/main.rs"),
+        "check @src/main.rs "
+    );
+
+    // 2. HTML title/text extractor for Browser dock pane
+    let (title, body) = crate::commands::extract_html_title_and_text(
+        "<html><head><title>Synara App</title></head><body><h1>Hello</h1><p>World</p></body></html>",
+    );
+    assert_eq!(title, "Synara App");
+    assert!(body.contains("Hello") && body.contains("World"));
+
+    // 3. Provider quota parser ("Left on Devin, weekly")
+    let q = crate::commands::parse_provider_quota_tile(&serde_json::json!([
+        {
+            "provider": "devin",
+            "limits": [{ "label": "weekly", "remainingPercent": 72.4, "resetsAt": "2026-12-20T00:00:00Z" }]
+        }
+    ]))
+    .expect("parses devin quota");
+    assert_eq!(q.0, "Left on Devin, weekly");
+    assert_eq!(q.1, "72%");
+    assert!(q.2.starts_with("Resets "));
+
+    let q_used = crate::commands::parse_provider_quota_tile(&serde_json::json!([
+        {
+            "provider": "claudeAgent",
+            "limits": [{ "label": "5h", "usedPercent": 35.0 }]
+        }
+    ]))
+    .expect("falls back to 100 - usedPercent");
+    assert_eq!(q_used.0, "Left on Claude, 5h");
+    assert_eq!(q_used.1, "65%");
+    assert!(crate::commands::parse_provider_quota_tile(&serde_json::json!({})).is_none());
+
+    // 4. Headless render: @ mention popover in composer & Browser dock pane
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.projects = vec![crate::state::ProjectRow {
+        id: "p1".into(),
+        name: "Rust-Synara".into(),
+        root: "/Users/devin/repos/Rust-Synara/rust/shell".into(),
+        kind: "git".into(),
+    }];
+    s.prompt = rune::TextEdit::new("inspect @Cargo");
+    s.dock_panes = vec!["browser".into()];
+    s.dock_active = "browser".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert!(rt.presented("composer-mentions-popover").is_some());
+    assert!(rt.presented("dock-browser").is_some());
+    assert!(rt.presented("dock-browser-url-input").is_some());
+    assert!(rt.presented("dock-browser-open-ext").is_some());
+}

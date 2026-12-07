@@ -53,6 +53,10 @@ pub enum ShellCommand {
         page: crate::design_canvas::CanvasPage,
         dark: bool,
     },
+    PasteClipboardImage,
+    BrowserNavigate(String),
+    BrowserOpenNative(String),
+    FetchProviderUsage,
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -845,6 +849,27 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
                 ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
+                ShellCommand::PasteClipboardImage => {
+                    if let Some(name) = crate::composer::paste_clipboard_image() {
+                        handle.update(move |s, _tx| {
+                            if !s.attachments.contains(&name) {
+                                s.attachments.push(name.clone());
+                            }
+                            s.toasts.push(crate::state::ToastRow {
+                                id: s.toasts.len() as u64 + 1,
+                                title: "Image pasted".into(),
+                                body: format!("Attached {name} from clipboard."),
+                                provider_actions: false,
+                            });
+                        });
+                    }
+                }
+                ShellCommand::BrowserNavigate(url) => browser_navigate(&handle, url),
+                ShellCommand::BrowserOpenNative(url) => {
+                    if url.starts_with("https://") || url.starts_with("http://") {
+                        let _ = std::process::Command::new("open").arg(&url).spawn();
+                    }
+                }
                 ShellCommand::TerminalOpen => terminal_open(&client, &handle),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data) => {
@@ -857,7 +882,11 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::UpdateProvider(provider) => {
                     client.call("server.updateProvider", json!({"provider": provider}));
                 }
-                ShellCommand::FetchRecap => fetch_recap(&client, &handle),
+                ShellCommand::FetchRecap => {
+                    fetch_recap(&client, &handle);
+                    fetch_provider_usage(&client, &handle);
+                }
+                ShellCommand::FetchProviderUsage => fetch_provider_usage(&client, &handle),
                 ShellCommand::FetchTodos => fetch_todos(&client, &handle),
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
@@ -1494,6 +1523,135 @@ fn canvas_export_png(
         Err(err) => {
             handle.update(move |s, _tx| {
                 s.canvas.status_msg = format!("Export failed: {err}");
+            });
+        }
+    }
+}
+
+pub fn extract_html_title_and_text(html: &str) -> (String, String) {
+    let lower = html.to_ascii_lowercase();
+    let title = if let (Some(a), Some(b)) = (lower.find("<title>"), lower.find("</title>")) {
+        if a + 7 < b {
+            html[a + 7..b].trim().to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let mut text_out = String::with_capacity(html.len().min(4096));
+    let mut in_tag = false;
+    let mut last_ws = true;
+    for ch in html.chars() {
+        if text_out.len() >= 4000 {
+            break;
+        }
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !last_ws {
+                    text_out.push(' ');
+                    last_ws = true;
+                }
+            }
+            c if !in_tag => {
+                if c.is_whitespace() {
+                    if !last_ws {
+                        text_out.push(' ');
+                        last_ws = true;
+                    }
+                } else {
+                    text_out.push(c);
+                    last_ws = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    (title, text_out.trim().to_string())
+}
+
+fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    match agent.get(&url).call() {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.into_string().unwrap_or_default();
+            let kb = (body.len() as f64 / 1024.0).max(0.1);
+            let (title, preview) = extract_html_title_and_text(&body);
+            handle.update(move |s, _tx| {
+                s.browser_title = title;
+                s.browser_status = format!("{status} OK · {kb:.1} KB");
+                s.browser_preview_text = preview;
+            });
+        }
+        Err(err) => {
+            let msg = format!("Connection error: {err}");
+            handle.update(move |s, _tx| {
+                s.browser_title = String::new();
+                s.browser_status = "Error".into();
+                s.browser_preview_text = msg;
+            });
+        }
+    }
+}
+
+/// Parse `server.listProviderUsage` into `(title, value_pct, reset_detail)` for the Inbox quota card.
+pub fn parse_provider_quota_tile(v: &Value) -> Option<(String, String, String)> {
+    let arr = v.as_array()?;
+    let pick = arr
+        .iter()
+        .find(|e| e.get("provider").and_then(|x| x.as_str()) == Some("devin"))
+        .or_else(|| {
+            arr.iter().find(|e| {
+                e.get("limits")
+                    .and_then(|l| l.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            })
+        })?;
+    let provider = pick.get("provider").and_then(|x| x.as_str()).unwrap_or("Devin");
+    let display_prov = match provider {
+        "devin" => "Devin",
+        "claudeAgent" | "claude" => "Claude",
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
+        other => other,
+    };
+    let limit = pick.get("limits")?.as_array()?.first()?;
+    let window = limit.get("label").and_then(|x| x.as_str()).unwrap_or("weekly");
+    let rem = limit
+        .get("remainingPercent")
+        .and_then(|x| x.as_f64())
+        .or_else(|| {
+            limit
+                .get("usedPercent")
+                .and_then(|x| x.as_f64())
+                .map(|u| (100.0 - u).clamp(0.0, 100.0))
+        })?;
+    let pct = format!("{}%", rem.round().clamp(0.0, 100.0) as i64);
+    let reset = limit
+        .get("resetsAt")
+        .and_then(|x| x.as_str())
+        .and_then(|iso| next_run_label(Some(iso)).map(|d| format!("Resets {d}")))
+        .unwrap_or_else(|| "Live quota".into());
+    Some((format!("Left on {display_prov}, {window}"), pct, reset))
+}
+
+fn fetch_provider_usage(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(v)) = client.call_result("server.listProviderUsage", json!({})) {
+        if let Some((title, value, detail)) = parse_provider_quota_tile(&v) {
+            handle.update(move |s, _tx| {
+                s.quota_title = title;
+                s.quota_value = value;
+                s.quota_detail = detail;
             });
         }
     }
