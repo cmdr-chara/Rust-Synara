@@ -1657,8 +1657,57 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .px(14.0)
                 .py(10.0)
                 .child(text(m.body.clone()).font(type_::BODY).color(k.c.text_base).max_w(420.0).wrap());
+            // upstream user footer: right-aligned row under the bubble —
+            // timestamp then Copy / Edit / Revert, hover-revealed upstream (always
+            // visible here: rune rows cannot yet track group hover).
+            let uhhmm = m.created_at.get(11..16).unwrap_or("");
+            let uh: u32 = uhhmm.get(..2).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let umm = uhhmm.get(3..5).unwrap_or("00");
+            let utime = if uhhmm.is_empty() {
+                String::new()
+            } else {
+                let (h12, ampm) = if uh == 0 { (12, "AM") } else if uh < 12 { (uh, "AM") } else if uh == 12 { (12, "PM") } else { (uh - 12, "PM") };
+                format!("{h12}:{umm} {ampm}")
+            };
+            let ucopy = m.body.clone();
+            let ufooter = row().key(format!("msg-{i}-ufooter"))
+                .gap(8.0)
+                .pt(2.0)
+                .items_center()
+                .child(text(utime).font(type_::LABEL).color(k.c.text_faint))
+                .child(
+                    el().key(format!("ucopy-{i}"))
+                        .role("button")
+                        .label("Copy message")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(rune::icon(&rune_theme_opencode::icons::COPY, 11.0).color(k.c.text_faint))
+                        .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
+                            tx.copy(ucopy.clone());
+                        }),
+                )
+                .child(
+                    el().key(format!("uedit-{i}"))
+                        .role("button")
+                        .label("Edit message")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint)),
+                )
+                .child(
+                    el().key(format!("urevert-{i}"))
+                        .role("button")
+                        .label("Revert to message")
+                        .size(16.0, 16.0)
+                        .center()
+                        .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(k.c.text_faint)),
+                );
             list = list.child(
-                col().key(format!("msg-{i}")).w_full().items_end().child(bubble),
+                col().key(format!("msg-{i}"))
+                    .w_full()
+                    .items_end()
+                    .child(bubble)
+                    .child(ufooter),
             );
         } else {
             let time_label = {
