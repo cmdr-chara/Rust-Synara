@@ -5116,9 +5116,9 @@ col().key("synbot-sidebar")
         .center()
         .child(
             col().key("synbot-gate-col")
-                .w(420.0)
+                .w(380.0)
                 .items_center()
-                .gap(10.0)
+                .gap(12.0)
                 .child(
                     el().key("synbot-gate-mascot")
                         .size(48.0, 48.0)
@@ -5146,9 +5146,9 @@ col().key("synbot-sidebar")
                 )
                 .child(
                     text("Create coding bots that hand work to each other, run tasks in their own worktrees and report back to you. Included with Synara Alto (Pro).".to_string())
-                        .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
+                        .font(rune::TextStyle::new(12.0, 400.0).lh(18.0))
                         .color(k.c.text_muted)
-                        .w(400.0)
+                        .w(380.0)
                         .wrap()
                         .align(rune::Align::Center),
                 )
