@@ -206,6 +206,7 @@ mod state {
         pub needs_you: bool,
         pub needs_reason: String,
         pub turn_status: String,
+        pub time_display: String,
     }
 
     pub struct ProjectRow {
@@ -747,6 +748,13 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            time_display: {
+                                let iso = r.get("latestTurn")
+                                    .and_then(|t| t.get("completedAt").or_else(|| t.get("startedAt")))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if iso.is_empty() { String::new() } else { crate::commands::relative_time_pub(iso) }
+                            },
                         })
                     })
                     .collect()
@@ -2077,7 +2085,14 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
 
 pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
     // upstream InboxTaskList groups: Needs you / In progress / Ready for review / Failed
-    let needs: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| t.needs_you).collect();
+    // upstream sort inside needsYou: approval → input → plan, then the rest.
+    let mut needs: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| t.needs_you).collect();
+    needs.sort_by_key(|t| match t.needs_reason.as_str() {
+        "approve a command" => 0,
+        "has a question" => 1,
+        "plan ready" => 2,
+        _ => 3,
+    });
     let working: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| !t.needs_you && matches!(t.turn_status.as_str(), "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending")).collect();
     let failed: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| !t.needs_you && matches!(t.turn_status.as_str(), "error" | "failed")).collect();
     let finished: Vec<&crate::state::ThreadRow> = s.threads.iter().filter(|t| !t.needs_you && !t.turn_status.is_empty() && !matches!(t.turn_status.as_str(), "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending" | "error" | "failed")).collect();
@@ -2120,11 +2135,7 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
             } else {
                 String::new()
             };
-            let title = if reason.is_empty() {
-                truncate_chars(&t.title, 30)
-            } else {
-                truncate_chars(&format!("{}, {}", t.title, reason), 34)
-            };
+            let title = truncate_chars(&t.title, 30);
             g = g.child(
                 row().key(format!("inbox-thread-{key}-{}", t.id))
                     .role("button")
@@ -2136,7 +2147,24 @@ pub fn inbox_threads_card(s: &crate::state::ShellState, k: &Kit) -> El {
                         crate::commands::send(crate::commands::ShellCommand::OpenThread(tid.clone()));
                     })
                     .child(rune::icon(icon, 13.0).color(icon_color))
-                    .child(text(title).font(type_::LABEL).color(k.c.text_base)),
+                    .child(
+                        col().key(format!("inbox-thread-{key}-{}-copy", t.id))
+                            .grow(1.0)
+                            .gap(1.0)
+                            .child(text(title).font(type_::LABEL).color(k.c.text_base))
+                            .child({
+                                let project = s.projects.iter().find(|p| p.id == t.project_id).map(|p| p.name.clone()).unwrap_or_default();
+                                let meta = if reason.is_empty() {
+                                    project.clone()
+                                } else if project.is_empty() {
+                                    reason.clone()
+                                } else {
+                                    format!("{} · {}", project, reason)
+                                };
+                                text(truncate_chars(&meta, 34)).font(rune::TextStyle::new(10.0, 400.0)).color(k.c.text_faint)
+                            }),
+                    )
+                    .child(text(t.time_display.clone()).font(rune::TextStyle::new(10.0, 400.0)).color(k.c.text_faint)),
             );
         }
         // append group into the card column
