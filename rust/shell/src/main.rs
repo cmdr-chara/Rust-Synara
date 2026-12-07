@@ -4642,7 +4642,7 @@ fn synbot_surface(k: &Kit) -> El {
                                 .radius(14.0)
                                 .fill(k.c.layer_02)
                                 .child(
-                                    text("I'm SynBot. Ask me for anything. I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.".to_string())
+                                    text("I'm SynBot. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.".to_string())
                                         .font(type_::LABEL)
                                         .color(k.c.text_base)
                                         .w(440.0)
