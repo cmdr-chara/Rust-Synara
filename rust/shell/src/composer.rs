@@ -266,9 +266,11 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
             el().key("composer-plus")
                 .role("button")
                 .label("Add attachment")
-                .size(24.0, 24.0)
+                .size(30.0, 30.0)
                 .center()
-                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 13.0).color(t.muted_foreground))
+                .fill(t.chip_fill)
+                .radius(9999.0)
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(t.muted_foreground))
                 .on_press(|s: &mut ShellState| {
                     s.extras_menu_open = !s.extras_menu_open;
                 }),
