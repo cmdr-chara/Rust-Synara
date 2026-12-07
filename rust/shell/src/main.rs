@@ -5000,7 +5000,40 @@ fn synbot_surface(s: &ShellState, k: &Kit) -> El {
     let gated = s.account_state == "signed-out";
     // upstream synbot: left sidebar (title + Beta badge, avatar tile, My bots section,
     // create row, "+ New bot" footer) + main conversation column with the intro bubble.
-    let sidebar = col().key("synbot-sidebar")
+    let sidebar = if gated {
+        col().key("synbot-sidebar")
+        .w(256.0)
+        .h_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            row().key("synbot-sb-header")
+                .w_full()
+                .items_center()
+                .child(
+                    el().key("synbot-sb-title").grow(1.0).child(
+                        text("SynBot".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base),
+                    ),
+                )
+                .child(
+                    el().key("synbot-beta")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(k.c.layer_02)
+                        .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                ),
+        )
+        .child(
+            text("Included with Synara Alto (Pro).".to_string())
+                .font(type_::LABEL)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+    } else {
+col().key("synbot-sidebar")
         .w(256.0)
         .h_full()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
@@ -5073,7 +5106,8 @@ fn synbot_surface(s: &ShellState, k: &Kit) -> El {
                 .border(1.0, k.c.border_base)
                 .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_muted))
                 .child(text("New bot".to_string()).font(type_::LABEL).color(k.c.text_base)),
-        );
+        )
+    };
 
     let gate = col().key("synbot-gate")
         .grow(1.0)
