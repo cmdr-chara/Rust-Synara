@@ -159,6 +159,7 @@ mod state {
         pub tools: Vec<ToolRow>,
         pub expanded_tool: Option<String>,
         pub tools_overflow_open: bool,
+        pub user_msg_expanded: Option<String>,
         pub prompt: TextEdit,
         pub model_name: String,
         pub model_slug: String,
@@ -414,6 +415,7 @@ mod state {
             tools: Vec::new(),
             expanded_tool: None,
             tools_overflow_open: false,
+            user_msg_expanded: None,
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 effort: 2,
@@ -1537,8 +1539,16 @@ fn user_bubble_fill(dark: bool) -> Color {
 // muted "more tool calls (N)" toggle that flips to "Show less" when expanded.
 fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
     let show_all = s.tools_overflow_open;
-    let visible = if show_all { batch.len() } else { batch.len().min(4) };
-    for &ti in batch.iter().take(visible) {
+    // upstream: collapsed inline lists show the FIRST 4 entries once settled, but
+    // the LAST 4 while the turn is still in flight.
+    let visible_batch: &[usize] = if show_all || batch.len() <= 4 {
+        batch
+    } else if s.working {
+        &batch[batch.len() - 4..]
+    } else {
+        &batch[..4]
+    };
+    for &ti in visible_batch {
         list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
     }
     if batch.len() > 4 {
@@ -1725,8 +1735,38 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .px(14.0)
                 .py(10.0)
                 .child({
+                // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
+                // with a Show more/less toggle under the text.
+                let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
                 let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
+                let t = if !expanded { t.max_lines(12) } else { t };
                 if m.body.chars().count() as f32 * 7.0 > 560.0 { t.w(560.0) } else { t }
+            })
+            .child({
+                // rough line estimate: chars per line at 7px/char over the 560 cap
+                let est_lines = (m.body.chars().count() as f32 * 7.0 / 560.0).ceil() as usize + m.body.matches('\n').count();
+                if est_lines > 12 {
+                    let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
+                    let key = m.created_at.clone();
+                    el().key(format!("msg-{i}-clamp-toggle"))
+                        .role("button")
+                        .label(if expanded { "Show less".to_string() } else { "Show more".to_string() })
+                        .on_press(move |s: &mut ShellState| {
+                            if s.user_msg_expanded.as_deref() == Some(key.as_str()) {
+                                s.user_msg_expanded = None;
+                            } else {
+                                s.user_msg_expanded = Some(key.clone());
+                            }
+                        })
+                        .child(
+                            text(if expanded { "Show less".to_string() } else { "Show more".to_string() })
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint),
+                        )
+                        .into()
+                } else {
+                    el().key(format!("msg-{i}-clamp-none")).h(0.0).into()
+                }
             });
             // upstream user footer: right-aligned row under the bubble —
             // timestamp then Copy / Edit / Revert, hover-revealed upstream (always
