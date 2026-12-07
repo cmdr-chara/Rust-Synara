@@ -3786,6 +3786,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "http",
+ "image",
  "libc",
  "rune",
  "rune-image",
