@@ -251,8 +251,10 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // accessibility label, never visible text.
     let editor = row().key("composer-editor")
         .px(14.0)
-        .py(8.0)
-        .items_center()
+        .pt(10.0)
+        .pb(8.0)
+        .h(96.0)
+        .items_start()
         .child(input_editor(s, t, "Do anything in Synara"));
 
     let footer = row().key("composer-footer")
