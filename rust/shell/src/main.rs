@@ -2833,10 +2833,10 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
             row().key("inbox-header")
                 .gap(10.0)
                 .items_end()
-                .child(text("Inbox").font(display_font(24.0)).color(k.c.text_base))
+                .child(text("Inbox").font(rune::TextStyle::new(30.0, 500.0).lh(36.0)).color(k.c.text_base))
                 .child(
                     text(truncate_chars(&inbox_summary_line(s), 110))
-                        .font(type_::LABEL)
+                        .font(rune::TextStyle::new(14.0, 400.0).lh(21.0))
                         .color(k.c.text_muted),
                 ),
         )
