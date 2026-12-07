@@ -221,6 +221,8 @@ mod state {
         pub needs_reason: String,
         pub turn_status: String,
         pub time_display: String,
+        pub provider: String,
+        pub pinned: bool,
     }
 
     pub struct ProjectRow {
@@ -776,6 +778,12 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            provider: r.get("session")
+                                .and_then(|se| se.get("providerName").or_else(|| se.get("provider_name")))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            pinned: r.get("isPinned").and_then(Value::as_bool).unwrap_or(false),
                             time_display: {
                                 let iso = r.get("latestTurn")
                                     .and_then(|t| t.get("completedAt").or_else(|| t.get("startedAt")))
@@ -795,21 +803,41 @@ use state::ShellState;
 
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
+fn provider_glyph(provider: &str) -> &'static rune::Icon {
+    use crate::provider_icons::*;
+    match provider {
+        "claude" | "anthropic" => PI_CLAUDE,
+        "codex" | "openai" => PI_CODEX,
+        "cursor" => PI_CURSOR,
+        "grok" | "xai" => PI_GROK,
+        "pi" | "omp" | "oh-my-pi" => PI_PI,
+        "opencode" => PI_OPENCODE,
+        "droid" | "factory" => PI_DROID,
+        "devin" => PI_DEVIN,
+        "antigravity" | "gemini" | "google" => PI_ANTIGRAVITY,
+        _ => &rune_kit::glyphs::SPARKLE,
+    }
+}
+
 fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize) -> El {
-    // upstream row: single line — provider/chat glyph + truncated title, no
-    // preview or project subtitles; status meta chips only when present.
+    // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
+    // leading glyph gutter, truncate-fade title, then the trailing cluster:
+    // status slot (w-[15px]) with a 7px accent dot for a completed unread
+    // turn and a spinner-ish dot while running.
+    let running = matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started");
+    let unread_done = t.turn_status == "completed" && !selected;
     row().key(format!("thread-{}", t.id))
         .role("button")
         .label(t.title.clone())
         .w_full()
+        .h(28.0)
         .px(8.0)
-        .py(5.0)
         .gap(6.0)
         .items_center()
         .radius(7.0)
         .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
         .child(
-            rune::icon(&rune_kit::glyphs::SPARKLE, 11.0)
+            rune::icon(provider_glyph(&t.provider), 12.0)
                 .color(k.c.text_muted),
         )
         .child(
@@ -818,6 +846,26 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                     .font(type_::LABEL)
                     .color(if selected { k.c.text_base } else { k.c.text_muted })
                     .truncate(),
+            ),
+        )
+        .child(el().key(format!("tsp-{}", t.id)).grow(1.0))
+        .child(
+            el().key(format!("tstatus-{}", t.id)).w(15.0).center().child(
+                if running {
+                    el().key(format!("trun-{}", t.id))
+                        .size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(crate::theme::c("#f2612d"))
+                        .into()
+                } else if unread_done {
+                    el().key(format!("tdot-{}", t.id))
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(crate::theme::c("#f2612d"))
+                        .into()
+                } else {
+                    el().key(format!("tnone-{}", t.id)).w(0.0).into()
+                },
             ),
         )
         .on_press(move |_s: &mut ShellState| {
@@ -961,6 +1009,32 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             );
         }
     }
+    // upstream: pinned threads surface in their own "Pinned" section above Chats.
+    let pinned: Vec<&state::ThreadRow> = s.threads.iter().filter(|t| t.pinned).collect();
+    if !pinned.is_empty() {
+        list = list.child(
+            row().key("pinned-header")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .child(
+                    text("Pinned")
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        );
+        for t in &pinned {
+            let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
+            let tid = t.id.clone();
+            let proj = s
+                .projects
+                .iter()
+                .find(|p| p.id == t.project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            list = list.child(thread_card(t, proj, selected, tid, k, 0));
+        }
+    }
     let chats_open = s.sidebar_chats_open;
     list = list.child(
         row().key("chats-header")
@@ -1000,7 +1074,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        for t in &s.threads {
+        for t in s.threads.iter().filter(|t| !t.pinned) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = s
