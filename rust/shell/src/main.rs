@@ -133,6 +133,15 @@ mod state {
         pub review_comment_input: rune::TextEdit,
         pub cr_search_input: rune::TextEdit,
         pub recap_top_model: String,
+        pub recap_model_tokens: i64,
+        pub recap_model_turns: i64,
+        pub recap_proj_title: String,
+        pub recap_proj_prompts: i64,
+        pub recap_proj_tokens: i64,
+        pub recap_agent_ms: i64,
+        pub recap_failed_turns: i64,
+        pub recap_cache_tokens: i64,
+        pub recap_total_tokens: i64,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_hour_prompts: Vec<i64>,
         pub recap_today_prompts: i64,
@@ -376,6 +385,15 @@ mod state {
                 review_comment_input: rune::TextEdit::new(""),
                 cr_search_input: rune::TextEdit::new(""),
             recap_top_model: String::new(),
+            recap_model_tokens: 0,
+            recap_model_turns: 0,
+            recap_proj_title: String::new(),
+            recap_proj_prompts: 0,
+            recap_proj_tokens: 0,
+            recap_agent_ms: 0,
+            recap_failed_turns: 0,
+            recap_cache_tokens: 0,
+            recap_total_tokens: 0,
             recap_hour_tokens: Vec::new(),
             recap_hour_prompts: Vec::new(),
             recap_today_prompts: 0,
@@ -2509,6 +2527,41 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(crate::inbox_slots::slot_columns(s, k)),
                         )
                         .child(
+                            col().key("inbox-tile-grid")
+                                .w_full()
+                                .gap(12.0)
+                                .child({
+                                    let model_name = if s.recap_top_model.is_empty() { "—".to_string() } else { s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model).to_string() };
+                                    let pct = if s.recap_total_tokens > 0 { s.recap_model_tokens * 100 / s.recap_total_tokens } else { 0 };
+                                    let turns_label = if s.recap_model_turns == 1 { "turn" } else { "turns" };
+                                    let model_detail = if s.recap_model_turns == 0 { "No turns yet".to_string() } else { format!("{pct}% of tokens, {} {turns_label}", s.recap_model_turns) };
+                                    row().key("inbox-tiles-row1")
+                                        .w_full()
+                                        .gap(12.0)
+                                        .child(inbox_tile("inbox-tile-model", "Your best model was".to_string(), model_name, model_detail, k))
+                                        .child({
+                                            let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
+                                            let pp = if s.recap_proj_prompts == 1 { "prompt" } else { "prompts" };
+                                            let detail = if s.recap_proj_prompts == 0 { "No prompts yet".to_string() } else { format!("{} {pp}, {} tokens", s.recap_proj_prompts, fmt_tok(s.recap_proj_tokens)) };
+                                            let title = if s.recap_proj_title.is_empty() { "—".to_string() } else { s.recap_proj_title.clone() };
+                                            inbox_tile("inbox-tile-project", "You worked most on".to_string(), title, detail, k)
+                                        })
+                                })
+                                .child({
+                                    let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
+                                    let cache_detail = if s.recap_cache_tokens > 0 { format!("{} from cache", fmt_tok(s.recap_cache_tokens)) } else { "Cache reads included".to_string() };
+                                    let tok_total = if s.recap_total_tokens >= 1000 { format!("{}k", s.recap_total_tokens / 1000) } else { s.recap_total_tokens.to_string() };
+                                    let mins = s.recap_agent_ms / 60000;
+                                    let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
+                                    let agent_detail = if s.recap_failed_turns == 0 { "Nothing failed".to_string() } else { format!("{} failed", s.recap_failed_turns) };
+                                    row().key("inbox-tiles-row2")
+                                        .w_full()
+                                        .gap(12.0)
+                                        .child(inbox_tile("inbox-tile-tokens", "You used".to_string(), format!("{tok_total} tokens"), cache_detail, k))
+                                        .child(inbox_tile("inbox-tile-agents", "Your agents worked for".to_string(), dur, agent_detail, k))
+                                }),
+                        )
+                        .child(
                             row().key("inbox-mini-cards")
                                 .w_full()
                                 .gap(12.0)
@@ -2528,55 +2581,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         )
                                         .child(text(if s.recap_yesterday_prompts == 0 { "No prompts yet".to_string() } else { format!("{} prompts", s.recap_yesterday_prompts) }).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                                 )
-                                .child(
-            col().key("inbox-usage-card")
-                                .w_full()
-                                .px(14.0)
-                                .py(12.0)
-                                .gap(6.0)
-                                .radius(10.0)
-                                .fill(k.c.layer_01)
-                                .child(
-                                    text("Left on Devin, daily").font(type_::LABEL).color(k.c.text_muted),
-                                )
-                                .child(
-                                    row().key("inbox-usage-pct")
-                                        .gap(6.0)
-                                        .items_center()
-                                        .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
-                                        .child(
-                                            text("67%").font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base),
-                                        ),
-                                )
-                                .child(
-                                    row().key("inbox-usage-bar-row")
-                                        .gap(8.0)
-                                        .items_center()
-                                        .child(
-                                            row().key("inbox-usage-bar")
-                                                .w(120.0)
-                                                .h(4.0)
-                                                .radius(2.0)
-                                                .fill(k.c.layer_03)
-                                                .child(
-                                                    el().key("inbox-usage-fill")
-                                                        .w(80.0)
-                                                        .h(4.0)
-                                                        .radius(2.0)
-                                                        .fill(crate::theme::c("#22c55e")),
-                                                )
-                                                .child(
-                                                    el().key("inbox-usage-tick")
-                                                        .w(2.0)
-                                                        .h(6.0)
-                                                        .fill(crate::theme::c("#ef4444")),
-                                                ),
-                                        )
-                                        .child(
-                                            text("Resets in 20h 16m").font(type_::LABEL).color(k.c.text_muted),
-                                        ),
-                                ),
-                                ),
+                                ,
                         ),
                 ),
         )
@@ -2603,6 +2608,25 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 ),
         )
         .into()
+}
+
+// upstream recap tile anatomy: quiet truncated lead, value row (18px glyph +
+// text-ui-xl medium tabular value), tone-colored truncated detail row.
+fn inbox_tile(key: &str, lead: String, value: String, detail: String, k: &Kit) -> El {
+    col().key(key.to_string())
+        .w(354.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .child(text(lead).font(type_::LABEL).color(k.c.text_muted).truncate())
+        .child(
+            row().key(format!("{key}-value")).gap(5.0).items_center()
+                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_base))
+                .child(text(value).font(rune::TextStyle::new(16.0, 600.0)).color(k.c.text_base)),
+        )
+        .child(text(detail).font(type_::MONO_CAPTION).color(k.c.text_faint).truncate())
 }
 
 fn tasks_kanban_surface(s: &ShellState, k: &Kit) -> El {

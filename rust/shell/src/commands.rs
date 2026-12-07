@@ -692,12 +692,59 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_string();
+    // tile grid data: dominant model tokens/turns, top project, agent minutes,
+    // failed turns, cache reads — all straight from stats.getRecap totals.
+    let model_tokens = today
+        .as_ref()
+        .and_then(|v| v.get("models"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|ms| ms.first())
+        .and_then(|m| m.get("tokens"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let model_turns = today
+        .as_ref()
+        .and_then(|v| v.get("models"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|ms| ms.first())
+        .and_then(|m| m.get("turns"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let proj = today
+        .as_ref()
+        .and_then(|v| v.get("projects"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|ps| ps.first())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let proj_title = proj.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let proj_prompts = proj.get("prompts").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let proj_tokens = proj.get("tokens").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let totals_obj = today.as_ref().and_then(|v| v.get("totals")).cloned().unwrap_or(serde_json::Value::Null);
+    let agent_ms = totals_obj.get("agentWorkMs").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let failed_turns = totals_obj.get("failedTurns").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let cache_tokens = totals_obj.get("cacheReadTokens").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let total_tokens_all = {
+        let tk = totals_obj.get("tokens").cloned().unwrap_or(serde_json::Value::Null);
+        tk.get("user").and_then(serde_json::Value::as_i64).unwrap_or(0)
+            + tk.get("automation").and_then(serde_json::Value::as_i64).unwrap_or(0)
+            + tk.get("agent").and_then(serde_json::Value::as_i64).unwrap_or(0)
+    };
     handle.update(move |s, _tx| {
         s.recap_today_prompts = tp;
         s.recap_today_tokens = tt;
         s.recap_yesterday_prompts = yp;
         s.recap_yesterday_tokens = yt;
         s.recap_top_model = top_model;
+        s.recap_model_tokens = model_tokens;
+        s.recap_model_turns = model_turns;
+        s.recap_proj_title = proj_title;
+        s.recap_proj_prompts = proj_prompts;
+        s.recap_proj_tokens = proj_tokens;
+        s.recap_agent_ms = agent_ms;
+        s.recap_failed_turns = failed_turns;
+        s.recap_cache_tokens = cache_tokens;
+        s.recap_total_tokens = total_tokens_all;
         s.recap_hour_tokens = hour_tokens;
             s.recap_hour_prompts = hour_prompts;
     });
