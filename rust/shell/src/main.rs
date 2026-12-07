@@ -1210,7 +1210,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .padding(space::S3)
                 .gap(4.0)
                 .items_center()
-                .child(text("Synara").font(type_::TITLE).color(k.c.text_base))
+                .child(text("Synara").font(display_font(17.0)).color(k.c.text_base))
                 .child(
                     rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0)
                         .color(k.c.text_muted),
@@ -1434,6 +1434,12 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                 }),
         );
     rune_kit::popover::anchored(k, panel, "rail-bottom-1", rune_kit::Placement::TopStart, 6.0)
+}
+
+// upstream display face: Cal Sans (embedded), used for the wordmark, panel titles
+// and empty-state titles. single-weight cut — pair with normal weight per upstream note.
+fn display_font(size: f32) -> rune::TextStyle {
+    rune::TextStyle::new(size, 400.0).family(rune::Family::Named("Cal Sans"))
 }
 
 fn hero_pixels(dark: bool) -> &'static rune::Pixels {
@@ -2820,7 +2826,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
             row().key("inbox-header")
                 .gap(10.0)
                 .items_end()
-                .child(text("Inbox").font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base))
+                .child(text("Inbox").font(display_font(24.0)).color(k.c.text_base))
                 .child(
                     text(truncate_chars(&inbox_summary_line(s), 110))
                         .font(type_::LABEL)
@@ -4789,9 +4795,9 @@ fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
             .child(text("Automations".to_string()).font(type_::TITLE).color(k.c.text_base))
             .child(
                 text("Pick an automation in the panel to see its runs, or schedule a new one.".to_string())
-                    .font(type_::LABEL)
+                    .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
                     .color(k.c.text_muted)
-                    .w(340.0)
+                    .w(320.0)
                     .wrap()
                     .align(rune::Align::Center),
             )
@@ -4907,15 +4913,15 @@ fn design_surface(dark: bool, k: &Kit) -> El {
                         .child(el().key("design-gap").h(20.0))
                         .child(
                             text("Synara Design is part of Synara Alto (Pro)".to_string())
-                                .font(rune::TextStyle::new(14.0, 600.0))
+                                .font(display_font(14.0))
                                 .color(k.c.text_base),
                         )
                         .child(el().key("design-gap-td").h(4.0))
                         .child(
                             text("Design with your agents beside the chat. Your designs stay saved and come back when Alto (Pro) is active on this computer\u{2019}s account.".to_string())
-                                .font(type_::LABEL)
+                                .font(rune::TextStyle::new(13.0, 400.0).lh(18.0))
                                 .color(k.c.text_muted)
-                                .w(300.0)
+                                .w(320.0)
                                 .wrap()
                                 .align(rune::Align::Center),
                         )
@@ -9063,8 +9069,17 @@ fn main() {
         return;
     }
 
+    static CAL_SANS: &[u8] = include_bytes!("../assets/cal-sans.ttf");
+    static INTER_R: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+    static INTER_M: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
+    static INTER_SB: &[u8] = include_bytes!("../assets/Inter-SemiBold.ttf");
+    static FONTS: &[&[u8]] = &[CAL_SANS, INTER_R, INTER_M, INTER_SB];
     let spec = AppSpec::<ShellState> {
         scenes: &[("default", |_| {})],
+        // upstream fonts: the UI renders in the platform system face (SF on macOS);
+        // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
+        fonts: FONTS,
+        families: ("Inter", "ui-monospace"),
         ..AppSpec::new("Synara", (1200.0, 800.0), ShellState::default, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
