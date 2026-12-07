@@ -1696,7 +1696,7 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
     wrap
 }
 
-fn transcript(s: &ShellState, k: &Kit) -> El {
+fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // upstream MessagesTimeline: user rows are right-aligned bubbles
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
     // full-width markdown with no role label, in the same 736px chat column as the composer.
@@ -1911,9 +1911,11 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .color(k.c.text_faint),
         );
     }
+    // explicit viewport height: the flex chain does not propagate bounded
+    // heights reliably in the real window, so the composer gets pushed out.
+    // window minus the 36pt tab strip, the composer wrap (112) and slack.
     col().key("transcript")
-        .shrink()
-        .min_h(0.0)
+        .h((win_h - 160.0).max(120.0))
         .w_full()
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
@@ -7574,7 +7576,7 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
-    let _ = cx;
+    let win_h = cx.window_size().1;
     let k = rune_theme_opencode::kit(s.dark_theme);
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
@@ -7591,7 +7593,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_merge = cr_merge_menu_overlay(s, &k);
     let cr_detail = cr_detail_menu_overlay(s, &k);
     let cr_more = cr_more_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail]);
+    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -8119,7 +8121,7 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
         .into()
 }
 
-fn app_shell(s: &ShellState, k: &Kit) -> El {
+fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
     let chat_surface = s.surface == "chat";
     // upstream chrome layering (measured on the Electron reference): window
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
@@ -8146,7 +8148,7 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
-                transcript(s, &k)
+                transcript(s, &k, win_h)
             } else {
                 hero(s, &k)
             })
@@ -8166,11 +8168,6 @@ fn app_shell(s: &ShellState, k: &Kit) -> El {
                                 )
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
-                        })
-                        .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
-                            el().key("thread-spacer").grow(1.0).min_h(0.0).into()
-                        } else {
-                            el().key("thread-spacer-none").h(0.0).into()
                         })
                         .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                             composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
