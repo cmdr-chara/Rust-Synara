@@ -143,6 +143,7 @@ mod state {
         pub recap_agent_ms: i64,
         pub recap_failed_turns: i64,
         pub recap_cache_tokens: i64,
+        pub recap_chats: i64,
         pub recap_total_tokens: i64,
         pub recap_hour_tokens: Vec<i64>,
         pub recap_hour_prompts: Vec<i64>,
@@ -397,6 +398,7 @@ mod state {
             recap_agent_ms: 0,
             recap_failed_turns: 0,
             recap_cache_tokens: 0,
+            recap_chats: 0,
             recap_total_tokens: 0,
             recap_hour_tokens: Vec::new(),
             recap_hour_prompts: Vec::new(),
@@ -2493,25 +2495,62 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         let fmt_tokens = |n: i64| -> String {
                                             if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
                                         };
-                                        // upstream copy: values run bold inside the plain sentence
+                                        // upstream digest copy: composed sentences — prompts across chats with a
+                                        // yesterday delta, where the work went, agent time with failures.
                                         let bold = type_::BODY;
-                                        let (pre, val, post) = if s.recap_today_prompts == 0 && s.recap_yesterday_prompts == 0 {
-                                            ("Nothing ran yet today.".to_string(), String::new(), String::new())
-                                        } else if s.recap_today_prompts == 0 {
-                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
-                                            (
-                                                "Nothing ran yet today. Yesterday you sent ".to_string(),
-                                                format!("{} {}", s.recap_yesterday_prompts, if s.recap_yesterday_prompts == 1 { "prompt" } else { "prompts" }),
-                                                format!(" and used {} tokens{}", fmt_tokens(s.recap_yesterday_tokens), model_bit),
-                                            )
-                                        } else {
-                                            let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
-                                            (
-                                                "Today you sent ".to_string(),
-                                                format!("{} {}", s.recap_today_prompts, if s.recap_today_prompts == 1 { "prompt" } else { "prompts" }),
-                                                format!(" and used {} tokens{}", fmt_tokens(s.recap_today_tokens), model_bit),
-                                            )
+                                        let fmt_tokens = |n: i64| -> String {
+                                            if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") }
                                         };
+                                        let plural = |n: i64, one: &str, many: &str| -> String {
+                                            if n == 1 { format!("{n} {one}") } else { format!("{n} {many}") }
+                                        };
+                                        let mut sentence = String::new();
+                                        if s.recap_today_prompts == 0 && s.recap_today_tokens == 0 {
+                                            if s.recap_yesterday_prompts > 0 {
+                                                let model_bit = if s.recap_top_model.is_empty() { ".".to_string() } else { format!(", mostly with {}.", s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model)) };
+                                                sentence = format!(
+                                                    "Nothing ran yet today. Yesterday you sent {} and used {} tokens{}",
+                                                    plural(s.recap_yesterday_prompts, "prompt", "prompts"),
+                                                    fmt_tokens(s.recap_yesterday_tokens),
+                                                    model_bit,
+                                                );
+                                            } else {
+                                                sentence = "Nothing ran yet today.".to_string();
+                                            }
+                                        } else {
+                                            let delta = if s.recap_yesterday_prompts > 0 && s.recap_today_prompts != s.recap_yesterday_prompts {
+                                                let pct = (s.recap_today_prompts - s.recap_yesterday_prompts).abs() * 100 / s.recap_yesterday_prompts.max(1);
+                                                if s.recap_today_prompts > s.recap_yesterday_prompts {
+                                                    format!(", {pct}% more than this time yesterday")
+                                                } else {
+                                                    format!(", {pct}% fewer than this time yesterday")
+                                                }
+                                            } else {
+                                                String::new()
+                                            };
+                                            sentence = format!(
+                                                "You sent {} across {}{}.",
+                                                plural(s.recap_today_prompts, "prompt", "prompts"),
+                                                plural(s.recap_chats.max(1), "chat", "chats"),
+                                                delta,
+                                            );
+                                            if !s.recap_proj_title.is_empty() && !s.recap_top_model.is_empty() {
+                                                sentence.push_str(&format!(
+                                                    " Most of it went into {}, with {} doing most of the work.",
+                                                    s.recap_proj_title,
+                                                    s.recap_top_model.rsplit('/').next().unwrap_or(&s.recap_top_model),
+                                                ));
+                                            }
+                                            if s.recap_agent_ms > 0 {
+                                                let mins = s.recap_agent_ms / 60000;
+                                                let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
+                                                let failed_bit = if s.recap_failed_turns == 0 { ".".to_string() } else { format!(", and {} failed.", plural(s.recap_failed_turns, "turn", "turns")) };
+                                                sentence.push_str(&format!(" Your agents ran for {dur}{failed_bit}"));
+                                            }
+                                        }
+                                        let (pre, val, post) = (sentence, String::new(), String::new());
+                                        let _ = bold;
+                                        let _ = fmt_tokens;
                                         if val.is_empty() {
                                             text(pre).font(type_::BODY).color(k.c.text_base).w(440.0).wrap().into()
                                         } else {

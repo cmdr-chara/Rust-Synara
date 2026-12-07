@@ -724,6 +724,7 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let agent_ms = totals_obj.get("agentWorkMs").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let failed_turns = totals_obj.get("failedTurns").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let cache_tokens = totals_obj.get("cacheReadTokens").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let chats_count = totals_obj.get("chats").and_then(serde_json::Value::as_i64).unwrap_or(0);
     let total_tokens_all = {
         let tk = totals_obj.get("tokens").cloned().unwrap_or(serde_json::Value::Null);
         tk.get("user").and_then(serde_json::Value::as_i64).unwrap_or(0)
@@ -744,6 +745,7 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         s.recap_agent_ms = agent_ms;
         s.recap_failed_turns = failed_turns;
         s.recap_cache_tokens = cache_tokens;
+        s.recap_chats = chats_count;
         s.recap_total_tokens = total_tokens_all;
         s.recap_hour_tokens = hour_tokens;
             s.recap_hour_prompts = hour_prompts;
