@@ -170,6 +170,29 @@ pub fn start(handle: AppHandle<ShellState>) {
                     });
                 });
             }
+            {
+                // Live Synara Design canvas events stream (agent edits, comments, pages).
+                let canvas_streamer = client.clone();
+                let canvas_handle = handle.clone();
+                std::thread::spawn(move || {
+                    canvas_streamer.call_stream("canvas.subscribe", json!({}), move |values| {
+                        if values.is_empty() {
+                            return;
+                        }
+                        canvas_handle.update(|s, _tx| {
+                            if !s.canvas.active_work_id.is_empty()
+                                && s.canvas.active_work_id != "work-local"
+                            {
+                                crate::commands::send(crate::commands::ShellCommand::CanvasGet(
+                                    s.canvas.active_work_id.clone(),
+                                ));
+                            } else {
+                                crate::commands::send(crate::commands::ShellCommand::CanvasList);
+                            }
+                        });
+                    });
+                });
+            }
             while rx.recv().is_ok() {
                 // Coalesce bursts of shell notifications into a single snapshot RPC.
                 while rx.try_recv().is_ok() {}

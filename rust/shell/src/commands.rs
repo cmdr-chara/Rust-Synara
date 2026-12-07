@@ -48,6 +48,11 @@ pub enum ShellCommand {
     BillingPortal,
     CanvasList,
     CanvasGet(String),
+    CanvasSaveLayout(serde_json::Value),
+    CanvasExportPng {
+        page: crate::design_canvas::CanvasPage,
+        dark: bool,
+    },
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -838,6 +843,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
+                ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
+                ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
                 ShellCommand::TerminalOpen => terminal_open(&client, &handle),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data) => {
@@ -1435,6 +1442,58 @@ fn canvas_get(client: &Arc<Client>, handle: &AppHandle<ShellState>, id: String) 
                     s.canvas.selected_frame_id =
                         s.canvas.pages[0].frames.first().map(|f| f.id.clone());
                 }
+            });
+        }
+    }
+}
+
+fn canvas_save_layout(client: &Arc<Client>, handle: &AppHandle<ShellState>, payload: serde_json::Value) {
+    match client.call_result("canvas.layout", payload) {
+        Ok(_) => {
+            handle.update(|s, _tx| {
+                s.canvas.status_msg = "Saved".into();
+            });
+        }
+        Err(err) if err.contains("PRO_REQUIRED") => {
+            handle.update(|s, _tx| {
+                s.canvas.pro_locked = true;
+            });
+        }
+        _ => {}
+    }
+}
+
+fn canvas_export_png(
+    handle: &AppHandle<ShellState>,
+    page: crate::design_canvas::CanvasPage,
+    dark: bool,
+) {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let slug: String = page
+        .title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let ts = chrono::Utc::now().timestamp();
+    let out_path = std::path::PathBuf::from(home)
+        .join("Desktop")
+        .join(format!("synara-design-{}-{}.png", slug.trim_matches('-'), ts));
+    match crate::design_canvas::export_page_png(&page, dark, &out_path) {
+        Ok((w, h)) => {
+            let label = format!("Exported {w}×{h} → {}", out_path.display());
+            handle.update(move |s, _tx| {
+                s.canvas.status_msg = format!("Exported {w}×{h}");
+                s.toasts.push(crate::state::ToastRow {
+                    id: s.toasts.len() as u64 + 1,
+                    title: "Synara Design".into(),
+                    body: label,
+                    provider_actions: false,
+                });
+            });
+        }
+        Err(err) => {
+            handle.update(move |s, _tx| {
+                s.canvas.status_msg = format!("Export failed: {err}");
             });
         }
     }

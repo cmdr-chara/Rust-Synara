@@ -619,4 +619,40 @@ fn design_canvas_camera_parser_and_headless_editor_render() {
     assert!(rt.presented("dc-frame-frame-card").is_some());
     assert!(rt.presented("dc-inspector").is_some());
     assert!(rt.presented("dc-floating-toolbar").is_some());
+    assert!(rt.presented("dc-export-png").is_some());
+
+    // Drag frame, pan stage, wheel zoom, layout payload, and real PNG export on disk.
+    let mut cs = crate::design_canvas::CanvasEditorState::starter_workspace();
+    crate::design_canvas::apply_frame_drag(&mut cs, "frame-hero", rune::Phase::Down, 0.0, 0.0);
+    crate::design_canvas::apply_frame_drag(&mut cs, "frame-hero", rune::Phase::Move, 85.0, 42.5);
+    crate::design_canvas::apply_frame_drag(&mut cs, "frame-hero", rune::Phase::Up, 85.0, 42.5);
+    let hero = &cs.pages[0].frames[0];
+    assert!((hero.x - 100.0).abs() < 1e-4);
+    assert!((hero.y - 50.0).abs() < 1e-4);
+
+    // Stage pan & wheel zoom.
+    let orig_vx = cs.pages[0].viewport.x;
+    let orig_vy = cs.pages[0].viewport.y;
+    crate::design_canvas::apply_stage_pan(&mut cs, rune::Phase::Down, 0.0, 0.0);
+    crate::design_canvas::apply_stage_pan(&mut cs, rune::Phase::Move, 20.0, -15.0);
+    crate::design_canvas::apply_stage_pan(&mut cs, rune::Phase::Up, 20.0, -15.0);
+    assert!((cs.pages[0].viewport.x - (orig_vx + 20.0)).abs() < 1e-4);
+    assert!((cs.pages[0].viewport.y - (orig_vy - 15.0)).abs() < 1e-4);
+    let before_z = cs.pages[0].viewport.zoom;
+    assert!(crate::design_canvas::apply_stage_wheel(&mut cs, 0.0, -50.0, 200.0, 150.0, true));
+    assert!(cs.pages[0].viewport.zoom > before_z);
+
+    let payload = crate::design_canvas::build_layout_payload("work-123", &cs.pages[0]);
+    assert_eq!(payload["id"], "work-123");
+    assert_eq!(payload["frames"].as_array().unwrap().len(), 2);
+
+    // Native 2x PNG export writes valid PNG bytes.
+    let out_png = std::env::temp_dir().join("synara-design-export-test.png");
+    let _ = std::fs::remove_file(&out_png);
+    let (w, h) = crate::design_canvas::export_page_png(&cs.pages[0], true, &out_png)
+        .expect("export_page_png succeeds");
+    assert!(w >= 640 && h >= 480);
+    let bytes = std::fs::read(&out_png).expect("png file exists");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let _ = std::fs::remove_file(&out_png);
 }

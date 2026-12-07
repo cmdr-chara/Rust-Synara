@@ -115,6 +115,8 @@ pub struct CanvasEditorState {
     pub tool: String,     // "select" | "frame" | "rect" | "text" | "comment"
     pub status_msg: String,
     pub next_id: u64,
+    pub drag_pan_origin: Option<(f64, f64)>,
+    pub drag_frame_origin: Option<(String, f64, f64)>,
 }
 
 impl Default for CanvasEditorState {
@@ -266,6 +268,8 @@ impl CanvasEditorState {
             tool: "select".into(),
             status_msg: String::new(),
             next_id: 10,
+            drag_pan_origin: None,
+            drag_frame_origin: None,
         }
     }
 
@@ -615,6 +619,220 @@ fn render_layer_node(
     }
 }
 
+pub fn build_layout_payload(work_id: &str, page: &CanvasPage) -> Value {
+    let frames: Vec<Value> = page
+        .frames
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "id": f.id,
+                "x": f.x.round(),
+                "y": f.y.round(),
+                "width": f.width.round(),
+                "height": f.height.round(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": work_id,
+        "pageId": page.id,
+        "viewport": {
+            "x": page.viewport.x,
+            "y": page.viewport.y,
+            "zoom": page.viewport.zoom,
+        },
+        "frames": frames,
+    })
+}
+
+pub fn persist_layout(cs: &CanvasEditorState) {
+    if cs.active_work_id.is_empty() || cs.active_work_id == "work-local" {
+        return;
+    }
+    if let Some(page) = cs.active_page() {
+        let payload = build_layout_payload(&cs.active_work_id, page);
+        crate::commands::send(crate::commands::ShellCommand::CanvasSaveLayout(payload));
+    }
+}
+
+pub fn apply_frame_drag(
+    cs: &mut CanvasEditorState,
+    frame_id: &str,
+    phase: rune::Phase,
+    dx: f32,
+    dy: f32,
+) {
+    match phase {
+        rune::Phase::Down => {
+            cs.selected_frame_id = Some(frame_id.to_string());
+            cs.selected_layer_id = None;
+            if let Some(pg) = cs.active_page() {
+                if let Some(f) = pg.frames.iter().find(|x| x.id == frame_id && !x.locked) {
+                    cs.drag_frame_origin = Some((frame_id.to_string(), f.x, f.y));
+                }
+            }
+        }
+        rune::Phase::Move => {
+            let Some((orig_id, ox, oy)) = cs.drag_frame_origin.clone() else {
+                return;
+            };
+            if orig_id != frame_id {
+                return;
+            }
+            if let Some(pg) = cs.active_page_mut() {
+                let z = pg.viewport.zoom.max(DESIGN_CANVAS_MIN_ZOOM);
+                if let Some(f) = pg.frames.iter_mut().find(|x| x.id == frame_id && !x.locked) {
+                    f.x = ox + (dx as f64) / z;
+                    f.y = oy + (dy as f64) / z;
+                }
+            }
+        }
+        rune::Phase::Up => {
+            if cs.drag_frame_origin.take().is_some() {
+                persist_layout(cs);
+            }
+        }
+    }
+}
+
+pub fn apply_stage_pan(
+    cs: &mut CanvasEditorState,
+    phase: rune::Phase,
+    dx: f32,
+    dy: f32,
+) {
+    match phase {
+        rune::Phase::Down => {
+            if let Some(pg) = cs.active_page() {
+                cs.drag_pan_origin = Some((pg.viewport.x, pg.viewport.y));
+            }
+        }
+        rune::Phase::Move => {
+            let Some((ox, oy)) = cs.drag_pan_origin else {
+                return;
+            };
+            if let Some(pg) = cs.active_page_mut() {
+                pg.viewport.x = ox + dx as f64;
+                pg.viewport.y = oy + dy as f64;
+            }
+        }
+        rune::Phase::Up => {
+            if cs.drag_pan_origin.take().is_some() {
+                persist_layout(cs);
+            }
+        }
+    }
+}
+
+pub fn apply_stage_wheel(
+    cs: &mut CanvasEditorState,
+    dx: f32,
+    dy: f32,
+    x: f32,
+    y: f32,
+    zoom_mod: bool,
+) -> bool {
+    if let Some(pg) = cs.active_page_mut() {
+        if zoom_mod {
+            let factor = (1.0 - (dy as f64) * 0.004).clamp(0.5, 2.0);
+            let next_zoom = pg.viewport.zoom * factor;
+            pg.viewport = zoom_design_canvas(&pg.viewport, x as f64, y as f64, next_zoom);
+        } else {
+            pg.viewport.x += dx as f64;
+            pg.viewport.y += dy as f64;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Render the active canvas page natively at 2x Retina into a PNG file on disk.
+pub fn export_page_png(
+    page: &CanvasPage,
+    dark: bool,
+    out_path: &std::path::Path,
+) -> Result<(u32, u32), String> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for f in &page.frames {
+        if f.hidden {
+            continue;
+        }
+        min_x = min_x.min(f.x);
+        min_y = min_y.min(f.y);
+        max_x = max_x.max(f.x + f.width);
+        max_y = max_y.max(f.y + f.height);
+    }
+    if !min_x.is_finite() {
+        min_x = 0.0;
+        min_y = 0.0;
+        max_x = 800.0;
+        max_y = 500.0;
+    }
+    let pad = 32.0;
+    let logical_w = ((max_x - min_x) + pad * 2.0).clamp(320.0, 2400.0) as f32;
+    let logical_h = ((max_y - min_y) + pad * 2.0).clamp(240.0, 1800.0) as f32;
+    let page_clone = page.clone();
+    let ox = min_x - pad;
+    let oy = min_y - pad;
+
+    let mut rt = rune::Runtime::new(
+        (page_clone, dark, ox, oy),
+        |state: &(CanvasPage, bool, f64, f64), _cx: &mut rune::Cx<_>| {
+            let (pg, is_dark, ox, oy) = state;
+            let bg = crate::theme::c(if *is_dark { "#0e0e0e" } else { "#ebebeb" });
+            let fg = crate::theme::c(if *is_dark { "#f5f5f5" } else { "#111111" });
+            let border = crate::theme::c(if *is_dark { "#2a2a2a" } else { "#d4d4d4" });
+            let layer = crate::theme::c(if *is_dark { "#161616" } else { "#ffffff" });
+            let mut root = el().key("dc-export-root").w_full().h_full().fill(bg);
+            for f in &pg.frames {
+                if f.hidden {
+                    continue;
+                }
+                let fst = parse_inline_style(&f.style);
+                let mut fbox = col()
+                    .key(format!("dc-exp-{}", f.id))
+                    .w(f.width as f32)
+                    .h(f.height as f32)
+                    .fill(fst.bg.unwrap_or(layer))
+                    .radius(fst.radius.unwrap_or(10.0))
+                    .px(fst.px.unwrap_or(16.0))
+                    .py(fst.py.unwrap_or(16.0))
+                    .gap(fst.gap.unwrap_or(8.0))
+                    .border(1.0, border)
+                    .pin(Some((f.x - ox) as f32), Some((f.y - oy) as f32), None, None);
+                for rid in &f.layers.roots {
+                    if let Some(ch) = render_layer_node(&f.layers, rid, 1.0, fg, 13.0, 400.0, 0) {
+                        fbox = fbox.child(ch);
+                    }
+                }
+                root = root.child(fbox);
+            }
+            root
+        },
+        (logical_w, logical_h),
+        rune::Env::new(dark, 2.0),
+    );
+    rt.add_font(include_bytes!("../assets/cal-sans.ttf").as_slice());
+    rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
+    rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
+    rt.add_font(include_bytes!("../assets/Inter-SemiBold.ttf").as_slice());
+    rt.set_font_families(".AppleSystemUIFont", "ui-monospace");
+    rt.frame(0.0);
+    let px = rt.capture_subtree_pixels("dc-export-root").map_err(|e| e.to_string())?;
+    let (w, h) = px.size();
+    let img = image::RgbaImage::from_raw(w, h, px.rgba())
+        .ok_or_else(|| "failed to assemble RGBA buffer".to_string())?;
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    img.save(out_path).map_err(|e| e.to_string())?;
+    Ok((w, h))
+}
+
 /// Full Paper-style Synara Design workspace (top bar + Layers/Pages/Comments left panel
 /// + infinite zoomable frame canvas + floating toolbar + right inspector).
 pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
@@ -641,6 +859,18 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .child(text(cs.active_work_title.clone()).font(rune::TextStyle::new(13.0, 600.0)).color(k.c.text_base))
         .child(text("/").font(type_::LABEL).color(k.c.text_faint))
         .child(text(page.title.clone()).font(type_::LABEL).color(k.c.text_muted))
+        .child(
+            if cs.status_msg.is_empty() {
+                el().key("dc-tb-status-empty")
+            } else {
+                el().key("dc-tb-status")
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(6.0)
+                    .fill(k.c.layer_01)
+                    .child(text(cs.status_msg.clone()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+            },
+        )
         .child(el().key("dc-tb-sp1").grow(1.0))
         .child(
             el().key("dc-add-frame")
@@ -654,6 +884,28 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                 .child(text("+ Frame").font(type_::LABEL).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.canvas.add_frame();
+                    persist_layout(&s.canvas);
+                }),
+        )
+        .child(
+            el().key("dc-export-png")
+                .role("button")
+                .label("Export PNG")
+                .px(10.0)
+                .py(4.0)
+                .radius(7.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .hover_fill(k.c.layer_02)
+                .child(text("Export PNG").font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    if let Some(pg) = s.canvas.active_page().cloned() {
+                        s.canvas.status_msg = "Exporting PNG…".into();
+                        crate::commands::send(crate::commands::ShellCommand::CanvasExportPng {
+                            page: pg,
+                            dark: s.dark_theme,
+                        });
+                    }
                 }),
         )
         .child(
@@ -885,11 +1137,17 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
         .child(el().key("dc-left-div").w_full().h(1.0).fill(k.c.border_base))
         .child(left_body);
 
-    // Center infinite canvas stage
+    // Center infinite canvas stage (drag to pan, scroll/pinch to pan/zoom)
     let mut stage = el().key("dc-stage")
         .grow(1.0)
         .h_full()
-        .fill(canvas_bg);
+        .fill(canvas_bg)
+        .on_drag(|s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
+            apply_stage_pan(&mut s.canvas, drag.phase, drag.dx, drag.dy);
+        })
+        .on_wheel(|s: &mut ShellState, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
+            apply_stage_wheel(&mut s.canvas, ev.dx, ev.dy, ev.x, ev.y, ev.mods.ctrl || ev.mods.cmd)
+        });
 
     for f in &page.frames {
         if f.hidden {
@@ -919,6 +1177,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
             }
         }
 
+        let fid_drag = f.id.clone();
         let frame_wrap = col().key(format!("dc-frame-{}", f.id))
             .role("button")
             .label(f.title.clone())
@@ -930,6 +1189,9 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                     .color(if selected { accent } else { k.c.text_muted }),
             )
             .child(frame_box)
+            .on_drag(move |s: &mut ShellState, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
+                apply_frame_drag(&mut s.canvas, &fid_drag, drag.phase, drag.dx, drag.dy);
+            })
             .on_press(move |s: &mut ShellState| {
                 s.canvas.selected_frame_id = Some(fid_sel.clone());
                 s.canvas.selected_layer_id = None;
@@ -1035,6 +1297,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                         f.width = (f.width + 40.0).min(4096.0);
                                     }
                                 }
+                                persist_layout(&s.canvas);
                             }),
                     )
                     .child(
@@ -1052,6 +1315,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                                         f.height = (f.height + 40.0).min(16384.0);
                                     }
                                 }
+                                persist_layout(&s.canvas);
                             }),
                     ),
             )
@@ -1099,6 +1363,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                             pg.frames.retain(|x| x.id != fid_del);
                         }
                         s.canvas.selected_frame_id = None;
+                        persist_layout(&s.canvas);
                     }),
             );
     } else {
