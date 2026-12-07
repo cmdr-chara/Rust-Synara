@@ -2405,7 +2405,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         );
     }
     el().key("toast-overlay")
-        .pin(Some(0.0), Some(27.0), Some(0.0), None)
+        .pin(Some(0.0), Some(49.0), Some(0.0), None)
         .center()
         .child(stack)
         .into()
