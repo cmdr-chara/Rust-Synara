@@ -60,6 +60,8 @@ mod state {
         pub review_rows_shown: usize,
         pub cr_filter_menu_open: bool,
         pub cr_more_menu_open: bool,
+        pub cr_merge_menu_open: bool,
+        pub cr_detail_menu_open: bool,
         pub cr_filter_state: String,
         pub sidebar_hidden: bool,
         pub sidebar_chats_open: bool,
@@ -312,6 +314,8 @@ mod state {
                 review_rows_shown: 10,
                 cr_filter_menu_open: false,
                 cr_more_menu_open: false,
+            cr_merge_menu_open: false,
+            cr_detail_menu_open: false,
                 cr_filter_state: "open".into(),
                 sidebar_hidden: false,
                 sidebar_chats_open: false,
@@ -3227,7 +3231,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             let parts: Vec<&str> = sel2.splitn(3, ':').collect();
                                             if parts.len() == 3 {
                                                 if let Ok(num) = parts[2].parse::<i64>() {
-                                                    crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, act.into(), "pullRequest".into()));
+                                                    crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, act.into(), "pullRequest".into(), "merge".into()));
                                                 }
                                             }
                                         })
@@ -3235,6 +3239,34 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .into()
                                 } else {
                                     el().key("cr-close-none").h(0.0).into()
+                                })
+                                .child({
+                                    // upstream header trailing: external-link icon opens the PR on GitHub
+                                    let sel3 = s.review_selected.clone().unwrap_or_default();
+                                    el().key("cr-open-browser-btn")
+                                        .role("button")
+                                        .label("Open in external browser".to_string())
+                                        .size(28.0, 28.0)
+                                        .center()
+                                        .on_press(move |_s: &mut ShellState| {
+                                            let parts: Vec<&str> = sel3.splitn(3, ':').collect();
+                                            if parts.len() == 3 {
+                                                let url = format!("https://github.com/{}/pull/{}", parts[1], parts[2]);
+                                                let _ = std::process::Command::new("open").arg(url).spawn();
+                                            }
+                                        })
+                                        .child(rune::icon(&crate::central_icons::CI_EXTERNAL, 14.0).color(k.c.text_muted))
+                                })
+                                .child({
+                                    el().key("cr-detail-more-btn")
+                                        .role("button")
+                                        .label("More actions".to_string())
+                                        .size(28.0, 28.0)
+                                        .center()
+                                        .on_press(|s: &mut ShellState| {
+                                            s.cr_detail_menu_open = !s.cr_detail_menu_open;
+                                        })
+                                        .child(text("⋯".to_string()).font(type_::LABEL).color(k.c.text_muted))
                                 })
                                 .child(el().key("cr-detail-row1-gap").w(6.0))
                                 .child(if s.review_detail_state == "open" && !s.review_detail_is_draft {
@@ -3250,7 +3282,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             let parts: Vec<&str> = sel.splitn(3, ':').collect();
                                             if parts.len() == 3 {
                                                 if let Ok(num) = parts[2].parse::<i64>() {
-                                                    crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, "merge".into(), "pullRequest".into()));
+                                                    crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, "merge".into(), "pullRequest".into(), "merge".into()));
                                                 }
                                             }
                                         })
@@ -3258,6 +3290,23 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .into()
                                 } else {
                                     el().key("cr-merge-none").h(0.0).into()
+                                })
+                                .child(if s.review_detail_state == "open" && !s.review_detail_is_draft {
+                                    // upstream split button: chevron half opens Merge actions (merge/squash/rebase)
+                                    el().key("cr-merge-chevron-btn")
+                                        .role("button")
+                                        .label("Merge actions".to_string())
+                                        .px(6.0)
+                                        .py(4.0)
+                                        .radius(12.0)
+                                        .fill(if s.dark_theme { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
+                                        .on_press(|s: &mut ShellState| {
+                                            s.cr_merge_menu_open = !s.cr_merge_menu_open;
+                                        })
+                                        .child(text("⌄".to_string()).font(rune::TextStyle::new(12.0, 500.0)).color(if s.dark_theme { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
+                                        .into()
+                                } else {
+                                    el().key("cr-merge-chevron-none").h(0.0).into()
                                 })
                         )
                         .child(text(s.review_detail_title.clone()).font(rune::TextStyle::new(22.0, 600.0)).color(k.c.text_base).w(520.0).wrap())
@@ -5986,6 +6035,122 @@ fn placeholder_surface(name: &str, k: &Kit) -> El {
         .into()
 }
 
+fn cr_merge_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream "Merge actions": merge commit / squash / rebase, each merging with that method.
+    if !s.cr_merge_menu_open {
+        return el().key("cr-merge-menu-none");
+    }
+    let mut panel = col().key("cr-merge-menu")
+        .w(200.0)
+        .py(6.0)
+        .gap(2.0)
+        .px(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    for (method, label) in [("merge", "Create a merge commit"), ("squash", "Squash and merge"), ("rebase", "Rebase and merge")] {
+        let sel = s.review_selected.clone().unwrap_or_default();
+        panel = panel.child(
+            row().key(format!("cr-merge-method-{method}"))
+                .role("button")
+                .label(label.to_string())
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.cr_merge_menu_open = false;
+                    let parts: Vec<&str> = sel.splitn(3, ':').collect();
+                    if parts.len() == 3 {
+                        if let Ok(num) = parts[2].parse::<i64>() {
+                            crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, "merge".into(), "pullRequest".into(), method.into()));
+                        }
+                    }
+                }),
+        );
+    }
+    rune_kit::popover::anchored(k, panel, "cr-merge-chevron-btn", rune_kit::Placement::BottomEnd, 4.0)
+}
+
+fn cr_detail_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    // upstream detail "…" menu: Copy link / Open on GitHub / Close or Reopen.
+    if !s.cr_detail_menu_open {
+        return el().key("cr-detail-menu-none");
+    }
+    let sel = s.review_selected.clone().unwrap_or_default();
+    let url = {
+        let parts: Vec<&str> = sel.splitn(3, ':').collect();
+        if parts.len() == 3 {
+            format!("https://github.com/{}/pull/{}", parts[1], parts[2])
+        } else {
+            String::new()
+        }
+    };
+    let mut panel = col().key("cr-detail-menu")
+        .w(200.0)
+        .py(6.0)
+        .gap(2.0)
+        .px(4.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    let url_copy = url.clone();
+    panel = panel.child(
+        row().key("cr-detail-copy-link")
+            .role("button")
+            .label("Copy link".to_string())
+            .w_full()
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .child(text("Copy link").font(type_::LABEL).color(k.c.text_base))
+            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                s.cr_detail_menu_open = false;
+                tx.copy(url_copy.clone());
+            }),
+    );
+    let url_open = url.clone();
+    panel = panel.child(
+        row().key("cr-detail-open-github")
+            .role("button")
+            .label("Open on GitHub".to_string())
+            .w_full()
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .child(text("Open on GitHub").font(type_::LABEL).color(k.c.text_base))
+            .on_press(move |s: &mut ShellState| {
+                s.cr_detail_menu_open = false;
+                let _ = std::process::Command::new("open").arg(url_open.clone()).spawn();
+            }),
+    );
+    if s.review_detail_state == "open" || s.review_detail_state == "closed" {
+        let act = if s.review_detail_state == "open" { "close" } else { "reopen" };
+        let label = if s.review_detail_state == "open" { "Close pull request" } else { "Reopen pull request" };
+        panel = panel.child(
+            row().key("cr-detail-menu-close")
+                .role("button")
+                .label(label.to_string())
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.cr_detail_menu_open = false;
+                    let parts: Vec<&str> = sel.splitn(3, ':').collect();
+                    if parts.len() == 3 {
+                        if let Ok(num) = parts[2].parse::<i64>() {
+                            crate::commands::send(crate::commands::ShellCommand::ReviewAction(parts[0].to_string(), parts[1].to_string(), num, act.into(), "pullRequest".into(), "merge".into()));
+                        }
+                    }
+                }),
+        );
+    }
+    rune_kit::popover::anchored(k, panel, "cr-detail-more-btn", rune_kit::Placement::BottomEnd, 4.0)
+}
+
 fn cr_more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream GitHubInboxFilterBar "More" menu: Refresh, then Clear filters when active.
     if !s.cr_more_menu_open {
@@ -7337,8 +7502,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let automation_delete = automation_delete_overlay(s, &k);
     let cr_sort = cr_sort_menu_overlay(s, &k);
     let cr_filter = cr_filter_menu_overlay(s, &k);
+    let cr_merge = cr_merge_menu_overlay(s, &k);
+    let cr_detail = cr_detail_menu_overlay(s, &k);
     let cr_more = cr_more_menu_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more]);
+    return rune_kit::root(app_shell(s, &k), [overlay, toasts, more, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {

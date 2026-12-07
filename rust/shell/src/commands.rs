@@ -25,7 +25,7 @@ pub enum ShellCommand {
     FetchCodeReview,
     FetchReviewDetail(String, String, i64, String),
     FetchReviewDiff(String, String, i64),
-    ReviewAction(String, String, i64, String, String),
+    ReviewAction(String, String, i64, String, String, String),
     ReviewCommentPost(String, String, i64, String, String),
     PinReview(String, String, i64, bool),
     SetAutomationEnabled(String, bool),
@@ -790,8 +790,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             fetch_review_detail(&client, &handle, &p, &r, n, &kind);
         }
     },
-    ShellCommand::ReviewAction(p, r, n, act, kind) => {
-        let payload = serde_json::json!({"projectId": p, "repository": r, "number": n, "action": act, "mergeMethod": "merge"});
+    ShellCommand::ReviewAction(p, r, n, act, kind, method) => {
+        let payload = serde_json::json!({"projectId": p, "repository": r, "number": n, "action": act, "mergeMethod": method});
         if client.call_result("pullRequests.action", payload).is_ok() {
             fetch_review_detail(&client, &handle, &p, &r, n, &kind);
             fetch_code_review(&client, &handle);
