@@ -223,6 +223,10 @@ mod state {
         pub time_display: String,
         pub provider: String,
         pub pinned: bool,
+        pub has_worktree: bool,
+        pub has_fork: bool,
+        pub has_handoff: bool,
+        pub has_pr: bool,
     }
 
     pub struct ProjectRow {
@@ -784,6 +788,11 @@ mod state {
                                 .unwrap_or("")
                                 .to_string(),
                             pinned: r.get("isPinned").and_then(Value::as_bool).unwrap_or(false),
+                            has_worktree: r.get("worktreePath").or_else(|| r.get("associatedWorktreePath")).and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false),
+                            has_fork: r.get("forkSourceThreadId").and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false),
+                            has_handoff: r.get("handoff").map(|v| !v.is_null()).unwrap_or(false),
+                            has_pr: r.get("pullRequests").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false)
+                                || r.get("lastKnownPr").map(|v| !v.is_null()).unwrap_or(false),
                             time_display: {
                                 let iso = r.get("latestTurn")
                                     .and_then(|t| t.get("completedAt").or_else(|| t.get("startedAt")))
@@ -857,6 +866,20 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             el().key(format!("tps-{}", t.id)).w(0.0).into()
         })
         .child(el().key(format!("tsp-{}", t.id)).grow(1.0))
+        .child(if t.has_fork {
+            rune::icon(&rune_theme_opencode::icons::BRANCH, 11.0).color(crate::theme::c("#10b981")).into()
+        } else if t.has_handoff {
+            rune::icon(&rune_theme_opencode::icons::BRANCH, 11.0).color(k.c.text_faint).into()
+        } else if t.has_worktree {
+            rune::icon(&rune_theme_opencode::icons::FOLDER, 10.0).color(k.c.text_faint).into()
+        } else {
+            el().key(format!("tmc-{}", t.id)).w(0.0).into()
+        })
+        .child(if t.has_pr {
+            rune::icon(&rune_theme_opencode::icons::FORK, 11.0).color(k.c.text_faint).into()
+        } else {
+            el().key(format!("tpr-{}", t.id)).w(0.0).into()
+        })
         .child(
             el().key(format!("tstatus-{}", t.id)).w(15.0).center().child(
                 if running {
