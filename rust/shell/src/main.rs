@@ -1656,7 +1656,7 @@ fn transcript(s: &ShellState, k: &Kit) -> El {
                 .radius(16.0)
                 .px(14.0)
                 .py(10.0)
-                .child(text(m.body.clone()).font(type_::BODY).color(k.c.text_base));
+                .child(text(m.body.clone()).font(type_::BODY).color(k.c.text_base).max_w(420.0).wrap());
             list = list.child(
                 col().key(format!("msg-{i}")).w_full().items_end().child(bubble),
             );
