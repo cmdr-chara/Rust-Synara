@@ -63,6 +63,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                             "type": "object",
                             "properties": {"type": {"type": "string", "enum": INLINE_VISUAL_BLOCK_TYPES}},
                             "required": ["type"],
+                            "additionalProperties": true,
                         },
                     },
                     "html": {
