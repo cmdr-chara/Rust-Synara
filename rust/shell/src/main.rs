@@ -1383,7 +1383,7 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     })
 }
 
-fn hero(s: &ShellState, k: &Kit) -> El {
+fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // upstream empty-state: full-bleed dithered temple backdrop, centered logo
     // glyph + project-aware prompt.
     let project = s.projects.first().map(|p| p.name.clone());
@@ -1438,8 +1438,11 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                 ),
         )
         .child(
+            // explicit height: the flex chain does not propagate bounded heights
+            // reliably in real windows, so centering needs a real box. window minus
+            // the 36pt tab strip, sponsor banner (~62) and composer wrap (~112).
             col().key("hero-inner")
-                .grow(1.0)
+                .h((win_h - 210.0).max(120.0))
                 .w_full()
                 .center()
                 .child(
@@ -1451,6 +1454,29 @@ fn hero(s: &ShellState, k: &Kit) -> El {
                     text(question)
                         .font(rune::TextStyle::new(20.0, 500.0))
                         .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") }),
+                ),
+        )
+        // upstream: "Work in a project" chip row sits above the composer.
+        .child(
+            row().key("work-in-project")
+                .role("button")
+                .label("Work in a project")
+                .w_full()
+                .px(24.0)
+                .pb(6.0)
+                .child(
+                    row().key("wip-chip")
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            text("Work in a project".to_string())
+                                .font(type_::LABEL)
+                                .color(k.c.text_muted),
+                        ),
                 ),
         )
         // upstream: the dither is full-bleed — the composer floats over it.
@@ -8267,7 +8293,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                 transcript(s, &k, win_h)
             } else {
-                hero(s, &k)
+                hero(s, &k, win_h)
             })
                         .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
                             el().key("statusbar-empty").h(0.0)
