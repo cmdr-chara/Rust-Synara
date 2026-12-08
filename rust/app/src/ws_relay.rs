@@ -1456,8 +1456,9 @@ async fn intercept_todo(
             }
             let mut quiet_ticks: u64 = 0;
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(1000 + quiet_ticks * 500))
-                    .await;
+                let notified = crate::orchestration_reads::domain_event_notify().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 match crate::orchestration_reads::thread_events_after(&thread_id, last_seen) {
                     Ok(events) => {
                         let mut any = false;
@@ -1474,11 +1475,16 @@ async fn intercept_todo(
                         }
                         if any {
                             quiet_ticks = 0;
+                            continue;
                         } else {
                             quiet_ticks = (quiet_ticks + 1).min(4);
                         }
                     }
                     Err(_) => {}
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1000 + quiet_ticks * 500)) => {}
                 }
             }
         });
@@ -1496,9 +1502,14 @@ async fn intercept_todo(
         let rid = request_id.clone();
         let task = tokio::spawn(async move {
             loop {
+                let notified = crate::orchestration_reads::domain_event_notify().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let mut any = false;
                 match crate::orchestration_reads::domain_events_after(last_seen) {
                     Ok(events) => {
                         for (seq, event) in events {
+                            any = true;
                             last_seen = last_seen.max(seq);
                             let chunk = serde_json::json!({
                                 "_tag": "Chunk", "requestId": rid,
@@ -1514,7 +1525,13 @@ async fn intercept_todo(
                     }
                     Err(_) => {}
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                if any {
+                    continue;
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                }
             }
         });
         if let Ok(mut map) = streams.lock() {

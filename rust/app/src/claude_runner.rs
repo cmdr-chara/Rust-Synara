@@ -791,6 +791,26 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
     }
 }
 
+fn claude_launch_key(
+    cwd: &str,
+    runtime_mode: &str,
+    selected_model: Option<&str>,
+    selected_effort: Option<&str>,
+    selected_settings: &Value,
+    instance_id: Option<&str>,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        claude_binary(),
+        cwd,
+        runtime_mode,
+        selected_model.unwrap_or(""),
+        selected_effort.unwrap_or(""),
+        selected_settings,
+        instance_id.unwrap_or("")
+    )
+}
+
 fn spawn_claude(
     cwd: &str,
     runtime_mode: &str,
@@ -805,6 +825,7 @@ fn spawn_claude(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
         "--input-format".to_string(),
         "stream-json".to_string(),
     ];
@@ -1177,18 +1198,13 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
-    let launch_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        claude_binary(),
-        cwd,
-        runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        selected_effort.as_deref().unwrap_or(""),
-        selected_settings,
-        model_selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+    let launch_key = claude_launch_key(
+        &cwd,
+        &runtime_mode,
+        selected_model.as_deref(),
+        selected_effort.as_deref(),
+        &selected_settings,
+        model_selection.get("instanceId").and_then(Value::as_str),
     );
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
@@ -1313,14 +1329,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
-    let launch_key = format!(
-        "{}|{}|{}|{}|{}|{}",
-        claude_binary(),
-        cwd,
-        turn_runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        selected_effort.as_deref().unwrap_or(""),
-        selected_settings
+    let launch_key = claude_launch_key(
+        &cwd,
+        &turn_runtime_mode,
+        selected_model.as_deref(),
+        selected_effort.as_deref(),
+        &selected_settings,
+        model_selection.get("instanceId").and_then(Value::as_str),
     );
 
     let turn_id = uuid_v4();
@@ -1406,15 +1421,47 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut subagent_threads: HashMap<String, (String, String)> = HashMap::new();
     let mut final_usage: Option<Value> = None;
+    let mut streamed_text_in_msg = false;
     let result = (|| -> Result<String, WsErr> {
         loop {
             let Some(v) = read_json_line(&mut reader)? else {
                 return Err(err("claude exited before turn result"));
             };
+            let base_type = v.get("type").and_then(Value::as_str).unwrap_or("unknown");
+            // Hot path: partial streaming deltas bypass per-token forensics DB
+            // writes so the first word reaches the client in sub-millisecond
+            // time; the subsequent `assistant` frame persists full forensics.
+            if base_type == "stream_event" {
+                let ev_type = v
+                    .pointer("/event/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if ev_type == "message_start" {
+                    streamed_text_in_msg = false;
+                } else if ev_type == "content_block_delta"
+                    && v.pointer("/event/delta/type").and_then(Value::as_str) == Some("text_delta")
+                {
+                    if let Some(delta_text) =
+                        v.pointer("/event/delta/text").and_then(Value::as_str)
+                    {
+                        if !delta_text.is_empty() {
+                            let _ = append_assistant_text(
+                                &conn,
+                                thread_id,
+                                &assistant_msg_id,
+                                &turn_id,
+                                delta_text,
+                                true,
+                            );
+                            streamed_text_in_msg = true;
+                        }
+                    }
+                }
+                continue;
+            }
             {
                 // Durable forensics feed: the raw stream event exactly as the
                 // CLI emitted it, typed by type[/subtype].
-                let base_type = v.get("type").and_then(Value::as_str).unwrap_or("unknown");
                 let subtype = v.get("subtype").and_then(Value::as_str);
                 let event_type = match subtype {
                     Some(st) if !st.is_empty() => format!("{base_type}.{st}"),
@@ -1562,18 +1609,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                 .join("")
                         })
                         .unwrap_or_default();
-                    if !text_out.is_empty() {
-                        if let Ok(c) = open_state_rw() {
-                            let _ = append_assistant_text(
-                                &c,
-                                thread_id,
-                                &assistant_msg_id,
-                                &turn_id,
-                                &text_out,
-                                true,
-                            );
-                        }
+                    if !text_out.is_empty() && !streamed_text_in_msg {
+                        let _ = append_assistant_text(
+                            &conn,
+                            thread_id,
+                            &assistant_msg_id,
+                            &turn_id,
+                            &text_out,
+                            true,
+                        );
                     }
+                    streamed_text_in_msg = false;
                     if let Some(parts) = parts {
                         for block in parts {
                             if block.get("type").and_then(Value::as_str) != Some("tool_use") {

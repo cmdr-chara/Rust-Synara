@@ -1613,6 +1613,7 @@ fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Re
     )
     .map_err(|e| err(format!("write command receipt: {e}")))?;
     tx.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(sequence)
 }
 
@@ -2722,6 +2723,7 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     project_thread_created(&tx, &ep)?;
 
     tx.commit().map_err(|e| err(e.to_string()))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(json!({ "sequence": sequence }))
 }
 

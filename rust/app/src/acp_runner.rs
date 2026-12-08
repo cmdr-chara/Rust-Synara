@@ -255,6 +255,7 @@ pub(crate) fn append_event(
         ],
     )
     .map_err(|e| err(format!("append {event_type}: {e}")))?;
+    crate::orchestration_reads::notify_domain_event();
     Ok(())
 }
 

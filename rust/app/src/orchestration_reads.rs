@@ -2,11 +2,24 @@
 //! `state.sqlite` used by `orchestration_snapshot`: event replay, stored
 //! checkpoint diffs, and provider-delivery blocker evidence.
 
+use std::sync::OnceLock;
+
 use rusqlite::params;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::orchestration_snapshot::open_state_copy;
 use crate::todo::WsErr;
+
+static DOMAIN_EVENT_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+pub(crate) fn domain_event_notify() -> &'static Notify {
+    DOMAIN_EVENT_NOTIFY.get_or_init(Notify::new)
+}
+
+pub(crate) fn notify_domain_event() {
+    domain_event_notify().notify_waiters();
+}
 
 /// Shared upstream `THREAD_DETAIL_EVENT_TYPES` boundary. Thread replay and
 /// thread subscription catch-up intentionally omit lifecycle/queue commands
