@@ -79,6 +79,7 @@ tokenizers = "0.21.1"
 [profile.dev]
 debug = 0
 strip = true
+split-debuginfo = "unpacked"
 
 [profile.release]
 opt-level = 3

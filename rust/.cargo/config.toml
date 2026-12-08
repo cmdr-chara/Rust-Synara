@@ -1,2 +1,6 @@
 [build]
-incremental = false
+incremental = true
+pipelining = true
+
+[profile.dev]
+split-debuginfo = "unpacked"
