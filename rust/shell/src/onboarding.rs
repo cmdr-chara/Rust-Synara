@@ -90,6 +90,19 @@ fn step_id(name: &str) -> i32 {
     }
 }
 
+/// Enter advances the primary action (upstream usePrimaryOnEnter).
+pub fn primary_advance(s: &mut ShellState) {
+    if s.onboarding_step < 0 {
+        return;
+    }
+    let steps = steps_for(s);
+    let cur = steps.get(step_index(s)).copied().unwrap_or("welcome");
+    match cur {
+        "ready" => finish(s),
+        _ => go_next(s),
+    }
+}
+
 fn finish(s: &mut ShellState) {
     s.onboarding_step = -1;
     mark_onboarding_seen();
@@ -504,38 +517,75 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
     c.into()
 }
 
-/// agents stage: one row per provider with detection status dot.
+/// agents stage, ported from upstream ProvidersStep: a summary hairline row with the
+/// connected/needs-sign-in/not-installed counts, then one full-width row per provider
+/// with the detection status chip.
 fn agents_stage(s: &ShellState, k: &Kit) -> El {
-    let mut list = col().key("ob-agents").w(560.0).gap(2.0);
+    let state_of = |kind: &str| -> &'static str {
+        let row = s.provider_rows.iter().find(|p| p.provider == kind || p.provider.starts_with(kind));
+        match row {
+            Some(r) if r.installed => "connected",
+            _ => "not-installed",
+        }
+    };
+    let mut connected = 0;
+    let mut not_installed = 0;
+    for (kind, _) in PROVIDERS.iter() {
+        match state_of(kind) {
+            "connected" => connected += 1,
+            _ => not_installed += 1,
+        }
+    }
+    let summary = format!("{connected} connected · 0 need sign-in · {not_installed} not installed");
+
+    let mut wrap = col().key("ob-agents").w_full().grow(1.0);
+    wrap = wrap.child(
+        row().key("ob-agents-summary")
+            .w_full()
+            .h(44.0)
+            .px(32.0)
+            .items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+            .child(text(summary).font(type_::BODY).color(k.c.text_muted)),
+    );
     for (kind, name) in PROVIDERS.iter() {
-        let installed = s.models.iter().any(|m| m.provider == *kind || m.provider.starts_with(kind));
-        let (state_label, dot) = if installed {
+        let st = state_of(kind);
+        let (state_label, dot) = if st == "connected" {
             ("Connected", live_color())
         } else {
             ("Not installed", k.c.text_muted.alpha(0.4))
         };
         let icon = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
-        list = list.child(
+        wrap = wrap.child(
             row().key(format!("ob-agent-{kind}"))
                 .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(12.0)
+                .px(32.0)
+                .py(10.0)
+                .gap(14.0)
                 .items_center()
-                .radius(12.0)
-                .child(rune::icon(icon, 20.0).color(k.c.text_base))
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(
+                    el().key(format!("ob-agent-icbox-{kind}"))
+                        .size(32.0, 32.0)
+                        .radius(8.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_base)
+                        .center()
+                        .child(rune::icon(icon, 17.0).color(k.c.text_base)),
+                )
                 .child(
                     col().key(format!("ob-agent-text-{kind}")).grow(1.0).gap(2.0)
                         .child(text(name.to_string()).font(type_::LABEL_MEDIUM).color(k.c.text_base))
-                        .child(
-                            row().key(format!("ob-agent-status-{kind}")).gap(6.0).items_center()
-                                .child(el().key(format!("ob-agent-dot-{kind}")).size(6.0, 6.0).radius(9999.0).fill(dot).into())
-                                .child(text(state_label).font(type_::UI_SM).color(k.c.text_muted)),
-                        ),
+                        .child(text("Sign in and limits live in the provider's own CLI").font(type_::UI_XS).color(k.c.text_faint)),
+                )
+                .child(
+                    row().key(format!("ob-agent-status-{kind}")).gap(6.0).items_center()
+                        .child(el().key(format!("ob-agent-dot-{kind}")).size(6.0, 6.0).radius(9999.0).fill(dot).into())
+                        .child(text(state_label).font(type_::UI_SM).color(k.c.text_muted)),
                 ),
         );
     }
-    list.into()
+    wrap.into()
 }
 
 /// tasks stage: task list card + diff card + browser-check card on a 1000×400 canvas.

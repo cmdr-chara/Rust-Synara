@@ -11119,6 +11119,10 @@ fn main() {
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
         let _ = tx;
+        if s.onboarding_step >= 0 && ev.key == rune::Key::Enter {
+            crate::onboarding::primary_advance(s);
+            return true;
+        }
         if ev.key == rune::Key::Escape {
             let mut closed = false;
             if s.picker_open { s.picker_open = false; closed = true; }
