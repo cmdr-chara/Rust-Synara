@@ -9803,30 +9803,29 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         let active = s.dock_active == *pane;
         let pname = pane.clone();
         let label = dock_pane_label(pane);
+        let mut tab_row = row().key(format!("dock-tab-{pane}"))
+            .role("button")
+            .label(label)
+            .px(8.0)
+            .py(4.0)
+            .gap(5.0)
+            .items_center()
+            .justify_center()
+            .radius(6.0);
+        if pane == "terminal" && s.terminal_active {
+            tab_row = tab_row.child(motion::terminal_pulse(
+                el().key("dock-term-running-dot")
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(crate::theme::c("#22c55e")),
+            ));
+        }
         let mut tab = motion::interactive_row(
-            row().key(format!("dock-tab-{pane}"))
-                .role("button")
-                .label(label)
-                .px(8.0)
-                .py(4.0)
-                .gap(5.0)
-                .items_center()
-                .radius(6.0)
-                .child(if pane == "terminal" && s.terminal_active {
-                    motion::terminal_pulse(
-                        el().key("dock-term-running-dot")
-                            .size(6.0, 6.0)
-                            .radius(3.0)
-                            .fill(crate::theme::c("#22c55e")),
-                    )
-                } else {
-                    el().key(format!("dock-tab-dot-none-{pane}")).w(0.0).h(0.0)
-                })
-                .child(
-                    text(label.to_string())
-                        .font(type_::LABEL)
-                        .color(if active { k.c.text_base } else { k.c.text_muted }),
-                ),
+            tab_row.child(
+                text(label.to_string())
+                    .font(type_::LABEL)
+                    .color(if active { k.c.text_base } else { k.c.text_muted }),
+            ),
             k.c.layer_02,
         );
         if active {
