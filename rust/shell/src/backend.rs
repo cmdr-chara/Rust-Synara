@@ -552,6 +552,7 @@ fn backend_bundle_id() -> &'static str {
     match crate::desktop_identity::runtime_flavor() {
         "beta" => "com.emanueledipietro.synara.beta",
         "remote" => "com.emanueledipietro.synara.remote",
+        "rune" => "com.emanueledipietro.synara.rune",
         "canary" => "com.emanueledipietro.synara.canary",
         "cua" => "com.emanueledipietro.synara.cua",
         _ => "com.emanueledipietro.synara",

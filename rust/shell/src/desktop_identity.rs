@@ -11,6 +11,7 @@ fn valid_flavor(value: &str) -> Option<&'static str> {
         "cua" => Some("cua"),
         "beta" => Some("beta"),
         "remote" => Some("remote"),
+        "rune" => Some("rune"),
         _ => None,
     }
 }
@@ -22,6 +23,7 @@ fn flavor_for_bundle_id(bundle_id: &str) -> Option<&'static str> {
         "com.emanueledipietro.synara.cua" => Some("cua"),
         "com.emanueledipietro.synara.beta" => Some("beta"),
         "com.emanueledipietro.synara.remote" => Some("remote"),
+        "com.emanueledipietro.synara.rune" => Some("rune"),
         _ => None,
     }
 }
@@ -86,6 +88,7 @@ fn flavor_for_executable_name(name: &str) -> Option<&'static str> {
     match normalized.as_str() {
         "synara-beta" => Some("beta"),
         "synara-remote" => Some("remote"),
+        "synara-rune" => Some("rune"),
         "synara-canary" => Some("canary"),
         "synara-cua" => Some("cua"),
         "synara" => Some("production"),
@@ -134,6 +137,7 @@ pub(crate) fn default_home_directory_name(flavor: &str) -> &'static str {
         "cua" => ".synara-cua",
         "beta" => ".synara-beta",
         "remote" => ".synara-remote",
+        "rune" => ".synara-rune",
         _ => ".synara",
     }
 }
@@ -145,6 +149,7 @@ pub(crate) fn configured_home_dir() -> PathBuf {
     let override_value = match flavor {
         "beta" => std::env::var_os("SYNARA_BETA_HOME"),
         "remote" => std::env::var_os("SYNARA_REMOTE_HOME"),
+        "rune" => std::env::var_os("SYNARA_RUNE_HOME"),
         _ => std::env::var_os("SYNARA_HOME"),
     };
     if let Some(path) = override_value.filter(|path| !path.is_empty()) {

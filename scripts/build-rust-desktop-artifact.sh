@@ -33,6 +33,12 @@ case "$FLAVOR" in
     BUNDLE_ID="com.emanueledipietro.synara.remote"
     CHANNEL="remote"
     ;;
+  rune)
+    APP_NAME="Synara Rune"
+    BUNDLE_ID="com.emanueledipietro.synara.rune"
+    CHANNEL="rune"
+    REPO="${SYNARA_UPDATE_REPO:-Rust-Synara}"
+    ;;
   *)
     echo "unsupported flavor for the Rust desktop artifact: $FLAVOR" >&2
     exit 2
@@ -168,6 +174,15 @@ ZIP_PATH="$OUT_DIR/$ZIP_NAME"
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
 
+DMG_NAME="${APP_NAME// /-}-$VERSION-$ARCH.dmg"
+DMG_PATH="$OUT_DIR/$DMG_NAME"
+rm -f "$DMG_PATH"
+DMG_STAGE="$(mktemp -d)"
+cp -R "$APP_DIR" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+rm -rf "$DMG_STAGE"
+
 SHA512="$(python3 - "$ZIP_PATH" <<'PY'
 import base64,hashlib,sys
 print(base64.b64encode(hashlib.sha512(open(sys.argv[1],'rb').read()).digest()).decode())
@@ -188,4 +203,5 @@ YML
 
 echo "app: $APP_DIR"
 echo "zip: $ZIP_PATH"
+echo "dmg: $DMG_PATH"
 echo "manifest: $MANIFEST"
