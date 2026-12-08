@@ -6364,24 +6364,38 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
 }
 
 fn set_card(key: &str, k: &Kit, children: Vec<El>) -> El {
+    // Electron SETTINGS_CARD_CLASS_NAME + SETTINGS_STACKED_ROWS_DIVIDER_CLASS_NAME:
+    // rounded-xl (12px), 1px border, soft fill, and 1px hairline dividers between rows.
     let mut c = col().key(key.to_string())
         .w_full()
-        .mb(14.0)
-        .px(18.0)
-        .py(14.0)
-        .gap(6.0)
+        .mb(16.0)
         .radius(12.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base);
-    for ch in children {
-        c = c.child(ch);
+    for (idx, ch) in children.into_iter().enumerate() {
+        if idx > 0 {
+            c = c.child(
+                el().key(format!("{key}-div-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(k.c.border_base),
+            );
+        }
+        c = c.child(
+            el().key(format!("{key}-row-{idx}"))
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .child(ch),
+        );
     }
     c.into()
 }
 
 fn set_subhead(label: &str, k: &Kit) -> El {
-    el().key(format!("ssub-{label}")).pt(8.0).pb(2.0).child(
-        text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+    // Electron SETTINGS_SECTION_LABEL_CLASS_NAME: px-2 py-1 text-ui-xs muted.
+    el().key(format!("ssub-{label}")).px(8.0).pt(10.0).pb(4.0).child(
+        text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted),
     ).into()
 }
 
@@ -6476,41 +6490,60 @@ fn set_row_shortcut(label: &str, caption: &str, keys: &str, k: &Kit) -> El {
 }
 
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
-    // upstream settings row: bold label + wrapped caption left, capsule control right.
+    // Electron SettingsRow + SettingsSelectControl / Button outline:
+    // h-8 (30px) px-3 (12px) rounded-lg (8px) border-border bg-background.
     row().key(format!("src-{label}"))
         .w_full()
-        .py(8.0)
-        .gap(12.0)
+        .gap(16.0)
         .items_center()
         .child(
             col().key(format!("src-{label}-l"))
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
                 .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
                 .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
         )
         .child(
             row().key(format!("src-{label}-c"))
-                .px(10.0)
-                .py(4.0)
-                .radius(7.0)
+                .h(30.0)
+                .px(12.0)
+                .radius(8.0)
+                .items_center()
+                .fill(k.c.bg_base)
                 .border(1.0, k.c.border_base)
+                .hover_fill(k.c.layer_02)
                 .child(text(control.to_string()).font(type_::LABEL).color(k.c.text_base)),
         )
         .into()
 }
 
 fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize, k: &Kit) -> El {
-    // upstream segmented-control row: label+caption left, joined segments right.
-    let mut seg = row().key(format!("srs-{label}-c"));
+    set_row_segmented_with_status(label, caption, None, options, active, k)
+}
+
+fn set_row_segmented_with_status(
+    label: &str,
+    caption: &str,
+    status: Option<&str>,
+    options: &[&str],
+    active: usize,
+    k: &Kit,
+) -> El {
+    // Electron SettingsSegmentedControl (SettingControls.tsx):
+    // inline-flex items-center gap-1 of borderless size="sm" (h-7 px-2.5 rounded-lg)
+    // buttons — active is variant="secondary" filled pill, inactive is variant="ghost".
+    let mut seg = row().key(format!("srs-{label}-c")).gap(4.0).items_center();
     for (i, opt) in options.iter().enumerate() {
         let on = i == active;
         seg = seg.child(
             el().key(format!("srs-{label}-{opt}"))
-                .px(9.0)
-                .py(4.0)
-                .border(1.0, k.c.border_base)
-                .fill(if on { k.c.layer_03 } else { k.c.layer_01 })
+                .h(28.0)
+                .px(10.0)
+                .radius(8.0)
+                .center()
+                .fill(if on { k.c.layer_02 } else { rune::Color::TRANSPARENT })
+                .hover_fill(k.c.layer_02)
                 .child(
                     text(opt.to_string())
                         .font(type_::LABEL)
@@ -6518,18 +6551,24 @@ fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize
                 ),
         );
     }
+    let mut left = col().key(format!("srs-{label}-l"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+        .child(text(caption.to_string()).w(380.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted));
+    if let Some(st) = status {
+        left = left.child(
+            el().key(format!("srs-{label}-status")).pt(2.0).child(
+                text(st.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
+            ),
+        );
+    }
     row().key(format!("srs-{label}"))
         .w_full()
-        .py(8.0)
-        .gap(12.0)
+        .gap(16.0)
         .items_center()
-        .child(
-            col().key(format!("srs-{label}-l"))
-                .grow(1.0)
-                .gap(2.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
-                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
-        )
+        .child(left)
         .child(seg)
         .into()
 }
@@ -7031,9 +7070,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             ]))
             .child(set_subhead("Power", k))
             .child(set_card("sb-gen-power", k, vec![
-                set_row_segmented("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", &["On", "Agent", "Off"], 2, k),
+                set_row_segmented_with_status("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", Some("Off · Idle"), &["On", "Agent", "Off"], 2, k),
             ]))
-            .child(settings_caption("Off · Idle", k))
             .child(set_subhead("Time", k))
             .child(set_card("sb-gen-time", k, vec![
                 set_row_control("Time format", "System default follows your browser or OS clock preference.", "System default", k),

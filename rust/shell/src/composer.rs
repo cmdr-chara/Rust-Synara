@@ -185,21 +185,6 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
     list.into()
 }
 
-fn effort_bars(t: &Synara, effort: usize) -> El {
-    let mut bars = row().key("effort-bars").gap(1.0).items_end().h(12.0);
-    for i in 0..4 {
-        let h = 3.0 + 2.0 * i as f32;
-        let filled = i < effort;
-        bars = bars.child(
-            el().key(format!("bar-{i}"))
-                .size(3.0, h)
-                .radius(1.0)
-                .fill(if filled { t.accent_blue } else { t.border }),
-        );
-    }
-    bars
-}
-
 fn model_chip(s: &ShellState, t: &Synara) -> El {
     let model_label = if s.model_explicit {
         display_name(&s.model_name)
@@ -211,6 +196,11 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     } else {
         "model-label-adaptive".to_string()
     };
+    let active_prov_icon = s.models.iter()
+        .find(|m| m.slug == s.model_slug)
+        .and_then(|m| crate::provider_icons::named(&m.provider));
+    // Electron ComposerModelMenuTrigger.tsx: variant="chrome" size="sm"
+    // (borderless h-7 px-2.5 rounded-lg gap-1.5, hover elevated-secondary).
     crate::motion::interactive_button(
         row().key("model-chip")
             .role("button")
@@ -219,14 +209,20 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             .px(10.0)
             .gap(6.0)
             .radius(8.0)
-            .border(1.0, if s.dark_theme { crate::theme::c("#ffffff10") } else { t.border })
             .items_center()
             .child(if s.model_explicit {
-                el().key("model-chip-name-explicit").into()
+                if let Some(ic) = active_prov_icon {
+                    el().key("model-chip-provider-icon")
+                        .center()
+                        .child(rune::icon(ic, 14.0).color(t.foreground))
+                        .into()
+                } else {
+                    el().key("model-chip-name-explicit").into()
+                }
             } else {
                 el().key("model-chip-adaptive-icon")
                     .center()
-                    .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 13.0).color(t.foreground))
+                    .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 14.0).color(t.foreground))
                     .into()
             })
             .child(
@@ -239,27 +235,25 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                 ),
             )
             .child(if s.fast_mode {
-                text("⚡".to_string())
-                    .font(type_::LABEL)
-                    .color(t.accent_orange)
+                el().key("model-chip-fast-icon")
+                    .center()
+                    .child(rune::icon(crate::picker::ICON_ZAP, 12.0).color(t.accent_orange))
                     .into()
             } else {
                 el().key("model-chip-fast-none").w(0.0).into()
             })
             .child(if s.model_explicit {
-                row().key("model-chip-effort")
-                    .gap(6.0)
-                    .items_center()
-                    .child(
-                        text(EFFORTS[s.effort.min(4)])
-                            .font(type_::LABEL)
-                            .color(t.muted_foreground),
-                    )
-                    .child(effort_bars(t, s.effort))
+                text(EFFORTS[s.effort.min(4)])
+                    .font(type_::LABEL)
+                    .color(t.muted_foreground)
                     .into()
             } else {
-                el().key("model-chip-effort-none").into()
-            }),
+                el().key("model-chip-effort-none").w(0.0).into()
+            })
+            .child(
+                rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0)
+                    .color(t.muted_foreground),
+            ),
         t.chip_fill,
     )
     .on_press(|s: &mut ShellState| {
@@ -523,9 +517,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 row().key("runtime-mode-chip")
                     .role("button")
                     .label("Runtime mode")
-                    .px(6.0)
-                    .py(4.0)
-                    .radius(7.0)
+                    .h(CAPSULE_H)
+                    .px(10.0)
+                    .radius(9999.0)
                     .gap(5.0)
                     .items_center()
                     .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 13.0).color(runtime_color))
@@ -566,63 +560,53 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         "temporary" => "Temporary",
         _ => "Worktree",
     };
-    let chip_border = if s.dark_theme {
-        crate::theme::c("#ffffff18")
-    } else {
-        crate::theme::c("#e4e4e7")
-    };
-    let chip_bg = if s.dark_theme {
-        crate::theme::c("#ffffff08")
-    } else {
-        crate::theme::c("#f4f4f5")
-    };
+    // Electron COMPOSER_TOOLBAR_CHIP_TRIGGER_CLASS_NAME: borderless capsule triggers
+    // (h-7 px-2.5 rounded-full hover:bg-button-secondary-hover, primary foreground text).
     let proj_chip = row().key("composer-projchip")
         .w_full()
         .h(38.0)
-        .px(12.0)
-        .gap(6.0)
+        .px(10.0)
+        .gap(4.0)
         .items_center()
         .child(
             row().key("projchip-host")
-                .px(7.0)
-                .py(3.0)
-                .radius(6.0)
-                .gap(4.0)
+                .h(CAPSULE_H)
+                .px(10.0)
+                .radius(9999.0)
+                .gap(5.0)
                 .items_center()
-                .fill(chip_bg)
-                .border(1.0, chip_border)
-                .child(text("This computer").font(type_::LABEL).color(t.muted_foreground))
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
+                .hover_fill(t.button_secondary_hover)
+                .child(text("This computer").font(type_::LABEL).color(t.foreground))
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground)),
         )
         .child(
             row().key("projchip-proj")
-                .px(7.0)
-                .py(3.0)
-                .radius(6.0)
+                .h(CAPSULE_H)
+                .px(10.0)
+                .radius(9999.0)
                 .gap(5.0)
                 .items_center()
-                .hover_fill(chip_bg)
-                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(t.muted_foreground))
+                .hover_fill(t.button_secondary_hover)
+                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
                 .child(
                     text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
-                        .font(if pname.is_empty() { type_::LABEL } else { rune::TextStyle::new(13.0, 500.0) })
+                        .font(type_::LABEL)
                         .color(if pname.is_empty() { t.muted_foreground } else { t.foreground }),
                 )
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground)),
         )
         .child(if pname.is_empty() {
             el().key("projchip-branch-none").w(0.0).into()
         } else {
             row().key("projchip-branch")
-                .px(7.0)
-                .py(3.0)
-                .radius(6.0)
-                .gap(4.0)
+                .h(CAPSULE_H)
+                .px(10.0)
+                .radius(9999.0)
+                .gap(5.0)
                 .items_center()
-                .fill(chip_bg)
-                .border(1.0, chip_border)
-                .child(text("Rune").font(type_::MONO_CAPTION).color(t.muted_foreground))
-                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground))
+                .hover_fill(t.button_secondary_hover)
+                .child(text("Rune").font(type_::MONO_CAPTION).color(t.foreground))
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(t.muted_foreground))
                 .into()
         })
         .child(el().key("projchip-spacer").grow(1.0))
@@ -632,16 +616,14 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
             row().key("projchip-mode")
                 .role("button")
                 .label(format!("Thread mode: {mode_label}"))
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
+                .h(CAPSULE_H)
+                .px(10.0)
+                .radius(9999.0)
                 .gap(5.0)
                 .items_center()
-                .fill(chip_bg)
-                .border(1.0, chip_border)
-                .hover_fill(t.chip_fill)
-                .child(rune::icon(&crate::central_icons::CI_CLOCK, 11.5).color(t.muted_foreground))
-                .child(text(mode_label.to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .hover_fill(t.button_secondary_hover)
+                .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(t.muted_foreground))
+                .child(text(mode_label.to_string()).font(type_::LABEL).color(t.foreground))
                 .on_press(|s: &mut ShellState| {
                     s.composer_thread_mode = match s.composer_thread_mode.as_str() {
                         "worktree" => "local".into(),

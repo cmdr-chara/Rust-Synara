@@ -27,7 +27,7 @@ static ICON_PLUS: &rune::Icon = &rune::Icon {
     body: r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 5v14M5 12h14" />"##,
 };
 
-static ICON_ZAP: &rune::Icon = &rune::Icon {
+pub(crate) static ICON_ZAP: &rune::Icon = &rune::Icon {
     name: "zap",
     view: 24.0,
     body: r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" />"##,
