@@ -14,18 +14,20 @@ use std::sync::{LazyLock, Mutex};
 static ORDER: LazyLock<Mutex<Vec<(String, &'static str)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// `SYNARA_MAX_IDLE_PROVIDER_RUNTIMES`: non-negative integer, default 2.
-/// Zero hibernates every runtime as soon as it goes idle.
+/// `SYNARA_MAX_IDLE_PROVIDER_RUNTIMES`: non-negative integer, default 1.
+/// Keeps the most recent thread warm for instant follow-ups while hibernating
+/// older idle CLI subprocesses (~175 MB each). Zero hibernates immediately.
 pub fn cap() -> usize {
     std::env::var("SYNARA_MAX_IDLE_PROVIDER_RUNTIMES")
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(2)
+        .unwrap_or(1)
 }
 
 fn evict(thread_id: &str, kind: &str) {
     match kind {
         "opencode" => crate::opencode_runner::drop_thread_resources(thread_id),
+        "pi" => crate::pi_runner::drop_thread_resources(thread_id),
         "codex" => crate::codex_runner::drop_thread_resources(thread_id),
         "claude" => crate::claude_runner::drop_thread_resources(thread_id),
         _ => crate::acp_runner::drop_thread_resources(thread_id),
@@ -58,9 +60,9 @@ pub fn unregister(thread_id: &str) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cap_defaults_to_two() {
+    fn cap_defaults_to_one() {
         // Env-free default only; tests never mutate the process env because
         // the suite runs multi-threaded.
-        assert_eq!(super::cap(), 2);
+        assert_eq!(super::cap(), 1);
     }
 }

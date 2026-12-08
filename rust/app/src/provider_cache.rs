@@ -1963,11 +1963,11 @@ fn prewarm_thread(payload: &Value) -> Result<Value, WsErr> {
 }
 
 /// Upstream #2341: SYNARA_PROVIDER_SESSION_REAPER_MS — milliseconds a
-/// provider session may sit inactive before the five-minute sweep stops it.
-/// Unset or invalid values use the 30-minute default; zero or negative
+/// provider session may sit inactive before the sweep stops it.
+/// Unset or invalid values use the 3-minute default; zero or negative
 /// disables the sweep entirely.
 fn reaper_threshold_ms() -> Option<i64> {
-    const DEFAULT: i64 = 1_800_000;
+    const DEFAULT: i64 = 180_000;
     match std::env::var("SYNARA_PROVIDER_SESSION_REAPER_MS") {
         Ok(raw) => match raw.trim().parse::<i64>() {
             Ok(n) if n <= 0 => None,
@@ -2032,11 +2032,11 @@ fn run_session_reaper_sweep() {
     }
 }
 
-/// Starts the five-minute reaper loop alongside the attachment cleanup worker.
+/// Starts the one-minute reaper loop alongside the attachment cleanup worker.
 pub fn start_session_reaper() {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             run_session_reaper_sweep();
         }
     });

@@ -79,3 +79,7 @@ tokenizers = "0.21.1"
 [profile.dev]
 debug = 0
 strip = true
+
+[profile.release]
+opt-level = 3
+strip = "symbols"
