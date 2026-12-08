@@ -6100,6 +6100,10 @@ impl Render for Native {
                     .w(if self.sidebar_collapsed {
                         px(0.)
                     } else {
+                        // The leading control starts after the gutter and is 36px
+                        // wide; the rest of the left shell column is rail (51px) +
+                        // panel width.
+                        px((51.0 + self.side_panel_w() - strip_gutter - 36.0).max(0.0))
                         // The leading control starts after the gutter and is 24px
                         // wide; the rest of the left shell column is rail (51px) +
                         // panel width.
