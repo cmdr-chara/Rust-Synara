@@ -114,6 +114,14 @@ mod state {
         pub billing_busy: bool,
         pub sso_busy: bool,
         pub sso_error: String,
+        pub ob_offer_account: bool,
+        pub pair_status: String,
+        pub pair_code: String,
+        pub pair_invite_id: String,
+        pub pair_expires_ms: i64,
+        pub pair_error: String,
+        pub pair_joined_names: String,
+        pub pair_qr: Option<rune::Pixels>,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -437,6 +445,14 @@ mod state {
                 billing_busy: false,
                 sso_busy: false,
                 sso_error: String::new(),
+                ob_offer_account: true,
+                pair_status: "idle".to_string(),
+                pair_code: String::new(),
+                pair_invite_id: String::new(),
+                pair_expires_ms: 0,
+                pair_error: String::new(),
+                pair_joined_names: String::new(),
+                pair_qr: None,
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),
@@ -10912,6 +10928,17 @@ fn main() {
             s.tour_step = -1;
             if let Ok(v) = std::env::var("OB_STEP") {
                 s.onboarding_step = v.parse().unwrap_or(0);
+                if s.onboarding_step == 5 {
+                    // offline harness: seed the pairing card as if a code were live so the
+                    s.account_state = "signed-in".to_string();
+                    // snapshot shows the QR layout rather than the backend error.
+                    s.pair_status = "ready".to_string();
+                    s.pair_code = "ABCD-EFGH".to_string();
+                    s.pair_expires_ms = chrono::Utc::now().timestamp_millis() + 240_000;
+                    s.pair_qr = crate::onboarding::qr_pixels(
+                        "synara://connect#v=1&account=https%3A%2F%2Faccount.synara.example&code=ABCD-EFGH&fingerprint=aa11bb22cc33&expires=2099-01-01T00:00:00Z",
+                    );
+                }
             }
             s.models = vec![
                 state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },

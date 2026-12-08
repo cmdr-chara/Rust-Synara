@@ -25,6 +25,7 @@ browserhost-rs = { path = "../browserhost-rs" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 base64 = "0.22"
 urlencoding = "2"
+qrcode = { version = "0.14", default-features = false }
 url = "2"
 libc = "0.2"
 signal-hook = "0.3"

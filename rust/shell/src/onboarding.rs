@@ -35,11 +35,15 @@ fn live_color() -> Color {
 /// Step order upstream; import is omitted (no connected codex/claude scan on the rust
 /// backend yet) — the reference drops it in exactly that case too.
 fn steps_for(s: &ShellState) -> Vec<&'static str> {
+    // upstream resolveOnboardingSteps: the account step is latched from when the tour
+    // opened (signing in on it must not remove it), while pairing follows the live
+    // sign-in state — a user who signs in on the account step gets both.
     let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
     let mut steps = vec!["welcome", "agents", "tasks", "pocket"];
-    if !signed_in {
+    if s.ob_offer_account {
         steps.push("account");
-    } else {
+    }
+    if signed_in {
         steps.push("pair");
     }
     steps.push("ready");
@@ -377,7 +381,6 @@ fn capsule_button(key: &str, label_text: &str, primary: bool, enter_hint: bool, 
 }
 
 fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
-    let _ = s;
     let mut r = row().key("ob-actions").pt(6.0).gap(8.0).items_center();
     if step != "welcome" {
         r = r.child(
@@ -385,18 +388,48 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
                 .on_press(|s: &mut ShellState| go_back(s)),
         );
     }
+    let pair_joined = step == "pair" && s.pair_status == "joined";
     let (label, primary_action): (&str, fn(&mut ShellState)) = match step {
         "welcome" => ("Get started", |s| go_next(s)),
         "ready" => ("Explore first", |s| finish(s)),
-        "account" => ("Continue", |s| go_next(s)),
-        "pair" => ("Later", |s| go_next(s)),
+        "pair" if !pair_joined => ("Later", |s| go_next(s)),
         _ => ("Continue", |s| go_next(s)),
     };
-    let show_hint = true;
+    // upstream: "Later" is the quiet secondary action; every other advance is primary.
+    let quiet = step == "pair" && !pair_joined;
+    let show_hint = !quiet;
     r = r.child(
-        capsule_button("ob-primary", label, true, show_hint, k)
+        capsule_button("ob-primary", label, !quiet, show_hint, k)
             .on_press(move |s: &mut ShellState| primary_action(s)),
     );
+    if step == "pair" && matches!(s.pair_status.as_str(), "ready" | "creating") {
+        r = r.child(
+            row().key("ob-pair-chip")
+                .h(28.0)
+                .px(12.0)
+                .gap(6.0)
+                .items_center()
+                .radius(9999.0)
+                .fill(live_color().alpha(0.08))
+                .border(1.0, live_color().alpha(0.3))
+                .child(el().key("ob-pair-chip-dot").size(6.0, 6.0).radius(9999.0).fill(live_color()).into())
+                .child(text("Waiting for iPhone").font(type_::UI_SM).color(live_color())),
+        );
+    }
+    if pair_joined {
+        r = r.child(
+            row().key("ob-pair-joined-chip")
+                .h(28.0)
+                .px(12.0)
+                .gap(6.0)
+                .items_center()
+                .radius(9999.0)
+                .fill(theme::c("#16a34a").alpha(0.08))
+                .border(1.0, theme::c("#16a34a").alpha(0.3))
+                .child(el().key("ob-pair-jdot").size(6.0, 6.0).radius(9999.0).fill(theme::c("#16a34a")).into())
+                .child(text(format!("{} connected", s.pair_joined_names)).font(type_::UI_SM).color(theme::c("#16a34a"))),
+        );
+    }
     r.into()
 }
 
@@ -405,6 +438,9 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
 // ---------------------------------------------------------------------------
 
 fn stage(s: &ShellState, k: &Kit, step: &str) -> El {
+    if step == "pair" && s.pair_status == "idle" {
+        crate::commands::send(crate::commands::ShellCommand::PairBegin);
+    }
     match step {
         "welcome" => provider_ring(s, k),
         "agents" => agents_stage(s, k),
@@ -807,25 +843,356 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
     c.into()
 }
 
+/// Rasterize the pairing QR the way upstream PairingQrCode draws it: round ink dots
+/// (#111111, 0.84 modules wide), rounded finder rings, and a cleared centre square the
+/// Synara mark sits on. Transparent background — the white tile is layout's job.
+pub fn qr_pixels(link: &str) -> Option<rune::Pixels> {
+    use qrcode::{EcLevel, QrCode};
+    let qr = QrCode::with_error_correction_level(link.as_bytes(), EcLevel::M).ok()?;
+    let size = qr.width() as f32;
+    let n = qr.width();
+    // 172pt of QR content at 2x retina.
+    let img = 344u32;
+    let m = img as f32 / size; // pixels per module
+    let logo_span = ((size * 0.2).round() as i32) | 1;
+    let logo_start = (size - logo_span as f32) / 2.0;
+    let in_logo = |x: f32, y: f32| {
+        x >= logo_start && x < logo_start + logo_span as f32 && y >= logo_start && y < logo_start + logo_span as f32
+    };
+    let in_finder = |mx: f32, my: f32| {
+        let far = size - 7.0;
+        (mx < 7.0 && my < 7.0) || (mx >= far && my < 7.0) || (mx < 7.0 && my >= far)
+    };
+    // ink coverage test in module coordinates at point (mx, my)
+    let ink_at = |mx: f32, my: f32| -> bool {
+        // finder rings: rounded rect outline 1 module wide + 3x3 core
+        for (fx, fy) in [(0.0f32, 0.0f32), (size - 7.0, 0.0), (0.0, size - 7.0)] {
+            // ring: rounded rect x+0.5..x+6.5, rx 1.9, stroke 1 module
+            let lx = mx - (fx + 3.5);
+            let ly = my - (fy + 3.5);
+            let ax = lx.abs() - (3.0 - 1.4); // half-size 3 minus corner r~1.4 (rx 1.9 minus half stroke)
+            let ay = ly.abs() - (3.0 - 1.4);
+            let qx = ax.max(0.0);
+            let qy = ay.max(0.0);
+            let d = (qx * qx + qy * qy).sqrt() + ax.max(ay).min(0.0) - 1.4;
+            if d.abs() <= 0.5 {
+                return true;
+            }
+            // core 3x3 at offset 2..5, rx 0.9
+            if mx >= fx + 2.0 && mx < fx + 5.0 && my >= fy + 2.0 && my < fy + 5.0 {
+                return true;
+            }
+        }
+        let x = mx.floor();
+        let y = my.floor();
+        if x < 0.0 || y < 0.0 || x >= size || y >= size {
+            return false;
+        }
+        if in_finder(x, y) || in_logo(x, y) {
+            return false;
+        }
+        let dark = qr[(x as usize, y as usize)] == qrcode::Color::Dark;
+        if !dark {
+            return false;
+        }
+        let cx = x + 0.5;
+        let cy = y + 0.5;
+        let dx = mx - cx;
+        let dy = my - cy;
+        dx * dx + dy * dy <= 0.42 * 0.42
+    };
+    let mut rgba = vec![0u8; (img * img * 4) as usize];
+    // supersample 2x2 per output pixel for smooth dots
+    for py in 0..img {
+        for px in 0..img {
+            let mut hits = 0u32;
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let fx = (px as f32 + 0.25 + sx as f32 * 0.5) / m;
+                    let fy = (py as f32 + 0.25 + sy as f32 * 0.5) / m;
+                    if ink_at(fx, fy) {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                let a = (hits * 64).min(255) as u8;
+                let i = ((py * img + px) * 4) as usize;
+                rgba[i] = 0x11;
+                rgba[i + 1] = 0x11;
+                rgba[i + 2] = 0x11;
+                rgba[i + 3] = a;
+            }
+        }
+    }
+    let _ = n;
+    Some(rune::Pixels::from_rgba(img, img, rgba))
+}
+
+/// pair stage, ported from upstream PairStep: the faux Settings window card (480px,
+/// traffic-light header) with the live single-use QR, the numbered scan steps and the
+/// expiry footer, next to the iPhone scanner mock at scale 0.52.
 fn pair_stage(s: &ShellState, k: &Kit) -> El {
-    let _ = s;
-    col().key("ob-pair").w(420.0).gap(12.0).center()
-        .child(
-            el().key("ob-pair-qr")
-                .size(180.0, 180.0)
-                .radius(16.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .center()
-                .child(text("QR").font(type_::TITLE).color(k.c.text_faint)),
-        )
-        .child(
-            text("Open Synara on your iPhone and point the scanner at this code.")
-                .wrap()
-                .w(360.0)
+    let qr_box: El = match s.pair_status.as_str() {
+        "joined" => col().key("ob-pair-joined")
+            .w_full()
+            .py(30.0)
+            .gap(8.0)
+            .items_center()
+            .child(text("✓").font(rune::TextStyle::new(28.0, 500.0)).color(theme::c("#16a34a")))
+            .child(text(format!("{} connected", s.pair_joined_names)).font(type_::BODY).color(k.c.text_base))
+            .child(text("It can now control this Mac.").font(type_::UI_SM).color(k.c.text_muted))
+            .into(),
+        "error" => col().key("ob-pair-err")
+            .w_full()
+            .py(24.0)
+            .gap(10.0)
+            .items_center()
+            .child(text(if s.pair_error.is_empty() { "Could not create a pairing code.".to_string() } else { s.pair_error.clone() }).font(type_::BODY).color(theme::c("#dc2626")))
+            .child(
+                el().key("ob-pair-retry")
+                    .role("button")
+                    .label("Try again")
+                    .h(28.0)
+                    .px(14.0)
+                    .center()
+                    .radius(9999.0)
+                    .border(1.0, k.c.border_base)
+                    .child(text("Try again").font(type_::UI_SM).color(k.c.text_base))
+                    .on_press(|_s: &mut ShellState| crate::commands::send(crate::commands::ShellCommand::PairNewCode)),
+            )
+            .into(),
+        _ => {
+            // QR tile: white rounded tile (radius 22, padding 14, hairline ring) holding
+            // the dots, with the ink mark tile centred over the cleared square.
+            let mut tile_inner = el().key("ob-pair-qrimg").size(172.0, 172.0);
+            if let Some(px) = s.pair_qr.as_ref() {
+                tile_inner = tile_inner.pixels_fit(px, rune::SurfaceFit::Fill);
+            } else if s.pair_status == "ready" && !s.pair_code.is_empty() {
+                // no QR without an account authority — upstream falls back to the short code
+                return col().key("ob-pair-shortcode")
+                    .w_full()
+                    .py(20.0)
+                    .items_center()
+                    .child(text(s.pair_code.clone()).font(rune::TextStyle::new(30.0, 600.0).mono().tracking(2.0)).color(k.c.text_base))
+                    .into();
+            } else {
+                return row().key("ob-pair-creating")
+                    .w_full()
+                    .py(24.0)
+                    .gap(8.0)
+                    .items_center()
+                    .justify_center()
+                    .child(text("Creating a code…").font(type_::BODY).color(k.c.text_muted))
+                    .into();
+            }
+            let logo_side = 172.0 * 0.16;
+            let tile = el().key("ob-pair-tile")
+                .radius(22.0)
+                .fill(theme::c("#ffffff"))
+                .border(1.0, theme::c("#000000").alpha(0.08))
+                .px(14.0).py(14.0)
+                .child(tile_inner)
+                .child(
+                    el().key("ob-pair-mark")
+                        .pin(Some((200.0 - logo_side) / 2.0 - 14.0), Some((200.0 - logo_side) / 2.0 - 14.0), None, None)
+                        .size(logo_side, logo_side)
+                        .radius(logo_side * 0.28)
+                        .fill(theme::c("#111111"))
+                        .center()
+                        .child(rune::icon(&crate::logo::SYNARA_LOGO, logo_side * 0.5).color(theme::c("#ffffff"))),
+                );
+            tile.into()
+        }
+    };
+
+    let expires_label = if s.pair_status == "ready" && s.pair_expires_ms > 0 {
+        let remain = ((s.pair_expires_ms - chrono::Utc::now().timestamp_millis()) / 1000).max(0);
+        if remain > 0 {
+            format!("Single-use · expires in {}:{:02}", remain / 60, remain % 60)
+        } else {
+            "Single-use code".to_string()
+        }
+    } else {
+        "Single-use code".to_string()
+    };
+
+    let steps = [
+        "Open Synara on your iPhone",
+        "Point the scanner at this code",
+        "Approve it here if asked",
+    ];
+    let mut ol = col().key("ob-pair-steps").grow(1.0).gap(12.0).pt(8.0);
+    for (i, step_text) in steps.iter().enumerate() {
+        ol = ol.child(
+            row().key(format!("ob-pair-step-{i}"))
+                .gap(12.0)
+                .child(
+                    text(format!("{:02}", i + 1))
+                        .font(type_::UI_SM.mono())
+                        .color(k.c.text_muted),
+                )
+                .child(text(step_text.to_string()).font(type_::BODY).color(k.c.text_base).wrap()),
+        );
+    }
+    if s.pair_status == "ready" && !s.pair_code.is_empty() {
+        ol = ol.child(
+            text(format!("Can't scan? Tap Pair with Code and enter {}", s.pair_code))
                 .font(type_::UI_SM)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap()
+                .pt(8.0),
+        );
+    }
+
+    let card = col().key("ob-pair-card")
+        .w(480.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
+        .child(
+            row().key("ob-pair-cardhead")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(12.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(
+                    row().key("ob-pair-dots").gap(6.0)
+                        .child(el().key("ob-pair-d1").size(10.0, 10.0).radius(9999.0).fill(k.c.text_base.alpha(0.15)).into())
+                        .child(el().key("ob-pair-d2").size(10.0, 10.0).radius(9999.0).fill(k.c.text_base.alpha(0.15)).into())
+                        .child(el().key("ob-pair-d3").size(10.0, 10.0).radius(9999.0).fill(k.c.text_base.alpha(0.15)).into()),
+                )
+                .child(text("Settings › Connections › Connect a device").font(type_::UI_SM).color(k.c.text_muted)),
         )
+        .child(
+            row().key("ob-pair-body")
+                .w_full()
+                .px(20.0).py(20.0)
+                .gap(20.0)
+                .child(
+                    el().key("ob-pair-qrbox")
+                        .size(200.0, 200.0)
+                        .center()
+                        .child(qr_box),
+                )
+                .child(ol),
+        )
+        .child(
+            row().key("ob-pair-foot")
+                .w_full()
+                .h(44.0)
+                .pl(20.0)
+                .pr(12.0)
+                .items_center()
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+                .child(text(expires_label).font(type_::UI_SM.mono()).color(k.c.text_muted))
+                .child(el().key("ob-pair-foot-sp").grow(1.0))
+                .child(
+                    el().key("ob-pair-refresh")
+                        .role("button")
+                        .label("New code")
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(8.0)
+                        .child(text("⟳").font(type_::BODY).color(k.c.text_muted))
+                        .on_press(|_s: &mut ShellState| crate::commands::send(crate::commands::ShellCommand::PairNewCode)),
+                ),
+        );
+
+    // iPhone scanner mock at scale 0.52 (screen 402×874pt → 209×455), always dark like
+    // the iOS scanner: radial dark backdrop, back chevron, 130pt viewfinder with the QR
+    // inside, scan title/hint, Pair-with-Code pill.
+    let phone_w = 209.0f32;
+    let phone_h = 455.0f32;
+    let mut finder = el().key("ob-scan-finder")
+        .size(130.0, 130.0)
+        .radius(10.0)
+        .border(2.0, theme::c("#ffffff").alpha(0.6))
+        .center();
+    if let Some(px) = s.pair_qr.as_ref() {
+        finder = finder.child(
+            el().key("ob-scan-qrtile")
+                .radius(10.0)
+                .fill(theme::c("#ffffff"))
+                .px(6.0)
+                .py(6.0)
+                .opacity(0.95)
+                .child(
+                    el().key("ob-scan-qr")
+                        .size(88.0, 88.0)
+                        .pixels_fit(px, rune::SurfaceFit::Fill),
+                ),
+        );
+    }
+    let scanner = col().key("ob-scan-screen")
+        .w(phone_w - 12.0)
+        .h(phone_h - 12.0)
+        .radius(30.0)
+        .fill(theme::c("#0a0a0a"))
+        .child(
+            row().key("ob-scan-statusbar")
+                .w_full()
+                .px(16.0)
+                .pt(8.0)
+                .child(text("9:41").font(rune::TextStyle::new(8.0, 600.0)).color(theme::c("#ffffff"))),
+        )
+        .child(
+            row().key("ob-scan-backrow").w_full().px(10.0).pt(4.0).child(
+                el().key("ob-scan-back")
+                    .size(23.0, 23.0)
+                    .radius(9999.0)
+                    .fill(theme::c("#ffffff").alpha(0.12))
+                    .border(1.0, theme::c("#ffffff").alpha(0.18))
+                    .center()
+                    .child(text("‹").font(rune::TextStyle::new(12.0, 500.0)).color(theme::c("#ffffff"))),
+            ),
+        )
+        .child(
+            col().key("ob-scan-mid")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(12.0)
+                .pb(20.0)
+                .child(finder)
+                .child(
+                    col().key("ob-scan-texts").center().gap(3.0)
+                        .child(text("Scan the Synara QR code").font(rune::TextStyle::new(9.0, 500.0)).color(theme::c("#ffffff")))
+                        .child(text("On your Mac: Synara → Settings → Connections").font(rune::TextStyle::new(7.5, 400.0)).color(theme::c("#ffffff").alpha(0.7))),
+                ),
+        )
+        .child(
+            row().key("ob-scan-bottomrow").w_full().justify_center().pb(22.0).child(
+                row().key("ob-scan-pill")
+                    .h(27.0)
+                    .px(12.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(9999.0)
+                    .fill(theme::c("#ffffff").alpha(0.14))
+                    .child(text("⌨").font(rune::TextStyle::new(9.0, 400.0)).color(theme::c("#ffffff")))
+                    .child(text("Pair with Code").font(rune::TextStyle::new(9.0, 400.0)).color(theme::c("#ffffff"))),
+            ),
+        );
+    let phone = el().key("ob-pair-phone")
+        .size(phone_w, phone_h)
+        .radius(38.0)
+        .fill(theme::c("#1c1c1e"))
+        .border(1.0, k.c.border_base)
+        .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
+        .center()
+        .child(scanner);
+
+    row().key("ob-pair")
+        .center()
+        .gap(64.0)
+        .px(32.0)
+        .py(8.0)
+        .child(card)
+        .child(phone)
         .into()
 }
 

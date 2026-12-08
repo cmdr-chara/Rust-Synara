@@ -47,6 +47,9 @@ pub enum ShellCommand {
     BillingCheckout(String),
     BillingPortal,
     SignInSso(String),
+    PairBegin,
+    PairNewCode,
+
     CanvasList,
     CanvasGet(String),
     CanvasSaveLayout(serde_json::Value),
@@ -860,6 +863,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::BillingCheckout(interval) => billing_redirect(&client, &handle, "account.billingCheckout", json!({ "interval": interval }), "Opened checkout in browser"),
                 ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
                 ShellCommand::SignInSso(provider) => sign_in_sso(&client, &handle, provider),
+                ShellCommand::PairBegin => pair_flow(&client, &handle, false),
+                ShellCommand::PairNewCode => pair_flow(&client, &handle, true),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -2023,4 +2028,185 @@ pub(crate) fn parse_iso_seconds_pub(iso: &str) -> Option<i64> {
 
 pub(crate) fn relative_time_pub(iso: &str) -> String {
     relative_time(iso)
+}
+
+
+/// Onboarding pairing flow, ported from upstream useDevicePairing: withdraw any live
+/// code, ask the backend for a fresh single-use code (hosts.remoteAccess create-code),
+/// render its synara://connect QR link, then poll the host state until the iPhone
+/// joins, the code is spent, or the user leaves the step.
+fn pair_flow(client: &Arc<Client>, handle: &AppHandle<ShellState>, cancel_first: bool) {
+    let client = Arc::clone(client);
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        // state read-back rides an Arc cell: update closures are 'static and run on the
+        // UI thread moments later, long before the 2.5s poll cadence below needs them.
+        let prior_cell = Arc::new(Mutex::new(String::new()));
+        let prior_writer = Arc::clone(&prior_cell);
+        handle.update(move |s, _tx| {
+            s.pair_status = "creating".to_string();
+            s.pair_error = String::new();
+            s.pair_joined_names = String::new();
+            s.pair_qr = None;
+            if let Ok(mut cell) = prior_writer.lock() {
+                *cell = s.pair_invite_id.clone();
+            }
+        });
+        // give the UI thread a beat to drain the update before reading the cell.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let prior_invite = prior_cell.lock().map(|c| c.clone()).unwrap_or_default();
+        if cancel_first && !prior_invite.is_empty() {
+            let _ = client.call_result(
+                "hosts.remoteAccess",
+                json!({"request": {"operation": "cancel-invitation", "inviteId": prior_invite}}),
+            );
+        }
+        let result = client.call_result(
+            "hosts.remoteAccess",
+            json!({"request": {"operation": "create-code"}}),
+        );
+        let value = match result {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                handle.update(|s, _tx| {
+                    s.pair_status = "error".to_string();
+                    s.pair_error = "Could not create a pairing code.".to_string();
+                });
+                return;
+            }
+            Err(e) => {
+                let msg = format!("Could not create a pairing code. {e}");
+                handle.update(move |s, _tx| {
+                    s.pair_status = "error".to_string();
+                    s.pair_error = msg.clone();
+                });
+                return;
+            }
+        };
+        if value.get("kind").and_then(|k| k.as_str()) != Some("pairing-code") {
+            handle.update(|s, _tx| {
+                s.pair_status = "error".to_string();
+                s.pair_error = "Could not create a pairing code.".to_string();
+            });
+            return;
+        }
+        let code = value.get("code").and_then(|c| c.as_str()).unwrap_or_default().to_string();
+        let invite_id = value.get("inviteId").and_then(|c| c.as_str()).unwrap_or_default().to_string();
+        let expires_at = value.get("expiresAt").and_then(|c| c.as_str()).unwrap_or_default().to_string();
+        let fingerprint = value.get("rootFingerprint").and_then(|c| c.as_str()).unwrap_or_default().to_string();
+        let expires_ms = chrono::DateTime::parse_from_rfc3339(&expires_at)
+            .map(|d| d.timestamp_millis())
+            .unwrap_or(0);
+
+        // synara://connect#v=1&account=…&code=…&fingerprint=…&expires=…
+        // (upstream remotePairingLink; the QR falls back to the short code without an authority).
+        let authority = client
+            .call_result("account.status", serde_json::Value::Null)
+            .ok()
+            .flatten()
+            .and_then(|st| st.get("accountAuthority").and_then(|a| a.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let qr_link = if authority.starts_with("https://") {
+            let origin = authority.trim_end_matches("/api/v1").trim_end_matches('/');
+            Some(format!(
+                "synara://connect#v=1&account={}&code={}&fingerprint={}&expires={}",
+                urlencoding::encode(origin),
+                urlencoding::encode(&code),
+                urlencoding::encode(&fingerprint),
+                urlencoding::encode(&expires_at),
+            ))
+        } else {
+            None
+        };
+        let qr = qr_link.as_deref().and_then(crate::onboarding::qr_pixels);
+        handle.update(move |s, _tx| {
+            s.pair_status = "ready".to_string();
+            s.pair_code = code.clone();
+            s.pair_invite_id = invite_id.clone();
+            s.pair_expires_ms = expires_ms;
+            s.pair_qr = qr;
+        });
+
+        // Poll the host state until the phone joins or the code is spent.
+        // the thread created this code itself, so it already knows the invite id.
+        let mut invite_watch = String::new();
+        {
+            let cell = Arc::new(Mutex::new(String::new()));
+            let writer = Arc::clone(&cell);
+            handle.update(move |s, _tx| {
+                if let Ok(mut w) = writer.lock() {
+                    *w = s.pair_invite_id.clone();
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            invite_watch = cell.lock().map(|c| c.clone()).unwrap_or_default();
+        }
+        for _ in 0..300 {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let watch_cell = Arc::new(Mutex::new(false));
+            let watch_writer = Arc::clone(&watch_cell);
+            handle.update(move |s, _tx| {
+                if let Ok(mut w) = watch_writer.lock() {
+                    *w = s.onboarding_step == 5
+                        && matches!(s.pair_status.as_str(), "ready" | "creating");
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let keep_watching = watch_cell.lock().map(|w| *w).unwrap_or(false);
+            if !keep_watching {
+                return;
+            }
+            let state = client.call_result(
+                "hosts.remoteAccess",
+                json!({"request": {"operation": "list"}}),
+            );
+            let Ok(Some(state)) = state else { continue };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(invites) = state.get("invitations").and_then(|i| i.as_array()) {
+                if let Some(inv) = invites.iter().find(|i| {
+                    i.get("inviteId").and_then(|x| x.as_str()) == Some(invite_watch.as_str())
+                }) {
+                    let spent = inv.get("revoked").and_then(|r| r.as_bool()).unwrap_or(false)
+                        || inv.get("approved").and_then(|r| r.as_bool()).unwrap_or(false)
+                        || inv.get("pendingDevice").map(|p| !p.is_null()).unwrap_or(false);
+                    let expired = inv
+                        .get("expiresAt")
+                        .and_then(|e| e.as_str())
+                        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+                        .map(|e| e.timestamp_millis() <= now_ms)
+                        .unwrap_or(false);
+                    if spent || expired {
+                        handle.update(move |s, _tx| {
+                            if s.pair_status == "ready" {
+                                s.pair_status = if spent { "used" } else { "expired" }.to_string();
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(devices) = state.get("devices").and_then(|d| d.as_array()) {
+                let names: Vec<String> = devices
+                    .iter()
+                    .filter(|d| {
+                        d.get("approvedAt")
+                            .and_then(|a| a.as_str())
+                            .and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
+                            .map(|a| now_ms - a.timestamp_millis() < 120_000)
+                            .unwrap_or(false)
+                    })
+                    .map(|d| {
+                        d.get("label").and_then(|l| l.as_str()).unwrap_or("iPhone").to_string()
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    let joined = names.join(", ");
+                    handle.update(move |s, _tx| {
+                        s.pair_status = "joined".to_string();
+                        s.pair_joined_names = joined.clone();
+                    });
+                    return;
+                }
+            }
+        }
+    });
 }
