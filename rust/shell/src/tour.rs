@@ -94,18 +94,18 @@ fn place_tour_card(anchor: Option<&Rect>, card_w: f32, card_h: f32, vp_w: f32, v
 /// starting at y 44+9.5 with a 41.5px pitch; the sidebar spans x 50..306 with a 44px
 /// header, then the New thread row (py 8 + lh 19).
 fn anchor_rect(step: usize) -> Rect {
-    let rail_y = |i: f32| 44.0 + 9.5 + i * 41.5;
+    let rail_y = |i: f32| 44.0 + 10.0 + i * 42.0;
     match step {
         // newThread: the sidebar row under the 44px header
-        0 => Rect { left: 50.0, top: 88.0, width: 256.0, height: 35.0 },
+        0 => Rect { left: 58.0, top: 88.0, width: 240.0, height: 28.0 },
         // activity: rail button 0 (chat/home)
-        1 => Rect { left: 7.0, top: rail_y(0.0), width: 36.0, height: 36.0 },
+        1 => Rect { left: 7.5, top: rail_y(0.0), width: 36.0, height: 36.0 },
         // tasks: rail button 4
-        2 => Rect { left: 7.0, top: rail_y(4.0), width: 36.0, height: 36.0 },
+        2 => Rect { left: 7.5, top: rail_y(4.0), width: 36.0, height: 36.0 },
         // inbox: rail button 1
-        3 => Rect { left: 7.0, top: rail_y(1.0), width: 36.0, height: 36.0 },
+        3 => Rect { left: 7.5, top: rail_y(1.0), width: 36.0, height: 36.0 },
         // pullRequests: rail button 5 (code review)
-        _ => Rect { left: 7.0, top: rail_y(5.0), width: 36.0, height: 36.0 },
+        _ => Rect { left: 7.5, top: rail_y(5.0), width: 36.0, height: 36.0 },
     }
 }
 

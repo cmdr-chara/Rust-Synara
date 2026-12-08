@@ -1597,9 +1597,11 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         )
         .child(
             row().key("new-thread-row")
-                .px(16.0)
-                .py(8.0)
+                .mx(8.0)
+                .h(28.0)
+                .px(8.0)
                 .gap(8.0)
+                .radius(8.0)
                 .items_center()
                 .child(
                     rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
@@ -1661,11 +1663,11 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
     let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
-        .w(50.0)
+        .w(51.0)
         .h_full()
-        .pt(9.5)
-        .pb(8.0)
-        .gap(5.5)
+        .pt(10.0)
+        .pb(10.0)
+        .gap(6.0)
         .items_center();
     if !translucent_sidebar_on(s) {
         strip = strip.fill(chrome_bg);
@@ -1694,13 +1696,13 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .label(surface.clone())
                 .size(36.0, 36.0)
                 .center()
-                .radius(9.0)
+                .radius(10.0)
                 .fill(if active { pill_bg } else { Color::TRANSPARENT })
                 .hover_fill(pill_bg)
                 .hover_motion(motion::hover_in(), motion::hover_out())
                 .press_scale(0.95)
                 .press_motion(motion::press_in(), motion::press_out())
-                .child(rune::icon(*ic, 19.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                .child(rune::icon(*ic, 20.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                 .child(if surface == "automations" && any_auto_running {
                     // upstream: coral activity dot only when an automation is actively running
                     el().key("rail-auto-dot")
@@ -2078,9 +2080,9 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     el().key("tasks-view-list")
                         .role("button")
                         .label("List view")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(6.0)
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(8.0)
                         .fill(if s.tasks_view == "list" { k.c.layer_02 } else { crate::theme::c("#000000").alpha(0.0) })
                         .child(text("List".to_string()).font(type_::LABEL).color(if s.tasks_view == "list" { k.c.text_base } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
@@ -2091,9 +2093,9 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                     el().key("tasks-view-kanban")
                         .role("button")
                         .label("Kanban view")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(6.0)
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(8.0)
                         .fill(if s.tasks_view == "kanban" { k.c.layer_02 } else { crate::theme::c("#000000").alpha(0.0) })
                         .child(text("Kanban".to_string()).font(type_::LABEL).color(if s.tasks_view == "kanban" { k.c.text_base } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
