@@ -1,0 +1,56 @@
+{
+  "id": "secret-sentinel",
+  "name": "Secret Sentinel",
+  "version": "1.0.0",
+  "description": "Blocks credential leaks and dangerous shell pipes in tool calls, with a live risk band and detection dock.",
+  "author": "DeepSeek",
+  "capabilities": [
+    "hook.tool_call",
+    "ui.composer_band",
+    "ui.dock_pane",
+    "command.slash"
+  ],
+  "commands": [
+    {
+      "name": "secretscan",
+      "description": "Scan the current workspace diff for hardcoded secrets and print a redacted report.",
+      "responseTemplate": "Secret Sentinel scan complete.\n- Files scanned: {{files}}\n- Findings: {{findings}}\n- Highest risk: {{risk}}\nRun /redact to auto-mask confirmed hits."
+    },
+    {
+      "name": "redact",
+      "description": "Replace detected secrets with [REDACTED:<rule-id>] placeholders.",
+      "responseTemplate": "Redaction applied to {{count}} location(s). Rules triggered: {{rules}}. Review the diff before committing."
+    }
+  ],
+  "toolRules": [
+    {
+      "id": "aws-access-key",
+      "pattern": "AKIA[0-9A-Z]{16}",
+      "action": "block",
+      "reason": "AWS access key ID detected in tool payload; rotate and use env/secret store.",
+      "risk": "critical"
+    },
+    {
+      "id": "private-key-block",
+      "pattern": "-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+      "action": "block",
+      "reason": "Private key material must never enter tool calls or logs.",
+      "risk": "critical"
+    },
+    {
+      "id": "env-file-write",
+      "pattern": "(?i)(>|>>|write|create|edit).{0,40}\\.env(\\.|\\b)",
+      "action": "ask_user",
+      "reason": "Writing to .env can persist secrets; confirm intent.",
+      "risk": "high"
+    },
+    {
+      "id": "pipe-to-shell",
+      "pattern": "(?i)(curl|wget)[^\\n|]{0,200}\\|\\s*(ba|z)?sh",
+      "action": "block",
+      "reason": "Remote script piped to shell is an unreviewed code execution path.",
+      "risk": "critical"
+    }
+  ],
+  "wasmEntry": "mod.wasm"
+}
