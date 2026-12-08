@@ -2338,6 +2338,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
                 .max_w(588.0)
+                .min_w(0.0)
                 .fill(user_bubble_fill(s.dark_theme))
                 .radius(16.0)
                 .px(14.0)
@@ -2348,7 +2349,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
                 let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
                 let t = if !expanded { t.max_lines(12) } else { t };
-                if m.body.chars().count() as f32 * 7.0 > 560.0 { t.w(560.0) } else { t }
+                t.max_w(560.0).min_w(0.0)
             })
             .child({
                 // rough line estimate: chars per line at 7px/char over the 560 cap
@@ -2540,7 +2541,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
         .w_full()
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
-        .child(col().key("transcript-column").w(crate::composer::CHAT_COLUMN_MAX).child(list))
+        .child(col().key("transcript-column").w_full().max_w(crate::composer::CHAT_COLUMN_MAX).min_w(0.0).child(list))
 }
 
 
@@ -9206,7 +9207,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
             }),
     );
     col().key("dock")
-        .w(300.0)
+        .w(440.0)
         .h_full()
         .fill(k.c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
@@ -9894,113 +9895,65 @@ fn dock_explorer(s: &ShellState, k: &Kit) -> El {
 }
 
 fn dock_device(s: &ShellState, k: &Kit) -> El {
-    let bezel_bg = crate::theme::c(if s.dark_theme { "#08080a" } else { "#18181b" });
-    let screen_bg = crate::theme::c(if s.dark_theme { "#111114" } else { "#f5f5f7" });
-    let card_bg = crate::theme::c(if s.dark_theme { "#1c1c20" } else { "#ffffff" });
-    let fg = crate::theme::c(if s.dark_theme { "#f4f4f6" } else { "#111114" });
-    let muted = crate::theme::c(if s.dark_theme { "#8a8a92" } else { "#6b6b73" });
+    let screen_bg = crate::theme::c(if s.dark_theme { "#000000" } else { "#111114" });
+    let bezel_border = crate::theme::c(if s.dark_theme { "#8e8e93" } else { "#636366" });
+    let muted = crate::theme::c("#7a7a80");
+    let ctrl_icon = crate::theme::c("#5c5c62");
     col().key("dock-device")
         .grow(1.0)
         .h_full()
         .child(
             row().key("dock-device-bar")
                 .w_full()
-                .px(10.0)
-                .py(7.0)
-                .gap(8.0)
+                .px(14.0)
+                .py(9.0)
+                .gap(6.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
                 .child(
                     row().key("dock-device-select")
-                        .px(8.0)
-                        .py(4.0)
-                        .gap(6.0)
-                        .radius(6.0)
-                        .border(1.0, k.c.border_base)
-                        .fill(k.c.layer_01)
+                        .gap(5.0)
                         .items_center()
-                        .child(text("iPhone 16 Pro · iOS 18.4").font(type_::MONO_CAPTION).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                        .child(text("Choose a simulator").font(type_::LABEL).color(k.c.text_muted))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(k.c.text_muted)),
                 )
                 .child(el().key("dock-device-spacer").grow(1.0))
-                .child(text("60 fps").font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 10.0).color(k.c.text_muted)),
         )
         .child(
             col().key("dock-device-stage")
                 .grow(1.0)
                 .w_full()
                 .center()
-                .py(12.0)
+                .gap(22.0)
+                .py(16.0)
                 .child(
                     col().key("dock-device-bezel")
-                        .w(208.0)
-                        .h(444.0)
-                        .px(7.0)
-                        .py(7.0)
-                        .radius(34.0)
-                        .fill(bezel_bg)
-                        .border(2.0, crate::theme::c("#ffffff22"))
+                        .w(248.0)
+                        .h(520.0)
+                        .radius(42.0)
+                        .fill(screen_bg)
+                        .border(2.0, bezel_border)
+                        .center()
+                        .px(28.0)
                         .child(
-                            col().key("dock-device-screen")
-                                .w_full()
-                                .h_full()
-                                .radius(30.0)
-                                .fill(screen_bg)
-                                .px(14.0)
-                                .pt(10.0)
-                                .pb(8.0)
-                                .gap(10.0)
-                                .child(
-                                    row().key("ios-status")
-                                        .w_full()
-                                        .items_center()
-                                        .child(text("9:41").font(type_::MONO_CAPTION).color(fg))
-                                        .child(el().key("ios-st-l").grow(1.0))
-                                        .child(el().key("ios-island").size(68.0, 18.0).radius(9.0).fill(bezel_bg))
-                                        .child(el().key("ios-st-r").grow(1.0))
-                                        .child(text("5G").font(type_::MONO_CAPTION).color(muted)),
-                                )
-                                .child(
-                                    col().key("ios-app-head")
-                                        .w_full()
-                                        .pt(6.0)
-                                        .gap(2.0)
-                                        .child(text("Synara Mobile").font(display_font(18.0)).color(fg))
-                                        .child(text("Live workspace preview").font(type_::MONO_CAPTION).color(muted)),
-                                )
-                                .child(
-                                    col().key("ios-card-1")
-                                        .w_full()
-                                        .px(12.0)
-                                        .py(12.0)
-                                        .gap(4.0)
-                                        .radius(14.0)
-                                        .fill(card_bg)
-                                        .border(1.0, k.c.border_base)
-                                        .child(text("Active Goal").font(type_::MONO_CAPTION).color(crate::theme::c("#f2612d")))
-                                        .child(text("Evaluate Codex CLI /goal").font(type_::LABEL).color(fg))
-                                        .child(text("All 53 Rune checks passing · 61 MB RAM").font(type_::MONO_CAPTION).color(muted)),
-                                )
-                                .child(
-                                    col().key("ios-card-2")
-                                        .w_full()
-                                        .px(12.0)
-                                        .py(12.0)
-                                        .gap(4.0)
-                                        .radius(14.0)
-                                        .fill(card_bg)
-                                        .border(1.0, k.c.border_base)
-                                        .child(text("Providers").font(type_::MONO_CAPTION).color(muted))
-                                        .child(text("Claude · Codex · Devin · OpenCode").font(type_::LABEL).color(fg)),
-                                )
-                                .child(el().key("ios-spacer").grow(1.0))
-                                .child(
-                                    row().key("ios-home-bar")
-                                        .w_full()
-                                        .center()
-                                        .child(el().key("ios-home-pill").size(92.0, 4.0).radius(2.0).fill(crate::theme::c("#ffffff55"))),
-                                ),
+                            col().key("dock-device-empty-copy")
+                                .items_center()
+                                .gap(2.0)
+                                .child(text("Choose a simulator to").font(type_::MONO_CAPTION).color(muted))
+                                .child(text("start streaming it here.").font(type_::MONO_CAPTION).color(muted)),
                         ),
+                )
+                .child(
+                    row().key("dock-device-controls")
+                        .gap(16.0)
+                        .items_center()
+                        .child(rune::icon(&crate::central_icons::CI_SIDEBAR_LEFT, 12.0).color(ctrl_icon))
+                        .child(rune::icon(&crate::central_icons::CI_FILE_READ, 12.0).color(ctrl_icon))
+                        .child(rune::icon(&crate::central_icons::CI_CHECK_CIRCLE, 12.0).color(ctrl_icon))
+                        .child(rune::icon(&crate::central_icons::CI_LOADER, 12.0).color(ctrl_icon))
+                        .child(rune::icon(&crate::central_icons::CI_UNDO, 12.0).color(ctrl_icon))
+                        .child(rune::icon(&crate::central_icons::CI_CIRCLE_X, 12.0).color(ctrl_icon)),
                 ),
         )
         .into()
@@ -10087,6 +10040,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .child(
                     row().key("below-tabs")
                         .grow(1.0)
+                        .min_w(0.0)
                         .min_h(0.0)
                         .child(if s.surface == "chat" && !s.sidebar_hidden {
                             // upstream: the thread sidebar only mounts on chat thread routes;
@@ -10098,6 +10052,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .child(
                             col().key("content-card")
                                         .grow(1.0)
+                                        .shrink()
                                         .min_w(0.0)
                                         .min_h(0.0)
                                         .fill(if s.surface == "settings" && translucent_sidebar_on(s) {
@@ -10111,6 +10066,8 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                             motion::chat_pane_enter(
                                                 col().key(format!("surface-pane-{}", s.surface))
                                                     .grow(1.0)
+                                                    .w_full()
+                                                    .min_w(0.0)
                                                     .min_h(0.0)
                                                     .child(surface_content),
                                             ),
@@ -10326,23 +10283,13 @@ fn main() {
             s.messages = vec![
                 state::MessageRow {
                     role: "user".into(),
-                    body: "Evaluate Codex CLI /goal and compare translucent sidebar + frosted popover blur against the Electron reference.".into(),
+                    body: "so this will be part of the synara mcp right? so a model can understand when to activate on its own right?".into(),
                     created_at: "2026-12-08T01:40:00Z".into(),
                 },
                 state::MessageRow {
                     role: "assistant".into(),
-                    body: "Verified native macOS vibrancy (SystemMaterial::Sidebar) running continuously from y=0 behind the traffic lights through the full sidebar, paired with GPU backdrop_blur(24.0) at 70% surface opacity for floating slash menus and pickers.\n\nAll 53 property tests pass, cold start is 0.19 s, and total shell + backend footprint is 61 MB physical RAM. Type / below to inspect built-in commands like /fork, /sidechat, /export, and /goal directly over the transcript.".into(),
+                    body: "The scope extension is queued on the Codex thread (it'll pick it up when the current turn finishes, so it can fold it in rather than redo work). Summary of what changed:\n\n• New requirement 8: a synara_set_thread_goal MCP tool in the agent gateway, modeled on the existing thread-scoped tools (synara_set_thread_title pattern), defaulting to the caller's own thread, with clear-via-null and the char-limit validation. Goal readability rides on the existing thread-read surface rather than a new get tool.\n• Same write path as the slash command (thread.meta.update) — one code path, no parallel logic.\n• The guardrail you and Codex both care about: the tool description explicitly forbids inferring goals — a model may only set one when the user explicitly expresses an objective (\"keep working until X\") or when a thread was created specifically to pursue one. That's lifted directly from Codex's own create_goal guardrail.\n\nSo the end state answers your question: yes, it'll be part of the Synara MCP, and a model can activate it from natural language — but \"on its own\" is bounded to recognizing an explicitly stated goal, never inventing one. If you later want fully self-directed goal setting, that's a single-sentence change to the tool description.".into(),
                     created_at: "2026-12-08T01:41:00Z".into(),
-                },
-                state::MessageRow {
-                    role: "user".into(),
-                    body: "Show the /goal execution plan and confirm the iOS Simulator preview dock stays synced alongside the active thread.".into(),
-                    created_at: "2026-12-08T01:42:00Z".into(),
-                },
-                state::MessageRow {
-                    role: "assistant".into(),
-                    body: "The /goal loop tracks provider state across Claude, Codex, Devin, and OpenCode without spawning redundant CLI runtimes:\n\n1. Warm LRU keeps the active provider process ready for instant follow-ups (407 ms first word).\n2. Idle runtimes hibernate automatically after 3 minutes while preserving full SQLite thread history.\n3. Transcript tail-windowing keeps 2,000-message threads at 18.5 ms open / 0.04 ms warm frame.\n4. Native macOS vibrancy and frosted-glass popovers compose in a single Metal pass with 0.0% idle CPU.".into(),
-                    created_at: "2026-12-08T01:43:00Z".into(),
                 },
             ];
             s.prompt = rune::TextEdit::new("/");

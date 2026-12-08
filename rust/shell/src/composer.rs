@@ -636,15 +636,15 @@ pub fn composer(s: &ShellState, t: &Synara) -> El {
     }
 }
 
-/// Centered wrapper: the composer column sits in the middle of the main area
-/// with upstream's side breathing room.
+/// Centered wrapper: the composer column fills the available chat pane up to
+/// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
 pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
     row().key("composer-wrap")
         .w_full()
-        .px(24.0)
+        .px(20.0)
         .py(12.0)
         .center()
-        .child(composer(s, t).w(CHAT_COLUMN_MAX))
+        .child(composer(s, t).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
 }
 
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,
@@ -656,14 +656,14 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
     }
     let query = trimmed[1..].to_lowercase();
     const BUILTIN: &[(&str, &str, &str)] = &[
-        ("Fork", "Fork this thread into a new thread", "/fork"),
-        ("Sidechat", "Open a sidechat alongside this thread", "/sidechat"),
-        ("Export", "Export thread as Markdown or JSON", "/export"),
-        ("Goal", "Run an autonomous goal loop until done", "/goal"),
-        ("Debug Mode", "Enable verbose diagnostics for this thread", "/debug"),
-        ("Default Mode", "Return to standard chat mode", "/default"),
-        ("Feedback Synara", "Send feedback about Synara", "/feedback"),
-        ("Automation", "Create an automation from this thread", "/automation"),
+        ("Fork", "Fork this thread into local or a new worktree", "/fork"),
+        ("Sidechat", "Open a guarded Side from this thread", "/side"),
+        ("Export", "Download this thread as a ZIP archive (thread.json + transcript.md)", "/export"),
+        ("Goal", "Set, edit, pause, resume, or clear this thread's persistent goal", "/goal"),
+        ("Debug Mode", "Switch this thread into evidence-first debug mode", "/debug"),
+        ("Default Mode", "Switch this thread back to normal chat mode", "/default"),
+        ("Feedback Synara", "Send feedback to the Synara team", "/feedback"),
+        ("Automation", "Create a scheduled automation from this prompt", "/automation"),
     ];
     let matches: Vec<(&str, &str, &str)> = BUILTIN
         .iter()
@@ -677,29 +677,40 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
     if matches.is_empty() {
         return el().key("slash-popover-empty");
     }
+    let icons: [&'static rune::Icon; 8] = [
+        &crate::central_icons::CI_EXTERNAL,
+        &crate::central_icons::CI_FILE_READ,
+        &crate::central_icons::CI_UNDO,
+        &crate::central_icons::CI_CHECK_CIRCLE,
+        &crate::central_icons::CI_SHIELD_ALERT,
+        &crate::central_icons::CI_USER,
+        &crate::central_icons::CI_ROBOT,
+        &crate::central_icons::CI_LOADER,
+    ];
     let mut panel = col()
         .key("slash-popover")
-        .w(360.0)
+        .w(456.0)
         .px(6.0)
         .py(6.0)
-        .gap(2.0)
+        .gap(1.0)
         .radius(12.0)
-        .fill(t.card.alpha(0.70))
-        .border(1.0, t.border)
+        .fill(crate::theme::c(if s.dark_theme { "#18181a" } else { "#ffffff" }).alpha(0.74))
+        .border(1.0, crate::theme::c(if s.dark_theme { "#ffffff1a" } else { "#00000018" }))
         .child(
             el().key("slash-section-hdr")
                 .px(8.0)
-                .pt(2.0)
-                .pb(4.0)
+                .pt(3.0)
+                .pb(5.0)
                 .child(text("Built-in").font(type_::MONO_CAPTION).color(t.muted_foreground)),
         );
     for (idx, (name, desc, cmd)) in matches.into_iter().enumerate() {
         let cmd_str = cmd.to_string();
-        let active_bg = if idx == 0 {
-            crate::theme::c("#ffffff").alpha(0.08)
+        let active_bg = if cmd == "/goal" {
+            crate::theme::c(if s.dark_theme { "#ffffff" } else { "#000000" }).alpha(0.08)
         } else {
             Color::TRANSPARENT
         };
+        let ic = icons[idx % icons.len()];
         panel = panel.child(
             crate::motion::interactive_row(
                 row()
@@ -709,16 +720,17 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                     .w_full()
                     .px(8.0)
                     .py(6.0)
-                    .gap(8.0)
+                    .gap(7.0)
                     .radius(7.0)
                     .fill(active_bg)
                     .items_center()
+                    .child(rune::icon(ic, 12.0).color(t.muted_foreground))
+                    .child(text(name).font(type_::LABEL).color(t.foreground))
                     .child(
-                        col().key(format!("slash-cmd-{idx}-txt"))
+                        el().key(format!("slash-cmd-{idx}-desc"))
                             .grow(1.0)
-                            .gap(1.0)
-                            .child(text(name).font(type_::LABEL).color(t.foreground))
-                            .child(text(desc).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+                            .min_w(0.0)
+                            .child(text(desc).font(type_::MONO_CAPTION).color(t.muted_foreground).truncate()),
                     )
                     .child(text(cmd).font(type_::MONO_CAPTION).color(t.muted_foreground)),
                 t.chip_fill,
@@ -728,6 +740,14 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
             }),
         );
     }
+    panel = panel
+        .child(el().key("slash-sep").w_full().h(1.0).mt(3.0).mb(2.0).fill(t.border))
+        .child(
+            el().key("slash-provider-hdr")
+                .px(8.0)
+                .py(3.0)
+                .child(text("Provider").font(type_::MONO_CAPTION).color(t.muted_foreground.alpha(0.55))),
+        );
     let floating = crate::motion::popover_motion(panel);
     rune_kit::popover::anchored(k, floating, "composer-column", rune_kit::Placement::TopStart, 8.0)
 }

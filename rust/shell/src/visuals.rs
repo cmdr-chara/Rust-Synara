@@ -490,7 +490,7 @@ fn chat_md(src: String, k: &rune_kit::Kit, dark: bool) -> rune::El {
         .table_header_fill(if dark { t.background } else { crate::theme::c("#ffffff") })
         .table_header_text(t.muted_foreground)
         .table_header_weight(400.0);
-    chat_markdown(src).style(style).build(k).w(704.0)
+    chat_markdown(src).style(style).build(k).w_full().max_w(704.0).min_w(0.0)
 }
 
 /// Assistant message body with ```synara-visual fences expanded into their
@@ -535,14 +535,14 @@ pub fn render_assistant_content(
         rest = &trimmed[end..].trim_start_matches('`');
     }
     if !rest.trim().is_empty() {
-        parts.push(el().key(format!("{key}-seg{seg}")).child(chat_md(rest.to_string(), k, s.dark_theme)).into());
+        parts.push(el().key(format!("{key}-seg{seg}")).w_full().min_w(0.0).child(chat_md(rest.to_string(), k, s.dark_theme)).into());
     }
     if parts.is_empty() {
-        parts.push(el().key(format!("{key}-segx")).child(chat_md(body.to_string(), k, s.dark_theme)).into());
+        parts.push(el().key(format!("{key}-segx")).w_full().min_w(0.0).child(chat_md(body.to_string(), k, s.dark_theme)).into());
     }
-    let mut wrap = col().key(format!("{key}-content")).gap(6.0).w(704.0);
+    let mut wrap = col().key(format!("{key}-content")).gap(6.0).w_full().max_w(704.0).min_w(0.0);
     for (pi, p) in parts.into_iter().enumerate() {
-        wrap = wrap.child(el().key(format!("{key}-part{pi}")).child(p));
+        wrap = wrap.child(el().key(format!("{key}-part{pi}")).w_full().min_w(0.0).child(p));
     }
     wrap.into()
 }
