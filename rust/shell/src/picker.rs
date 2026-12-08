@@ -287,6 +287,12 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
     rows
 }
 
+static ICON_ZAP: &rune::Icon = &rune::Icon {
+    name: "zap",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" />"##,
+};
+
 fn effort_footer(s: &ShellState, t: &Synara, k: &Kit) -> El {
     // upstream slider card: fast-mode zap toggle left, stabilized effort label
     // centered, reset button right, stepped slider below (5 steps).
@@ -310,8 +316,7 @@ fn effort_footer(s: &ShellState, t: &Synara, k: &Kit) -> El {
                             .center()
                             .fill(if s.fast_mode { t.chip_fill } else { Color::TRANSPARENT })
                             .child(
-                                text("⚡".to_string())
-                                    .font(type_::LABEL)
+                                rune::icon(ICON_ZAP, 13.0)
                                     .color(if s.fast_mode { t.accent_orange } else { t.muted_foreground }),
                             ),
                         t.chip_fill,
@@ -341,8 +346,7 @@ fn effort_footer(s: &ShellState, t: &Synara, k: &Kit) -> El {
                             .radius(5.0)
                             .center()
                             .child(
-                                text("↺".to_string())
-                                    .font(type_::LABEL)
+                                rune::icon(&crate::central_icons::CI_UNDO, 13.0)
                                     .color(t.muted_foreground),
                             ),
                         t.chip_fill,
@@ -367,43 +371,40 @@ fn effort_footer(s: &ShellState, t: &Synara, k: &Kit) -> El {
 }
 
 pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
-    crate::motion::popover_motion(
-        col().key("picker-panel")
-            .w(PICKER_W)
-            .fill(t.card.alpha(0.70))
-            .border(1.0, t.border)
-            .radius(12.0)
-            .py(6.0)
-            .gap(4.0)
-            .child(tab_strip(s, t))
-            .child(
-                row().key("picker-search")
-                    .px(10.0)
-                    .py(2.0)
-                    .gap(6.0)
-                    .items_center()
-                    .child(
-                        rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0)
-                            .color(t.muted_foreground),
-                    )
-                    .child(
-                        text_input(&s.picker_search, type_::BODY)
-                            .key("picker-search-input")
-                            .label("Search models")
-                            .w_full()
-                            .on_edit(|s: &mut ShellState| &mut s.picker_search)
-                            .placeholder("Search models…", t.muted_foreground),
-                    ),
-            )
-            .child(model_rows(s, t))
-            .child(
-                el().key("picker-divider")
-                    .w_full()
-                    .h(1.0)
-                    .fill(t.border),
-            )
-            .child(effort_footer(s, t, k)),
-    )
+    let body = col()
+        .key("picker-panel")
+        .w(PICKER_W)
+        .py(6.0)
+        .gap(4.0)
+        .child(tab_strip(s, t))
+        .child(
+            row().key("picker-search")
+                .px(10.0)
+                .py(2.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0)
+                        .color(t.muted_foreground),
+                )
+                .child(
+                    text_input(&s.picker_search, type_::BODY)
+                        .key("picker-search-input")
+                        .label("Search models")
+                        .w_full()
+                        .on_edit(|s: &mut ShellState| &mut s.picker_search)
+                        .placeholder("Search models…", t.muted_foreground),
+                ),
+        )
+        .child(model_rows(s, t))
+        .child(
+            el().key("picker-divider")
+                .w_full()
+                .h(1.0)
+                .fill(t.border),
+        )
+        .child(effort_footer(s, t, k));
+    crate::motion::popover_motion(rune_kit::popover::raised(k, body, 12.0))
 }
 
 /// Anchored overlay: upstream uses side="top" align="start" against the chip.

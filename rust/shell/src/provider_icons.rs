@@ -19,11 +19,18 @@ pub static PI_OMP: &Icon = &Icon {
     body: r##"<defs><linearGradient id="synara-omp-logo" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ed4abf"/><stop offset=".5" stop-color="#9b4dff"/><stop offset="1" stop-color="#5ad8e6"/></linearGradient></defs><path fill="url(#synara-omp-logo)" d="M14 16h36v8H40v32h-8V24h-6v22h-8V24h-4z"/>"##,
 };
 
+pub static PI_COMMANDCODE: &Icon = &Icon {
+    name: "commandcode",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 7l5 5-5 5M12 17h7" />"##,
+};
+
 pub fn named(id: &str) -> Option<&'static Icon> {
     match id {
         "antigravity" => Some(PI_ANTIGRAVITY),
         "codex" => Some(PI_CODEX),
-        "claude" => Some(PI_CLAUDE),
+        "claude" | "claudeAgent" => Some(PI_CLAUDE),
+        "commandcode" => Some(PI_COMMANDCODE),
         "cursor" => Some(PI_CURSOR),
         "grok" => Some(PI_GROK),
         "pi" => Some(PI_PI),

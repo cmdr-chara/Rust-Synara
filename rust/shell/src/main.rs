@@ -1526,7 +1526,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .w(256.0)
         .h_full()
         .corners([10.0, 0.0, 0.0, 0.0])
-        .border_sides([1.0, 1.0, 0.0, 0.0], sidebar_border);
+        .border(1.0, sidebar_border);
     if !translucent_sidebar_on(s) {
         panel = panel.fill(sidebar_bg);
     }
@@ -1929,10 +1929,13 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // and right-aligned bottom/right dock toggles.
     let bar_bg = crate::theme::c(if s.dark_theme { "#141515" } else { "#f9f9fa" });
     let vibrant = translucent_sidebar_on(s);
-    let left_toggle = el().key("sidebar-toggle-slot")
-        .w(50.0)
+    let traffic_pad = if cfg!(target_os = "macos") { 76.0 } else { 0.0 };
+    let left_toggle = row().key("sidebar-toggle-slot")
+        .pl(traffic_pad)
+        .w(traffic_pad + 38.0)
         .h_full()
-        .center()
+        .items_center()
+        .justify_center()
         .child(
             el().key("sidebar-toggle")
                 .role("button")
@@ -1950,7 +1953,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     } else if s.surface == "settings" {
         270.0
     } else {
-        50.0
+        (traffic_pad + 38.0).max(50.0)
     };
     let mut left_strip = row().key("tab-bar-left")
         .w(left_w)
@@ -10813,7 +10816,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                             card_fill
                                         })
                                         .corners([10.0, 10.0, 0.0, 0.0])
-                                        .border_sides([1.0, 1.0, 1.0, 0.0], card_border)
+                                        .border(1.0, card_border)
                                         .child(
                                             motion::chat_pane_enter(
                                                 col().key(format!("surface-pane-{}", s.surface))
