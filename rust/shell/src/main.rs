@@ -1881,7 +1881,7 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     })
 }
 
-fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
+fn hero(s: &ShellState, _k: &Kit, _win_h: f32) -> El {
     // upstream empty-state: full-bleed dithered temple backdrop, centered logo
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
@@ -1900,9 +1900,11 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
                 .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
         )
         .child(
-            // explicit height: match Electron empty-chat centering over the temple backdrop.
+            // grow to fill remaining space above composer_wrap so composer.band strips
+            // never push the Home composer past the bottom edge of the window.
             col().key("hero-inner")
-                .h((win_h - 216.0).max(160.0))
+                .grow(1.0)
+                .min_h(120.0)
                 .w_full()
                 .center()
                 .child(

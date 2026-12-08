@@ -494,23 +494,15 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
     body.into()
 }
 
-/// Renders the capability-gated **Mods** catalog inside `plugins_surface`.
+/// Renders the capability-gated **Mods** catalog inside `plugins_surface`
+/// using Synara's native `plugins_surface` 2-column card layout, Codex `#0169cc`
+/// tokens, and `rune_kit::Switch`.
 pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
-    let card_bg = if s.dark_theme {
-        crate::theme::c("#18191b")
-    } else {
-        k.c.layer_01
-    };
-    let card_border = if s.dark_theme {
-        crate::theme::c("#ffffff14")
-    } else {
-        k.c.border_base
-    };
-    let active_border = if s.dark_theme {
-        crate::theme::c("#3b82f688")
-    } else {
-        crate::theme::c("#2563eb66")
-    };
+    let dark = s.dark_theme;
+    let card_bg = crate::theme::c(if dark { "#161618" } else { "#ffffff" });
+    let card_border = crate::theme::c(if dark { "#26262a" } else { "#e4e4e7" });
+    let accent = crate::theme::c("#0169cc");
+    let active_border = accent.alpha(0.55);
 
     let filtered: Vec<&ShellModItem> = s
         .mods
@@ -526,12 +518,12 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
         })
         .collect();
 
-    let mut list = col().key("mods-catalog-list").w_full().gap(10.0);
+    let mut grid = col().key("mods-catalog-list").w_full().gap(10.0);
     if filtered.is_empty() {
-        list = list.child(
+        grid = grid.child(
             col().key("mods-catalog-empty")
                 .w_full()
-                .py(36.0)
+                .py(40.0)
                 .center()
                 .gap(6.0)
                 .child(text("No matching mods").font(type_::LABEL).color(k.c.text_base))
@@ -541,131 +533,147 @@ pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
                         .color(k.c.text_muted),
                 ),
         );
-        return list.into();
+        return grid.into();
     }
 
-    for m in filtered {
-        let mid = m.id.clone();
-        let next_enabled = !m.enabled;
-        let caps_to_approve = m.capabilities.clone();
-        let mut cap_row = row().key(format!("mod-caps-{}", m.id)).gap(5.0).items_center();
-        for cap in &m.capabilities {
-            cap_row = cap_row.child(
-                el().key(format!("mod-cap-{}-{cap}", m.id))
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(5.0)
-                    .fill(k.c.layer_02)
-                    .child(text(cap.clone()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
-            );
-        }
-
-        let cmd_summary = if m.commands.is_empty() {
-            String::new()
-        } else {
-            let names: Vec<String> = m.commands.iter().map(|c| format!("/{}", c.name)).collect();
-            format!("Commands: {}", names.join(", "))
-        };
-
-        let mut card = col()
-            .key(format!("mod-card-{}", m.id))
+    for pair in filtered.chunks(2) {
+        let mut r = row()
+            .key(format!("mods-row-{}", pair[0].id))
             .w_full()
-            .px(14.0)
-            .py(14.0)
-            .gap(8.0)
-            .radius(10.0)
-            .fill(card_bg)
-            .border(1.0, if m.enabled { active_border } else { card_border })
-            .child(
-                row().key(format!("mod-head-{}", m.id))
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        text(m.name.clone())
-                            .font(rune::TextStyle::new(13.5, 600.0))
-                            .color(k.c.text_base),
-                    )
-                    .child(
-                        el().key(format!("mod-ver-{}", m.id))
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(5.0)
-                            .fill(k.c.layer_02)
-                            .child(
-                                text(format!("v{} · {}", m.version, m.author))
-                                    .font(type_::MONO_CAPTION)
-                                    .color(k.c.text_muted),
-                            ),
-                    )
-                    .child(el().key(format!("mod-sp-{}", m.id)).grow(1.0))
-                    .child(
-                        el().key(format!("mod-toggle-{}", m.id))
-                            .role("button")
-                            .label(if m.enabled {
-                                format!("Disable {}", m.name)
-                            } else {
-                                format!("Approve & Enable {}", m.name)
-                            })
-                            .px(10.0)
-                            .py(4.0)
-                            .radius(6.0)
-                            .fill(if m.enabled {
-                                if s.dark_theme {
-                                    crate::theme::c("#22c55e24")
+            .gap(10.0);
+        for m in pair {
+            let mid = m.id.clone();
+            let next_enabled = !m.enabled;
+            let caps_to_approve = m.capabilities.clone();
+            let mut cap_row = row()
+                .key(format!("mod-caps-{}", m.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .items_center();
+            for cap in m.capabilities.iter().take(2) {
+                cap_row = cap_row.child(
+                    el().key(format!("mod-cap-{}-{cap}", m.id))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(k.c.layer_02)
+                        .child(text(cap.clone()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                );
+            }
+            if m.capabilities.len() > 2 {
+                cap_row = cap_row.child(
+                    el().key(format!("mod-cap-more-{}", m.id))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(format!("+{}", m.capabilities.len() - 2))
+                                .font(type_::MONO_CAPTION)
+                                .color(k.c.text_faint),
+                        ),
+                );
+            }
+
+            let cmd_summary = if m.commands.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<String> = m.commands.iter().map(|c| format!("/{}", c.name)).collect();
+                names.join(" · ")
+            };
+
+            let card = col()
+                .key(format!("mod-card-{}", m.id))
+                .grow(1.0)
+                .min_w(0.0)
+                .px(14.0)
+                .py(14.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(card_bg)
+                .border(1.0, if m.enabled { active_border } else { card_border })
+                .child(
+                    row().key(format!("mod-head-{}", m.id))
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            rune::icon(&rune_kit::glyphs::SPARKLE, 12.0)
+                                .color(if m.enabled { accent } else { k.c.text_muted }),
+                        )
+                        .child(
+                            text(m.name.clone())
+                                .font(rune::TextStyle::new(13.5, 600.0))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            el().key(format!("mod-ver-{}", m.id))
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .fill(k.c.layer_02)
+                                .child(
+                                    text(format!("v{}", m.version))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(k.c.text_muted),
+                                ),
+                        )
+                        .child(el().key(format!("mod-sp-{}", m.id)).grow(1.0))
+                        .child(
+                            row().key(format!("mod-toggle-{}", m.id))
+                                .role("button")
+                                .label(if m.enabled {
+                                    format!("Disable {}", m.name)
                                 } else {
-                                    crate::theme::c("#22c55e1a")
-                                }
-                            } else {
-                                k.c.layer_02
-                            })
-                            .border(1.0, card_border)
-                            .hover_fill(k.c.layer_03)
-                            .child(
-                                text(if m.enabled { "Enabled ✓" } else { "Approve & Enable" })
-                                    .font(type_::MONO_CAPTION)
-                                    .color(if m.enabled {
-                                        if s.dark_theme {
-                                            crate::theme::c("#4ade80")
-                                        } else {
-                                            crate::theme::c("#15803d")
-                                        }
-                                    } else {
-                                        k.c.text_base
-                                    }),
-                            )
-                            .on_press(move |s: &mut ShellState| {
-                                if let Some(item) = s.mods.iter_mut().find(|x| x.id == mid) {
-                                    item.enabled = next_enabled;
-                                }
-                                if !next_enabled {
-                                    s.mod_slots.retain(|slot| slot.mod_id != mid);
-                                }
-                                send(ShellCommand::ModSetEnabled {
-                                    mod_id: mid.clone(),
-                                    enabled: next_enabled,
-                                    approved_capabilities: caps_to_approve.clone(),
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                text(m.description.clone())
-                    .font(type_::LABEL)
-                    .color(k.c.text_muted),
-            )
-            .child(cap_row);
+                                    format!("Approve & Enable {}", m.name)
+                                })
+                                .items_center()
+                                .gap(6.0)
+                                .child(rune_kit::Switch::new(m.enabled).hide_label().build(k))
+                                .on_press(move |s: &mut ShellState| {
+                                    if let Some(item) = s.mods.iter_mut().find(|x| x.id == mid) {
+                                        item.enabled = next_enabled;
+                                    }
+                                    if !next_enabled {
+                                        s.mod_slots.retain(|slot| slot.mod_id != mid);
+                                    }
+                                    send(ShellCommand::ModSetEnabled {
+                                        mod_id: mid.clone(),
+                                        enabled: next_enabled,
+                                        approved_capabilities: caps_to_approve.clone(),
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    text(m.description.clone())
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(cap_row)
+                .child(
+                    row().key(format!("mod-foot-{}", m.id))
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text(m.author.clone()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                        .child(el().key(format!("mod-foot-sp-{}", m.id)).grow(1.0))
+                        .child(
+                            text(cmd_summary)
+                                .font(type_::MONO_CAPTION)
+                                .color(k.c.text_muted),
+                        ),
+                );
 
-        if !cmd_summary.is_empty() {
-            card = card.child(
-                text(cmd_summary)
-                    .font(type_::MONO_CAPTION)
-                    .color(k.c.text_muted),
-            );
+            r = r.child(card);
         }
-
-        list = list.child(card);
+        if pair.len() == 1 {
+            r = r.child(el().key(format!("mods-pad-{}", pair[0].id)).grow(1.0));
+        }
+        grid = grid.child(r);
     }
 
-    list.into()
+    grid.into()
 }
