@@ -57,6 +57,11 @@ pub fn unregister(thread_id: &str) {
     }
 }
 
+/// Snapshot of currently tracked warm parked runtimes `(thread_id, runner_kind)`.
+pub fn snapshot() -> Vec<(String, &'static str)> {
+    ORDER.lock().map(|o| o.clone()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

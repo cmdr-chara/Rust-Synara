@@ -398,29 +398,32 @@ pub(crate) fn append_assistant_text(
     streaming: bool,
 ) -> Result<(), WsErr> {
     let now = iso_now_ms();
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT text FROM projection_thread_messages \
-             WHERE thread_id = ?1 AND message_id = ?2",
-            params![thread_id, message_id],
-            |r| r.get(0),
+    if streaming {
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              attachments_json, source, starts_new_turn) \
+             VALUES (?1, ?2, ?3, 'assistant', ?4, 1, ?5, ?5, '[]', 'native', 0) \
+             ON CONFLICT(thread_id, message_id) DO UPDATE SET \
+              text = projection_thread_messages.text || excluded.text, \
+              is_streaming = 1, \
+              updated_at = excluded.updated_at",
+            params![message_id, thread_id, turn_id, delta, now],
         )
-        .ok();
-    let text = match (&existing, streaming) {
-        (Some(t), true) => format!("{t}{delta}"),
-        (Some(t), false) => t.clone(),
-        (None, _) => delta.to_string(),
-    };
-    conn.execute(
-        "INSERT INTO projection_thread_messages \
-         (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
-          attachments_json, source, starts_new_turn) \
-         VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6, ?6, '[]', 'native', 0) \
-         ON CONFLICT(thread_id, message_id) DO UPDATE SET \
-          text=excluded.text, is_streaming=excluded.is_streaming, updated_at=excluded.updated_at",
-        params![message_id, thread_id, turn_id, text, streaming as i64, now],
-    )
-    .map_err(|e| err(format!("assistant message: {e}")))?;
+        .map_err(|e| err(format!("assistant message: {e}")))?;
+    } else {
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              attachments_json, source, starts_new_turn) \
+             VALUES (?1, ?2, ?3, 'assistant', ?4, 0, ?5, ?5, '[]', 'native', 0) \
+             ON CONFLICT(thread_id, message_id) DO UPDATE SET \
+              is_streaming = 0, \
+              updated_at = excluded.updated_at",
+            params![message_id, thread_id, turn_id, delta, now],
+        )
+        .map_err(|e| err(format!("assistant message: {e}")))?;
+    }
     append_event(
         conn,
         thread_id,

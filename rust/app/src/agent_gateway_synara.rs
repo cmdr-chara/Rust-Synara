@@ -946,6 +946,53 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                 &[],
             ),
         ),
+        def(
+            "synara_harness_status",
+            "Inspect live Synara harness state: warm parked provider runtimes, streaming/push capabilities, browser engine availability (Obscura, Ego Lite, WKWebView), and current thread workspace/provider context.",
+            schema(
+                json!({
+                    "threadId": {"type": "string", "description": "Optional thread id; defaults to the caller thread."},
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "synara_prewarm_thread",
+            "Proactively prewarm a thread's provider CLI runtime (Claude or Codex) ahead of dispatching a turn so the first word arrives without cold-spawn latency.",
+            schema(
+                json!({
+                    "threadId": {"type": "string", "description": "Target thread id to prewarm; defaults to the caller thread."},
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "synara_checkpoint_verify",
+            "Record structured verification evidence (outcome, checks run, limitations) as a durable harness.verification activity on the thread.",
+            schema(
+                json!({
+                    "threadId": {"type": "string", "description": "Optional thread id; defaults to the caller thread."},
+                    "outcome": {"type": "string", "enum": ["pass", "fail", "partial"]},
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pass", "fail", "skipped"]},
+                                "detail": {"type": "string"},
+                            },
+                            "required": ["name", "status"],
+                        },
+                    },
+                    "limitations": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                }),
+                &["outcome", "checks"],
+            ),
+        ),
     ];
     tools.extend(crate::agent_canvas_tools::canvas_tool_definitions());
     tools
@@ -4920,6 +4967,145 @@ fn active_caller_turn(thread_id: &str) -> Option<String> {
     })
 }
 
+fn harness_status_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let target_tid = arg_str(args, "threadId")
+        .or_else(|| caller_thread.map(str::to_string));
+    let warm = crate::parked_lru::snapshot();
+    let warm_threads: Vec<Value> = warm
+        .iter()
+        .map(|(tid, kind)| json!({ "threadId": tid, "runner": kind }))
+        .collect();
+    let cdp_available = browserhost_rs::cdp::cdp_available();
+    let thread_info = target_tid.as_deref().and_then(|tid| {
+        let conn = crate::orchestration_engine::open_state_rw().ok()?;
+        conn.query_row(
+            "SELECT t.project_id, t.title, t.branch, t.working_directory, t.worktree_path, \
+                    t.model_selection_json, \
+                    COALESCE((SELECT provider_name FROM projection_thread_sessions WHERE thread_id=t.thread_id), ''), \
+                    COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id=t.thread_id), 'full-access') \
+             FROM projection_threads t WHERE t.thread_id = ?1",
+            [tid],
+            |r| {
+                Ok(json!({
+                    "threadId": tid,
+                    "projectId": r.get::<_, Option<String>>(0)?,
+                    "title": r.get::<_, Option<String>>(1)?,
+                    "branch": r.get::<_, Option<String>>(2)?,
+                    "workingDirectory": r.get::<_, Option<String>>(3)?,
+                    "worktreePath": r.get::<_, Option<String>>(4)?,
+                    "modelSelection": r.get::<_, Option<String>>(5)?
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                    "provider": r.get::<_, String>(6)?,
+                    "runtimeMode": r.get::<_, String>(7)?,
+                }))
+            },
+        )
+        .ok()
+    });
+    Ok(json!({
+        "harnessVersion": "2026-12-08.1",
+        "runtime": {
+            "warmParkedCount": warm_threads.len(),
+            "warmCap": crate::parked_lru::cap(),
+            "warmThreads": warm_threads,
+        },
+        "streaming": {
+            "partialDeltas": true,
+            "eventPushNotify": true,
+            "asyncForensics": true,
+        },
+        "browser": {
+            "cdpAvailable": cdp_available,
+            "engines": ["obscura", "ego-lite", "wkwebview"],
+        },
+        "thread": thread_info,
+    }))
+}
+
+fn prewarm_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let tid = arg_str(args, "threadId")
+        .or_else(|| caller_thread.map(str::to_string))
+        .ok_or_else(|| "threadId is required".to_string())?;
+    let conn = crate::orchestration_engine::open_state_rw().map_err(|e| e.0)?;
+    let model_json: Option<String> = conn
+        .query_row(
+            "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+            [&tid],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("thread lookup failed: {e}"))?;
+    let provider = model_json
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("provider").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "claudeAgent".to_string());
+    let prewarmed = match provider.as_str() {
+        "claudeAgent" | "claude" => crate::claude_runner::prewarm_thread(&tid).map_err(|e| e.0)?,
+        "codex" => crate::codex_runner::prewarm_thread(&tid).map_err(|e| e.0)?,
+        _ => false,
+    };
+    Ok(json!({
+        "threadId": tid,
+        "provider": provider,
+        "prewarmed": prewarmed,
+    }))
+}
+
+fn checkpoint_verify_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let tid = arg_str(args, "threadId")
+        .or_else(|| caller_thread.map(str::to_string))
+        .ok_or_else(|| "threadId is required".to_string())?;
+    let outcome = arg_str(args, "outcome").unwrap_or_else(|| "pass".to_string());
+    if !matches!(outcome.as_str(), "pass" | "fail" | "partial") {
+        return Err(format!("invalid verification outcome: {outcome}"));
+    }
+    let checks = args
+        .get("checks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let limitations = args
+        .get("limitations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let tone = if outcome == "fail" {
+        "error"
+    } else if outcome == "partial" {
+        "warn"
+    } else {
+        "info"
+    };
+    let turn_id = active_caller_turn(&tid).unwrap_or_else(|| "harness".to_string());
+    let summary = format!(
+        "Verification {outcome} ({} check{})",
+        checks.len(),
+        if checks.len() == 1 { "" } else { "s" }
+    );
+    let payload = json!({
+        "outcome": outcome,
+        "checks": checks,
+        "limitations": limitations,
+    });
+    let conn = crate::orchestration_engine::open_state_rw().map_err(|e| e.0)?;
+    crate::acp_runner::append_activity(
+        &conn,
+        &tid,
+        &turn_id,
+        tone,
+        "harness.verification",
+        &summary,
+        &payload,
+    )
+    .map_err(|e| e.0)?;
+    Ok(json!({
+        "recorded": true,
+        "threadId": tid,
+        "turnId": turn_id,
+        "outcome": outcome,
+        "checkCount": payload["checks"].as_array().map(|a| a.len()).unwrap_or(0),
+    }))
+}
+
 pub(crate) fn call_synara_tool(
     name: &str,
     args: &Value,
@@ -4941,6 +5127,9 @@ pub(crate) fn call_synara_tool(
         "synara_read_thread_events" => read_thread_events(args),
         "synara_read_kanban_board" => read_kanban_board(args),
         "synara_capabilities" => capabilities(),
+        "synara_harness_status" => harness_status_tool(args, caller_thread),
+        "synara_prewarm_thread" => prewarm_thread_tool(args, caller_thread),
+        "synara_checkpoint_verify" => checkpoint_verify_tool(args, caller_thread),
         "synara_get_usage" | "synara_list_provider_usage" => account_usage(args),
         "synara_project_list_tasks" => project_list_tasks(args),
         "synara_project_list_threads" => project_list_threads(args),
@@ -5130,5 +5319,33 @@ mod gateway_scope_tests {
         assert!(!project_id_is_safe("project/../other"));
         assert!(!project_id_is_safe("project\\..\\other"));
         assert!(!project_id_is_safe(""));
+    }
+
+    #[test]
+    fn harness_tools_registered_and_status_reports_capabilities() {
+        let defs = synara_tool_definitions();
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"synara_harness_status"));
+        assert!(names.contains(&"synara_prewarm_thread"));
+        assert!(names.contains(&"synara_checkpoint_verify"));
+
+        let status = harness_status_tool(&json!({}), None).expect("harness_status succeeds");
+        assert_eq!(status["streaming"]["partialDeltas"], json!(true));
+        assert_eq!(status["streaming"]["eventPushNotify"], json!(true));
+        assert_eq!(status["streaming"]["asyncForensics"], json!(true));
+        assert_eq!(
+            status["browser"]["engines"],
+            json!(["obscura", "ego-lite", "wkwebview"])
+        );
+
+        let err = checkpoint_verify_tool(
+            &json!({"threadId": "t1", "outcome": "bogus", "checks": []}),
+            None,
+        )
+        .expect_err("invalid outcome must fail");
+        assert!(err.contains("invalid verification outcome"));
     }
 }

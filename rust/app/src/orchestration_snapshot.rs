@@ -15,65 +15,15 @@ fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("ORCHESTRATION"))
 }
 
-/// Same byte-copy trick as `stats`: upstream keeps `state.sqlite` under
-/// `PRAGMA locking_mode = EXCLUSIVE`, so we copy db + WAL to a temp file and
-/// read that.
+/// Read-only handle onto the live WAL-mode `state.sqlite` database.
 pub(crate) struct StateCopy {
     pub(crate) conn: Connection,
-    db: Option<PathBuf>,
-    wal: Option<PathBuf>,
-}
-
-impl Drop for StateCopy {
-    fn drop(&mut self) {
-        if let Some(path) = &self.db {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Some(path) = &self.wal {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 pub(crate) fn open_state_copy() -> Option<StateCopy> {
     let db = PathBuf::from(state_dir()).join("state.sqlite");
-    if true {
-        // Native mode owns state.sqlite and keeps it in WAL mode, so reads can
-        // share the live database. Copying the whole file for every RPC made
-        // cold boot quadratic and let concurrent snapshots overwrite the same
-        // process-wide temporary path.
-        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        return Some(StateCopy {
-            conn,
-            db: None,
-            wal: None,
-        });
-    }
-    static TEMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let unique = format!(
-        "{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos(),
-        TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    );
-    let tmp = std::env::temp_dir().join(format!("synara-orch-snap-{unique}.sqlite"));
-    let tmp_wal = PathBuf::from(format!("{}-wal", tmp.display()));
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(&tmp_wal);
-    std::fs::copy(&db, &tmp).ok()?;
-    let wal = db.with_file_name("state.sqlite-wal");
-    if wal.exists() {
-        let _ = std::fs::copy(&wal, &tmp_wal);
-    }
-    let conn = Connection::open(&tmp).ok()?;
-    Some(StateCopy {
-        conn,
-        db: Some(tmp),
-        wal: Some(tmp_wal),
-    })
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    Some(StateCopy { conn })
 }
 
 fn snake_to_camel(s: &str) -> String {

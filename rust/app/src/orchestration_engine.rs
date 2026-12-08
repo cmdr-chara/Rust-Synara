@@ -3823,6 +3823,67 @@ pub fn archive_inactive_threads() -> usize {
 /// Retention is per-thread: past the cap the oldest rows are dropped in the
 /// same write, so a runaway turn cannot grow the table without bound.
 const RUNTIME_EVENTS_RETENTION_PER_THREAD: i64 = 5_000;
+const RUNTIME_EVENTS_PRUNE_INTERVAL: u64 = 64;
+
+struct RuntimeEventWrite {
+    state_dir: String,
+    thread_id: String,
+    turn_id: Option<String>,
+    event_type: String,
+    serialized: String,
+    event_id: String,
+    persisted_at: String,
+}
+
+fn runtime_event_sender() -> &'static std::sync::mpsc::SyncSender<RuntimeEventWrite> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<RuntimeEventWrite>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RuntimeEventWrite>(2048);
+        let _ = std::thread::Builder::new()
+            .name("synara-forensics".into())
+            .spawn(move || {
+                let mut cached_dir = String::new();
+                let mut cached_conn: Option<rusqlite::Connection> = None;
+                let mut writes_since_prune: u64 = 0;
+                while let Ok(item) = rx.recv() {
+                    if cached_conn.is_none() || cached_dir != item.state_dir {
+                        cached_conn = open_state_rw().ok();
+                        if let Some(ref c) = cached_conn {
+                            let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
+                        }
+                        cached_dir = item.state_dir.clone();
+                    }
+                    let Some(ref conn) = cached_conn else {
+                        continue;
+                    };
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO provider_runtime_events \
+                         (event_id, thread_id, turn_id, event_type, event_json, persisted_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![
+                            item.event_id,
+                            item.thread_id,
+                            item.turn_id,
+                            item.event_type,
+                            item.serialized,
+                            item.persisted_at,
+                        ],
+                    );
+                    writes_since_prune = writes_since_prune.wrapping_add(1);
+                    if writes_since_prune % RUNTIME_EVENTS_PRUNE_INTERVAL == 0 {
+                        let _ = conn.execute(
+                            "DELETE FROM provider_runtime_events WHERE thread_id = ?1 AND sequence < \
+                             (SELECT MIN(sequence) FROM (SELECT sequence FROM provider_runtime_events \
+                              WHERE thread_id = ?1 ORDER BY sequence DESC LIMIT ?2))",
+                            rusqlite::params![item.thread_id, RUNTIME_EVENTS_RETENTION_PER_THREAD],
+                        );
+                    }
+                }
+            });
+        tx
+    })
+}
 
 pub fn persist_runtime_event(
     thread_id: &str,
@@ -3830,25 +3891,20 @@ pub fn persist_runtime_event(
     event_type: &str,
     event: &Value,
 ) {
-    let Ok(conn) = open_state_rw() else { return };
     let serialized = event.to_string();
     if serialized.len() > 2 * 1024 * 1024 {
         return;
     }
-    let event_id = uuid_v4();
-    let now = iso_now_ms();
-    let _ = conn.execute(
-        "INSERT OR IGNORE INTO provider_runtime_events \
-         (event_id, thread_id, turn_id, event_type, event_json, persisted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![event_id, thread_id, turn_id, event_type, serialized, now],
-    );
-    let _ = conn.execute(
-        "DELETE FROM provider_runtime_events WHERE thread_id = ?1 AND sequence < \
-         (SELECT MIN(sequence) FROM (SELECT sequence FROM provider_runtime_events \
-          WHERE thread_id = ?1 ORDER BY sequence DESC LIMIT ?2))",
-        rusqlite::params![thread_id, RUNTIME_EVENTS_RETENTION_PER_THREAD],
-    );
+    let item = RuntimeEventWrite {
+        state_dir: crate::todo::state_dir(),
+        thread_id: thread_id.to_string(),
+        turn_id: turn_id.map(str::to_string),
+        event_type: event_type.to_string(),
+        serialized,
+        event_id: uuid_v4(),
+        persisted_at: iso_now_ms(),
+    };
+    let _ = runtime_event_sender().try_send(item);
 }
 
 /// Hard-delete counterpart of upstream's deletion purge: soft-deleted threads

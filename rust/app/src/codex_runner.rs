@@ -874,6 +874,21 @@ pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
     ))
 }
 
+fn codex_launch_key(
+    runtime_mode: &str,
+    selected_model: Option<&str>,
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        runtime_mode,
+        selected_model.unwrap_or(""),
+        cwd,
+        instance_id.unwrap_or("")
+    )
+}
+
 /// Start Codex ahead of the first user prompt. The parked app-server already
 /// owns a provider thread, so the first real turn only sends `turn/start`.
 pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
@@ -918,16 +933,14 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let launch_key = format!(
-        "{}|{}|{}|{}",
-        turn_runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        cwd,
+    let launch_key = codex_launch_key(
+        &turn_runtime_mode,
+        selected_model.as_deref(),
+        &cwd,
         model_selection_parsed
             .as_ref()
             .and_then(|v| v.get("instanceId"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
+            .and_then(Value::as_str),
     );
 
     let mut command = Command::new(codex_binary());
@@ -1195,11 +1208,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         }
     };
 
-    let launch_key = format!(
-        "{}|{}|{}",
-        turn_runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        cwd
+    let launch_key = codex_launch_key(
+        &turn_runtime_mode,
+        selected_model.as_deref(),
+        &cwd,
+        model_selection.get("instanceId").and_then(Value::as_str),
     );
     let cancelled = Arc::new(AtomicBool::new(false));
     let approval_ctx = CodexApprovalCtx {
@@ -1419,6 +1432,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         )?;
 
         let mut text_buf = String::new();
+        let mut flushed_first_word = false;
         let mut last_flush = std::time::Instant::now();
         // codex multi-agent v2: agentThreadId -> (child thread id, child message id)
         let mut subagent_threads: std::collections::HashMap<String, (String, String)> =
@@ -1567,18 +1581,18 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     }
                 }
             }
-            if last_flush.elapsed().as_millis() >= 200 {
+            let should_flush_first = !flushed_first_word && !text_buf.is_empty();
+            if should_flush_first || last_flush.elapsed().as_millis() >= 60 {
                 if !text_buf.is_empty() {
-                    if let Ok(c) = open_state_rw() {
-                        let _ = append_assistant_text(
-                            &c,
-                            thread_id,
-                            &assistant_msg_id,
-                            &turn_id,
-                            &text_buf,
-                            true,
-                        );
-                    }
+                    let _ = append_assistant_text(
+                        &conn,
+                        thread_id,
+                        &assistant_msg_id,
+                        &turn_id,
+                        &text_buf,
+                        true,
+                    );
+                    flushed_first_word = true;
                     text_buf.clear();
                 }
                 for (owner, buf) in child_text_bufs.iter_mut() {
@@ -1604,19 +1618,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 buf.clear();
             }
         }
-        if let Ok(c) = open_state_rw() {
-            if !text_buf.is_empty() {
-                let _ = append_assistant_text(
-                    &c,
-                    thread_id,
-                    &assistant_msg_id,
-                    &turn_id,
-                    &text_buf,
-                    true,
-                );
-            }
-            let _ = append_assistant_text(&c, thread_id, &assistant_msg_id, &turn_id, "", false);
+        if !text_buf.is_empty() {
+            let _ = append_assistant_text(
+                &conn,
+                thread_id,
+                &assistant_msg_id,
+                &turn_id,
+                &text_buf,
+                true,
+            );
         }
+        let _ = append_assistant_text(&conn, thread_id, &assistant_msg_id, &turn_id, "", false);
         Ok(terminal.to_string())
     })();
 
