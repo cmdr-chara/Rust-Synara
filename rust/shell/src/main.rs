@@ -5733,7 +5733,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
     col().key("settings")
         .grow(1.0)
         .w_full()
-        .fill(k.c.bg_base)
+        .fill(if translucent_sidebar_on(s) { rune::Color::TRANSPARENT } else { k.c.bg_base })
         .child(
             row().key("settings-row")
                 .grow(1.0)
@@ -5743,6 +5743,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                     col().key("settings-content-scroll")
                         .grow(1.0)
                         .h_full()
+                        .fill(k.c.bg_base)
                         .items_center()
                         .child(
                             col().key("settings-content")
@@ -6965,13 +6966,19 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
     let card = el().key(format!("tt-card-{kind}"))
         .role("button")
         .label(format!("{kind} theme"))
-        .on_press(move |s: &mut ShellState| {
+        .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
             s.theme_mode = kind_owned.clone();
             s.dark_theme = match kind_owned.as_str() {
                 "Light" => false,
                 "Dark" => true,
                 _ => crate::system_dark_mode(),
             };
+            let scheme = match kind_owned.as_str() {
+                "Light" => rune::ColorScheme::Light,
+                "Dark" => rune::ColorScheme::Dark,
+                _ => rune::ColorScheme::System,
+            };
+            tx.set_color_scheme(scheme);
         });
     card.child(
         col().key(format!("tt-col-{kind}"))
@@ -9926,7 +9933,11 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                             col().key("content-card")
                                         .grow(1.0)
                                         .min_h(0.0)
-                                        .fill(card_fill)
+                                        .fill(if s.surface == "settings" && translucent_sidebar_on(s) {
+                                            rune::Color::TRANSPARENT
+                                        } else {
+                                            card_fill
+                                        })
                                         .corners([10.0, 10.0, 0.0, 0.0])
                                         .border_sides([1.0, 1.0, 1.0, 0.0], card_border)
                                         .child(
@@ -10173,6 +10184,11 @@ fn main() {
     };
     let app = App::new(spec)
         .window_options(win_opts)
+        .color_scheme(if system_dark_mode() {
+            rune::ColorScheme::Dark
+        } else {
+            rune::ColorScheme::Light
+        })
         .prewarm_effects(true)
         .on_key_capture(app_keys);
     let handle = app.handle();
