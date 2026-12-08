@@ -1581,10 +1581,96 @@ pub fn extract_html_title_and_text(html: &str) -> (String, String) {
     (title, text_out.trim().to_string())
 }
 
+fn cdp_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("browserhost tokio runtime")
+    })
+}
+
+fn decode_cdp_png_to_pixels(b64: &str) -> Option<rune::Pixels> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some(rune::Pixels::from_rgba(w, h, img.into_raw()))
+}
+
 fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return;
     }
+    let (tx_eng, rx_eng) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx_eng.send((
+            s.browser_engine.clone(),
+            s.selected_thread.clone().unwrap_or_else(|| "default".into()),
+        ));
+    });
+    let (engine, thread_id) = rx_eng
+        .recv()
+        .unwrap_or_else(|_| ("obscura".into(), "default".into()));
+
+    if (engine == "obscura" || engine == "ego-lite") && browserhost_rs::cdp::cdp_available() {
+        let rt = cdp_runtime();
+        let backend = engine.clone();
+        let u = url.clone();
+        let tid = thread_id.clone();
+        let cdp_res = rt.block_on(async move {
+            let opened = browserhost_rs::cdp::call_cdp_tool(
+                "browser_open",
+                &json!({ "url": u, "backend": backend }),
+                Some(&tid),
+            )
+            .await?;
+            let title = opened
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let shot = browserhost_rs::cdp::call_cdp_tool(
+                "browser_screenshot",
+                &json!({ "backend": backend }),
+                Some(&tid),
+            )
+            .await
+            .ok();
+            let pixels = shot
+                .as_ref()
+                .and_then(|v| v.get("data").or_else(|| v.get("base64")).and_then(|s| s.as_str()))
+                .and_then(decode_cdp_png_to_pixels);
+            Ok::<(String, Option<rune::Pixels>), String>((title, pixels))
+        });
+        match cdp_res {
+            Ok((title, pixels)) => {
+                let label = if engine == "ego-lite" { "Ego Lite (visible CDP)" } else { "Obscura (headless CDP)" };
+                let preview = if engine == "ego-lite" {
+                    format!("Live Chrome window open via Ego Lite CDP at {url}")
+                } else {
+                    format!("Rendered live via Obscura headless Chrome CDP at {url}")
+                };
+                handle.update(move |s, _tx| {
+                    s.browser_title = if title.is_empty() { url.clone() } else { title };
+                    s.browser_status = format!("{label} · connected");
+                    s.browser_preview_text = preview;
+                    s.browser_frame = pixels;
+                });
+                return;
+            }
+            Err(err) => {
+                let fallback_note = format!("CDP ({engine}) unavailable ({err}); falling back to HTTP preview.");
+                handle.update(move |s, _tx| {
+                    s.browser_status = fallback_note;
+                    s.browser_frame = None;
+                });
+            }
+        }
+    }
+
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(5))
         .build();
@@ -1598,6 +1684,7 @@ fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
                 s.browser_title = title;
                 s.browser_status = format!("{status} OK · {kb:.1} KB");
                 s.browser_preview_text = preview;
+                s.browser_frame = None;
             });
         }
         Err(err) => {
@@ -1606,6 +1693,7 @@ fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
                 s.browser_title = String::new();
                 s.browser_status = "Error".into();
                 s.browser_preview_text = msg;
+                s.browser_frame = None;
             });
         }
     }

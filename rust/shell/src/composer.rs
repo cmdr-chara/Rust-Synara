@@ -561,29 +561,94 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // pseudo-projects (kind chat/group) never qualify.
     let proj0 = s.projects.iter().find(|p| p.kind == "project").map(|p| (p.name.clone(), p.root.clone()));
     let (pname, _proot) = proj0.clone().unwrap_or_default();
+    let mode_label = match s.composer_thread_mode.as_str() {
+        "local" => "Local",
+        "temporary" => "Temporary",
+        _ => "Worktree",
+    };
+    let chip_border = if s.dark_theme {
+        crate::theme::c("#ffffff18")
+    } else {
+        crate::theme::c("#e4e4e7")
+    };
+    let chip_bg = if s.dark_theme {
+        crate::theme::c("#ffffff08")
+    } else {
+        crate::theme::c("#f4f4f5")
+    };
     let proj_chip = row().key("composer-projchip")
         .w_full()
         .h(38.0)
-        .px(14.0)
-        .gap(8.0)
+        .px(12.0)
+        .gap(6.0)
         .items_center()
-        .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 13.0).color(t.muted_foreground))
         .child(
-            text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
-                .font(if pname.is_empty() { type_::LABEL } else { rune::TextStyle::new(13.0, 600.0) })
-                .color(if pname.is_empty() { t.muted_foreground } else { t.foreground }),
+            row().key("projchip-host")
+                .px(7.0)
+                .py(3.0)
+                .radius(6.0)
+                .gap(4.0)
+                .items_center()
+                .fill(chip_bg)
+                .border(1.0, chip_border)
+                .child(text("This computer").font(type_::LABEL).color(t.muted_foreground))
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
         )
+        .child(
+            row().key("projchip-proj")
+                .px(7.0)
+                .py(3.0)
+                .radius(6.0)
+                .gap(5.0)
+                .items_center()
+                .hover_fill(chip_bg)
+                .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(t.muted_foreground))
+                .child(
+                    text(if pname.is_empty() { "Work in a project".to_string() } else { pname.clone() })
+                        .font(if pname.is_empty() { type_::LABEL } else { rune::TextStyle::new(13.0, 500.0) })
+                        .color(if pname.is_empty() { t.muted_foreground } else { t.foreground }),
+                )
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
+        )
+        .child(if pname.is_empty() {
+            el().key("projchip-branch-none").w(0.0).into()
+        } else {
+            row().key("projchip-branch")
+                .px(7.0)
+                .py(3.0)
+                .radius(6.0)
+                .gap(4.0)
+                .items_center()
+                .fill(chip_bg)
+                .border(1.0, chip_border)
+                .child(text("Rune").font(type_::MONO_CAPTION).color(t.muted_foreground))
+                .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground))
+                .into()
+        })
+        .child(el().key("projchip-spacer").grow(1.0))
         .child(if pname.is_empty() {
             el().key("projchip-none").w(0.0).into()
         } else {
-            // upstream trailing: clock glyph + "Temporary" (the default thread mode)
             row().key("projchip-mode")
-                .grow(1.0)
-                .items_center()
-                .justify_end()
+                .role("button")
+                .label(format!("Thread mode: {mode_label}"))
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
                 .gap(5.0)
-                .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(t.muted_foreground))
-                .child(text("Temporary".to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .items_center()
+                .fill(chip_bg)
+                .border(1.0, chip_border)
+                .hover_fill(t.chip_fill)
+                .child(rune::icon(&crate::central_icons::CI_CLOCK, 11.5).color(t.muted_foreground))
+                .child(text(mode_label.to_string()).font(type_::LABEL).color(t.muted_foreground))
+                .on_press(|s: &mut ShellState| {
+                    s.composer_thread_mode = match s.composer_thread_mode.as_str() {
+                        "worktree" => "local".into(),
+                        "local" => "temporary".into(),
+                        _ => "worktree".into(),
+                    };
+                })
                 .into()
         });
     let outer_fill = if s.dark_theme {

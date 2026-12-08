@@ -780,3 +780,52 @@ fn translucent_sidebar_material_and_appearance_toggle() {
         "opaque sidebar mode must not register system materials"
     );
 }
+
+#[test]
+fn obscura_ego_lite_plugins_and_composer_chips_render() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.dock_panes = vec!["browser".into()];
+    s.dock_active = "browser".into();
+    s.projects.push(crate::state::ProjectRow {
+        id: "p1".into(),
+        name: "synara".into(),
+        root: "/tmp/synara".into(),
+        kind: "project".into(),
+    });
+    let mut rt = rune::Runtime::new(s, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("dock-br-eng-obscura").is_some(), "Obscura engine pill must render");
+    assert!(rt.presented("dock-br-eng-ego-lite").is_some(), "Ego Lite engine pill must render");
+    assert!(rt.presented("dock-br-eng-webview").is_some(), "WKWebView engine pill must render");
+    assert!(rt.presented("projchip-host").is_some(), "This computer chip must render");
+    assert!(rt.presented("projchip-branch").is_some(), "Git branch chip must render");
+    assert!(rt.presented("projchip-mode").is_some(), "Worktree/Local/Temporary chip must render");
+    assert!(rt.presented("proj-pin-p1").is_some(), "Sidebar project pin button must render");
+    assert!(rt.presented("proj-cr-p1").is_some(), "Sidebar project code review button must render");
+    assert!(rt.presented("proj-term-p1").is_some(), "Sidebar project terminal button must render");
+    assert!(rt.presented("proj-new-p1").is_some(), "Sidebar project new thread button must render");
+
+    let mut sp = crate::state::ShellState::default();
+    sp.dark_theme = true;
+    sp.tour_step = -1;
+    sp.surface = "plugins".into();
+    let mut rtp = rune::Runtime::new(sp, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
+    rtp.frame(0.0);
+    assert!(rtp.presented("plugins-surface").is_some(), "Plugins surface must render");
+    assert!(rtp.presented("plugin-card-devin-review").is_some(), "Featured plugin card must render");
+    assert!(rtp.presented("plugin-card-browser-obscura").is_some(), "Obscura/Ego Lite plugin card must render");
+
+    let mut sc = crate::state::ShellState::default();
+    sc.dark_theme = true;
+    sc.tour_step = -1;
+    sc.surface = "settings".into();
+    sc.settings_section = "computer".into();
+    let mut rtc = rune::Runtime::new(sc, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
+    rtc.frame(0.0);
+    assert!(rtc.presented("sb-computer-browser").is_some(), "Settings > Computer use browser engines card must render");
+    assert!(rtc.presented("sb-comp-eng-obscura").is_some());
+    assert!(rtc.presented("sb-comp-eng-ego-lite").is_some());
+}

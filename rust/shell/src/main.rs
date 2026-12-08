@@ -94,6 +94,15 @@ mod state {
         pub browser_title: String,
         pub browser_status: String,
         pub browser_preview_text: String,
+        pub browser_engine: String,
+        pub browser_frame: Option<rune::Pixels>,
+        pub collapsed_projects: Vec<String>,
+        pub projects_sort_alpha: bool,
+        pub composer_thread_mode: String,
+        pub plugins_tab: String,
+        pub plugins_provider_filter: String,
+        pub plugins_search_input: rune::TextEdit,
+        pub installed_plugins: Vec<String>,
         pub quota_title: String,
         pub quota_value: String,
         pub quota_detail: String,
@@ -403,6 +412,20 @@ mod state {
                 browser_title: String::new(),
                 browser_status: String::new(),
                 browser_preview_text: String::new(),
+                browser_engine: "obscura".into(),
+                browser_frame: None,
+                collapsed_projects: Vec::new(),
+                projects_sort_alpha: false,
+                composer_thread_mode: "worktree".into(),
+                plugins_tab: "plugins".into(),
+                plugins_provider_filter: "all".into(),
+                plugins_search_input: rune::TextEdit::new(""),
+                installed_plugins: vec![
+                    "devin-review".into(),
+                    "figma-remote".into(),
+                    "rust-anything".into(),
+                    "screenshots".into(),
+                ],
                 quota_title: "Left on Devin, weekly".into(),
                 quota_value: "50%".into(),
                 quota_detail: "Resets in 6d 6h".into(),
@@ -1161,11 +1184,19 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     // upstream: "Projects" caption row with sort+add icons, then project rows or
     // the centered muted empty line; then the collapsible "Chats ›" section with
     // a flat thread list.
+    let mut sidebar_projects: Vec<_> = s.projects.iter().filter(|p| p.kind == "project").collect();
+    if s.projects_sort_alpha {
+        sidebar_projects.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    }
+    let all_collapsed = !sidebar_projects.is_empty()
+        && sidebar_projects.iter().all(|p| s.collapsed_projects.contains(&p.id));
+    let all_proj_ids: Vec<String> = sidebar_projects.iter().map(|p| p.id.clone()).collect();
     list = list.child(
         row().key("projects-header")
             .w_full()
             .px(8.0)
             .py(5.0)
+            .gap(4.0)
             .items_center()
             .child(
                 text("Projects")
@@ -1174,16 +1205,61 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             )
             .child(el().key("proj-h-spacer").grow(1.0))
             .child(
-                rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 11.0)
-                    .color(k.c.text_faint),
+                el().key("proj-h-collapse")
+                    .role("button")
+                    .label("Collapse all projects")
+                    .px(4.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .hover_fill(k.c.layer_02)
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0)
+                            .color(k.c.text_faint),
+                    )
+                    .on_press(move |s: &mut ShellState| {
+                        if all_collapsed {
+                            s.collapsed_projects.clear();
+                        } else {
+                            s.collapsed_projects = all_proj_ids.clone();
+                        }
+                    }),
             )
-            .child(el().key("proj-h-gap").w(8.0))
             .child(
-                rune::icon(&rune_theme_opencode::icons::PLUS, 11.0)
-                    .color(k.c.text_faint),
+                el().key("proj-h-sort")
+                    .role("button")
+                    .label("Sort projects")
+                    .px(4.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .fill(if s.projects_sort_alpha { k.c.layer_02 } else { Color::TRANSPARENT })
+                    .hover_fill(k.c.layer_02)
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::OUTLINE_SLIDERS, 11.0)
+                            .color(if s.projects_sort_alpha { k.c.text_base } else { k.c.text_faint }),
+                    )
+                    .on_press(|s: &mut ShellState| {
+                        s.projects_sort_alpha = !s.projects_sort_alpha;
+                    }),
+            )
+            .child(
+                el().key("proj-h-add")
+                    .role("button")
+                    .label("Add project")
+                    .px(4.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .hover_fill(k.c.layer_02)
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::PLUS, 11.0)
+                            .color(k.c.text_faint),
+                    )
+                    .on_press(|s: &mut ShellState| {
+                        s.surface = "chat".into();
+                        s.selected_thread = None;
+                        s.settings_section = "worktrees".into();
+                    }),
             ),
     );
-    let sidebar_projects: Vec<_> = s.projects.iter().filter(|p| p.kind == "project").collect();
     if sidebar_projects.is_empty() {
         list = list.child(
             row().key("projects-empty")
@@ -1198,25 +1274,136 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         );
     } else {
         for p in &sidebar_projects {
+            let pid = p.id.clone();
+            let pid_pin = p.id.clone();
+            let pid_cr = p.id.clone();
+            let pid_term = p.id.clone();
+            let pid_new = p.id.clone();
+            let pname_title = p.name.clone();
+            let is_collapsed = s.collapsed_projects.contains(&p.id);
+            let pin_key = format!("project:{}", p.id);
+            let is_pinned_rail = s.rail_pins.contains(&pin_key);
             list = list.child(
                 row().key(format!("proj-row-{}", p.id))
                     .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(6.0)
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(4.0)
+                    .radius(7.0)
+                    .hover_fill(k.c.layer_02)
                     .items_center()
                     .child(
-                        rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0)
-                            .color(k.c.text_muted),
+                        row().key(format!("proj-toggle-{}", p.id))
+                            .role("button")
+                            .label(format!("Toggle {}", p.name))
+                            .grow(1.0)
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(
+                                text(p.name.clone())
+                                    .font(type_::LABEL)
+                                    .color(k.c.text_base),
+                            )
+                            .on_press(move |s: &mut ShellState| {
+                                if let Some(pos) = s.collapsed_projects.iter().position(|x| x == &pid) {
+                                    s.collapsed_projects.remove(pos);
+                                } else {
+                                    s.collapsed_projects.push(pid.clone());
+                                }
+                            }),
                     )
                     .child(
-                        text(p.name.clone())
-                            .font(type_::LABEL)
-                            .color(k.c.text_base),
+                        el().key(format!("proj-pin-{}", p.id))
+                            .role("button")
+                            .label(format!("Pin {}", p.name))
+                            .px(3.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .hover_fill(k.c.layer_01)
+                            .child(
+                                text(if is_pinned_rail { "★" } else { "☆" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if is_pinned_rail { crate::theme::c("#0169cc") } else { k.c.text_faint }),
+                            )
+                            .on_press(move |s: &mut ShellState| {
+                                let pk = format!("project:{pid_pin}");
+                                if let Some(pos) = s.rail_pins.iter().position(|x| x == &pk) {
+                                    s.rail_pins.remove(pos);
+                                } else {
+                                    s.rail_pins.push(pk);
+                                }
+                            }),
+                    )
+                    .child(
+                        el().key(format!("proj-cr-{}", p.id))
+                            .role("button")
+                            .label(format!("Open code review for {}", p.name))
+                            .px(3.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .hover_fill(k.c.layer_01)
+                            .child(
+                                rune::icon(&rail_icons::RAIL_CODEREVIEW, 11.0)
+                                    .color(k.c.text_faint),
+                            )
+                            .on_press(move |s: &mut ShellState| {
+                                let _ = &pid_cr;
+                                s.surface = "codereview".into();
+                                crate::commands::send(crate::commands::ShellCommand::FetchCodeReview);
+                            }),
+                    )
+                    .child(
+                        el().key(format!("proj-term-{}", p.id))
+                            .role("button")
+                            .label(format!("Create new terminal thread in {}", p.name))
+                            .px(3.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .hover_fill(k.c.layer_01)
+                            .child(
+                                text(">_")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(k.c.text_faint),
+                            )
+                            .on_press(move |s: &mut ShellState| {
+                                let _ = &pid_term;
+                                s.surface = "chat".into();
+                                if !s.dock_panes.iter().any(|p| p == "terminal") {
+                                    s.dock_panes.push("terminal".into());
+                                }
+                                s.dock_active = "terminal".into();
+                                crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                            }),
+                    )
+                    .child(
+                        el().key(format!("proj-new-{}", p.id))
+                            .role("button")
+                            .label(format!("Create new thread in {}", p.name))
+                            .px(3.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .hover_fill(k.c.layer_01)
+                            .child(
+                                rune::icon(&rune_theme_opencode::icons::PLUS, 11.0)
+                                    .color(k.c.text_faint),
+                            )
+                            .on_press(move |s: &mut ShellState| {
+                                let _ = (&pid_new, &pname_title);
+                                s.surface = "chat".into();
+                                s.selected_thread = None;
+                                s.messages.clear();
+                            }),
                     ),
             );
             // upstream: project threads nest under the project row in the
             // 32px glyph gutter (pl-8).
+            if is_collapsed {
+                continue;
+            }
             let q = s.sidebar_search_input.text.trim().to_ascii_lowercase();
             for t in s.threads.iter().filter(|t| {
                 t.project_id == p.id
@@ -5222,6 +5409,350 @@ fn design_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
         .into()
 }
 
+fn plugins_surface(s: &ShellState, k: &Kit) -> El {
+    let dark = s.dark_theme;
+    let card_bg = crate::theme::c(if dark { "#161618" } else { "#ffffff" });
+    let card_border = crate::theme::c(if dark { "#26262a" } else { "#e4e4e7" });
+    let pill_active_bg = crate::theme::c("#0169cc").alpha(if dark { 0.22 } else { 0.12 });
+    let pill_active_border = crate::theme::c("#0169cc");
+    let query = s.plugins_search_input.text.trim().to_ascii_lowercase();
+
+    struct CatalogItem {
+        id: &'static str,
+        name: &'static str,
+        provider: &'static str,
+        kind: &'static str,
+        marketplace: &'static str,
+        desc: &'static str,
+        featured: bool,
+    }
+    let catalog: &[CatalogItem] = &[
+        CatalogItem {
+            id: "devin-review",
+            name: "Devin Review",
+            provider: "devin",
+            kind: "plugins",
+            marketplace: "Synara Official",
+            desc: "Automated PR review, inline bug annotations, and merge readiness checks.",
+            featured: true,
+        },
+        CatalogItem {
+            id: "figma-remote",
+            name: "Figma Remote MCP",
+            provider: "claude",
+            kind: "plugins",
+            marketplace: "Design",
+            desc: "Inspect Figma frames, design tokens, and variables directly from chat.",
+            featured: true,
+        },
+        CatalogItem {
+            id: "rust-anything",
+            name: "Rust Anything",
+            provider: "codex",
+            kind: "plugins",
+            marketplace: "Systems",
+            desc: "Port, benchmark, and verify Rust migrations with shadow diffing.",
+            featured: true,
+        },
+        CatalogItem {
+            id: "github-mcp",
+            name: "GitHub Workspace",
+            provider: "claude",
+            kind: "plugins",
+            marketplace: "Synara Official",
+            desc: "Pull requests, Actions logs, code search, and issue triage tools.",
+            featured: false,
+        },
+        CatalogItem {
+            id: "browser-obscura",
+            name: "Obscura & Ego Lite CDP",
+            provider: "devin",
+            kind: "plugins",
+            marketplace: "Browser Host",
+            desc: "Headless Obscura and visible Ego Lite Chrome CDP automation with cookie vault.",
+            featured: true,
+        },
+        CatalogItem {
+            id: "linear-sync",
+            name: "Linear Issues",
+            provider: "cursor",
+            kind: "plugins",
+            marketplace: "Productivity",
+            desc: "Sync Linear tickets, cycles, and PR links into Synara Tasks.",
+            featured: false,
+        },
+        CatalogItem {
+            id: "screenshots",
+            name: "Pixel-Perfect Screenshots",
+            provider: "claude",
+            kind: "skills",
+            marketplace: "Built-in Skills",
+            desc: "Compose labeled side-by-side comparisons and 1:1 visual diffs.",
+            featured: true,
+        },
+        CatalogItem {
+            id: "verify-app",
+            name: "Verify Isolated Instance",
+            provider: "codex",
+            kind: "skills",
+            marketplace: "Built-in Skills",
+            desc: "Spin up an isolated Synara workspace and validate flows end-to-end.",
+            featured: true,
+        },
+        CatalogItem {
+            id: "react-doctor",
+            name: "React Doctor",
+            provider: "cursor",
+            kind: "skills",
+            marketplace: "Frontend Skills",
+            desc: "Scan bundle size, accessibility, and React performance regressions.",
+            featured: false,
+        },
+        CatalogItem {
+            id: "gemini-canvas",
+            name: "Design System Audit",
+            provider: "gemini",
+            kind: "skills",
+            marketplace: "Design Skills",
+            desc: "Audit typography, contrast, and token parity across surfaces.",
+            featured: false,
+        },
+    ];
+
+    let filtered: Vec<&CatalogItem> = catalog
+        .iter()
+        .filter(|it| it.kind == s.plugins_tab)
+        .filter(|it| s.plugins_provider_filter == "all" || it.provider == s.plugins_provider_filter)
+        .filter(|it| {
+            query.is_empty()
+                || it.name.to_ascii_lowercase().contains(&query)
+                || it.desc.to_ascii_lowercase().contains(&query)
+                || it.marketplace.to_ascii_lowercase().contains(&query)
+                || it.provider.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
+    let mut tab_bar = row().key("plugins-tabs").gap(6.0).items_center();
+    for (tid, tlabel) in [("plugins", "Plugins"), ("skills", "Skills")] {
+        let active = s.plugins_tab == tid;
+        let t_val = tid.to_string();
+        tab_bar = tab_bar.child(
+            el().key(format!("plugins-tab-{tid}"))
+                .role("button")
+                .label(tlabel)
+                .px(12.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(if active { pill_active_bg } else { k.c.layer_01 })
+                .border(1.0, if active { pill_active_border } else { card_border })
+                .hover_fill(k.c.layer_02)
+                .child(
+                    text(tlabel)
+                        .font(type_::LABEL)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    s.plugins_tab = t_val.clone();
+                }),
+        );
+    }
+
+    let mut prov_bar = row().key("plugins-providers").gap(6.0).items_center();
+    for (pid, plabel) in [
+        ("all", "All"),
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("devin", "Devin"),
+        ("cursor", "Cursor"),
+        ("gemini", "Gemini"),
+    ] {
+        let active = s.plugins_provider_filter == pid;
+        let p_val = pid.to_string();
+        prov_bar = prov_bar.child(
+            el().key(format!("plugins-prov-{pid}"))
+                .role("button")
+                .label(plabel)
+                .px(9.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                .border(1.0, if active { card_border } else { Color::TRANSPARENT })
+                .hover_fill(k.c.layer_02)
+                .child(
+                    text(plabel)
+                        .font(type_::MONO_CAPTION)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    s.plugins_provider_filter = p_val.clone();
+                }),
+        );
+    }
+
+    let mut grid = col().key("plugins-grid").w_full().gap(10.0);
+    if filtered.is_empty() {
+        grid = grid.child(
+            col().key("plugins-empty")
+                .w_full()
+                .py(40.0)
+                .center()
+                .gap(6.0)
+                .child(text("No matching items").font(type_::LABEL).color(k.c.text_base))
+                .child(
+                    text("Try clearing your search or switching provider filter.")
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else {
+        for pair in filtered.chunks(2) {
+            let mut r = row().key(format!("plugins-row-{}", pair[0].id)).w_full().gap(10.0);
+            for item in pair {
+                let installed = s.installed_plugins.iter().any(|x| x == item.id);
+                let id_str = item.id.to_string();
+                let card = col().key(format!("plugin-card-{}", item.id))
+                    .grow(1.0)
+                    .px(14.0)
+                    .py(14.0)
+                    .gap(8.0)
+                    .radius(10.0)
+                    .fill(card_bg)
+                    .border(1.0, if installed { pill_active_border.alpha(0.55) } else { card_border })
+                    .child(
+                        row().key(format!("plugin-head-{}", item.id))
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                text(item.name)
+                                    .font(rune::TextStyle::new(13.5, 600.0))
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                el().key(format!("plugin-prov-tag-{}", item.id))
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(5.0)
+                                    .fill(k.c.layer_02)
+                                    .child(text(item.provider).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                            )
+                            .child(el().key(format!("plugin-sp-{}", item.id)).grow(1.0))
+                            .child(
+                                el().key(format!("plugin-btn-{}", item.id))
+                                    .role("button")
+                                    .label(if installed { "Installed" } else { "Install" })
+                                    .px(10.0)
+                                    .py(4.0)
+                                    .radius(6.0)
+                                    .fill(if installed { pill_active_bg } else { k.c.layer_02 })
+                                    .border(1.0, if installed { pill_active_border } else { card_border })
+                                    .hover_fill(k.c.layer_02)
+                                    .child(
+                                        text(if installed { "Installed ✓" } else { "Install" })
+                                            .font(type_::MONO_CAPTION)
+                                            .color(if installed { k.c.text_base } else { k.c.text_muted }),
+                                    )
+                                    .on_press(move |s: &mut ShellState| {
+                                        if let Some(pos) = s.installed_plugins.iter().position(|x| x == &id_str) {
+                                            s.installed_plugins.remove(pos);
+                                        } else {
+                                            s.installed_plugins.push(id_str.clone());
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        text(item.desc)
+                            .font(type_::LABEL)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    )
+                    .child(
+                        row().key(format!("plugin-foot-{}", item.id))
+                            .w_full()
+                            .gap(8.0)
+                            .items_center()
+                            .child(text(item.marketplace).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                            .child(if item.featured {
+                                el().key(format!("plugin-feat-{}", item.id))
+                                    .px(6.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(k.c.layer_02)
+                                    .child(text("Featured").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                    .into()
+                            } else {
+                                el().key(format!("plugin-nofeat-{}", item.id)).w(0.0).into()
+                            }),
+                    );
+                r = r.child(card);
+            }
+            if pair.len() == 1 {
+                r = r.child(el().key("plugin-card-spacer").grow(1.0));
+            }
+            grid = grid.child(r);
+        }
+    }
+
+    col().key("plugins-surface")
+        .grow(1.0)
+        .w_full()
+        .h_full()
+        .px(28.0)
+        .py(22.0)
+        .gap(14.0)
+        .scroll(rune::ScrollSpec::default())
+        .child(
+            row().key("plugins-header")
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    col().key("plugins-title-col")
+                        .gap(2.0)
+                        .child(
+                            text("Plugins & Skills")
+                                .font(rune::TextStyle::new(20.0, 600.0))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text("Discover provider plugins, MCP integrations, and reusable agent skills.")
+                                .font(type_::LABEL)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(el().key("plugins-hdr-sp").grow(1.0))
+                .child(tab_bar),
+        )
+        .child(
+            row().key("plugins-controls")
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(
+                    row().key("plugins-search-box")
+                        .w(280.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(card_bg)
+                        .border(1.0, card_border)
+                        .items_center()
+                        .child(
+                            rune::text_input(&s.plugins_search_input, type_::LABEL)
+                                .key("plugins-search-input")
+                                .grow(1.0)
+                                .placeholder("Search plugins and skills…", k.c.text_faint)
+                                .color(k.c.text_base)
+                                .on_edit(|s: &mut ShellState| &mut s.plugins_search_input),
+                        ),
+                )
+                .child(prov_bar),
+        )
+        .child(grid)
+        .into()
+}
+
 fn hubs_surface(dark: bool, k: &Kit) -> El {
     list_section_surface(
         "hubs",
@@ -5810,7 +6341,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows)
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
                                 }),
                         ),
                 ),
@@ -6086,7 +6617,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow]) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -6783,23 +7314,75 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("Remote connections require the Node 24 server runtime.", k),
             ]))
             .into(),
-        "computer" => col().key("sb-computer")
-            .gap(4.0)
-            .child(set_subhead("Computer control", k))
-            .child(set_card("sb-computer-main", k, vec![
-                set_tog("computer-preview", "Live preview", "Show the live preview the first time an agent acts on the desktop.", k, toggles),
-                settings_row("Cursor colors", "#rrggbb", k),
-                settings_caption("The agent pointer follows your theme accent by default. Custom colors override it per cursor role.", k),
-                settings_row("Audit history", "View", k),
-                settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
-            ]))
-            .child(set_subhead("Desktop abilities", k))
-            .child(set_card("sb-computer-abilities", k, vec![
-                settings_row("Screen capture", "Checking\u{2026}", k),
-                settings_row("Accessibility", "Checking\u{2026}", k),
-                settings_caption("The agent can act on the desktop but cannot see it until screen capture is allowed in System Settings.", k),
-            ]))
-            .into(),
+        "computer" => {
+            let cdp_ok = browserhost_rs::cdp::cdp_available();
+            let vault_summary = match browserhost_rs::cdp::shared_browser_vault() {
+                Ok(v) => match v.snapshot() {
+                    Ok(snap) => {
+                        let unlocked = snap.get("unlocked").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let count = snap.get("logins").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+                        if unlocked {
+                            format!("Unlocked · {count} saved")
+                        } else {
+                            format!("Locked · {count} saved")
+                        }
+                    }
+                    Err(_) => "Ready".to_string(),
+                },
+                Err(_) => "Unavailable".to_string(),
+            };
+            let cur_eng = s_browser_engine.to_string();
+            let mut eng_pills = row().key("sb-comp-eng-pills").gap(6.0).items_center();
+            for (eid, elabel) in [("obscura", "Obscura"), ("ego-lite", "Ego Lite"), ("webview", "WKWebView")] {
+                let active = cur_eng == eid;
+                let ev = eid.to_string();
+                eng_pills = eng_pills.child(
+                    el().key(format!("sb-comp-eng-{eid}"))
+                        .role("button")
+                        .label(elabel)
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .fill(if active { crate::theme::c("#0169cc").alpha(0.22) } else { k.c.layer_02 })
+                        .border(1.0, if active { crate::theme::c("#0169cc") } else { k.c.border_base })
+                        .child(text(elabel).font(type_::MONO_CAPTION).color(if active { k.c.text_base } else { k.c.text_muted }))
+                        .on_press(move |s: &mut ShellState| {
+                            s.browser_engine = ev.clone();
+                        }),
+                );
+            }
+            col().key("sb-computer")
+                .gap(4.0)
+                .child(set_subhead("Browser engines (Obscura & Ego Lite)", k))
+                .child(set_card("sb-computer-browser", k, vec![
+                    row().key("sb-comp-eng-row")
+                        .w_full()
+                        .py(6.0)
+                        .items_center()
+                        .child(text("Default browser mode").font(type_::LABEL).color(k.c.text_base))
+                        .child(el().key("sb-comp-eng-sp").grow(1.0))
+                        .child(eng_pills)
+                        .into(),
+                    settings_caption("Obscura runs headless Chrome CDP for background automation; Ego Lite opens a visible Chrome CDP window with an isolated Synara profile.", k),
+                    settings_row("Chrome CDP runtime", if cdp_ok { "Ready (Obscura + Ego Lite)" } else { "Chrome not found" }, k),
+                    settings_row("Browser credential vault", &vault_summary, k),
+                ]))
+                .child(set_subhead("Computer control", k))
+                .child(set_card("sb-computer-main", k, vec![
+                    set_tog("computer-preview", "Live preview", "Show the live preview the first time an agent acts on the desktop.", k, toggles),
+                    settings_row("Cursor colors", "#rrggbb", k),
+                    settings_caption("The agent pointer follows your theme accent by default. Custom colors override it per cursor role.", k),
+                    settings_row("Audit history", "View", k),
+                    settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
+                ]))
+                .child(set_subhead("Desktop abilities", k))
+                .child(set_card("sb-computer-abilities", k, vec![
+                    settings_row("Screen capture", "Checking\u{2026}", k),
+                    settings_row("Accessibility", "Checking\u{2026}", k),
+                    settings_caption("The agent can act on the desktop but cannot see it until screen capture is allowed in System Settings.", k),
+                ]))
+                .into()
+        },
         "integrations" => col().key("sb-integrations")
             .gap(4.0)
             .child(set_subhead("Connect a coding agent", k))
@@ -6912,20 +7495,43 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(set_card("sb-models-card", k, rows))
                 .into()
         }
-        "skills" => col().key("sb-skills")
-            .gap(4.0)
-            .child(set_subhead("Portable skills", k))
-            .child(set_card("sb-skills-folder", k, vec![
-                settings_row("Synara skills folder", "0 of 0 skills enabled", k),
-                settings_caption("Skills placed here are available on every provider. When a provider already ships its own copy of a skill, that copy is used, otherwise Synara's copy is the fallback.", k),
-                settings_row("~/.synara/skills", "", k),
-            ]))
-            .child(set_subhead("Skills", k))
-            .child(set_card("sb-skills-list", k, vec![
-                settings_row("No skills found", "", k),
-                settings_caption("Add a skill folder containing a SKILL.md to the Synara skills folder above, or install skills for any supported provider.", k),
-            ]))
-            .into(),
+        "skills" => {
+            let inst_count = s_installed_plugins_len;
+            col().key("sb-skills")
+                .gap(4.0)
+                .child(set_subhead("Portable skills & plugins", k))
+                .child(set_card("sb-skills-folder", k, vec![
+                    settings_row("Synara skills folder", &format!("{inst_count} installed"), k),
+                    settings_caption("Skills placed here are available on every provider. When a provider already ships its own copy of a skill, that copy is used, otherwise Synara's copy is the fallback.", k),
+                    row().key("sb-skills-browse-row")
+                        .w_full()
+                        .py(6.0)
+                        .items_center()
+                        .child(text("~/.synara/skills").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                        .child(el().key("sb-skills-sp").grow(1.0))
+                        .child(
+                            el().key("sb-skills-open-library")
+                                .role("button")
+                                .label("Browse Plugins & Skills")
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(6.0)
+                                .fill(crate::theme::c("#0169cc").alpha(0.20))
+                                .border(1.0, crate::theme::c("#0169cc"))
+                                .child(text("Open Plugin Library →").font(type_::MONO_CAPTION).color(k.c.text_base))
+                                .on_press(|s: &mut ShellState| {
+                                    s.surface = "plugins".into();
+                                }),
+                        )
+                        .into(),
+                ]))
+                .child(set_subhead("Skills", k))
+                .child(set_card("sb-skills-list", k, vec![
+                    settings_row("Active skills & plugins", &format!("{inst_count} enabled"), k),
+                    settings_caption("Add a skill folder containing a SKILL.md to the Synara skills folder above, or install skills for any supported provider.", k),
+                ]))
+                .into()
+        },
         "privacy" => col().key("sb-privacy")
             .gap(4.0)
             .child(set_subhead("Privacy", k))
@@ -7769,12 +8375,28 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .border(1.0, k.c.border_base),
     )
         .child(
+            row().key("more-plugins")
+                .role("button")
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .hover_fill(k.c.layer_02)
+                .child(text("Plugins & Skills".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    s.more_menu_open = false;
+                    s.sidebar_mode = "home".into();
+                    s.surface = "plugins".into();
+                }),
+        )
+        .child(
             row().key("more-hubs")
                 .role("button")
                 .w_full()
                 .px(10.0)
                 .py(5.0)
                 .radius(6.0)
+                .hover_fill(k.c.layer_02)
                 .child(text("Hubs".to_string()).font(type_::LABEL).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
                     s.more_menu_open = false;
@@ -7863,7 +8485,7 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
     rune_kit::popover::anchored(
         k,
         panel,
-        "rail-9",
+        "rail-8",
         rune_kit::Placement::RightStart,
         4.0,
     )
@@ -9783,6 +10405,67 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 }),
         );
 
+    let cdp_ok = browserhost_rs::cdp::cdp_available();
+    let mut engine_bar = row().key("dock-browser-engines")
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+    for (eng_id, eng_label, eng_desc) in [
+        ("obscura", "Obscura", "Headless Chrome CDP"),
+        ("ego-lite", "Ego Lite", "Visible Chrome CDP"),
+        ("webview", "WKWebView", "Native macOS WebView"),
+    ] {
+        let active = s.browser_engine == eng_id;
+        let eid = eng_id.to_string();
+        let active_border = if s.dark_theme { crate::theme::c("#0169cc") } else { crate::theme::c("#0169cc") };
+        let active_fill = crate::theme::c("#0169cc").alpha(if s.dark_theme { 0.22 } else { 0.12 });
+        engine_bar = engine_bar.child(
+            el().key(format!("dock-br-eng-{eng_id}"))
+                .role("button")
+                .label(format!("{eng_label} ({eng_desc})"))
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(if active { active_fill } else { k.c.layer_01 })
+                .border(1.0, if active { active_border } else { k.c.border_base })
+                .hover_fill(k.c.layer_02)
+                .child(
+                    text(eng_label.to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    s.browser_engine = eid.clone();
+                    if !s.browser_current_url.is_empty() {
+                        let u = s.browser_current_url.clone();
+                        s.browser_status = format!("Switching to {eid}…");
+                        crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(u));
+                    }
+                }),
+        );
+    }
+    engine_bar = engine_bar
+        .child(el().key("dock-br-eng-sp").grow(1.0))
+        .child(
+            row().key("dock-br-cdp-dot")
+                .gap(4.0)
+                .items_center()
+                .child(
+                    el().key("dock-br-cdp-led")
+                        .size(6.0, 6.0)
+                        .radius(9999.0)
+                        .fill(if cdp_ok { crate::theme::c("#22c55e") } else { crate::theme::c("#737373") }),
+                )
+                .child(
+                    text(if cdp_ok { "CDP ready" } else { "HTTP only" })
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_faint),
+                ),
+        );
+
     let body: El = if s.browser_current_url.is_empty() {
         let mut presets = row().key("dock-browser-presets").gap(6.0).items_center();
         for preset in ["http://localhost:3000", "http://localhost:5173", "http://localhost:8080"] {
@@ -9808,16 +10491,52 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                     }),
             );
         }
+        let engine_hint = match s.browser_engine.as_str() {
+            "ego-lite" => "Ego Lite opens a visible Chromium CDP window with an isolated Synara profile.",
+            "webview" => "WKWebView previews pages and opens the native macOS WebView helper on ↗.",
+            _ => "Obscura renders live pages headlessly via Chromium CDP directly in this pane.",
+        };
         col().key("dock-browser-empty")
             .grow(1.0)
             .w_full()
             .center()
             .gap(8.0)
+            .px(18.0)
             .child(text("Preview local dev servers or URLs").font(type_::LABEL).color(k.c.text_base))
-            .child(text("Enter a URL above or pick a common dev port. Use ↗ for full WebView.").font(type_::MONO_CAPTION).color(k.c.text_muted))
+            .child(text(engine_hint).font(type_::MONO_CAPTION).color(k.c.text_muted).wrap())
             .child(presets)
             .into()
     } else {
+        let viewport: El = if let Some(frame) = s.browser_frame.as_ref() {
+            el().key("dock-browser-cdp-frame")
+                .grow(1.0)
+                .w_full()
+                .radius(8.0)
+                .border(1.0, k.c.border_base)
+                .pixels_fit(frame, rune::SurfaceFit::Fit)
+                .into()
+        } else {
+            col().key("dock-browser-preview")
+                .grow(1.0)
+                .w_full()
+                .px(10.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .scroll(rune::ScrollSpec::default())
+                .child(
+                    text(if s.browser_preview_text.is_empty() {
+                        "Waiting for response…".to_string()
+                    } else {
+                        s.browser_preview_text.clone()
+                    })
+                    .font(type_::MONO_CAPTION)
+                    .color(k.c.text_muted)
+                    .wrap(),
+                )
+                .into()
+        };
         col().key("dock-browser-content")
             .grow(1.0)
             .w_full()
@@ -9837,27 +10556,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                     .child(el().key("dock-br-sp").grow(1.0))
                     .child(text(s.browser_status.clone()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
             )
-            .child(
-                col().key("dock-browser-preview")
-                    .grow(1.0)
-                    .w_full()
-                    .px(10.0)
-                    .py(10.0)
-                    .radius(8.0)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_base)
-                    .scroll(rune::ScrollSpec::default())
-                    .child(
-                        text(if s.browser_preview_text.is_empty() {
-                            "Waiting for response…".to_string()
-                        } else {
-                            s.browser_preview_text.clone()
-                        })
-                        .font(type_::MONO_CAPTION)
-                        .color(k.c.text_muted)
-                        .wrap(),
-                    ),
-            )
+            .child(viewport)
             .into()
     };
 
@@ -9866,6 +10565,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
         .w_full()
         .h_full()
         .child(toolbar)
+        .child(engine_bar)
         .child(body)
         .into()
 }
@@ -10075,6 +10775,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
             "codereview" => codereview_surface(s, &k),
             "automations" => automations_surface(s, s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
+            "plugins" => plugins_surface(s, &k),
             "design" => design_surface(s, s.dark_theme, &k),
             "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
@@ -10394,6 +11095,15 @@ fn main() {
         if let Ok(sec) = std::env::var("SYNARA_START_SECTION") {
             if !sec.is_empty() {
                 s.settings_section = sec;
+            }
+        }
+        if let Ok(dock) = std::env::var("SYNARA_OPEN_DOCK") {
+            if !dock.is_empty() {
+                if !s.dock_panes.iter().any(|p| p == &dock) {
+                    s.dock_panes.push(dock.clone());
+                }
+                s.dock_active = dock;
+                s.tour_step = -1;
             }
         }
         if std::env::var("SYNARA_NO_TOUR").as_deref() == Ok("1") {
