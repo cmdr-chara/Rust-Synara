@@ -112,6 +112,8 @@ mod state {
         pub billing_plans: Vec<BillingPlan>,
         pub billing_error: String,
         pub billing_busy: bool,
+        pub sso_busy: bool,
+        pub sso_error: String,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -433,6 +435,8 @@ mod state {
                 billing_plans: Vec::new(),
                 billing_error: String::new(),
                 billing_busy: false,
+                sso_busy: false,
+                sso_error: String::new(),
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),
@@ -1858,6 +1862,7 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                             .child(text("Sign in".to_string()).font(type_::LABEL).color(k.c.bg_base))
                             .on_press(|s: &mut ShellState| {
                                 s.account_popover_open = false;
+                                crate::commands::send(crate::commands::ShellCommand::SignInSso("google".to_string()));
                             }),
                     ),
             )

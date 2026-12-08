@@ -704,27 +704,56 @@ fn account_stage(s: &ShellState, k: &Kit) -> El {
                 .child(el().key("ob-acc-dot").size(6.0, 6.0).radius(9999.0).fill(theme::c("#16a34a")).into())
                 .child(text("Signed in").font(type_::BODY).color(theme::c("#16a34a"))),
         );
-    } else {
+        return c.into();
+    }
+    // upstream SignInPanel: one capsule per SSO provider, a waiting state while the
+    // browser round-trip runs, and the attempt's error below.
+    if s.sso_busy {
         c = c.child(
-            el().key("ob-acc-signin")
+            row().key("ob-acc-wait").h(40.0).px(16.0).gap(8.0).items_center().radius(9999.0)
+                .fill(live_color().alpha(0.08))
+                .border(1.0, live_color().alpha(0.3))
+                .child(el().key("ob-acc-wait-dot").size(6.0, 6.0).radius(9999.0).fill(live_color()).into())
+                .child(text("Waiting for the browser…").font(type_::BODY).color(live_color())),
+        );
+        return c.into();
+    }
+    let mut providers = col().key("ob-acc-providers").w(280.0).gap(8.0).center();
+    for (id, label) in [("google", "Continue with Google"), ("apple", "Continue with Apple"), ("github", "Continue with GitHub")] {
+        let pid = id.to_string();
+        providers = providers.child(
+            el().key(format!("ob-sso-{id}"))
                 .role("button")
-                .label("Sign in")
+                .label(label)
+                .w_full()
                 .h(40.0)
-                .px(16.0)
                 .center()
                 .radius(9999.0)
-                .fill(k.c.text_base)
-                .child(text("Sign in").font(type_::LABEL_MEDIUM).color(k.c.bg_base))
-                .on_press(|s: &mut ShellState| go_next(s)),
-        )
-        .child(
-            text("Links this Mac to your iPhone — your agents, repositories and commands stay local.")
-                .wrap()
-                .w(380.0)
-                .font(type_::UI_SM)
-                .color(k.c.text_muted),
+                .fill(if id == "google" { k.c.text_base } else { k.c.layer_02 })
+                .border(1.0, k.c.border_base)
+                .child(text(label).font(type_::LABEL_MEDIUM).color(if id == "google" { k.c.bg_base } else { k.c.text_base }))
+                .on_press(move |_s: &mut ShellState| {
+                    crate::commands::send(crate::commands::ShellCommand::SignInSso(pid.clone()));
+                }),
         );
     }
+    c = c.child(providers);
+    if !s.sso_error.is_empty() {
+        c = c.child(
+            text(s.sso_error.clone())
+                .wrap()
+                .w(360.0)
+                .font(type_::UI_SM)
+                .color(theme::c("#dc2626")),
+        );
+    }
+    c = c.child(
+        text("Links this Mac to your iPhone — your agents, repositories and commands stay local.")
+            .wrap()
+            .w(380.0)
+            .font(type_::UI_SM)
+            .color(k.c.text_muted),
+    );
     c.into()
 }
 

@@ -46,6 +46,7 @@ pub enum ShellCommand {
     FetchBillingStatus,
     BillingCheckout(String),
     BillingPortal,
+    SignInSso(String),
     CanvasList,
     CanvasGet(String),
     CanvasSaveLayout(serde_json::Value),
@@ -858,6 +859,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::FetchBillingStatus => fetch_billing_status(&client, &handle),
                 ShellCommand::BillingCheckout(interval) => billing_redirect(&client, &handle, "account.billingCheckout", json!({ "interval": interval }), "Opened checkout in browser"),
                 ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
+                ShellCommand::SignInSso(provider) => sign_in_sso(&client, &handle, provider),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -1431,6 +1433,61 @@ fn fetch_billing_status(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             });
         }
     }
+}
+
+
+/// Full upstream SSO sign-in flow (components/account/SignInDialog.tsx handleSso):
+/// begin the attempt, open the provider page in the browser, block on completion,
+/// then re-check the authoritative status before surfacing any error.
+fn sign_in_sso(client: &Arc<Client>, handle: &AppHandle<ShellState>, provider: String) {
+    handle.update(|s, _tx| {
+        s.sso_busy = true;
+        s.sso_error.clear();
+    });
+    let outcome: Result<(), String> = (|| {
+        let begin = client
+            .call_result("account.beginSso", json!({ "provider": provider }))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Failed to start sign-in".to_string())?;
+        let sso_id = begin.get("ssoId").and_then(Value::as_str).unwrap_or_default().to_string();
+        let url = begin.get("authorizeUrl").and_then(Value::as_str).unwrap_or_default().to_string();
+        if sso_id.is_empty() || url.is_empty() {
+            return Err("Failed to start sign-in".to_string());
+        }
+        let _ = client.call_result("account.openVerificationUrl", json!({ "url": url }));
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+        }
+        client
+            .call_result("account.completeSso", json!({ "ssoId": sso_id }))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    // a slow provider can push the grant past the RPC timeout while the session
+    // still lands: the authoritative status decides before any error is shown.
+    let status = client
+        .call_result("account.status", json!({}))
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("state").and_then(|x| x.as_str()).map(|x| x.to_string()))
+        .unwrap_or_default();
+    let signed_in = !status.is_empty() && status != "signed-out";
+    handle.update(move |s, _tx| {
+        s.sso_busy = false;
+        if signed_in {
+            s.account_state = status.clone();
+            s.sso_error.clear();
+            // signed in on the account step: upstream swaps in the pair step.
+            if s.onboarding_step == 4 {
+                s.onboarding_step = 5;
+            }
+        } else {
+            s.sso_error = match &outcome {
+                Err(e) if !e.is_empty() => e.clone(),
+                _ => "Sign-in did not finish. Try again.".to_string(),
+            };
+        }
+    });
 }
 
 fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &str, payload: Value, ok_msg: &str) {
