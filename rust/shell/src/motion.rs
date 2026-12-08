@@ -60,14 +60,16 @@ pub fn sidebar_surface_enter(el: El) -> El {
         .transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT)
 }
 
-/// Apply upstream `POPOVER_ENTER_MOTION_CLASS` (scale 0.98 + opacity + 4px, 160ms/110ms).
+/// Apply upstream `POPOVER_ENTER_MOTION_CLASS` (scale 0.98 + opacity + 4px, 160ms/110ms)
+/// plus frosted-glass GPU backdrop blur over underlying content.
 pub fn popover_motion(el: El) -> El {
-    el.transition(
-        Transition::scale(0.98)
-            .combined(Transition::offset(0.0, 4.0))
-            .combined(Transition::opacity()),
-    )
-    .transition_motion(
+    el.backdrop_blur(14.0)
+        .transition(
+            Transition::scale(0.98)
+                .combined(Transition::offset(0.0, 4.0))
+                .combined(Transition::opacity()),
+        )
+        .transition_motion(
         Curve::tween(0.16, Easing::EASE_OUT),
         Curve::tween(0.11, Easing::EASE_IN),
     )

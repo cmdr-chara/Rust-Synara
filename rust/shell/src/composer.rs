@@ -151,7 +151,8 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
         .py(4.0)
         .gap(2.0)
         .radius(10.0)
-        .fill(t.card)
+        .fill(t.card.alpha(0.86))
+        .backdrop_blur(14.0)
         .border(1.0, t.border);
     for (idx, (label, insert)) in items.into_iter().enumerate() {
         let ins = insert.clone();

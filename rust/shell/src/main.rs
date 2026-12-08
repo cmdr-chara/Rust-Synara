@@ -1123,9 +1123,18 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
         }
         list = list.child(sub);
     }
-    col().key("sidebar")
+    let mut panel = col().key("sidebar")
         .w(240.0)
-        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" }))
+        .h_full();
+    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    panel = if translucent_sidebar_on(s) {
+        panel
+            .fill(sidebar_bg.alpha(0.76))
+            .system_material(rune::SystemMaterial::Sidebar)
+    } else {
+        panel.fill(sidebar_bg)
+    };
+    panel
         .child(
             row().key("sidebar-header-spaces")
                 .padding(space::S3)
@@ -1319,12 +1328,20 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     }
     let sidebar_border = crate::theme::c(if s.dark_theme { "#2a2a2a" } else { "#e0e0e0" });
     let sidebar_icon_muted = crate::theme::c(if s.dark_theme { "#6f6f6f" } else { "#71717a" });
-    col().key("sidebar")
+    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let mut panel = col().key("sidebar")
         .w(256.0)
         .h_full()
-        .fill(crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" }))
         .corners([10.0, 0.0, 0.0, 0.0])
-        .border_sides([1.0, 1.0, 0.0, 0.0], sidebar_border)
+        .border_sides([1.0, 1.0, 0.0, 0.0], sidebar_border);
+    panel = if translucent_sidebar_on(s) {
+        panel
+            .fill(sidebar_bg.alpha(0.76))
+            .system_material(rune::SystemMaterial::Sidebar)
+    } else {
+        panel.fill(sidebar_bg)
+    };
+    panel
         .child(
             row().key("sidebar-header")
                 .px(16.0)
@@ -1451,8 +1468,14 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         .pt(9.5)
         .pb(8.0)
         .gap(5.5)
-        .items_center()
-        .fill(chrome_bg);
+        .items_center();
+    strip = if translucent_sidebar_on(s) {
+        strip
+            .fill(chrome_bg.alpha(0.78))
+            .system_material(rune::SystemMaterial::Sidebar)
+    } else {
+        strip.fill(chrome_bg)
+    };
     // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
     // bottom cluster: help, account.
     let top: [&'static rune::Icon; 9] = [
@@ -1748,12 +1771,14 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
+    let bar_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
     let mut bar = row().key("tab-bar")
         .w_full()
         .h(44.0)
         .pr(12.0)
         .gap(4.0)
         .items_center()
+        .fill(bar_bg)
         .child(
             el().key("sidebar-toggle-slot")
                 .w(50.0)
@@ -5523,10 +5548,18 @@ col().key("synbot-sidebar")
         .child(main)
         .into()
 }
+fn translucent_sidebar_on(s: &ShellState) -> bool {
+    s.settings_toggles
+        .get("translucent-sidebar")
+        .copied()
+        .unwrap_or(true)
+}
+
 fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     // upstream defaults visible in the Layout reference capture.
     let mut m = std::collections::HashMap::new();
     for (k, v) in [
+        ("translucent-sidebar", true),
         ("env-open-default", true),
         ("env-subagents", true), ("env-usage", true),
         ("env-repository", true), ("env-pull-request", true),
@@ -5590,13 +5623,21 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             ("about", "About", "Version and releases.", &crate::central_icons::CI_CIRCLE_INFO, false),
         ]),
     ];
+    let settings_nav_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
     let mut nav = col().key("settings-nav")
         .w(220.0)
         .h_full()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .px(10.0)
         .py(12.0)
-        .gap(2.0)
+        .gap(2.0);
+    nav = if translucent_sidebar_on(s) {
+        nav.fill(settings_nav_bg.alpha(0.76))
+            .system_material(rune::SystemMaterial::Sidebar)
+    } else {
+        nav.fill(settings_nav_bg)
+    };
+    nav = nav
         .child(
             el().key("settings-title")
                 .w_full()
@@ -6186,6 +6227,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(color_capsule("sr-cap-fg", "Foreground", if s_dark_theme { "#F5F5F5" } else { "#000000" }, true, k))
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
+                    tog("translucent-sidebar", "Translucent sidebar", "Blend the sidebar with the desktop wallpaper using native system vibrancy."),
                     seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
                     tog("bg-intensity-on", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
                     tog("trail-sound", "Message trail sound", "Make the message marks on the left of long threads play a soft tick as they pass."),
@@ -9862,7 +9904,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
     col().key("root")
         .w_full()
         .h_full()
-        .fill(chrome)
+        .fill(if translucent_sidebar_on(s) { rune::Color::TRANSPARENT } else { chrome })
         .child(tab_bar(s, &k))
         .child(
             row().key("body")
@@ -10125,7 +10167,14 @@ fn main() {
         }
         false
     }
-    let app = App::new(spec).on_key_capture(app_keys);
+    let win_opts = rune::WindowOptions {
+        transparent: true,
+        ..Default::default()
+    };
+    let app = App::new(spec)
+        .window_options(win_opts)
+        .prewarm_effects(true)
+        .on_key_capture(app_keys);
     let handle = app.handle();
     let app = app.init(move || {
         bridge::start(handle.clone());

@@ -742,3 +742,41 @@ fn transcript_tail_window_bounds_2000_messages() {
     assert!(rt.presented("msg-1999").is_some());
     assert!(rt.presented("msg-0").is_none());
 }
+
+#[test]
+fn translucent_sidebar_material_and_appearance_toggle() {
+    let mut s = crate::state::ShellState::default();
+    assert!(crate::translucent_sidebar_on(&s));
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("sidebar").is_some());
+    assert!(
+        !rt.system_materials().is_empty(),
+        "translucent sidebar must register SystemMaterial::Sidebar rects"
+    );
+
+    let mut s_set = crate::state::ShellState::default();
+    s_set.dark_theme = true;
+    s_set.tour_step = -1;
+    s_set.surface = "settings".into();
+    s_set.settings_section = "appearance".into();
+    let mut rt_set = rune::Runtime::new(s_set, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt_set.frame(0.0);
+    assert!(rt_set.presented("at-translucent-sidebar").is_some());
+    assert!(!rt_set.system_materials().is_empty());
+
+    let mut s_off = crate::state::ShellState::default();
+    s_off.dark_theme = true;
+    s_off.tour_step = -1;
+    s_off.settings_toggles.insert("translucent-sidebar".into(), false);
+    assert!(!crate::translucent_sidebar_on(&s_off));
+    let mut rt_off = rune::Runtime::new(s_off, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt_off.frame(0.0);
+    assert!(
+        rt_off.system_materials().is_empty(),
+        "opaque sidebar mode must not register system materials"
+    );
+}
