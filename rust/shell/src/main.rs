@@ -15,6 +15,7 @@ mod picker;
 mod theme;
 mod type_scale;
 mod tour;
+mod onboarding;
 mod inbox_slots;
 mod hero_scene;
 mod visuals;
@@ -54,6 +55,27 @@ fn tour_seen() -> bool {
 
 pub(crate) fn mark_tour_seen() {
     let p = tour_marker_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(p, b"1");
+}
+
+fn onboarding_marker_path() -> std::path::PathBuf {
+    let home = std::env::var("SYNARA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".synara")
+        });
+    home.join("onboarding-seen")
+}
+
+fn onboarding_seen() -> bool {
+    onboarding_marker_path().exists()
+}
+
+pub(crate) fn mark_onboarding_seen() {
+    let p = onboarding_marker_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -254,6 +276,7 @@ mod state {
         pub dark_theme: bool,
         pub theme_mode: String,
         pub tour_step: i32,
+        pub onboarding_step: i32,
         pub transcript_visible_limit: usize,
     }
 
@@ -579,6 +602,7 @@ mod state {
                 dark_theme: crate::system_dark_mode(),
                 theme_mode: "system".to_string(),
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
+                onboarding_step: if crate::onboarding_seen() { -1 } else { 0 },
                 transcript_visible_limit: 80,
             }
         }
@@ -9774,7 +9798,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_w, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
+    let onboarding = onboarding::onboarding_overlay(s, &k, win_w, win_h);
+    return rune_kit::root(app_shell(s, &k, win_w, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename, onboarding]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
