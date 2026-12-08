@@ -109,6 +109,12 @@ pub struct ModManifest {
     pub dock_pane_title: Option<String>,
     #[serde(default)]
     pub dock_pane_body: Option<String>,
+    /// Optional relative path to a sandboxed WebAssembly module (e.g. "mod.wasm").
+    #[serde(default)]
+    pub wasm_entry: Option<String>,
+    /// Optional Claude Code JS/TS hook modules discovered via `.claude-plugin` / `hooks/hooks.json`.
+    #[serde(default)]
+    pub claude_hook_modules: Vec<String>,
 }
 
 fn default_author() -> String {
@@ -361,6 +367,8 @@ pub fn builtin_manifests() -> Vec<ModManifest> {
             composer_band_text: None,
             dock_pane_title: None,
             dock_pane_body: None,
+            wasm_entry: None,
+            claude_hook_modules: vec![],
         },
         ModManifest {
             id: "blast-radius".to_string(),
@@ -385,6 +393,8 @@ pub fn builtin_manifests() -> Vec<ModManifest> {
             composer_band_text: None,
             dock_pane_title: None,
             dock_pane_body: None,
+            wasm_entry: None,
+            claude_hook_modules: vec![],
         },
     ]
 }
@@ -445,6 +455,11 @@ fn discover_disk_manifests() -> Vec<(ModManifest, String)> {
             if let Some(m) = parse_manifest_file(&direct) {
                 found.push((m, direct.display().to_string()));
             }
+            continue;
+        }
+        // Claude Code plugin bridge: `.claude-plugin/plugin.json` + `hooks/hooks.json`
+        if let Some(bridged) = crate::mods_wasm::bridge_claude_plugin_dir(&path) {
+            found.push((bridged, path.display().to_string()));
             continue;
         }
         // Versioned layout: mods/<id>/<version>/mod.json
@@ -587,6 +602,36 @@ fn mod_has_active_cap(m: &ModSummary, cap: ModCapability) -> bool {
         && m.approved_capabilities.contains(&cap)
 }
 
+fn resolve_safe_wasm_path(m: &ModSummary) -> Option<PathBuf> {
+    let entry = m.manifest.wasm_entry.as_deref()?;
+    let rel = Path::new(entry);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let src = Path::new(&m.source);
+    let base_dir = if src.is_file() { src.parent()? } else { src };
+    let candidate = base_dir.join(rel);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn persist_wasm_kv_if_dirty(mod_id: &str, updated: Option<BTreeMap<String, Value>>) {
+    let Some(next) = updated else {
+        return;
+    };
+    let _guard = lock_state();
+    let mut kv = read_kv_file();
+    kv.entries.insert(mod_id.to_string(), next);
+    let _ = write_kv_file(&kv);
+}
+
 /// Evaluate `before_tool_call` hooks across all enabled mods with `hook.tool_call`.
 pub fn evaluate_tool_call(tool_name: &str, args: &Value) -> ToolDecision {
     let mods = list_mods();
@@ -603,6 +648,28 @@ pub fn evaluate_tool_call(tool_name: &str, args: &Value) -> ToolDecision {
     for m in &mods {
         if !mod_has_active_cap(m, ModCapability::HookToolCall) {
             continue;
+        }
+        if let Some(wasm_path) = resolve_safe_wasm_path(m) {
+            let allow_kv = mod_has_active_cap(m, ModCapability::StateKv);
+            let mod_kv = kv.entries.get(&m.manifest.id).cloned().unwrap_or_default();
+            let input = json!({ "toolName": tool_name, "args": args });
+            if let Ok(out) = crate::mods_wasm::call_wasm_hook(
+                &wasm_path,
+                "synara_before_tool_call",
+                &input,
+                allow_kv,
+                mod_kv,
+                crate::mods_wasm::DEFAULT_FUEL_BUDGET,
+            ) {
+                persist_wasm_kv_if_dirty(&m.manifest.id, out.updated_kv);
+                if let Some(val) = out.value {
+                    if let Ok(decision) = serde_json::from_value::<ToolDecision>(val) {
+                        if !matches!(decision, ToolDecision::Allow) {
+                            return decision;
+                        }
+                    }
+                }
+            }
         }
         let strict_mode = kv
             .entries
@@ -914,6 +981,48 @@ pub fn evaluate_ui(ctx: &UiContext) -> Vec<SlotRender> {
                 }
             }
             _ => {
+                // Sandboxed WASM UI evaluation (`synara_evaluate_ui`) for disk mods.
+                if let Some(wasm_path) = resolve_safe_wasm_path(m) {
+                    let allow_kv = mod_has_active_cap(m, ModCapability::StateKv);
+                    let mod_kv = kv.entries.get(&m.manifest.id).cloned().unwrap_or_default();
+                    let input = serde_json::to_value(ctx).unwrap_or_else(|_| json!({}));
+                    if let Ok(out) = crate::mods_wasm::call_wasm_hook(
+                        &wasm_path,
+                        "synara_evaluate_ui",
+                        &input,
+                        allow_kv,
+                        mod_kv,
+                        crate::mods_wasm::DEFAULT_FUEL_BUDGET,
+                    ) {
+                        persist_wasm_kv_if_dirty(&m.manifest.id, out.updated_kv);
+                        if let Some(val) = out.value {
+                            if let Ok(wasm_slots) = serde_json::from_value::<Vec<SlotRender>>(val) {
+                                for sr in wasm_slots {
+                                    let allowed = match sr.slot.as_str() {
+                                        "composer.band" => {
+                                            mod_has_active_cap(m, ModCapability::UiComposerBand)
+                                        }
+                                        "dock.pane" => {
+                                            mod_has_active_cap(m, ModCapability::UiDockPane)
+                                        }
+                                        "status.badge" => {
+                                            mod_has_active_cap(m, ModCapability::UiStatusBadge)
+                                        }
+                                        _ => false,
+                                    };
+                                    if allowed {
+                                        renders.push(SlotRender {
+                                            mod_id: m.manifest.id.clone(),
+                                            mod_name: m.manifest.name.clone(),
+                                            slot: sr.slot,
+                                            root: sr.root,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Generic declarative slots for third-party disk mods.
                 if let Some(band) = &m.manifest.composer_band_text {
                     if mod_has_active_cap(m, ModCapability::UiComposerBand) {
@@ -1344,6 +1453,169 @@ mod tests {
             .unwrap();
             assert_eq!(slash["handled"], json!(true));
             assert!(slash["message"].as_str().unwrap().contains("50%"));
+        });
+    }
+
+    #[test]
+    fn wasm_mod_blocks_tool_call_and_renders_ui_slot() {
+        with_isolated_home(|home| {
+            let mod_dir = home.join("mods").join("wasm-guard");
+            std::fs::create_dir_all(&mod_dir).unwrap();
+
+            let block_json = r#"{"decision":"block","mod_id":"wasm-guard","reason":"Blocked from WASM sandbox","rule_id":"wasm-deny"}"#;
+            let ui_json = r#"[{"modId":"wasm-guard","modName":"WASM Guard","slot":"composer.band","root":{"kind":"badge","label":"WASM Active","tone":"accent"}}]"#;
+
+            let wat_src = format!(
+                r#"(module
+                  (memory (export "memory") 1)
+                  (data (i32.const 1024) "{block_esc}")
+                  (data (i32.const 2048) "{ui_esc}")
+                  (func (export "synara_alloc") (param $len i32) (result i32)
+                    (i32.const 4096))
+                  (func (export "synara_before_tool_call") (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                      (i64.shl (i64.const 1024) (i64.const 32))
+                      (i64.const {block_len})))
+                  (func (export "synara_evaluate_ui") (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                      (i64.shl (i64.const 2048) (i64.const 32))
+                      (i64.const {ui_len})))
+                )"#,
+                block_esc = block_json.replace('"', "\\\""),
+                ui_esc = ui_json.replace('"', "\\\""),
+                block_len = block_json.len(),
+                ui_len = ui_json.len(),
+            );
+            let wasm_bytes = wat::parse_str(&wat_src).expect("compile WAT to WASM");
+            std::fs::write(mod_dir.join("mod.wasm"), wasm_bytes).unwrap();
+
+            let manifest = json!({
+                "id": "wasm-guard",
+                "name": "WASM Guard",
+                "version": "1.0.0",
+                "description": "Sandboxed WASM tool guard + composer band",
+                "capabilities": ["hook.tool_call", "ui.composer_band"],
+                "wasmEntry": "mod.wasm"
+            });
+            std::fs::write(
+                mod_dir.join("mod.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+
+            // Disabled by default until approved.
+            assert!(matches!(
+                evaluate_tool_call("bash", &json!({ "command": "echo hi" })),
+                ToolDecision::Allow
+            ));
+
+            set_mod_enabled(
+                "wasm-guard",
+                true,
+                Some(vec![
+                    ModCapability::HookToolCall,
+                    ModCapability::UiComposerBand,
+                ]),
+            )
+            .unwrap();
+
+            // Now WASM hook blocks and UI renders composer.band.
+            let dec = evaluate_tool_call("bash", &json!({ "command": "echo hi" }));
+            assert!(matches!(
+                dec,
+                ToolDecision::Block { ref mod_id, ref rule_id, .. }
+                    if mod_id == "wasm-guard" && rule_id == "wasm-deny"
+            ));
+            let slots = evaluate_ui(&UiContext::default());
+            assert!(slots
+                .iter()
+                .any(|s| s.mod_id == "wasm-guard" && s.slot == "composer.band"));
+        });
+    }
+
+    #[test]
+    fn wasm_mod_infinite_loop_is_killed_by_fuel_budget() {
+        with_isolated_home(|home| {
+            let wasm_path = home.join("loop.wasm");
+            let wat_src = r#"(module
+              (memory (export "memory") 1)
+              (func (export "synara_alloc") (param i32) (result i32) (i32.const 1024))
+              (func (export "synara_before_tool_call") (param i32) (param i32) (result i64)
+                (loop $l (br $l))
+                (i64.const 0))
+            )"#;
+            let wasm_bytes = wat::parse_str(wat_src).unwrap();
+            std::fs::write(&wasm_path, wasm_bytes).unwrap();
+
+            let err = crate::mods_wasm::call_wasm_hook(
+                &wasm_path,
+                "synara_before_tool_call",
+                &json!({}),
+                false,
+                BTreeMap::new(),
+                10_000,
+            )
+            .err()
+            .expect("infinite loop must trap on fuel exhaustion");
+            assert!(
+                err.contains("fuel") || err.contains("trap"),
+                "unexpected error: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn claude_code_hooks_plugin_bridges_safely_disabled_by_default() {
+        with_isolated_home(|home| {
+            let plugin_dir = home.join("mods").join("prod-shield");
+            std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+            std::fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
+            std::fs::write(
+                plugin_dir.join(".claude-plugin").join("plugin.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "name": "prod-shield",
+                    "displayName": "Prod Shield",
+                    "version": "0.2.0",
+                    "description": "Blocks kubectl delete prod"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                plugin_dir.join("hooks").join("hooks.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "modules": ["./register.js"],
+                    "hooks": {
+                        "PreToolUse": [{
+                            "matcher": "kubectl\\s+delete\\s+.*prod",
+                            "description": "Refuse deleting production Kubernetes resources"
+                        }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let listed = list_mods();
+            let bridged = listed
+                .iter()
+                .find(|m| m.manifest.id == "claude-prod-shield")
+                .expect("Claude Code plugin bridged");
+            assert!(!bridged.enabled, "bridged plugin must start disabled");
+            assert_eq!(bridged.manifest.claude_hook_modules, vec!["./register.js"]);
+
+            set_mod_enabled(
+                "claude-prod-shield",
+                true,
+                Some(vec![ModCapability::HookToolCall]),
+            )
+            .unwrap();
+
+            let dec = evaluate_tool_call("bash", &json!({ "command": "kubectl delete pod prod-api" }));
+            assert!(matches!(
+                dec,
+                ToolDecision::AskUser { ref mod_id, .. } if mod_id == "claude-prod-shield"
+            ));
         });
     }
 }

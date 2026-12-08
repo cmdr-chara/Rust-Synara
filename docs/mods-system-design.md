@@ -1,6 +1,6 @@
 # Synara Mods system design
 
-Status: Phase 1–2 implemented (`rust/app/src/mods.rs`, `rust/shell/src/mods_ui.rs`); Phase 3 (WASM Component Model sandbox) designed and staged.
+Status: Phase 1–3 implemented (`rust/app/src/mods.rs`, `rust/app/src/mods_wasm.rs`, `rust/shell/src/mods_ui.rs`).
 
 ## Relationship to content packages
 
@@ -63,6 +63,11 @@ Built-in reference mods shipped out of the box (opt-in or toggleable in *Plugins
 1. **`token-weather`**: renders a live context-window forecast strip in `composer.band` + breakdown in `dock.pane` and provides `/weather`.
 2. **`blast-radius`**: inspects shell/destructive tool calls (`rm -rf`, `git push --force`, `git reset --hard`, `DROP TABLE`, etc.) in `before_tool_call`, surfaces risky calls with `AskUser` / `Block`, and provides `/blast`.
 
-## Phase 3: WASM Component Model (`wasmtime`)
+## Phase 3: Fuel-metered WASM sandbox (`wasmi`) & Claude Code bridge
 
-Phase 3 adds a `wasmtime` Component Model host in `rust/app` with WASI capability enforcement (deny-by-default FS/net/env, fuel/epoch timeout per hook call) and a bridge for Claude Code `hooks/hooks.json` plugins.
+`rust/app/src/mods_wasm.rs` runs disk mods declaring `"wasmEntry": "mod.wasm"` inside a pure-Rust `wasmi` sandbox:
+
+- **Deny-by-default**: zero WASI filesystem, network, env, or process imports; only capability-checked `synara::kv_get`, `synara::kv_set`, and `synara::log`.
+- **Resource limits**: hard `4 MiB` linear memory cap (`StoreLimits`) + deterministic CPU fuel budget (`DEFAULT_FUEL_BUDGET = 2_000_000`) that kills runaway/infinite-loop hooks immediately.
+- **Guest ABI**: exports `memory`, `synara_alloc(len: i32) -> i32`, and any subset of `synara_before_tool_call`, `synara_evaluate_ui`, `synara_run_slash`, `synara_dispatch_action` returning packed `(ptr << 32) | len` UTF-8 JSON.
+- **Claude Code bridge**: plugin directories under `<synara-home>/mods/` containing `.claude-plugin/plugin.json` and/or `hooks/hooks.json` are automatically bridged into capability-gated manifests (disabled by default until approved).
