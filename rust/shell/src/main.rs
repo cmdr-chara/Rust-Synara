@@ -1647,7 +1647,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         })
         .child(list);
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("sidebar-vibrant", 256.0, s.dark_theme, [10.0, 0.0, 0.0, 0.0], panel_el)
+        wrap_vibrant_sidebar("sidebar-vibrant", 256.0, s.dark_theme, [0.0; 4], panel_el)
     } else {
         panel_el
     }
@@ -1929,13 +1929,13 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // and right-aligned bottom/right dock toggles.
     let bar_bg = crate::theme::c(if s.dark_theme { "#141515" } else { "#f9f9fa" });
     let vibrant = translucent_sidebar_on(s);
-    let traffic_pad = if cfg!(target_os = "macos") { 76.0 } else { 0.0 };
+    // Electron desktopChrome.ts: MAC_DESKTOP_TOP_BAR_TRAFFIC_LIGHT_GUTTER_CSS_PX = 90.
+    let traffic_pad = if cfg!(target_os = "macos") { 90.0 } else { 0.0 };
     let left_toggle = row().key("sidebar-toggle-slot")
         .pl(traffic_pad)
-        .w(traffic_pad + 38.0)
+        .w(traffic_pad + 32.0)
         .h_full()
         .items_center()
-        .justify_center()
         .child(
             el().key("sidebar-toggle")
                 .role("button")
@@ -1953,7 +1953,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     } else if s.surface == "settings" {
         270.0
     } else {
-        (traffic_pad + 38.0).max(50.0)
+        (traffic_pad + 32.0).max(50.0)
     };
     let mut left_strip = row().key("tab-bar-left")
         .w(left_w)
@@ -11177,7 +11177,15 @@ fn main() {
         transparent: true,
         ..Default::default()
     };
+    // Match Electron desktopChrome.ts: CHAT_SURFACE_HEADER_HEIGHT_PX = 44,
+    // MAC_TRAFFIC_LIGHT_INSET_X_PX = 16, y = 44 / 2 - 7 = 15 so traffic lights
+    // and sidebar-toggle share the exact same vertical center (22px).
     let app = App::new(spec)
+        .chrome(rune::Chrome {
+            full_size_content: true,
+            traffic_lights: Some((16.0, 15.0)),
+            drag_regions: false,
+        })
         .window_options(win_opts)
         .color_scheme(if system_dark_mode() {
             rune::ColorScheme::Dark
