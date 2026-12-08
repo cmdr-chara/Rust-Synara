@@ -1604,26 +1604,22 @@ fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return;
     }
-    let (tx_eng, rx_eng) = channel();
+    let (tx_tid, rx_tid) = channel();
     handle.update(move |s, _tx| {
-        let _ = tx_eng.send((
-            s.browser_engine.clone(),
-            s.selected_thread.clone().unwrap_or_else(|| "default".into()),
-        ));
+        let _ = tx_tid.send(s.selected_thread.clone().unwrap_or_else(|| "default".into()));
     });
-    let (engine, thread_id) = rx_eng
-        .recv()
-        .unwrap_or_else(|_| ("obscura".into(), "default".into()));
+    let thread_id = rx_tid.recv().unwrap_or_else(|_| "default".into());
 
-    if (engine == "obscura" || engine == "ego-lite") && browserhost_rs::cdp::cdp_available() {
+    // Exposed dock/sidebar browser always uses Ego Lite (visible Chrome CDP);
+    // Obscura is reserved for headless agent automation; WKWebView/HTTP is automatic fallback.
+    if browserhost_rs::cdp::cdp_available() {
         let rt = cdp_runtime();
-        let backend = engine.clone();
         let u = url.clone();
         let tid = thread_id.clone();
         let cdp_res = rt.block_on(async move {
             let opened = browserhost_rs::cdp::call_cdp_tool(
                 "browser_open",
-                &json!({ "url": u, "backend": backend }),
+                &json!({ "url": u, "backend": "ego-lite" }),
                 Some(&tid),
             )
             .await?;
@@ -1634,7 +1630,7 @@ fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
                 .to_string();
             let shot = browserhost_rs::cdp::call_cdp_tool(
                 "browser_screenshot",
-                &json!({ "backend": backend }),
+                &json!({ "backend": "ego-lite" }),
                 Some(&tid),
             )
             .await
@@ -1647,22 +1643,17 @@ fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
         });
         match cdp_res {
             Ok((title, pixels)) => {
-                let label = if engine == "ego-lite" { "Ego Lite (visible CDP)" } else { "Obscura (headless CDP)" };
-                let preview = if engine == "ego-lite" {
-                    format!("Live Chrome window open via Ego Lite CDP at {url}")
-                } else {
-                    format!("Rendered live via Obscura headless Chrome CDP at {url}")
-                };
+                let preview = format!("Live Ego Lite browser session at {url}");
                 handle.update(move |s, _tx| {
                     s.browser_title = if title.is_empty() { url.clone() } else { title };
-                    s.browser_status = format!("{label} · connected");
+                    s.browser_status = "Ego Lite · connected".into();
                     s.browser_preview_text = preview;
                     s.browser_frame = pixels;
                 });
                 return;
             }
             Err(err) => {
-                let fallback_note = format!("CDP ({engine}) unavailable ({err}); falling back to HTTP preview.");
+                let fallback_note = format!("Ego Lite unavailable ({err}); falling back to WKWebView preview.");
                 handle.update(move |s, _tx| {
                     s.browser_status = fallback_note;
                     s.browser_frame = None;

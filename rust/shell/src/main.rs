@@ -412,7 +412,7 @@ mod state {
                 browser_title: String::new(),
                 browser_status: String::new(),
                 browser_preview_text: String::new(),
-                browser_engine: "obscura".into(),
+                browser_engine: "ego-lite".into(),
                 browser_frame: None,
                 collapsed_projects: Vec::new(),
                 projects_sort_alpha: false,
@@ -6617,7 +6617,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -7331,41 +7331,15 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 },
                 Err(_) => "Unavailable".to_string(),
             };
-            let cur_eng = s_browser_engine.to_string();
-            let mut eng_pills = row().key("sb-comp-eng-pills").gap(6.0).items_center();
-            for (eid, elabel) in [("obscura", "Obscura"), ("ego-lite", "Ego Lite"), ("webview", "WKWebView")] {
-                let active = cur_eng == eid;
-                let ev = eid.to_string();
-                eng_pills = eng_pills.child(
-                    el().key(format!("sb-comp-eng-{eid}"))
-                        .role("button")
-                        .label(elabel)
-                        .px(9.0)
-                        .py(4.0)
-                        .radius(6.0)
-                        .fill(if active { crate::theme::c("#0169cc").alpha(0.22) } else { k.c.layer_02 })
-                        .border(1.0, if active { crate::theme::c("#0169cc") } else { k.c.border_base })
-                        .child(text(elabel).font(type_::MONO_CAPTION).color(if active { k.c.text_base } else { k.c.text_muted }))
-                        .on_press(move |s: &mut ShellState| {
-                            s.browser_engine = ev.clone();
-                        }),
-                );
-            }
             col().key("sb-computer")
                 .gap(4.0)
-                .child(set_subhead("Browser engines (Obscura & Ego Lite)", k))
+                .child(set_subhead("Browser runtime (Ego Lite & Obscura)", k))
                 .child(set_card("sb-computer-browser", k, vec![
-                    row().key("sb-comp-eng-row")
-                        .w_full()
-                        .py(6.0)
-                        .items_center()
-                        .child(text("Default browser mode").font(type_::LABEL).color(k.c.text_base))
-                        .child(el().key("sb-comp-eng-sp").grow(1.0))
-                        .child(eng_pills)
-                        .into(),
-                    settings_caption("Obscura runs headless Chrome CDP for background automation; Ego Lite opens a visible Chrome CDP window with an isolated Synara profile.", k),
-                    settings_row("Chrome CDP runtime", if cdp_ok { "Ready (Obscura + Ego Lite)" } else { "Chrome not found" }, k),
+                    settings_row("Exposed browser (dock / sidebar)", if cdp_ok { "Ego Lite (Chrome CDP)" } else { "WKWebView (fallback)" }, k),
+                    settings_row("Headless agent browser", if cdp_ok { "Obscura (headless CDP)" } else { "Chrome not found" }, k),
+                    settings_row("Fallback engine", "WKWebView (native macOS)", k),
                     settings_row("Browser credential vault", &vault_summary, k),
+                    settings_caption("Ego Lite is exposed in the sidebar/dock for interactive browsing, Obscura runs headless for agent automation, and WKWebView is used automatically as fallback.", k),
                 ]))
                 .child(set_subhead("Computer control", k))
                 .child(set_card("sb-computer-main", k, vec![
@@ -10406,48 +10380,27 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
         );
 
     let cdp_ok = browserhost_rs::cdp::cdp_available();
-    let mut engine_bar = row().key("dock-browser-engines")
+    let active_engine_label = if cdp_ok { "Ego Lite" } else { "WKWebView fallback" };
+    let engine_bar = row().key("dock-browser-engines")
         .w_full()
         .px(8.0)
         .py(5.0)
         .gap(6.0)
         .items_center()
-        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
-    for (eng_id, eng_label, eng_desc) in [
-        ("obscura", "Obscura", "Headless Chrome CDP"),
-        ("ego-lite", "Ego Lite", "Visible Chrome CDP"),
-        ("webview", "WKWebView", "Native macOS WebView"),
-    ] {
-        let active = s.browser_engine == eng_id;
-        let eid = eng_id.to_string();
-        let active_border = if s.dark_theme { crate::theme::c("#0169cc") } else { crate::theme::c("#0169cc") };
-        let active_fill = crate::theme::c("#0169cc").alpha(if s.dark_theme { 0.22 } else { 0.12 });
-        engine_bar = engine_bar.child(
-            el().key(format!("dock-br-eng-{eng_id}"))
-                .role("button")
-                .label(format!("{eng_label} ({eng_desc})"))
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+        .child(
+            el().key("dock-br-ego-lite")
                 .px(8.0)
-                .py(3.0)
+                .py(2.0)
                 .radius(6.0)
-                .fill(if active { active_fill } else { k.c.layer_01 })
-                .border(1.0, if active { active_border } else { k.c.border_base })
-                .hover_fill(k.c.layer_02)
+                .fill(crate::theme::c("#0169cc").alpha(if s.dark_theme { 0.20 } else { 0.12 }))
+                .border(1.0, crate::theme::c("#0169cc").alpha(0.55))
                 .child(
-                    text(eng_label.to_string())
+                    text(active_engine_label)
                         .font(type_::MONO_CAPTION)
-                        .color(if active { k.c.text_base } else { k.c.text_muted }),
-                )
-                .on_press(move |s: &mut ShellState| {
-                    s.browser_engine = eid.clone();
-                    if !s.browser_current_url.is_empty() {
-                        let u = s.browser_current_url.clone();
-                        s.browser_status = format!("Switching to {eid}…");
-                        crate::commands::send(crate::commands::ShellCommand::BrowserNavigate(u));
-                    }
-                }),
-        );
-    }
-    engine_bar = engine_bar
+                        .color(k.c.text_base),
+                ),
+        )
         .child(el().key("dock-br-eng-sp").grow(1.0))
         .child(
             row().key("dock-br-cdp-dot")
@@ -10460,7 +10413,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                         .fill(if cdp_ok { crate::theme::c("#22c55e") } else { crate::theme::c("#737373") }),
                 )
                 .child(
-                    text(if cdp_ok { "CDP ready" } else { "HTTP only" })
+                    text(if cdp_ok { "Obscura headless ready" } else { "WKWebView fallback" })
                         .font(type_::MONO_CAPTION)
                         .color(k.c.text_faint),
                 ),
@@ -10491,10 +10444,10 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                     }),
             );
         }
-        let engine_hint = match s.browser_engine.as_str() {
-            "ego-lite" => "Ego Lite opens a visible Chromium CDP window with an isolated Synara profile.",
-            "webview" => "WKWebView previews pages and opens the native macOS WebView helper on ↗.",
-            _ => "Obscura renders live pages headlessly via Chromium CDP directly in this pane.",
+        let engine_hint = if cdp_ok {
+            "Ego Lite renders interactive pages via Chrome CDP; Obscura runs headless for background agents."
+        } else {
+            "Chrome CDP unavailable — using WKWebView fallback for page preview."
         };
         col().key("dock-browser-empty")
             .grow(1.0)

@@ -5016,7 +5016,9 @@ fn harness_status_tool(args: &Value, caller_thread: Option<&str>) -> Result<Valu
         },
         "browser": {
             "cdpAvailable": cdp_available,
-            "engines": ["obscura", "ego-lite", "wkwebview"],
+            "headless": "obscura",
+            "exposed": "ego-lite",
+            "fallback": "wkwebview",
         },
         "thread": thread_info,
     }))
@@ -5336,10 +5338,9 @@ mod gateway_scope_tests {
         assert_eq!(status["streaming"]["partialDeltas"], json!(true));
         assert_eq!(status["streaming"]["eventPushNotify"], json!(true));
         assert_eq!(status["streaming"]["asyncForensics"], json!(true));
-        assert_eq!(
-            status["browser"]["engines"],
-            json!(["obscura", "ego-lite", "wkwebview"])
-        );
+        assert_eq!(status["browser"]["headless"], json!("obscura"));
+        assert_eq!(status["browser"]["exposed"], json!("ego-lite"));
+        assert_eq!(status["browser"]["fallback"], json!("wkwebview"));
 
         let err = checkpoint_verify_tool(
             &json!({"threadId": "t1", "outcome": "bogus", "checks": []}),

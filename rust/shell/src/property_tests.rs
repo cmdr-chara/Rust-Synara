@@ -797,9 +797,9 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     });
     let mut rt = rune::Runtime::new(s, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(rt.presented("dock-br-eng-obscura").is_some(), "Obscura engine pill must render");
-    assert!(rt.presented("dock-br-eng-ego-lite").is_some(), "Ego Lite engine pill must render");
-    assert!(rt.presented("dock-br-eng-webview").is_some(), "WKWebView engine pill must render");
+    assert!(rt.presented("dock-br-ego-lite").is_some(), "Ego Lite dock badge must render");
+    assert!(rt.presented("dock-br-eng-obscura").is_none(), "No manual engine switcher pills");
+    assert!(rt.presented("dock-br-eng-webview").is_none(), "WKWebView is automatic fallback only");
     assert!(rt.presented("projchip-host").is_some(), "This computer chip must render");
     assert!(rt.presented("projchip-branch").is_some(), "Git branch chip must render");
     assert!(rt.presented("projchip-mode").is_some(), "Worktree/Local/Temporary chip must render");
@@ -825,7 +825,6 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     sc.settings_section = "computer".into();
     let mut rtc = rune::Runtime::new(sc, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
     rtc.frame(0.0);
-    assert!(rtc.presented("sb-computer-browser").is_some(), "Settings > Computer use browser engines card must render");
-    assert!(rtc.presented("sb-comp-eng-obscura").is_some());
-    assert!(rtc.presented("sb-comp-eng-ego-lite").is_some());
+    assert!(rtc.presented("sb-computer-browser").is_some(), "Settings > Computer use browser runtime card must render");
+    assert!(rtc.presented("sb-comp-eng-obscura").is_none(), "No manual switcher in Settings");
 }
