@@ -1675,21 +1675,21 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     // sponsor banner and the composer, approximating the upstream DOM-measured rects.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
-        let pane_w = 910.0f64;
-        let pane_h = 756.0f64;
+        let pane_w = 1012.0f64;
+        let pane_h = 776.0f64;
         // quiet zones (pane-relative logical px): hero text block, banner, composer card.
         let zones = vec![
             hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
             hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
             hero_scene::QuietZone { left: 76.0, top: 570.0, right: 834.0, bottom: 660.0 },
         ];
-        let accent = if dark { (0xf2, 0x61, 0x2d) } else { (0xc7, 0x46, 0x14) };
+        let accent = if dark { (0x01, 0x69, 0xcc) } else { (0x2e, 0x79, 0xd0) };
         let scene = hero_scene::build_hero_scene_themed(pane_w, pane_h, accent, &zones, dark);
         rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
     })
 }
 
-fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
+fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
     // upstream empty-state: full-bleed dithered temple backdrop, centered logo
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
@@ -1708,50 +1708,9 @@ fn hero(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
         )
         .child(
-            // upstream SponsorLandingBanner: star + support copy, dismissible.
-            row().key("sponsor-banner-row")
-                .w_full()
-                .pt(10.0)
-                .justify_center()
-                .child(
-                    row().key("sponsor-banner")
-                        .role("button")
-                        .label("Support Synara")
-                        .w(360.0)
-                        .px(16.0)
-                        .py(10.0)
-                        .gap(14.0)
-                        .radius(16.0)
-                        .items_center()
-                        .child(
-                            el().key("sponsor-star")
-                                .size(32.0, 32.0)
-                                .center()
-                                .child(rune::icon(&crate::central_icons::CI_STAR, 18.0).color(crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" }))),
-                        )
-                        .child(
-                            col().key("sponsor-text")
-                                .gap(2.0)
-                                .child(
-                                    text("Support Synara".to_string())
-                                        .font(type_::LABEL)
-                                        .color(k.c.text_base),
-                                )
-                                .child(
-                                    text("Explore sponsorships and help fund development".to_string())
-                                        .font(type_::MONO_CAPTION)
-                                        .color(k.c.text_muted),
-                                ),
-                        ),
-                ),
-        )
-        .child(
-            // explicit height: the flex chain does not propagate bounded heights
-            // reliably in real windows, so centering needs a real box. window minus
-            // the 36pt tab strip, sponsor banner (~62) and composer wrap (~112).
+            // explicit height: match Electron empty-chat centering over the temple backdrop.
             col().key("hero-inner")
-                .h((win_h - 280.0).max(120.0))
-                .pt(36.0)
+                .h((win_h - 216.0).max(160.0))
                 .w_full()
                 .center()
                 .child(
@@ -1774,7 +1733,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
-    let bar_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    let bar_bg = crate::theme::c(if s.dark_theme { "#141515" } else { "#f9f9fa" });
     let vibrant = translucent_sidebar_on(s);
     let left_toggle = el().key("sidebar-toggle-slot")
         .w(50.0)
@@ -5589,7 +5548,7 @@ fn wrap_vibrant_sidebar(key: &str, w: f32, dark: bool, corners: [f32; 4], inner:
     let tint = if dark {
         crate::theme::c("#0a0b0b").alpha(0.86)
     } else {
-        crate::theme::c("#f4f4f6").alpha(0.68)
+        crate::theme::c("#ffffff").alpha(0.92)
     };
     el().key(key.to_string())
         .w(w)
@@ -5644,7 +5603,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         ]),
         ("Synara", &[
             ("general", "General", "Defaults for new chats, power, time, and getting started.", &crate::central_icons::CI_SETTINGS_GEAR_4, false),
-            ("appearance", "Appearance", "Visual language.", &crate::central_icons::CI_COLOR_PALETTE, false),
+            ("appearance", "Appearance", "Customize the theme, typography, density, and time format.", &crate::central_icons::CI_COLOR_PALETTE, false),
             ("layout", "Layout", "Sidebar and panels.", &crate::central_icons::CI_LAYOUT_SIDEBAR, false),
             ("chats", "Chats", "Interaction rules.", &crate::central_icons::CI_CHAT_BUBBLES, false),
             ("notifications", "Notifications", "Alerts.", &crate::central_icons::CI_BELL, false),
@@ -5800,17 +5759,27 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                         .items_center()
                         .child(
                             col().key("settings-content")
-                                .w(640.0)
+                                .w(676.0)
                                 .px(24.0)
-                                .py(24.0)
-                                .gap(6.0)
+                                .pt(38.0)
+                                .pb(24.0)
+                                .gap(8.0)
+                                .child(
+                                    row().key("settings-eyebrow")
+                                        .w_full()
+                                        .pb(6.0)
+                                        .gap(5.0)
+                                        .items_center()
+                                        .child(text("Settings for").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(text("This computer").font(type_::MONO_CAPTION).color(k.c.text_base)),
+                                )
                                 .child(
                                     row().key("settings-title-row")
                                         .w_full()
                                         .items_center()
                                         .child(
                                             text(title.to_string())
-                                                .font(rune::TextStyle::new(18.0, 500.0))
+                                                .font(rune::TextStyle::new(22.0, 500.0))
                                                 .color(k.c.text_base),
                                         )
                                         .child(el().key("settings-title-spacer").grow(1.0))
@@ -5837,7 +5806,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                         .font(type_::LABEL)
                                         .color(k.c.text_muted),
                                 )
-                                .child(el().key("settings-gap").h(14.0))
+                                .child(el().key("settings-gap").h(22.0))
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
                                 } else {
@@ -6206,79 +6175,141 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
                     .into()
             };
+            let mode_lc = s_theme_mode.to_ascii_lowercase();
+            let active_slot = if s_dark_theme { "Dark theme" } else { "Light theme" };
+            let sep_color = if s_dark_theme { crate::theme::c("#222222") } else { k.c.border_base };
+            let panel_bg = if s_dark_theme { crate::theme::c("#141414") } else { crate::theme::c("#ffffff") };
+            let preview_bg = if s_dark_theme { crate::theme::c("#111111") } else { crate::theme::c("#f6f7f8") };
+            let accent_hex = "#0169CC";
+            let bg_hex = if s_dark_theme { "#111111" } else { "#FFFFFF" };
+            let fg_hex = if s_dark_theme { "#FCFCFC" } else { "#111111" };
             col().key("sb-appearance")
-                .gap(4.0)
+                .gap(12.0)
                 .child(
-                    text("Theme".to_string()).font(type_::LABEL).color(k.c.text_base),
+                    row().key("sr-theme-head")
+                        .w_full()
+                        .items_center()
+                        .child(el().key("sr-th-l").grow(1.0).child(
+                            text("Theme".to_string()).font(type_::LABEL).color(k.c.text_muted),
+                        ))
+                        .child(rune::icon(&rune_theme_opencode::icons::RESET, 11.0).color(k.c.text_muted)),
                 )
                 .child(
                     row().key("sr-theme-row")
                         .w_full()
-                        .py(8.0)
+                        .pb(6.0)
                         .child(
                             row().key("sr-theme-choices")
-                                .gap(10.0)
-                                .child(theme_thumb("System", s_theme_mode == "system", s_dark_theme, k))
-                                .child(theme_thumb("Light", s_theme_mode == "light", s_dark_theme, k))
-                                .child(theme_thumb("Dark", s_theme_mode == "dark", s_dark_theme, k)),
+                                .gap(16.0)
+                                .child(theme_thumb("System", mode_lc == "system", s_dark_theme, k))
+                                .child(theme_thumb("Light", mode_lc == "light", s_dark_theme, k))
+                                .child(theme_thumb("Dark", mode_lc == "dark", s_dark_theme, k)),
                         )
                         .into(),
                 )
                 .child(
-                    row().key("sr-lighttheme")
+                    col().key("sr-theme-card")
                         .w_full()
-                        .py(8.0)
-                        .items_center()
+                        .radius(12.0)
+                        .fill(panel_bg)
+                        .border(1.0, sep_color)
                         .child(
-                            el().key("sr-lt-l").grow(1.0).child(
-                                text("Light theme".to_string()).font(type_::LABEL).color(k.c.text_base),
-                            ),
+                            col().key("sr-tc-head")
+                                .w_full()
+                                .px(16.0)
+                                .py(14.0)
+                                .gap(10.0)
+                                .child(
+                                    row().key("sr-lighttheme")
+                                        .w_full()
+                                        .items_center()
+                                        .gap(10.0)
+                                        .child(text(active_slot.to_string()).font(type_::LABEL).color(k.c.text_base))
+                                        .child(text("Reset".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(el().key("sr-lt-sp").grow(1.0))
+                                        .child(text("Import".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(text("Copy".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                        .child(
+                                            row().key("sr-lt-preset")
+                                                .w(176.0)
+                                                .h(28.0)
+                                                .px(8.0)
+                                                .gap(8.0)
+                                                .radius(8.0)
+                                                .items_center()
+                                                .fill(preview_bg)
+                                                .border(1.0, sep_color)
+                                                .child(
+                                                    el().key("sr-lt-aa")
+                                                        .size(18.0, 18.0)
+                                                        .radius(9999.0)
+                                                        .fill(crate::theme::c("#0b2440"))
+                                                        .center()
+                                                        .child(text("Aa").font(rune::TextStyle::new(9.0, 600.0)).color(crate::theme::c("#4fa3ff"))),
+                                                )
+                                                .child(text("Codex".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                        ),
+                                )
+                                .child(text("This is the active theme right now.").font(type_::MONO_CAPTION).color(k.c.text_muted))
+                                .child(
+                                    row().key("sr-accent-preview")
+                                        .w_full()
+                                        .px(12.0)
+                                        .py(10.0)
+                                        .radius(10.0)
+                                        .fill(preview_bg)
+                                        .border(1.0, sep_color)
+                                        .items_center()
+                                        .child(
+                                            el().key("sr-ap-l").grow(1.0).child(
+                                                text("Codex".to_string()).font(type_::LABEL).color(k.c.text_base),
+                                            ),
+                                        )
+                                        .child(
+                                            el().key("sr-ap-pill")
+                                                .px(10.0)
+                                                .py(4.0)
+                                                .radius(6.0)
+                                                .fill(crate::theme::c("#0169cc").alpha(0.18))
+                                                .child(text("Accent preview".to_string()).font(type_::MONO_CAPTION).color(crate::theme::c("#3b9eff"))),
+                                        ),
+                                ),
                         )
+                        .child(el().key("sr-tc-d1").w_full().h(1.0).fill(sep_color))
+                        .child(el().key("sr-cap-accent-w").w_full().px(16.0).py(10.0).child(color_capsule("sr-cap-accent", "Accent", accent_hex, true, k)))
+                        .child(el().key("sr-tc-d2").w_full().h(1.0).fill(sep_color))
+                        .child(el().key("sr-cap-bg-w").w_full().px(16.0).py(10.0).child(color_capsule("sr-cap-bg", "Background", bg_hex, s_dark_theme, k)))
+                        .child(el().key("sr-tc-d3").w_full().h(1.0).fill(sep_color))
+                        .child(el().key("sr-cap-fg-w").w_full().px(16.0).py(10.0).child(color_capsule("sr-cap-fg", "Foreground", fg_hex, !s_dark_theme, k)))
+                        .child(el().key("sr-tc-d4").w_full().h(1.0).fill(sep_color))
                         .child(
-                            el().key("sr-lt-import")
-                                .role("button")
-                                .label("Import theme")
-                                .px(10.0)
-                                .py(4.0)
-                                .radius(9999.0)
-                                .border(1.0, k.c.border_base)
-                                .child(text("Import".to_string()).font(type_::LABEL).color(k.c.text_muted)),
-                        )
-                        .child(el().key("sr-lt-gap").w(6.0))
-                        .child(
-                            el().key("sr-lt-copy")
-                                .role("button")
-                                .label("Copy theme")
-                                .px(10.0)
-                                .py(4.0)
-                                .radius(9999.0)
-                                .border(1.0, k.c.border_base)
-                                .child(text("Copy".to_string()).font(type_::LABEL).color(k.c.text_muted)),
+                            row().key("sr-ui-font")
+                                .w_full()
+                                .px(16.0)
+                                .py(12.0)
+                                .items_center()
+                                .child(el().key("sr-uf-l").grow(1.0).child(
+                                    text("UI font".to_string()).font(type_::LABEL).color(k.c.text_base),
+                                ))
+                                .child(
+                                    col().key("sr-uf-r")
+                                        .gap(4.0)
+                                        .child(
+                                            el().key("sr-uf-input")
+                                                .w(176.0)
+                                                .h(30.0)
+                                                .px(10.0)
+                                                .radius(8.0)
+                                                .fill(preview_bg)
+                                                .border(1.0, sep_color)
+                                                .child(row().key("sr-uf-in-r").h_full().items_center().child(
+                                                    text("System default".to_string()).font(type_::LABEL).color(k.c.text_muted),
+                                                )),
+                                        )
+                                        .child(text("Use system UI font is on; theme fonts are not applied.").font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                                ),
                         ),
                 )
-                .child(settings_caption("System is currently using this light slot.", k))
-                .child(
-                    row().key("sr-accent-preview")
-                        .w_full()
-                        .py(8.0)
-                        .items_center()
-                        .child(
-                            el().key("sr-ap-l").grow(1.0).child(
-                                text("Synara".to_string()).font(type_::LABEL).color(k.c.text_base),
-                            ),
-                        )
-                        .child(
-                            el().key("sr-ap-pill")
-                                .px(10.0)
-                                .py(3.0)
-                                .radius(9999.0)
-                                .border(1.0, k.c.border_base)
-                                .child(text("Accent preview".to_string()).font(type_::MONO_CAPTION).color(crate::theme::c(if s_dark_theme { "#f2612d" } else { "#c74614" }))),
-                        ),
-                )
-                .child(color_capsule("sr-cap-accent", "Accent", if s_dark_theme { "#F2612D" } else { "#C74614" }, true, k))
-                .child(color_capsule("sr-cap-bg", "Background", if s_dark_theme { "#0E0E0E" } else { "#FFFFFF" }, false, k))
-                .child(color_capsule("sr-cap-fg", "Foreground", if s_dark_theme { "#F5F5F5" } else { "#000000" }, true, k))
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
                     tog("translucent-sidebar", "Translucent sidebar", "Blend the sidebar with the desktop wallpaper using native system vibrancy."),
@@ -6952,9 +6983,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
 
 
 fn color_capsule(key: &str, label: &str, hex: &str, dark_fill: bool, k: &Kit) -> El {
-    // upstream appearance color row: the capsule is a swatch filled with the color
-    // itself, hex text contrasting (light text on dark swatches, dark on light).
     let swatch = crate::theme::c(&hex.to_lowercase());
+    let text_col = if dark_fill { crate::theme::c("#f5f5f5") } else { crate::theme::c("#141414") };
     row().key(key)
         .w_full()
         .py(6.0)
@@ -6965,54 +6995,87 @@ fn color_capsule(key: &str, label: &str, hex: &str, dark_fill: bool, k: &Kit) ->
             ),
         )
         .child(
-            el().key(format!("{key}-cap"))
-                .px(12.0)
-                .py(4.0)
-                .radius(9999.0)
+            row().key(format!("{key}-cap"))
+                .w(176.0)
+                .h(30.0)
+                .px(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_center()
                 .fill(swatch)
                 .border(1.0, k.c.border_base)
                 .child(
+                    el().key(format!("{key}-dot"))
+                        .size(14.0, 14.0)
+                        .radius(9999.0)
+                        .border(1.0, text_col.alpha(0.35)),
+                )
+                .child(
                     text(hex.to_string())
                         .font(type_::MONO_CAPTION)
-                        .color(if dark_fill { crate::theme::c("#f5f5f5") } else { crate::theme::c("#0e0e0e") }),
+                        .color(text_col),
                 ),
         )
         .into()
 }
 
 fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
-    let accent = crate::theme::c(if current_dark { "#f2612d" } else { "#c74614" });
-    let white = crate::theme::c("#ffffff");
-    let light_rail = crate::theme::c("#ededed");
-    let light_line = crate::theme::c("#d8d8d8");
-    let dark_bg = crate::theme::c("#161616");
-    let dark_rail = crate::theme::c("#262626");
-    let dark_line = crate::theme::c("#3d3d3d");
-    let preview = |bg: Color, rail: Color, line: Color, key: &str, w: f32| -> El {
-        row().key(format!("tt-{key}"))
+    let active_border = if current_dark { crate::theme::c("#f5f5f5") } else { crate::theme::c("#171717") };
+    let light_outer = crate::theme::c("#ececec");
+    let light_card = crate::theme::c("#ffffff");
+    let light_line = crate::theme::c("#d4d4d4");
+    let dark_outer = crate::theme::c("#565656");
+    let dark_card = crate::theme::c("#2d2d2d");
+    let dark_inner = crate::theme::c("#3a3a3a");
+    let dark_line = crate::theme::c("#686868");
+    let mock_pane = |outer: Color, card: Color, inner: Color, line: Color, key: &str, w: f32| -> El {
+        el().key(format!("tt-{key}"))
             .w(w)
             .h_full()
-            .fill(bg)
-            .child(el().key(format!("tt-{key}-rail")).w(w * 0.24f32).h_full().fill(rail))
+            .fill(outer)
+            .pt(14.0)
+            .px(14.0)
             .child(
-                col().key(format!("tt-{key}-lines"))
-                    .px(7.0)
-                    .py(9.0)
-                    .gap(5.0)
-                    .child(el().key(format!("tt-{key}-l1")).h(3.0).w(w * 0.42f32).radius(1.5).fill(line))
-                    .child(el().key(format!("tt-{key}-l2")).h(3.0).w(w * 0.55f32).radius(1.5).fill(line))
-                    .child(el().key(format!("tt-{key}-l3")).h(3.0).w(w * 0.3f32).radius(1.5).fill(line)),
+                col().key(format!("tt-{key}-win"))
+                    .w_full()
+                    .h_full()
+                    .corners([10.0, 10.0, 0.0, 0.0])
+                    .fill(card)
+                    .px(14.0)
+                    .pt(14.0)
+                    .gap(10.0)
+                    .child(
+                        col().key(format!("tt-{key}-hdr"))
+                            .items_center()
+                            .gap(4.0)
+                            .child(el().key(format!("tt-{key}-h1")).h(3.0).w((w * 0.30).min(56.0)).radius(1.5).fill(line))
+                            .child(el().key(format!("tt-{key}-h2")).h(2.5).w((w * 0.42).min(78.0)).radius(1.25).fill(inner)),
+                    )
+                    .child(
+                        col().key(format!("tt-{key}-body"))
+                            .w_full()
+                            .grow(1.0)
+                            .corners([6.0, 6.0, 0.0, 0.0])
+                            .fill(inner)
+                            .px(12.0)
+                            .pt(12.0)
+                            .gap(9.0)
+                            .child(el().key(format!("tt-{key}-l1")).h(3.0).w((w * 0.28).min(48.0)).radius(1.5).fill(line))
+                            .child(el().key(format!("tt-{key}-l2")).h(3.0).w((w * 0.24).min(42.0)).radius(1.5).fill(line))
+                            .child(el().key(format!("tt-{key}-l3")).h(3.0).w((w * 0.26).min(46.0)).radius(1.5).fill(line))
+                            .child(el().key(format!("tt-{key}-l4")).h(3.0).w((w * 0.22).min(38.0)).radius(1.5).fill(line)),
+                    ),
             )
             .into()
     };
     let body: El = match kind {
-        "Light" => preview(white, light_rail, light_line, "light", 112.0),
-        "Dark" => preview(dark_bg, dark_rail, dark_line, "dark", 112.0),
+        "Light" => mock_pane(light_outer, light_card, crate::theme::c("#f6f6f6"), light_line, "light", 190.0),
+        "Dark" => mock_pane(dark_outer, dark_card, dark_inner, dark_line, "dark", 190.0),
         _ => row().key("tt-system")
-            .w(112.0)
+            .w(190.0)
             .h_full()
-            .child(preview(white, light_rail, light_line, "sysl", 56.0))
-            .child(preview(dark_bg, dark_rail, dark_line, "sysd", 56.0))
+            .child(mock_pane(light_outer, light_card, crate::theme::c("#f6f6f6"), light_line, "sysl", 95.0))
+            .child(mock_pane(dark_outer, dark_card, dark_inner, dark_line, "sysd", 95.0))
             .into(),
     };
     let kind_owned = kind.to_string();
@@ -7020,7 +7083,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
         .role("button")
         .label(format!("{kind} theme"))
         .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
-            s.theme_mode = kind_owned.clone();
+            s.theme_mode = kind_owned.to_ascii_lowercase();
             s.dark_theme = match kind_owned.as_str() {
                 "Light" => false,
                 "Dark" => true,
@@ -7035,17 +7098,17 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
         });
     card.child(
         col().key(format!("tt-col-{kind}"))
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 el().key(format!("tt-frame-{kind}"))
-                    .size(120.0, 80.0)
-                    .radius(9.0)
-                    .border(2.0, if active { accent } else { k.c.border_base })
+                    .size(200.0, 134.0)
+                    .radius(12.0)
+                    .border(if active { 2.0 } else { 1.0 }, if active { active_border } else { k.c.border_base })
                     .center()
                     .child(body),
             )
             .child(
-                row().key(format!("tt-label-{kind}")).w(120.0).center().child(
+                row().key(format!("tt-label-{kind}")).w(200.0).center().child(
                     text(kind.to_string()).font(type_::LABEL).color(if active { k.c.text_base } else { k.c.text_muted }),
                 ),
             ),
@@ -10318,6 +10381,31 @@ fn main() {
             s.prompt = rune::TextEdit::new("/");
             s.dock_panes = vec!["device".into()];
             s.dock_active = "device".into();
+        }
+        if let Ok(v) = std::env::var("SYNARA_FORCE_DARK") {
+            s.theme_mode = if v == "1" { "dark".into() } else { "light".into() };
+        }
+        if let Ok(surf) = std::env::var("SYNARA_START_SURFACE") {
+            if !surf.is_empty() {
+                s.surface = surf;
+                s.tour_step = -1;
+            }
+        }
+        if let Ok(sec) = std::env::var("SYNARA_START_SECTION") {
+            if !sec.is_empty() {
+                s.settings_section = sec;
+            }
+        }
+        if std::env::var("SYNARA_NO_TOUR").as_deref() == Ok("1") {
+            s.tour_step = -1;
+            if s.projects.is_empty() {
+                s.projects = vec![state::ProjectRow {
+                    id: "p1".into(),
+                    name: "synara".into(),
+                    root: "/Users/devin/repos/Rust-Synara".into(),
+                    kind: "project".into(),
+                }];
+            }
         }
         s
     };
