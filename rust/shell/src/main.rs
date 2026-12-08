@@ -14,6 +14,7 @@ mod mods_ui;
 mod picker;
 mod theme;
 mod type_scale;
+mod tour;
 mod inbox_slots;
 mod hero_scene;
 mod visuals;
@@ -51,7 +52,7 @@ fn tour_seen() -> bool {
     tour_marker_path().exists()
 }
 
-fn mark_tour_seen() {
+pub(crate) fn mark_tour_seen() {
     let p = tour_marker_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -2844,100 +2845,6 @@ fn env_panel(k: &Kit) -> El {
 
 
 
-
-fn tour_overlay(s: &ShellState, k: &Kit) -> El {
-    // upstream app tour: 5-step anchored walkthrough (newThread/activity/tasks/inbox/pullRequests).
-    if s.tour_step < 0 || s.tour_step > 4 || (s.surface != "chat" && s.surface != "" && s.surface != "home") {
-        return el().key("tour-none").w(0.0).h(0.0).into();
-    }
-    let steps: [(&str, &str, &str, f32, f32); 5] = [
-        ("1 of 5 · New thread", "Start a chat with any agent", "Pick the agent and model for each chat, and hand the work to another without leaving the thread.", 300.0, 90.0),
-        ("2 of 5 · Activity", "See what your agents are doing", "See running tasks, completed work, and anything that needs your attention.", 64.0, 120.0),
-        ("3 of 5 · Tasks", "Keep your to-dos in Tasks", "Keep your to-dos in one place and hand them to an agent when you\u{2019}re ready.", 64.0, 210.0),
-        ("4 of 5 · Inbox", "Start the day in Inbox", "Today\u{2019}s tasks, review requests, and a recap of what your agents did.", 64.0, 74.0),
-        ("5 of 5 · Code review", "Review pull requests and issues", "Browse pull requests and issues, discuss them in a side chat, and ask an agent to review.", 64.0, 260.0),
-    ];
-    let idx = s.tour_step as usize;
-    let (place, title, desc, x, y) = steps[idx];
-    let last = idx == 4;
-    let card = col().key("tour-card")
-        .w(300.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(8.0)
-        .radius(14.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .child(
-            row().key("tour-head")
-                .w_full()
-                .items_center()
-                .child(
-                    el().key("tour-place").grow(1.0).child(
-                        text(place.to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
-                    ),
-                )
-                .child(
-                    el().key("tour-close")
-                        .role("button")
-                        .label("Close tour")
-                        .px(4.0)
-                        .py(2.0)
-                        .child(text("\u{00d7}".to_string()).font(type_::LABEL).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.tour_step = -1;
-                            mark_tour_seen();
-                        }),
-                ),
-        )
-        .child(text(title.to_string()).font(rune::TextStyle::new(17.0, 600.0).lh(23.4).tracking(-0.17)).color(k.c.text_base))
-        .child(text(desc.to_string()).w(268.0).wrap().font(type_::LABEL).color(k.c.text_muted))
-        .child(
-            row().key("tour-foot")
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    el().key("tour-skip")
-                        .role("button")
-                        .label("Skip tour")
-                        .px(8.0)
-                        .py(4.0)
-                        .child(text("Skip".to_string()).font(type_::LABEL).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.tour_step = -1;
-                            mark_tour_seen();
-                        }),
-                )
-                .child(el().key("tour-spacer").grow(1.0))
-                .child(
-                    el().key("tour-next")
-                        .role("button")
-                        .label(if last { "Done" } else { "Next" })
-                        .px(12.0)
-                        .py(5.0)
-                        .radius(9999.0)
-                        .fill(crate::theme::c(if s.dark_theme { "#f5f5f5" } else { "#0e0e0e" }))
-                        .child(
-                            text(if last { "Done" } else { "Next" }.to_string())
-                                .font(type_::LABEL)
-                                .color(crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#f5f5f5" })),
-                        )
-                        .on_press(move |s: &mut ShellState| {
-                            if s.tour_step >= 4 {
-                                s.tour_step = -1;
-                            mark_tour_seen();
-                            } else {
-                                s.tour_step += 1;
-                            }
-                        }),
-                ),
-        );
-    el().key("tour-overlay")
-        .pin(Some(x), Some(y), None, None)
-        .child(card)
-        .into()
-}
 
 fn toast_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream ui/toast.tsx non-compact: items-start, icon top-left, title
@@ -9821,7 +9728,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let runtime = runtime_menu_overlay(s, &k);
     let extras = extras_menu_overlay(s, &k);
     let account = account_popover(s, &k);
-    let tour = tour_overlay(s, &k);
+    let tour = tour::tour_overlay(s, &k, cx.window_size().0, win_h);
     let env = env_overlay(s, &k);
     let automation_dialog = automation_dialog_overlay(s, &k);
     let automation_delete = automation_delete_overlay(s, &k);
