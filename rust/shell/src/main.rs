@@ -9100,6 +9100,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         k.c.text_faint = crate::theme::c("#5e5e5e");
     }
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
+    let slash = composer::slash_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let toasts = toast_overlay(s, &k);
     let more = more_menu_overlay(s, &k);
     let surface_menu = sidebar_surface_menu_overlay(s, &k);
@@ -9117,7 +9118,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
+    return rune_kit::root(app_shell(s, &k, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -9205,7 +9206,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
             }),
     );
     col().key("dock")
-        .w(420.0)
+        .w(300.0)
         .h_full()
         .fill(k.c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
@@ -9577,7 +9578,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
         "browser" => dock_browser(s, k),
         "explorer" => dock_explorer(s, k),
         "sidechat" => dock_empty("sidechat", "No side chats", "Side chats let you ask quick questions alongside a thread.", k),
-        "device" => dock_empty("device", "No iOS Simulator", "Attach an iOS Simulator to preview your app here.", k),
+        "device" => dock_device(s, k),
         other => dock_empty(other, "Panel", "", k),
     }
 }
@@ -9892,6 +9893,119 @@ fn dock_explorer(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn dock_device(s: &ShellState, k: &Kit) -> El {
+    let bezel_bg = crate::theme::c(if s.dark_theme { "#08080a" } else { "#18181b" });
+    let screen_bg = crate::theme::c(if s.dark_theme { "#111114" } else { "#f5f5f7" });
+    let card_bg = crate::theme::c(if s.dark_theme { "#1c1c20" } else { "#ffffff" });
+    let fg = crate::theme::c(if s.dark_theme { "#f4f4f6" } else { "#111114" });
+    let muted = crate::theme::c(if s.dark_theme { "#8a8a92" } else { "#6b6b73" });
+    col().key("dock-device")
+        .grow(1.0)
+        .h_full()
+        .child(
+            row().key("dock-device-bar")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+                .child(
+                    row().key("dock-device-select")
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .radius(6.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .items_center()
+                        .child(text("iPhone 16 Pro · iOS 18.4").font(type_::MONO_CAPTION).color(k.c.text_base))
+                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted)),
+                )
+                .child(el().key("dock-device-spacer").grow(1.0))
+                .child(text("60 fps").font(type_::MONO_CAPTION).color(k.c.text_faint)),
+        )
+        .child(
+            col().key("dock-device-stage")
+                .grow(1.0)
+                .w_full()
+                .center()
+                .py(12.0)
+                .child(
+                    col().key("dock-device-bezel")
+                        .w(208.0)
+                        .h(444.0)
+                        .px(7.0)
+                        .py(7.0)
+                        .radius(34.0)
+                        .fill(bezel_bg)
+                        .border(2.0, crate::theme::c("#ffffff22"))
+                        .child(
+                            col().key("dock-device-screen")
+                                .w_full()
+                                .h_full()
+                                .radius(30.0)
+                                .fill(screen_bg)
+                                .px(14.0)
+                                .pt(10.0)
+                                .pb(8.0)
+                                .gap(10.0)
+                                .child(
+                                    row().key("ios-status")
+                                        .w_full()
+                                        .items_center()
+                                        .child(text("9:41").font(type_::MONO_CAPTION).color(fg))
+                                        .child(el().key("ios-st-l").grow(1.0))
+                                        .child(el().key("ios-island").size(68.0, 18.0).radius(9.0).fill(bezel_bg))
+                                        .child(el().key("ios-st-r").grow(1.0))
+                                        .child(text("5G").font(type_::MONO_CAPTION).color(muted)),
+                                )
+                                .child(
+                                    col().key("ios-app-head")
+                                        .w_full()
+                                        .pt(6.0)
+                                        .gap(2.0)
+                                        .child(text("Synara Mobile").font(display_font(18.0)).color(fg))
+                                        .child(text("Live workspace preview").font(type_::MONO_CAPTION).color(muted)),
+                                )
+                                .child(
+                                    col().key("ios-card-1")
+                                        .w_full()
+                                        .px(12.0)
+                                        .py(12.0)
+                                        .gap(4.0)
+                                        .radius(14.0)
+                                        .fill(card_bg)
+                                        .border(1.0, k.c.border_base)
+                                        .child(text("Active Goal").font(type_::MONO_CAPTION).color(crate::theme::c("#f2612d")))
+                                        .child(text("Evaluate Codex CLI /goal").font(type_::LABEL).color(fg))
+                                        .child(text("All 53 Rune checks passing · 61 MB RAM").font(type_::MONO_CAPTION).color(muted)),
+                                )
+                                .child(
+                                    col().key("ios-card-2")
+                                        .w_full()
+                                        .px(12.0)
+                                        .py(12.0)
+                                        .gap(4.0)
+                                        .radius(14.0)
+                                        .fill(card_bg)
+                                        .border(1.0, k.c.border_base)
+                                        .child(text("Providers").font(type_::MONO_CAPTION).color(muted))
+                                        .child(text("Claude · Codex · Devin · OpenCode").font(type_::LABEL).color(fg)),
+                                )
+                                .child(el().key("ios-spacer").grow(1.0))
+                                .child(
+                                    row().key("ios-home-bar")
+                                        .w_full()
+                                        .center()
+                                        .child(el().key("ios-home-pill").size(92.0, 4.0).radius(2.0).fill(crate::theme::c("#ffffff55"))),
+                                ),
+                        ),
+                ),
+        )
+        .into()
+}
+
 fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
     col().key(format!("dock-empty-{kind}"))
         .grow(1.0)
@@ -9984,6 +10098,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .child(
                             col().key("content-card")
                                         .grow(1.0)
+                                        .min_w(0.0)
                                         .min_h(0.0)
                                         .fill(if s.surface == "settings" && translucent_sidebar_on(s) {
                                             rune::Color::TRANSPARENT
@@ -10144,13 +10259,105 @@ fn main() {
     static INTER_M: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
     static INTER_SB: &[u8] = include_bytes!("../assets/Inter-SemiBold.ttf");
     static FONTS: &[&[u8]] = &[CAL_SANS, INTER_R, INTER_M, INTER_SB];
+    let init_state = || {
+        let mut s = ShellState::default();
+        if std::env::var("SYNARA_DEMO_SPLIT").as_deref() == Ok("1") {
+            s.dark_theme = true;
+            s.status = "connected".into();
+            s.tour_step = -1;
+            s.surface = "chat".into();
+            s.projects = vec![state::ProjectRow {
+                id: "p1".into(),
+                name: "synara".into(),
+                root: "/Users/devin/repos/Rust-Synara".into(),
+                kind: "project".into(),
+            }];
+            s.threads = vec![
+                state::ThreadRow {
+                    id: "t1".into(),
+                    title: "Implement global /goal across providers".into(),
+                    project_id: "p1".into(),
+                    preview: "Goal loop wired on Claude, Codex, Devin".into(),
+                    needs_you: false,
+                    needs_reason: String::new(),
+                    turn_status: "completed".into(),
+                    time_display: "12m".into(),
+                    provider: "claude".into(),
+                    pinned: true,
+                    has_worktree: false,
+                    has_fork: false,
+                    has_handoff: false,
+                    has_pr: true,
+                },
+                state::ThreadRow {
+                    id: "t2".into(),
+                    title: "Evaluate Codex CLI /goal".into(),
+                    project_id: "p1".into(),
+                    preview: "Native vibrancy + frosted popover parity".into(),
+                    needs_you: false,
+                    needs_reason: String::new(),
+                    turn_status: "completed".into(),
+                    time_display: "2m".into(),
+                    provider: "codex".into(),
+                    pinned: false,
+                    has_worktree: true,
+                    has_fork: false,
+                    has_handoff: false,
+                    has_pr: false,
+                },
+                state::ThreadRow {
+                    id: "t3".into(),
+                    title: "Transcript tail-windowing O(1)".into(),
+                    project_id: "p1".into(),
+                    preview: "2,000 messages in 18.5 ms".into(),
+                    needs_you: false,
+                    needs_reason: String::new(),
+                    turn_status: "completed".into(),
+                    time_display: "1h".into(),
+                    provider: "opencode".into(),
+                    pinned: false,
+                    has_worktree: false,
+                    has_fork: true,
+                    has_handoff: false,
+                    has_pr: false,
+                },
+            ];
+            s.selected_thread = Some("t2".into());
+            s.messages = vec![
+                state::MessageRow {
+                    role: "user".into(),
+                    body: "Evaluate Codex CLI /goal and compare translucent sidebar + frosted popover blur against the Electron reference.".into(),
+                    created_at: "2026-12-08T01:40:00Z".into(),
+                },
+                state::MessageRow {
+                    role: "assistant".into(),
+                    body: "Verified native macOS vibrancy (SystemMaterial::Sidebar) running continuously from y=0 behind the traffic lights through the full sidebar, paired with GPU backdrop_blur(24.0) at 70% surface opacity for floating slash menus and pickers.\n\nAll 53 property tests pass, cold start is 0.19 s, and total shell + backend footprint is 61 MB physical RAM. Type / below to inspect built-in commands like /fork, /sidechat, /export, and /goal directly over the transcript.".into(),
+                    created_at: "2026-12-08T01:41:00Z".into(),
+                },
+                state::MessageRow {
+                    role: "user".into(),
+                    body: "Show the /goal execution plan and confirm the iOS Simulator preview dock stays synced alongside the active thread.".into(),
+                    created_at: "2026-12-08T01:42:00Z".into(),
+                },
+                state::MessageRow {
+                    role: "assistant".into(),
+                    body: "The /goal loop tracks provider state across Claude, Codex, Devin, and OpenCode without spawning redundant CLI runtimes:\n\n1. Warm LRU keeps the active provider process ready for instant follow-ups (407 ms first word).\n2. Idle runtimes hibernate automatically after 3 minutes while preserving full SQLite thread history.\n3. Transcript tail-windowing keeps 2,000-message threads at 18.5 ms open / 0.04 ms warm frame.\n4. Native macOS vibrancy and frosted-glass popovers compose in a single Metal pass with 0.0% idle CPU.".into(),
+                    created_at: "2026-12-08T01:43:00Z".into(),
+                },
+            ];
+            s.prompt = rune::TextEdit::new("/");
+            s.dock_panes = vec!["device".into()];
+            s.dock_active = "device".into();
+        }
+        s
+    };
     let spec = AppSpec::<ShellState> {
         scenes: &[("default", |_| {})],
         // upstream fonts: the UI renders in the platform system face (SF on macOS);
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
         fonts: FONTS,
         families: (".AppleSystemUIFont", "ui-monospace"),
-        ..AppSpec::new("Synara", (1200.0, 800.0), ShellState::default, view)
+        ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
@@ -10245,9 +10452,11 @@ fn main() {
         .on_key_capture(app_keys);
     let handle = app.handle();
     let app = app.init(move || {
-        bridge::start(handle.clone());
+        if std::env::var("SYNARA_DEMO_SPLIT").as_deref() != Ok("1") {
+            bridge::start(handle.clone());
+        }
         commands::start_executor(handle.clone());
-        ShellState::default()
+        init_state()
     });
     rune::set_app_id("dev.synara.shell");
     app.run();

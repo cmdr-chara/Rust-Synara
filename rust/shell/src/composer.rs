@@ -647,6 +647,91 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .child(composer(s, t).w(CHAT_COLUMN_MAX))
 }
 
+/// Frosted-glass `/` slash-command popover anchored above the composer surface,
+/// matching upstream `composerPickerStyles.ts` (`bg-popover/70` + `backdrop-blur-2xl`).
+pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+    let trimmed = s.prompt.text.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
+        return el().key("slash-popover-none");
+    }
+    let query = trimmed[1..].to_lowercase();
+    const BUILTIN: &[(&str, &str, &str)] = &[
+        ("Fork", "Fork this thread into a new thread", "/fork"),
+        ("Sidechat", "Open a sidechat alongside this thread", "/sidechat"),
+        ("Export", "Export thread as Markdown or JSON", "/export"),
+        ("Goal", "Run an autonomous goal loop until done", "/goal"),
+        ("Debug Mode", "Enable verbose diagnostics for this thread", "/debug"),
+        ("Default Mode", "Return to standard chat mode", "/default"),
+        ("Feedback Synara", "Send feedback about Synara", "/feedback"),
+        ("Automation", "Create an automation from this thread", "/automation"),
+    ];
+    let matches: Vec<(&str, &str, &str)> = BUILTIN
+        .iter()
+        .copied()
+        .filter(|(name, _, cmd)| {
+            query.is_empty()
+                || name.to_lowercase().contains(&query)
+                || cmd.to_lowercase().contains(&query)
+        })
+        .collect();
+    if matches.is_empty() {
+        return el().key("slash-popover-empty");
+    }
+    let mut panel = col()
+        .key("slash-popover")
+        .w(360.0)
+        .px(6.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(t.card.alpha(0.70))
+        .border(1.0, t.border)
+        .child(
+            el().key("slash-section-hdr")
+                .px(8.0)
+                .pt(2.0)
+                .pb(4.0)
+                .child(text("Built-in").font(type_::MONO_CAPTION).color(t.muted_foreground)),
+        );
+    for (idx, (name, desc, cmd)) in matches.into_iter().enumerate() {
+        let cmd_str = cmd.to_string();
+        let active_bg = if idx == 0 {
+            crate::theme::c("#ffffff").alpha(0.08)
+        } else {
+            Color::TRANSPARENT
+        };
+        panel = panel.child(
+            crate::motion::interactive_row(
+                row()
+                    .key(format!("slash-cmd-{idx}"))
+                    .role("button")
+                    .label(name)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(7.0)
+                    .fill(active_bg)
+                    .items_center()
+                    .child(
+                        col().key(format!("slash-cmd-{idx}-txt"))
+                            .grow(1.0)
+                            .gap(1.0)
+                            .child(text(name).font(type_::LABEL).color(t.foreground))
+                            .child(text(desc).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+                    )
+                    .child(text(cmd).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+                t.chip_fill,
+            )
+            .on_press(move |s: &mut ShellState| {
+                s.prompt = rune::TextEdit::new(format!("{cmd_str} "));
+            }),
+        );
+    }
+    let floating = crate::motion::popover_motion(panel);
+    rune_kit::popover::anchored(k, floating, "composer-column", rune_kit::Placement::TopStart, 8.0)
+}
+
 /// Silence unused-import warnings during scaffolding.
 #[allow(dead_code)]
 fn _unused(t: &Synara) -> Color {
