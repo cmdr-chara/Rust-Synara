@@ -186,23 +186,23 @@ pub fn default_slots(msg_count: usize) -> Vec<ShellSlotRender> {
 fn tone_colors(tone: &str, dark: bool) -> (Color, Color) {
     match tone {
         "ok" => (
-            if dark { crate::theme::c("#22c55e22") } else { crate::theme::c("#22c55e1a") },
-            if dark { crate::theme::c("#4ade80") } else { crate::theme::c("#15803d") },
+            crate::theme::c("#16a34a").alpha(if dark { 0.16 } else { 0.10 }),
+            crate::theme::c(if dark { "#4ade80" } else { "#15803d" }),
         ),
         "accent" => (
-            if dark { crate::theme::c("#3b82f626") } else { crate::theme::c("#2563eb18") },
-            if dark { crate::theme::c("#60a5fa") } else { crate::theme::c("#1d4ed8") },
+            crate::theme::c("#0169cc").alpha(if dark { 0.20 } else { 0.10 }),
+            crate::theme::c(if dark { "#60a5fa" } else { "#0169cc" }),
         ),
         "warn" => (
-            if dark { crate::theme::c("#f59e0b26") } else { crate::theme::c("#d977061a") },
-            if dark { crate::theme::c("#fbbf24") } else { crate::theme::c("#b45309") },
+            crate::theme::c("#d97706").alpha(if dark { 0.18 } else { 0.11 }),
+            crate::theme::c(if dark { "#fbbf24" } else { "#b45309" }),
         ),
         "danger" => (
-            if dark { crate::theme::c("#ef444428") } else { crate::theme::c("#dc26261a") },
-            if dark { crate::theme::c("#f87171") } else { crate::theme::c("#b91c1c") },
+            crate::theme::c("#dc2626").alpha(if dark { 0.18 } else { 0.10 }),
+            crate::theme::c(if dark { "#f87171" } else { "#b91c1c" }),
         ),
         _ => (
-            if dark { crate::theme::c("#ffffff10") } else { crate::theme::c("#0000000a") },
+            if dark { crate::theme::c("#ffffff0e") } else { crate::theme::c("#00000008") },
             if dark { crate::theme::c("#d4d4d8") } else { crate::theme::c("#52525b") },
         ),
     }
@@ -253,18 +253,18 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
             let ratio = node.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
             let tone = node.get("tone").and_then(|v| v.as_str()).unwrap_or("accent");
             let (_, bar_fg) = tone_colors(tone, dark);
-            let track_w = 88.0f32;
+            let track_w = 96.0f32;
             let fill_w = (track_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
             row().key(key_prefix.to_string())
                 .w(track_w)
-                .h(5.0)
-                .radius(3.0)
-                .fill(if dark { crate::theme::c("#ffffff14") } else { crate::theme::c("#00000012") })
+                .h(4.0)
+                .radius(2.0)
+                .fill(if dark { crate::theme::c("#ffffff14") } else { crate::theme::c("#00000010") })
                 .child(
                     el().key(format!("{key_prefix}-fill"))
                         .w(fill_w)
-                        .h(5.0)
-                        .radius(3.0)
+                        .h(4.0)
+                        .radius(2.0)
                         .fill(bar_fg),
                 )
                 .into()
@@ -280,17 +280,17 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
             let mut r = row()
                 .key(key_prefix.to_string())
                 .w_full()
-                .h(26.0)
+                .h(24.0)
                 .gap(3.0)
                 .items_end();
-            for (i, v) in vals.iter().take(16).enumerate() {
-                let bh = (v.clamp(0.05, 1.0) * 24.0).round();
+            for (i, v) in vals.iter().take(18).enumerate() {
+                let bh = (v.clamp(0.08, 1.0) * 22.0).round();
                 r = r.child(
                     el().key(format!("{key_prefix}-sp-{i}"))
-                        .w(8.0)
+                        .w(5.0)
                         .h(bh)
                         .radius(2.0)
-                        .fill(bar_fg.alpha(0.75)),
+                        .fill(bar_fg.alpha(0.72)),
                 );
             }
             r.into()
@@ -354,7 +354,9 @@ pub fn render_node(mod_id: &str, node: &Value, dark: bool, key_prefix: &str) -> 
     }
 }
 
-/// Renders active `composer.band` mod slots right above the composer card.
+/// Renders active `composer.band` mod slots inside a single unified frosted
+/// tray right above the composer card so bands share equal edges and match
+/// Synara's composer surface.
 pub fn render_composer_bands(s: &ShellState, t: &Synara) -> El {
     let bands: Vec<&ShellSlotRender> = s
         .mod_slots
@@ -364,21 +366,36 @@ pub fn render_composer_bands(s: &ShellState, t: &Synara) -> El {
     if bands.is_empty() {
         return el().key("mod-composer-bands-empty").w(0.0).h(0.0).into();
     }
-    let band_bg = if s.dark_theme {
-        crate::theme::c("#18191b")
+    let tray_bg = if s.dark_theme {
+        crate::theme::c("#18191b").alpha(0.90)
     } else {
-        crate::theme::c("#f4f4f6")
+        crate::theme::c("#ffffff").alpha(0.88)
     };
-    let mut stack = col().key("mod-composer-bands").w_full().gap(4.0).pb(6.0);
+    let divider = if s.dark_theme {
+        crate::theme::c("#ffffff12")
+    } else {
+        crate::theme::c("#0000000f")
+    };
+    let mut tray = col()
+        .key("mod-composer-bands-tray")
+        .w_full()
+        .radius(12.0)
+        .fill(tray_bg)
+        .border(1.0, t.border);
     for (idx, b) in bands.iter().enumerate() {
-        stack = stack.child(
+        if idx > 0 {
+            tray = tray.child(
+                el().key(format!("mod-band-sep-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(divider),
+            );
+        }
+        tray = tray.child(
             el().key(format!("mod-band-{}-{idx}", b.mod_id))
                 .w_full()
-                .px(10.0)
-                .py(5.0)
-                .radius(9.0)
-                .fill(band_bg)
-                .border(1.0, t.border)
+                .px(12.0)
+                .py(6.0)
                 .child(render_node(
                     &b.mod_id,
                     &b.root,
@@ -387,7 +404,11 @@ pub fn render_composer_bands(s: &ShellState, t: &Synara) -> El {
                 )),
         );
     }
-    stack.into()
+    el().key("mod-composer-bands")
+        .w_full()
+        .pb(6.0)
+        .child(tray)
+        .into()
 }
 
 /// Renders the right-dock `Mods` pane showing all active `dock.pane` slots.
