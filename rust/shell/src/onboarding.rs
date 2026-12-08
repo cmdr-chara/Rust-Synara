@@ -186,6 +186,21 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
                 }
             }
         })
+        // upstream legibility scrim: background 90% → 80% at 65% → transparent over the
+        // top 400px so the hero copy reads over the landscape.
+        .child(
+            el().key("ob-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .size(win_w, 400.0)
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, bg.alpha(0.9)),
+                        (0.65, bg.alpha(0.8)),
+                        (1.0, bg.alpha(0.0)),
+                    ],
+                ),
+        )
         // header: h44 border-b, app icon + wordmark left, counter + skip right
         .child(
             row().key("ob-header")
@@ -490,66 +505,208 @@ fn ring_circle(key: &str, radius: f32, center: f32, color: Color, thick: f32) ->
         .into()
 }
 
+/// the dashed outer guide ring baked once per theme: strokeDasharray 2 7 at r250 plus the
+/// solid r118/r190 guides — 175 tiny dashes are cheaper as pixels than elements.
+fn ring_guides_pixels(dark: bool) -> rune::Pixels {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<(rune::Pixels, rune::Pixels)> = OnceLock::new();
+    let pair = CACHE.get_or_init(|| (bake_ring_guides(true), bake_ring_guides(false)));
+    let _ = dark;
+    if dark { pair.0.clone() } else { pair.1.clone() }
+}
+
+fn bake_ring_guides(dark: bool) -> rune::Pixels {
+    let sz = 560u32;
+    let scale = 2u32;
+    let img = sz * scale;
+    let mut rgba = vec![0u8; (img * img * 4) as usize];
+    let ink = if dark { 255u8 } else { 0u8 };
+    let center = img as f32 / 2.0;
+    let mut put = |x: f32, y: f32, a: u8, rgba: &mut Vec<u8>| {
+        let xi = x.round() as i32;
+        let yi = y.round() as i32;
+        if xi >= 0 && yi >= 0 && (xi as u32) < img && (yi as u32) < img {
+            let i = ((yi as u32 * img + xi as u32) * 4) as usize;
+            if a > rgba[i + 3] {
+                rgba[i] = ink;
+                rgba[i + 1] = ink;
+                rgba[i + 2] = ink;
+                rgba[i + 3] = a;
+            }
+        }
+    };
+    // solid guides r118/r190 at 12% — draw as thin circumference strokes
+    for r in [118.0f32, 190.0] {
+        let rp = r * scale as f32;
+        let steps = (rp * 6.5) as u32;
+        for i in 0..steps {
+            let t = (i as f32 / steps as f32) * std::f32::consts::TAU;
+            let x = center + rp * t.cos();
+            let y = center + rp * t.sin();
+            put(x, y, 31, &mut rgba);
+            put(x + 1.0, y, 31, &mut rgba);
+            put(x, y + 1.0, 31, &mut rgba);
+        }
+    }
+    // dashed outer r250 at 16%: dash 2pt gap 7pt
+    let rp = 250.0 * scale as f32;
+    let dash = 2.0 * scale as f32;
+    let gap = 7.0 * scale as f32;
+    let mut acc = 0.0f32;
+    let circ = std::f32::consts::TAU * rp;
+    while acc < circ {
+        for sub in 0..(dash as u32) {
+            let d = acc + sub as f32;
+            if d >= circ { break; }
+            let t = d / rp;
+            let x = center + rp * t.cos();
+            let y = center + rp * t.sin();
+            put(x, y, 41, &mut rgba);
+            put(x + 1.0, y, 41, &mut rgba);
+        }
+        acc += dash + gap;
+    }
+    rune::Pixels::from_rgba(img, img, rgba)
+}
+
+/// app icon pixels for the ring core, cached.
+fn app_icon_pixels() -> Option<rune::Pixels> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<rune::Pixels>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let (w, h, rgba) = rune_image::png_rgba_bytes(include_bytes!("../assets/app-icon-dark.png"))?;
+            Some(rune::Pixels::from_rgba(w, h, rgba))
+        })
+        .clone()
+}
+
 fn provider_ring(s: &ShellState, k: &Kit) -> El {
     let center = CANVAS / 2.0;
     let count = PROVIDERS.len() as f32;
+    let dark = s.dark_theme;
     let mut c = canvas("ob-ring", CANVAS, CANVAS);
-    // guide circles: r118, r190 at 12% opacity, outer dashed r250 at 16%
-    for (i, r) in [118.0_f32, RING_RADIUS].iter().enumerate() {
-        c = c.child(ring_circle(&format!("ob-ring-guide-{i}"), *r, center, k.c.text_base.alpha(0.12), 1.0));
-    }
-    c = c.child(ring_circle("ob-ring-outer", 250.0, center, k.c.text_base.alpha(0.16), 1.0));
+    // guide rings baked once per theme (solid r118/r190 + dashed turning r250)
+    let guides = ring_guides_pixels(dark);
+    c = c.child(
+        el().key("ob-ring-guides")
+            .pin(Some(0.0), Some(0.0), None, None)
+            .size(CANVAS, CANVAS)
+            .pixels_fit(&guides, rune::SurfaceFit::Fill),
+    );
 
-    let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
-    let _ = signed_in;
+    let live_of = |kind: &str| -> bool {
+        s.provider_rows
+            .iter()
+            .any(|p| (p.provider == kind || p.provider.starts_with(kind)) && p.installed)
+    };
 
+    // links: solid live blue 1.5px for connected agents, dashed at 32% otherwise
     for (index, (kind, _name)) in PROVIDERS.iter().enumerate() {
         let angle = (-90.0f32 + (index as f32) * 360.0 / count).to_radians();
         let (cos, sin) = (angle.cos(), angle.sin());
         let x = center + RING_RADIUS * cos;
         let y = center + RING_RADIUS * sin;
-        // dashed link for every provider (static frame: none live until detection runs)
-        c = c.child(line_el(
-            &format!("ob-link-{kind}"),
-            center,
-            center,
-            x,
-            y,
-            1.5,
-            k.c.text_base.alpha(0.18),
-        ));
+        if live_of(kind) {
+            c = c.child(line_el(
+                &format!("ob-link-{kind}"),
+                center,
+                center,
+                x,
+                y,
+                1.5,
+                live_color(),
+            ));
+        } else {
+            // dashes drawn inside a pinned container placed at the canvas origin
+            let mut holder = el().key(format!("ob-link-{kind}"))
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(CANVAS, CANVAS);
+            let dx = x - center;
+            let dy = y - center;
+            let len = (dx * dx + dy * dy).sqrt();
+            let ux = dx / len;
+            let uy = dy / len;
+            let color = k.c.text_base.alpha(0.32);
+            let mut d = 0.0f32;
+            let mut i = 0;
+            while d + 2.0 < len {
+                let sx = center + ux * d;
+                let sy = center + uy * d;
+                let ex = center + ux * (d + 2.0).min(len);
+                let ey = center + uy * (d + 2.0).min(len);
+                let dxs = ex - sx;
+                let dys = ey - sy;
+                let slen = (dxs * dxs + dys * dys).sqrt().max(1.0);
+                let ang = dys.atan2(dxs);
+                holder = holder.child(
+                    el().key(format!("ob-link-{kind}-d{i}"))
+                        .pin(Some((sx + ex) / 2.0 - slen / 2.0), Some((sy + ey) / 2.0 - 0.5), None, None)
+                        .size(slen, 1.0)
+                        .rotate(ang)
+                        .fill(color),
+                );
+                d += 7.0;
+                i += 1;
+            }
+            c = c.child(holder);
+        }
+        // packet dot resting at the core edge (the settled frame of the upstream animation)
+        let pr = if live_of(kind) { 3.5 } else { 2.5 };
+        let pstart = CORE / 2.0 + 4.0;
+        let px = center + pstart * cos;
+        let py = center + pstart * sin;
+        c = c.child(
+            el().key(format!("ob-packet-{kind}"))
+                .pin(Some(px - pr), Some(py - pr), None, None)
+                .size(pr * 2.0, pr * 2.0)
+                .radius(9999.0)
+                .fill(if live_of(kind) { live_color() } else { k.c.text_base.alpha(0.4) }),
+        );
     }
-    // tiles
-    for (index, (kind, name)) in PROVIDERS.iter().enumerate() {
+
+    // tiles: 72px rounded-18 popover cards with the provider glyph at 36px; live tiles get
+    // the blue halo ring. upstream shows no labels.
+    for (index, (kind, _name)) in PROVIDERS.iter().enumerate() {
         let angle = (-90.0f32 + (index as f32) * 360.0 / count).to_radians();
         let x = center + RING_RADIUS * angle.cos();
         let y = center + RING_RADIUS * angle.sin();
         let icon = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
-        let tile = el().key(format!("ob-tile-{kind}"))
+        let mut tile = el().key(format!("ob-tile-{kind}"))
             .size(TILE, TILE)
             .radius(18.0)
             .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base)
+            .shadow(16.0, 32.0, theme::c("#000000").alpha(0.35))
             .center()
-            .child(
-                col().key(format!("ob-tile-col-{kind}"))
-                    .gap(4.0)
-                    .center()
-                    .child(rune::icon(icon, 26.0).color(k.c.text_base))
-                    .child(text(name.to_string()).font(rune::TextStyle::new(9.0, 500.0)).color(k.c.text_muted)),
+            .child(rune::icon(icon, 36.0).color(k.c.text_base));
+        if dark {
+            tile = tile.border(1.0, k.c.border_base);
+        }
+        if live_of(kind) {
+            tile = tile.child(
+                el().key(format!("ob-halo-{kind}"))
+                    .pin(Some(-16.0), Some(-16.0), None, None)
+                    .size(TILE + 32.0, TILE + 32.0)
+                    .radius(9999.0)
+                    .border(1.0, live_color().alpha(0.5)),
             );
+        }
         c = c.child(positioned(&format!("ob-tile-pos-{kind}"), x - TILE / 2.0, y - TILE / 2.0, TILE, tile.into()));
         let _ = index;
     }
-    // core: app icon in a large rounded card
-    let core = el().key("ob-core")
-        .size(CORE, CORE)
-        .radius(42.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .center()
-        .child(rune::icon(&crate::logo::SYNARA_LOGO, 72.0).color(k.c.text_base));
-    c = c.child(positioned("ob-core-pos", center - CORE / 2.0, center - CORE / 2.0, CORE, core.into()));
+    // core: the Synara app icon itself, 168px
+    if let Some(icon_px) = app_icon_pixels() {
+        c = c.child(
+            el().key("ob-core-pos")
+                .pin(Some(center - CORE / 2.0), Some(center - CORE / 2.0), None, None)
+                .size(CORE, CORE)
+                .child(
+                    el().key("ob-core")
+                        .size(CORE, CORE)
+                        .pixels_fit(&icon_px, rune::SurfaceFit::Fill),
+                ),
+        );
+    }
     c.into()
 }
 
@@ -1197,24 +1354,60 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
 }
 
 fn ready_stage(s: &ShellState, k: &Kit) -> El {
-    // upstream receipt: one row per setup item with done/skipped state.
+    // upstream ReadyStep: the provider ring again — now lit for every connected agent —
+    // with the receipt card (check/minus rows) beside it.
+    let ready_agents = s.provider_rows.iter().filter(|p| p.installed).count();
     let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
-    let rows_data: [(&str, &str); 3] = [
-        ("Agents", "Detection finished"),
-        ("Account", if signed_in { "Done" } else { "Skipped" }),
-        ("iPhone", if signed_in { "Skipped" } else { "Skipped" }),
+    let paired = s.pair_status == "joined";
+
+    let agents_value = if ready_agents > 0 {
+        format!("{ready_agents} ready")
+    } else {
+        "None yet".to_string()
+    };
+    let rows_data: [(bool, String, String); 3] = [
+        (ready_agents > 0, "Agents".to_string(), agents_value),
+        (
+            signed_in,
+            "Account".to_string(),
+            if signed_in { "Signed in".to_string() } else { "Not signed in".to_string() },
+        ),
+        (
+            paired,
+            "iPhone".to_string(),
+            if paired { s.pair_joined_names.clone() } else { "Not connected".to_string() },
+        ),
     ];
-    let mut list = col().key("ob-receipt").w(420.0).gap(2.0);
-    for (label, state) in rows_data {
+    let mut list = col().key("ob-receipt")
+        .w(320.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35));
+    for (done, label, value) in rows_data {
+        let icon_color = if done { theme::c("#16a34a") } else { k.c.text_muted };
         list = list.child(
             row().key(format!("ob-receipt-{label}"))
                 .w_full()
-                .py(10.0)
+                .h(40.0)
+                .px(16.0)
+                .gap(12.0)
                 .items_center()
-                .child(text(label).font(type_::LABEL_MEDIUM).color(k.c.text_base))
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(
+                    text(if done { "✓" } else { "–" })
+                        .font(type_::BODY)
+                        .color(icon_color),
+                )
+                .child(text(label.clone()).font(type_::BODY).color(k.c.text_base))
                 .child(el().key(format!("ob-receipt-sp-{label}")).grow(1.0))
-                .child(text(state).font(type_::UI_SM).color(k.c.text_muted)),
+                .child(text(value).font(type_::UI_SM).color(k.c.text_muted)),
         );
     }
-    list.into()
+    row().key("ob-ready")
+        .center()
+        .gap(48.0)
+        .child(provider_ring(s, k))
+        .child(list)
+        .into()
 }
