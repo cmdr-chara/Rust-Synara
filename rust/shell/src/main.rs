@@ -1124,17 +1124,13 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
         list = list.child(sub);
     }
     let mut panel = col().key("sidebar")
-        .w(240.0)
+        .w_full()
         .h_full();
     let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
-    panel = if translucent_sidebar_on(s) {
-        panel
-            .fill(sidebar_bg.alpha(0.76))
-            .system_material(rune::SystemMaterial::Sidebar)
-    } else {
-        panel.fill(sidebar_bg)
-    };
-    panel
+    if !translucent_sidebar_on(s) {
+        panel = panel.fill(sidebar_bg);
+    }
+    let panel = panel
         .child(
             row().key("sidebar-header-spaces")
                 .padding(space::S3)
@@ -1147,7 +1143,12 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
         .child(
             el().key("sidebar-spaces-scroll").grow(1.0).child(list),
         )
-        .into()
+        .into();
+    if translucent_sidebar_on(s) {
+        wrap_vibrant_sidebar("sidebar-vibrant", 240.0, s.dark_theme, [0.0; 4], panel)
+    } else {
+        el().key("sidebar-wrap").w(240.0).h_full().child(panel)
+    }
 }
 
 fn sidebar(s: &ShellState, k: &Kit) -> El {
@@ -1334,14 +1335,10 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         .h_full()
         .corners([10.0, 0.0, 0.0, 0.0])
         .border_sides([1.0, 1.0, 0.0, 0.0], sidebar_border);
-    panel = if translucent_sidebar_on(s) {
-        panel
-            .fill(sidebar_bg.alpha(0.76))
-            .system_material(rune::SystemMaterial::Sidebar)
-    } else {
-        panel.fill(sidebar_bg)
-    };
-    panel
+    if !translucent_sidebar_on(s) {
+        panel = panel.fill(sidebar_bg);
+    }
+    let panel_el = panel
         .child(
             row().key("sidebar-header")
                 .px(16.0)
@@ -1456,7 +1453,12 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         } else {
             el().key("sidebar-search-closed").h(0.0)
         })
-        .child(list)
+        .child(list);
+    if translucent_sidebar_on(s) {
+        wrap_vibrant_sidebar("sidebar-vibrant", 256.0, s.dark_theme, [10.0, 0.0, 0.0, 0.0], panel_el)
+    } else {
+        panel_el
+    }
 }
 
 fn rail(s: &ShellState, k: &Kit) -> El {
@@ -1465,17 +1467,14 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
+        .h_full()
         .pt(9.5)
         .pb(8.0)
         .gap(5.5)
         .items_center();
-    strip = if translucent_sidebar_on(s) {
-        strip
-            .fill(chrome_bg.alpha(0.78))
-            .system_material(rune::SystemMaterial::Sidebar)
-    } else {
-        strip.fill(chrome_bg)
-    };
+    if !translucent_sidebar_on(s) {
+        strip = strip.fill(chrome_bg);
+    }
     // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
     // bottom cluster: help, account.
     let top: [&'static rune::Icon; 9] = [
@@ -1603,7 +1602,11 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 .child(rune::icon(*ic, 15.0).color(k.c.text_faint)),
         );
     }
-    strip
+    if translucent_sidebar_on(s) {
+        wrap_vibrant_sidebar("rail-vibrant", 50.0, s.dark_theme, [0.0; 4], strip)
+    } else {
+        strip
+    }
 }
 
 fn account_popover(s: &ShellState, k: &Kit) -> El {
@@ -5555,6 +5558,31 @@ fn translucent_sidebar_on(s: &ShellState) -> bool {
         .unwrap_or(true)
 }
 
+/// Wraps a sidebar/rail surface in native macOS vibrancy (`SystemMaterial::Sidebar`)
+/// with a real translucent dark/light tint child layer so the vibrancy stays rich,
+/// dark, and high-contrast (on macOS, `NSVisualEffectView` replaces the host's own
+/// `.fill(...)`, so the tint must sit on a child overlay).
+fn wrap_vibrant_sidebar(key: &str, w: f32, dark: bool, corners: [f32; 4], inner: El) -> El {
+    let tint = if dark {
+        crate::theme::c("#0c0c0e").alpha(0.72)
+    } else {
+        crate::theme::c("#f4f4f6").alpha(0.58)
+    };
+    el().key(key.to_string())
+        .w(w)
+        .h_full()
+        .corners(corners)
+        .system_material(rune::SystemMaterial::Sidebar)
+        .child(
+            el().key(format!("{key}-tint"))
+                .w_full()
+                .h_full()
+                .corners(corners)
+                .fill(tint)
+                .child(inner),
+        )
+}
+
 fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     // upstream defaults visible in the Layout reference capture.
     let mut m = std::collections::HashMap::new();
@@ -5631,12 +5659,9 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         .px(10.0)
         .py(12.0)
         .gap(2.0);
-    nav = if translucent_sidebar_on(s) {
-        nav.fill(settings_nav_bg.alpha(0.76))
-            .system_material(rune::SystemMaterial::Sidebar)
-    } else {
-        nav.fill(settings_nav_bg)
-    };
+    if !translucent_sidebar_on(s) {
+        nav = nav.fill(settings_nav_bg);
+    }
     nav = nav
         .child(
             el().key("settings-title")
@@ -5730,6 +5755,11 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             }
         }
     }
+    let nav = if translucent_sidebar_on(s) {
+        wrap_vibrant_sidebar("settings-nav-vibrant", 220.0, s.dark_theme, [0.0; 4], nav)
+    } else {
+        nav
+    };
     col().key("settings")
         .grow(1.0)
         .w_full()
