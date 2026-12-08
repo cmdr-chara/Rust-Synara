@@ -8,7 +8,7 @@
 
 use crate::state::ShellState;
 use crate::theme::Synara;
-use rune::tok::type_;
+use crate::type_scale::type_;
 use rune::{Color, El, TextStyle, col, el, row, text, text_input};
 use rune_kit::Kit;
 

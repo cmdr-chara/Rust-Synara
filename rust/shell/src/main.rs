@@ -13,6 +13,7 @@ mod motion;
 mod mods_ui;
 mod picker;
 mod theme;
+mod type_scale;
 mod inbox_slots;
 mod hero_scene;
 mod visuals;
@@ -25,7 +26,8 @@ mod ws_client;
 #[cfg(test)]
 mod property_tests;
 
-use rune::tok::{space, type_};
+use rune::tok::space;
+use crate::type_scale::type_;
 use rune::{App, AppSpec, Color, Cx, El, col, el, row, TextEdit};
 
 // CSS-like ink placement experiment: upstream positions glyph ink at the top of the
@@ -2888,7 +2890,7 @@ fn tour_overlay(s: &ShellState, k: &Kit) -> El {
                         }),
                 ),
         )
-        .child(text(title.to_string()).font(type_::TITLE).color(k.c.text_base))
+        .child(text(title.to_string()).font(rune::TextStyle::new(17.0, 600.0).lh(23.4).tracking(-0.17)).color(k.c.text_base))
         .child(text(desc.to_string()).w(268.0).wrap().font(type_::LABEL).color(k.c.text_muted))
         .child(
             row().key("tour-foot")
@@ -3232,7 +3234,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
             row().key("inbox-header")
                 .gap(10.0)
                 .items_end()
-                .child(text("Inbox").font(rune::TextStyle::new(30.0, 500.0).lh(36.0)).color(k.c.text_base))
+                .child(text("Inbox").font(rune::TextStyle::new(30.0, 500.0).lh(36.0).tracking(-0.75)).color(k.c.text_base))
                 .child(
                     text(truncate_chars(&inbox_summary_line(s), 110))
                         .font(rune::TextStyle::new(14.0, 400.0).lh(21.0))
@@ -3817,7 +3819,7 @@ fn tasks_surface(s: &ShellState, k: &Kit) -> El {
                             col().key("tasks-header")
                                 .px(12.0)
                                 .gap(4.0)
-                                .child(text("Tasks").font(rune::TextStyle::new(24.0, 600.0)).color(k.c.text_base))
+                                .child(text("Tasks").font(rune::TextStyle::new(24.0, 600.0).lh(32.0).tracking(-0.6)).color(k.c.text_base))
                                 .child(
                                     text(caption)
                                         .font(type_::LABEL)

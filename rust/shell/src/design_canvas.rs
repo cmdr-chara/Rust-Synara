@@ -8,7 +8,7 @@
 //! - Non-blocking WS-RPC sync (`canvas.list`, `canvas.get`, `canvas.create`, `canvas.layout`)
 
 use crate::state::ShellState;
-use rune::tok::type_;
+use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text};
 use rune_kit::Kit;
 use serde_json::Value;

@@ -5,7 +5,7 @@ use crate::commands::{ShellCommand, send};
 use crate::state::ShellState;
 use crate::theme::Synara;
 use rune::el::{El, col, el, row, text};
-use rune::tok::type_;
+use crate::type_scale::type_;
 use rune::Color;
 use rune_kit::Kit;
 use serde::{Deserialize, Serialize};

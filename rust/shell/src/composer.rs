@@ -5,7 +5,7 @@
 
 use crate::state::ShellState;
 use crate::theme::Synara;
-use rune::tok::type_;
+use crate::type_scale::type_;
 use rune::{Color, El, col, el, row, text, text_input};
 use rune_theme_opencode::icons::{ARROW_UP, CHEVRON_DOWN};
 
