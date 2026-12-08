@@ -783,7 +783,9 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
 
 /// tasks stage: task list card + diff card + browser-check card on a 1000×400 canvas.
 fn tasks_stage(k: &Kit) -> El {
-    let dark_card = |key: &str, inner: El| -> El {
+    // upstream TasksIllustration on its fixed 1000×400 canvas: the browser check behind
+    // (x575 y0), the task list (x0 y45) and the finished diff in front (x310 y78).
+    let card = |key: &str, inner: El| -> El {
         col().key(key.to_string())
             .radius(14.0)
             .fill(k.c.layer_01)
@@ -792,27 +794,100 @@ fn tasks_stage(k: &Kit) -> El {
             .child(inner)
             .into()
     };
+    let dots = |key: &str| -> El {
+        row().key(key.to_string())
+            .gap(6.0)
+            .child(el().key(format!("{key}-1")).size(10.0, 10.0).radius(9999.0).fill(theme::c("#ff5f57")).into())
+            .child(el().key(format!("{key}-2")).size(10.0, 10.0).radius(9999.0).fill(theme::c("#febc2e")).into())
+            .child(el().key(format!("{key}-3")).size(10.0, 10.0).radius(9999.0).fill(theme::c("#28c840")).into())
+            .into()
+    };
     let success = theme::c("#16a34a");
     let warning = theme::c("#d97706");
+    let destructive = theme::c("#dc2626");
 
-    // task list card (x0 y45 w300)
+    let mut c = canvas("ob-tasks", 1000.0, 400.0);
+
+    // --- browser check, behind the diff ---
+    let browser_inner = col().key("ob-browser-inner")
+        .child(
+            row().key("ob-browser-head")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(12.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(dots("ob-browser-dots"))
+                .child(
+                    el().key("ob-browser-url")
+                        .grow(1.0)
+                        .h(24.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .fill(k.c.text_base.alpha(0.05))
+                        .center()
+                        .child(text("localhost:3000/login").font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                ),
+        )
+        .child(
+            col().key("ob-browser-form")
+                .w_full()
+                .h(290.0 - 41.0)
+                .center()
+                .gap(10.0)
+                .child(el().key("ob-browser-logo").size(28.0, 28.0).radius(8.0).fill(k.c.text_base).into())
+                .child(el().key("ob-browser-in1").size(160.0, 28.0).radius(6.0).border(1.0, k.c.border_base).into())
+                .child(el().key("ob-browser-in2").size(160.0, 28.0).radius(6.0).border(1.0, k.c.border_base).into())
+                .child(el().key("ob-browser-btn").size(160.0, 28.0).radius(6.0).fill(k.c.text_base).into()),
+        );
+    let browser_card = card("ob-browser", browser_inner.into());
+    c = c.child(positioned("ob-browser-pos", 575.0, 0.0, 420.0, browser_card));
+    // floating check pill on the browser card
+    c = c.child(
+        el().key("ob-browser-pill")
+            .pin(Some(575.0 + 420.0 - 120.0), Some(290.0 - 80.0), None, None)
+            .h(26.0)
+            .px(10.0)
+            .radius(9999.0)
+            .fill(live_color())
+            .shadow(6.0, 16.0, live_color().alpha(0.8))
+            .center()
+            .child(
+                row().key("ob-browser-pillrow").gap(4.0).items_center()
+                    .child(text("✓").font(type_::UI_XS).color(theme::c("#ffffff")))
+                    .child(text("Login works").font(type_::UI_XS).color(theme::c("#ffffff"))),
+            ),
+    );
+
+    // --- task list ---
     let tasks: [(&str, &str, &str, &str); 4] = [
         ("Fix auth redirect loop", "Claude Code", "fix-auth", "ready"),
         ("Add rate-limit retry", "Codex", "rate-limit", "2m"),
-        ("Postgres 17 upgrade", "Cursor", "pg17", "6m"),
+        ("Migrate to Postgres 17", "Cursor", "pg17", "6m"),
         ("Seed staging data", "OpenCode", "seed", "ask"),
     ];
-    let mut rows = col().key("ob-tasks-rows").px(12.0).py(12.0).gap(4.0);
+    let mut rows = col().key("ob-tasks-rows").w_full().px(12.0).py(12.0).gap(4.0);
     rows = rows.child(
-        text("synara-web · 4 running")
-            .font(type_::UI_SM)
-            .color(k.c.text_muted),
+        row().key("ob-tasks-head").w_full().px(4.0).pb(8.0).gap(12.0).items_center()
+            .child(dots("ob-tasks-dots"))
+            .child(text("synara-web · 4 running").font(type_::UI_SM).color(k.c.text_muted)),
     );
     for (i, (title, agent, branch, status)) in tasks.iter().enumerate() {
-        let (icon_color, status_color) = match *status {
-            "ready" => (success, success),
-            "ask" => (warning, warning),
-            _ => (live_color(), k.c.text_muted),
+        let (mark, status_color) = match *status {
+            "ready" => ("✓", success),
+            "ask" => ("⚠", warning),
+            _ => ("◌", k.c.text_muted),
+        };
+        let mark_color = match *status {
+            "ready" => success,
+            "ask" => warning,
+            _ => live_color(),
+        };
+        let status_label = match *status {
+            "ready" => "Ready",
+            "ask" => "Ask",
+            other => other,
         };
         rows = rows.child(
             row().key(format!("ob-task-{i}"))
@@ -823,117 +898,257 @@ fn tasks_stage(k: &Kit) -> El {
                 .items_center()
                 .radius(8.0)
                 .fill(if i == 0 { k.c.text_base.alpha(0.05) } else { Color::TRANSPARENT })
-                .child(el().key(format!("ob-task-ic-{i}")).size(14.0, 14.0).radius(9999.0).fill(icon_color).into())
+                .child(text(mark).font(type_::BODY).color(mark_color))
                 .child(
-                    col().key(format!("ob-task-t-{i}")).grow(1.0).gap(2.0)
+                    col().key(format!("ob-task-text-{i}")).grow(1.0).gap(2.0)
                         .child(text(title.to_string()).font(type_::BODY).color(k.c.text_base))
-                        .child(text(format!("{agent} · {branch}")).font(rune::TextStyle::new(11.0, 400.0).mono()).color(k.c.text_muted)),
+                        .child(text(format!("{agent} · {branch}")).font(type_::UI_XS.mono()).color(k.c.text_muted)),
                 )
-                .child(text(status.to_string()).font(rune::TextStyle::new(11.0, 400.0).mono()).color(status_color)),
+                .child(text(status_label).font(type_::UI_XS.mono()).color(status_color)),
         );
     }
-    let task_list = dark_card("ob-tasklist", rows.into());
+    let list_card = card("ob-tasks-list", rows.into());
+    c = c.child(positioned("ob-tasks-list-pos", 0.0, 45.0, 300.0, list_card));
 
-    // diff card (x310 y78 w440)
-    let diff_lines: [(u8, &str); 6] = [
-        (0, "  const params = new URL(req.url).searchParams"),
-        (1, "- if (params.get(\"state\") !== session.state) {"),
-        (2, "+ const state = decodeURIComponent(params.get(\"state\"))"),
-        (2, "+ if (state !== session.state) {"),
-        (0, "    return redirect(\"/login?error=state\")"),
-        (0, "  }"),
+    // --- diff of the finished task ---
+    let diff_lines: [(&str, &str); 6] = [
+        ("ctx", "const params = new URL(req.url).searchParams"),
+        ("del", "if (params.get(\"state\") !== session.state) {"),
+        ("add", "const state = decodeURIComponent(params.get(\"state\"))"),
+        ("add", "if (state !== session.state) {"),
+        ("ctx", "  return redirect(\"/login?error=state\")"),
+        ("ctx", "}"),
     ];
-    let mut diff_body = col().key("ob-diff-lines").py(8.0);
+    let mut diff_body = col().key("ob-diff-lines").w_full().py(8.0);
     for (i, (kind, line)) in diff_lines.iter().enumerate() {
-        let (bg, fg) = match kind {
-            1 => (theme::c("#dc2626").alpha(0.08), theme::c("#dc2626")),
-            2 => (success.alpha(0.08), success),
-            _ => (Color::TRANSPARENT, k.c.text_muted),
+        let (prefix, fg, bg) = match *kind {
+            "del" => ("- ", destructive, destructive.alpha(0.08)),
+            "add" => ("+ ", success, success.alpha(0.08)),
+            _ => ("  ", k.c.text_muted, Color::TRANSPARENT),
         };
         diff_body = diff_body.child(
-            el().key(format!("ob-dl-{i}"))
+            el().key(format!("ob-diff-line-{i}"))
                 .w_full()
                 .px(16.0)
                 .py(2.0)
                 .fill(bg)
-                .child(text(line.to_string()).font(rune::TextStyle::new(11.0, 400.0).mono()).color(fg)),
+                .child(text(format!("{prefix}{line}")).font(type_::UI_XS.mono()).color(fg)),
         );
     }
     let diff_inner = col().key("ob-diff-inner")
         .child(
-            row().key("ob-diff-head").w_full().px(16.0).py(12.0).items_center()
-                .child(text("src/auth/callback.ts").font(rune::TextStyle::new(12.0, 400.0).mono()).color(k.c.text_base))
+            row().key("ob-diff-head")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+                .child(text("src/auth/callback.ts").font(type_::UI_SM.mono()).color(k.c.text_base))
                 .child(el().key("ob-diff-sp").grow(1.0))
-                .child(text("+18").font(rune::TextStyle::new(11.0, 400.0).mono()).color(success))
-                .child(el().key("ob-diff-gap").w(6.0))
-                .child(text("−7").font(rune::TextStyle::new(11.0, 400.0).mono()).color(theme::c("#dc2626"))),
-        )
-        .child(el().key("ob-diff-sep").w_full().h(1.0).fill(k.c.border_base))
-        .child(diff_body)
-        .child(el().key("ob-diff-sep2").w_full().h(1.0).fill(k.c.border_base))
-        .child(
-            row().key("ob-diff-foot").w_full().px(16.0).py(10.0).items_center()
-                .child(text("24 tests passed").font(type_::UI_SM).color(k.c.text_muted))
-                .child(el().key("ob-diff-fsp").grow(1.0))
                 .child(
-                    el().key("ob-diff-openpr").px(12.0).py(6.0).radius(8.0).fill(k.c.text_base)
+                    row().key("ob-diff-counts").gap(4.0)
+                        .child(text("+18").font(type_::UI_XS.mono()).color(success))
+                        .child(text("−7").font(type_::UI_XS.mono()).color(destructive)),
+                ),
+        )
+        .child(diff_body)
+        .child(
+            row().key("ob-diff-foot")
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .items_center()
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+                .child(text("24 tests passed").font(type_::UI_SM).color(k.c.text_muted))
+                .child(el().key("ob-diff-foot-sp").grow(1.0))
+                .child(
+                    el().key("ob-diff-openpr")
+                        .h(28.0)
+                        .px(12.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(k.c.text_base)
                         .child(text("Open PR").font(type_::UI_SM).color(k.c.bg_base)),
                 ),
         );
-    let diff = dark_card("ob-diff", diff_inner.into());
+    let diff_card = card("ob-diff", diff_inner.into());
+    c = c.child(positioned("ob-diff-pos", 310.0, 78.0, 440.0, diff_card));
 
-    let mut c = canvas("ob-tasks-canvas", 780.0, 420.0);
-    c = c.child(positioned("ob-tasks-pos", 0.0, 45.0, 300.0, task_list));
-    c = c.child(positioned("ob-diff-pos", 320.0, 30.0, 440.0, diff));
-    c.into()
+    col().key("ob-tasks-wrap").center().child(c).into()
 }
 
-/// pocket stage: simplified iPhone mock with an approval notification.
 fn pocket_stage(k: &Kit) -> El {
-    let phone_w = 220.0f32;
-    let phone_h = 440.0f32;
-    let phone = col().key("ob-phone")
-        .w(phone_w)
-        .h(phone_h)
-        .radius(36.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_base)
-        .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
-        .center()
+    // upstream PocketIllustration on its 1000×480 canvas: the approval card as it appears
+    // on this computer (x20 y150 w460), the dashed live link carrying it out, the "remote"
+    // pill, and the iPhone with the notification banner.
+    let warning = theme::c("#d97706");
+
+    let mut c = canvas("ob-pocket", 1000.0, 480.0);
+
+    // computer approval card
+    let approval = col().key("ob-pocket-cardinner")
         .child(
-            col().key("ob-phone-screen")
-                .w(phone_w - 16.0)
-                .h(phone_h - 16.0)
-                .radius(28.0)
-                .fill(k.c.bg_base)
-                .center()
-                .gap(10.0)
+            row().key("ob-pocket-head")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(12.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                 .child(
-                    col().key("ob-notif")
-                        .w(phone_w - 40.0)
-                        .radius(16.0)
-                        .fill(k.c.layer_02)
-                        .border(1.0, k.c.border_base)
-                        .px(12.0)
-                        .py(10.0)
-                        .gap(4.0)
-                        .child(text("SYNARA").font(rune::TextStyle::new(9.0, 600.0).tracking(0.5)).color(k.c.text_muted))
-                        .child(text("Approval needed").font(rune::TextStyle::new(12.0, 600.0)).color(k.c.text_base))
-                        .child(text("$ bun run db:migrate --env staging").font(rune::TextStyle::new(10.0, 400.0).mono()).color(k.c.text_muted)),
+                    row().key("ob-pocket-dots").gap(6.0)
+                        .child(el().key("ob-pocket-d1").size(10.0, 10.0).radius(9999.0).fill(theme::c("#ff5f57")).into())
+                        .child(el().key("ob-pocket-d2").size(10.0, 10.0).radius(9999.0).fill(theme::c("#febc2e")).into())
+                        .child(el().key("ob-pocket-d3").size(10.0, 10.0).radius(9999.0).fill(theme::c("#28c840")).into()),
+                )
+                .child(text("Seed staging data").font(type_::BODY).color(k.c.text_base))
+                .child(text("OpenCode").font(type_::UI_XS.mono()).color(k.c.text_muted)),
+        )
+        .child(
+            col().key("ob-pocket-body")
+                .w_full()
+                .px(16.0).py(16.0)
+                .gap(12.0)
+                .child(
+                    text("Schema is ready. I need to run the migration against staging before seeding.")
+                        .font(type_::BODY)
+                        .color(k.c.text_base)
+                        .wrap(),
                 )
                 .child(
-                    row().key("ob-notif-actions").gap(8.0)
+                    col().key("ob-pocket-approval")
+                        .w_full()
+                        .radius(12.0)
+                        .border(1.0, warning.alpha(0.25))
+                        .fill(warning.alpha(0.06))
+                        .px(14.0)
+                        .py(14.0)
+                        .gap(10.0)
+                        .child(text("Approval needed").font(type_::LABEL_MEDIUM).color(warning))
+                        .child(text("$ bun run db:migrate --env staging").font(type_::UI_SM.mono()).color(k.c.text_base))
                         .child(
-                            el().key("ob-notif-approve").px(14.0).py(7.0).radius(9999.0).fill(live_color())
-                                .child(text("Approve").font(rune::TextStyle::new(11.0, 500.0)).color(theme::c("#ffffff"))),
-                        )
-                        .child(
-                            el().key("ob-notif-deny").px(14.0).py(7.0).radius(9999.0).fill(k.c.layer_02)
-                                .child(text("Deny").font(rune::TextStyle::new(11.0, 500.0)).color(k.c.text_base)),
+                            row().key("ob-pocket-actions").gap(8.0)
+                                .child(
+                                    el().key("ob-pocket-approve").h(28.0).px(12.0).center().radius(8.0).fill(k.c.text_base)
+                                        .child(text("Approve").font(type_::UI_SM).color(k.c.bg_base)),
+                                )
+                                .child(
+                                    el().key("ob-pocket-deny").h(28.0).px(12.0).center().radius(8.0).border(1.0, k.c.border_base)
+                                        .child(text("Deny").font(type_::UI_SM).color(k.c.text_base)),
+                                ),
                         ),
                 ),
         );
-    col().key("ob-pocket").center().child(phone).into()
+    let card = col().key("ob-pocket-card")
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
+        .child(approval);
+    c = c.child(positioned("ob-pocket-card-pos", 20.0, 150.0, 460.0, card.into()));
+
+    // dashed live link (x480 y280, 140px) + packet at rest
+    {
+        let mut holder = el().key("ob-pocket-link")
+            .pin(Some(480.0), Some(280.0), None, None)
+            .size(140.0, 2.0);
+        let mut d = 0.0f32;
+        let mut i = 0;
+        while d + 3.0 < 140.0 {
+            holder = holder.child(
+                el().key(format!("ob-pocket-link-d{i}"))
+                    .pin(Some(d), Some(0.5), None, None)
+                    .size(3.0, 1.0)
+                    .fill(live_color().alpha(0.5)),
+            );
+            d += 7.0;
+            i += 1;
+        }
+        c = c.child(holder);
+        c = c.child(
+            el().key("ob-pocket-packet")
+                .pin(Some(480.0), Some(278.0 - 1.5), None, None)
+                .size(6.0, 6.0)
+                .radius(9999.0)
+                .fill(live_color()),
+        );
+    }
+
+    // "remote" pill
+    c = c.child(
+        el().key("ob-pocket-remote")
+            .pin(Some(492.0), Some(268.0 - 28.0), None, None)
+            .h(24.0)
+            .px(10.0)
+            .radius(9999.0)
+            .fill(k.c.bg_base)
+            .border(1.0, live_color().alpha(0.4))
+            .center()
+            .child(text("remote").font(type_::UI_XS.mono()).color(live_color())),
+    );
+
+    // iPhone at scale 0.8 with the iOS inbox look: dark screen, notification banner on top.
+    let phone_w = 340.0f32;
+    let phone_h = 700.0f32;
+    let screen = col().key("ob-pocket-screen")
+        .w(phone_w - 20.0)
+        .h(phone_h - 20.0)
+        .radius(40.0)
+        .fill(theme::c("#121212"))
+        .child(
+            row().key("ob-pocket-statusbar")
+                .w_full()
+                .px(24.0)
+                .pt(14.0)
+                .child(text("9:41").font(rune::TextStyle::new(12.0, 600.0)).color(theme::c("#ffffff"))),
+        )
+        .child(
+            col().key("ob-pocket-inbox")
+                .w_full()
+                .px(16.0)
+                .pt(16.0)
+                .gap(12.0)
+                .child(
+                    // notification banner: Seed staging data needs you / OpenCode wants to
+                    // run a migration. Approve?
+                    col().key("ob-pocket-banner")
+                        .w_full()
+                        .radius(20.0)
+                        .fill(theme::c("#2c2c2e"))
+                        .px(14.0)
+                        .py(12.0)
+                        .gap(4.0)
+                        .child(
+                            row().key("ob-pocket-bannerhead").gap(6.0).items_center()
+                                .child(text("SYNARA").font(rune::TextStyle::new(9.0, 600.0).tracking(0.5)).color(theme::c("#ffffff").alpha(0.6))),
+                        )
+                        .child(text("Seed staging data needs you").font(rune::TextStyle::new(13.0, 600.0)).color(theme::c("#ffffff")))
+                        .child(text("OpenCode wants to run a migration. Approve?").font(rune::TextStyle::new(11.0, 400.0)).color(theme::c("#ffffff").alpha(0.7)))
+                        .child(
+                            row().key("ob-pocket-banneractions").gap(8.0).pt(6.0)
+                                .child(
+                                    el().key("ob-pocket-bapprove").h(26.0).px(12.0).center().radius(9999.0).fill(live_color())
+                                        .child(text("Approve").font(rune::TextStyle::new(10.0, 500.0)).color(theme::c("#ffffff"))),
+                                )
+                                .child(
+                                    el().key("ob-pocket-bdeny").h(26.0).px(12.0).center().radius(9999.0).fill(theme::c("#ffffff").alpha(0.12))
+                                        .child(text("Deny").font(rune::TextStyle::new(10.0, 500.0)).color(theme::c("#ffffff"))),
+                                ),
+                        ),
+                ),
+        );
+    let phone = el().key("ob-pocket-phone")
+        .pin(Some(640.0), Some(40.0), None, None)
+        .size(phone_w, phone_h)
+        .radius(52.0)
+        .fill(theme::c("#1c1c1e"))
+        .border(1.0, k.c.border_base)
+        .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
+        .center()
+        .child(screen);
+    c = c.child(phone);
+
+    col().key("ob-pocket-wrap").center().child(c).into()
 }
 
 fn account_stage(s: &ShellState, k: &Kit) -> El {
