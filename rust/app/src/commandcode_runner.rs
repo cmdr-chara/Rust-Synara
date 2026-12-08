@@ -131,6 +131,14 @@ fn embedded_efforts(binary: &str) -> std::collections::HashMap<String, Vec<Strin
     let Ok(source) = std::fs::read_to_string(bundle) else {
         return out;
     };
+    parse_embedded_efforts(&source)
+}
+
+/// Scan the CLI bundle for `id:"<model>"` entries and the `reasoningEfforts:[...]`
+/// list that follows within a bounded window. The bundle is arbitrary UTF-8, so
+/// every slice boundary is clamped before it is used.
+fn parse_embedded_efforts(source: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let mut out = std::collections::HashMap::new();
     let bytes = source.as_bytes();
     let mut offset = 0usize;
     while let Some(relative) = source[offset..].find("id:\"") {
@@ -144,7 +152,7 @@ fn embedded_efforts(binary: &str) -> std::collections::HashMap<String, Vec<Strin
             .find("id:\"")
             .map(|idx| id_end + idx)
             .unwrap_or(source.len());
-        let window_end = next_id.min(id_end + 4_000);
+        let window_end = char_boundary_at_or_before(source, next_id.min(id_end + 4_000));
         if let Some(effort_relative) = source[id_end..window_end].find("reasoningEfforts:[") {
             let effort_start = id_end + effort_relative + "reasoningEfforts:[".len();
             if let Some(close_relative) = source[effort_start..window_end].find(']') {
@@ -169,6 +177,15 @@ fn embedded_efforts(binary: &str) -> std::collections::HashMap<String, Vec<Strin
         }
     }
     out
+}
+
+/// Largest byte index `<= index` that is a UTF-8 character boundary.
+fn char_boundary_at_or_before(source: &str, index: usize) -> usize {
+    let mut index = index.min(source.len());
+    while index > 0 && !source.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn efforts_for_model(
@@ -1006,6 +1023,24 @@ fn provider_session_id(thread_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_efforts_clamps_window_end_to_char_boundary() {
+        let mut source = String::from("id:\"alpha\" reasoningEfforts:[\"low\",\"high\"] ");
+        let id_end = source.find("alpha").unwrap() + "alpha".len();
+        // Multibyte filler placed so that `id_end + 4_000` lands inside a character.
+        if source.len() % 3 == 1 {
+            source.push(' ');
+        }
+        source.push_str(&"请".repeat(1_400));
+        assert!(!source.is_char_boundary(id_end + 4_000));
+
+        let efforts = parse_embedded_efforts(&source);
+        assert_eq!(
+            efforts.get("alpha").unwrap(),
+            &vec!["low".to_string(), "high".to_string()]
+        );
+    }
 
     #[test]
     fn parses_grouped_model_list() {
