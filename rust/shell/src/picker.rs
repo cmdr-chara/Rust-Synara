@@ -370,7 +370,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
     crate::motion::popover_motion(
         col().key("picker-panel")
             .w(PICKER_W)
-            .fill(t.card)
+            .fill(t.card.alpha(0.70))
             .border(1.0, t.border)
             .radius(12.0)
             .py(6.0)

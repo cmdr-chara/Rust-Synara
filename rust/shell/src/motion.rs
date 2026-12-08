@@ -63,7 +63,7 @@ pub fn sidebar_surface_enter(el: El) -> El {
 /// Apply upstream `POPOVER_ENTER_MOTION_CLASS` (scale 0.98 + opacity + 4px, 160ms/110ms)
 /// plus frosted-glass GPU backdrop blur over underlying content.
 pub fn popover_motion(el: El) -> El {
-    el.backdrop_blur(14.0)
+    el.backdrop_blur(24.0)
         .transition(
             Transition::scale(0.98)
                 .combined(Transition::offset(0.0, 4.0))

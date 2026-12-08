@@ -1617,7 +1617,7 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
         col().key("account-popover")
             .w(280.0)
             .radius(12.0)
-            .fill(k.c.layer_01)
+            .fill(k.c.layer_01.alpha(0.72))
             .border(1.0, k.c.border_base)
             .child(
                 col().key("account-popover-head").px(14.0).pt(14.0).pb(10.0).gap(4.0)
@@ -1775,42 +1775,60 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
     let bar_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let mut bar = row().key("tab-bar")
-        .w_full()
-        .h(44.0)
-        .pr(12.0)
-        .gap(4.0)
-        .items_center()
-        .fill(bar_bg)
+    let vibrant = translucent_sidebar_on(s);
+    let left_toggle = el().key("sidebar-toggle-slot")
+        .w(50.0)
+        .h_full()
+        .center()
         .child(
-            el().key("sidebar-toggle-slot")
-                .w(50.0)
-                .h_full()
+            el().key("sidebar-toggle")
+                .role("button")
+                .label("Toggle sidebar")
+                .size(28.0, 28.0)
                 .center()
-                .child(
-                    el().key("sidebar-toggle")
-                        .role("button")
-                        .label("Toggle sidebar")
-                        .size(28.0, 28.0)
-                        .center()
-                        .radius(6.0)
-                        .child(rune::icon(&crate::central_icons::CI_SIDEBAR_LEFT, 16.0).color(if s.dark_theme { crate::theme::c("#707070") } else { k.c.text_muted }))
-                        .on_press(|s: &mut ShellState| {
-                            s.sidebar_hidden = !s.sidebar_hidden;
-                        }),
-                ),
+                .radius(6.0)
+                .child(rune::icon(&crate::central_icons::CI_SIDEBAR_LEFT, 16.0).color(if s.dark_theme { crate::theme::c("#707070") } else { k.c.text_muted }))
+                .on_press(|s: &mut ShellState| {
+                    s.sidebar_hidden = !s.sidebar_hidden;
+                }),
         );
+    let left_w = if s.surface == "chat" && !s.sidebar_hidden {
+        306.0
+    } else if s.surface == "settings" {
+        270.0
+    } else {
+        50.0
+    };
+    let mut left_strip = row().key("tab-bar-left")
+        .w(left_w)
+        .h_full()
+        .items_center()
+        .child(left_toggle);
     if s.surface == "chat" && !s.sidebar_hidden {
-        bar = bar
-            .child(el().key("tab-sidebar-spacer").w(248.0))
+        left_strip = left_strip
+            .child(el().key("tab-sidebar-spacer").grow(1.0))
             .child(
                 el().key("tab-sidebar-divider")
                     .w(1.0)
                     .h(16.0)
                     .fill(k.c.border_base),
-            )
-            .child(el().key("tab-after-divider-gap").w(8.0));
+            );
+    } else if s.surface == "settings" {
+        left_strip = left_strip.child(el().key("tab-settings-spacer").grow(1.0));
     }
+    let left_el = if vibrant {
+        wrap_vibrant_sidebar("tab-bar-vibrant", left_w, s.dark_theme, [0.0; 4], left_strip)
+    } else {
+        left_strip.fill(bar_bg)
+    };
+    let mut bar = row().key("tab-bar-right")
+        .grow(1.0)
+        .h_full()
+        .pl(if s.surface == "chat" && !s.sidebar_hidden { 8.0 } else { 4.0 })
+        .pr(12.0)
+        .gap(4.0)
+        .items_center()
+        .fill(bar_bg);
     if s.surface == "design" {
         // upstream /canvas: the chrome row carries the palette glyph + bold title
         bar = bar.child(
@@ -1980,7 +1998,11 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
             );
         }
     }
-    bar
+    row().key("tab-bar")
+        .w_full()
+        .h(44.0)
+        .child(left_el)
+        .child(bar)
 }
 
 fn user_bubble_fill(dark: bool) -> Color {
@@ -5564,9 +5586,9 @@ fn translucent_sidebar_on(s: &ShellState) -> bool {
 /// `.fill(...)`, so the tint must sit on a child overlay).
 fn wrap_vibrant_sidebar(key: &str, w: f32, dark: bool, corners: [f32; 4], inner: El) -> El {
     let tint = if dark {
-        crate::theme::c("#0c0c0e").alpha(0.72)
+        crate::theme::c("#101012").alpha(0.58)
     } else {
-        crate::theme::c("#f4f4f6").alpha(0.58)
+        crate::theme::c("#f4f4f6").alpha(0.54)
     };
     el().key(key.to_string())
         .w(w)
