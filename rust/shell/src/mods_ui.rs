@@ -51,7 +51,7 @@ pub fn default_mods() -> Vec<ShellModItem> {
             description: "Live context-window forecast strip above the composer and usage sparkline in the Mods dock.".into(),
             author: "Synara Built-in".into(),
             builtin: true,
-            enabled: true,
+            enabled: false,
             needs_reapproval: false,
             capabilities: vec![
                 "ui.composer_band".into(),
@@ -71,7 +71,7 @@ pub fn default_mods() -> Vec<ShellModItem> {
             description: "Intercepts risky shell/destructive tool calls (rm -rf, force push, reset --hard, DROP TABLE) before execution.".into(),
             author: "Synara Built-in".into(),
             builtin: true,
-            enabled: true,
+            enabled: false,
             needs_reapproval: false,
             capabilities: vec![
                 "hook.tool_call".into(),
@@ -88,7 +88,14 @@ pub fn default_mods() -> Vec<ShellModItem> {
     ]
 }
 
-pub fn default_slots(msg_count: usize) -> Vec<ShellSlotRender> {
+pub fn default_slots(_msg_count: usize) -> Vec<ShellSlotRender> {
+    // No mods are enabled by default, so initial slots are empty and the Home
+    // composer renders identically to Electron until the user enables a mod.
+    Vec::new()
+}
+
+#[allow(dead_code)]
+pub fn builtin_preview_slots(msg_count: usize) -> Vec<ShellSlotRender> {
     let used = (msg_count as u64).saturating_mul(650);
     let max_tok: u64 = 200_000;
     let ratio = ((used as f64) / (max_tok as f64)).clamp(0.0, 1.0);

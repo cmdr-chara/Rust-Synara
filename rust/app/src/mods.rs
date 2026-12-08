@@ -307,14 +307,14 @@ fn read_state_file() -> ModsStateFile {
 }
 
 fn default_state_file() -> ModsStateFile {
-    // Built-in reference mods start enabled with their declared capabilities;
-    // any third-party mod installed on disk starts disabled until explicitly approved.
+    // All mods — including built-ins — start disabled by default so a fresh
+    // Synara Rune launch matches Electron 1:1 until the user enables a mod.
     let mut mods = BTreeMap::new();
     for m in builtin_manifests() {
         mods.insert(
             m.id.clone(),
             ModEnableRecord {
-                enabled: true,
+                enabled: false,
                 approved_capabilities: m.capabilities.clone(),
             },
         );
@@ -1406,13 +1406,21 @@ mod tests {
     #[test]
     fn builtin_blast_radius_and_token_weather_work_end_to_end() {
         with_isolated_home(|_| {
+            // Built-in mods start disabled by default so fresh launches match Electron 1:1.
+            assert!(list_mods().iter().all(|m| !m.enabled));
+            assert!(evaluate_ui(&UiContext::default()).is_empty());
+
+            // Enable both built-in mods explicitly.
+            set_mod_enabled("blast-radius", true, None).unwrap();
+            set_mod_enabled("token-weather", true, None).unwrap();
+
             // Safe command is allowed.
             assert!(matches!(
                 evaluate_tool_call("bash", &json!({ "command": "cargo test" })),
                 ToolDecision::Allow
             ));
 
-            // Force push triggers AskUser by default.
+            // Force push triggers AskUser when blast-radius is enabled.
             let dec = evaluate_tool_call("bash", &json!({ "command": "git push --force origin main" }));
             assert!(matches!(
                 dec,

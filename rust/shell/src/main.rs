@@ -3247,12 +3247,12 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .items_start()
                 .child(
                     col().key("inbox-left-col")
-                        .w(342.0)
+                        .w(396.0)
                         .gap(12.0)
                         .child(inbox_threads_card(s, k))
                         .child(
                     col().key("inbox-card")
-                        .px(20.0)
+                        .px(14.0)
                         .py(12.0)
                         .gap(4.0)
                         .radius(16.0)
@@ -10797,6 +10797,11 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .min_h(0.0)
+                        .fill(if s.surface == "chat" || s.surface == "settings" {
+                            rune::Color::TRANSPARENT
+                        } else {
+                            chrome
+                        })
                         .child(if s.surface == "chat" && !s.sidebar_hidden {
                             // upstream: the thread sidebar only mounts on chat thread routes;
                             // inbox/tasks are full-width, other surfaces render their own sub-panels.

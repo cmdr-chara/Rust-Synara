@@ -831,9 +831,18 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
 
 #[test]
 fn synara_mods_composer_band_dock_and_catalog_render() {
+    // Default fresh state has zero enabled mods so Home matches Electron 1:1.
+    let mut s_default = crate::state::ShellState::default();
+    s_default.tour_step = -1;
+    let mut rt_def = rune::Runtime::new(s_default, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
+    rt_def.frame(0.0);
+    assert!(rt_def.presented("mod-band-token-weather-0").is_none(), "No mod bands should render by default");
+
+    // When mods are enabled, composer.band and dock.pane render natively.
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.mod_slots = crate::mods_ui::builtin_preview_slots(0);
     s.dock_panes = vec!["mods".into()];
     s.dock_active = "mods".into();
     let mut rt = rune::Runtime::new(s, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
