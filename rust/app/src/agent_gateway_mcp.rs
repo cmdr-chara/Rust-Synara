@@ -877,6 +877,34 @@ pub async fn handle_ws_call(payload: &Value) -> Result<Value, crate::todo::WsErr
 }
 
 async fn call_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Value, String> {
+    let rewritten_args;
+    let args = match crate::mods::evaluate_tool_call(name, args) {
+        crate::mods::ToolDecision::Allow => args,
+        crate::mods::ToolDecision::Block {
+            mod_id,
+            reason,
+            rule_id,
+        } => {
+            return Err(format!(
+                "Blocked by mod `{mod_id}` ({rule_id}): {reason}"
+            ));
+        }
+        crate::mods::ToolDecision::AskUser {
+            mod_id,
+            title,
+            reason,
+            risk,
+            ..
+        } => {
+            return Err(format!(
+                "Held by mod `{mod_id}` [{risk}] ({title}): {reason} — explicit user confirmation required."
+            ));
+        }
+        crate::mods::ToolDecision::Rewrite { args: next, .. } => {
+            rewritten_args = next;
+            &rewritten_args
+        }
+    };
     if name == "synara_request_secret" {
         let Some(thread_id) = thread else {
             return Err("Secrets can only be requested from a thread-scoped caller.".into());

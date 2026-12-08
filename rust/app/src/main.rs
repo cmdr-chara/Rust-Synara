@@ -66,6 +66,7 @@ mod git_handoff;
 mod git_pr;
 mod github_inbox;
 mod harness_policy;
+mod mods;
 mod host_auth_verify;
 mod host_grant_verify;
 mod host_identity;

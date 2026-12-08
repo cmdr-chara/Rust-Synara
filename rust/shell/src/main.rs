@@ -10,6 +10,7 @@ mod logo;
 mod composer;
 mod design_canvas;
 mod motion;
+mod mods_ui;
 mod picker;
 mod theme;
 mod inbox_slots;
@@ -103,6 +104,8 @@ mod state {
         pub plugins_provider_filter: String,
         pub plugins_search_input: rune::TextEdit,
         pub installed_plugins: Vec<String>,
+        pub mods: Vec<crate::mods_ui::ShellModItem>,
+        pub mod_slots: Vec<crate::mods_ui::ShellSlotRender>,
         pub quota_title: String,
         pub quota_value: String,
         pub quota_detail: String,
@@ -426,6 +429,8 @@ mod state {
                     "rust-anything".into(),
                     "screenshots".into(),
                 ],
+                mods: crate::mods_ui::default_mods(),
+                mod_slots: crate::mods_ui::default_slots(0),
                 quota_title: "Left on Devin, weekly".into(),
                 quota_value: "50%".into(),
                 quota_detail: "Resets in 6d 6h".into(),
@@ -5533,7 +5538,7 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
         .collect();
 
     let mut tab_bar = row().key("plugins-tabs").gap(6.0).items_center();
-    for (tid, tlabel) in [("plugins", "Plugins"), ("skills", "Skills")] {
+    for (tid, tlabel) in [("plugins", "Plugins"), ("skills", "Skills"), ("mods", "Mods")] {
         let active = s.plugins_tab == tid;
         let t_val = tid.to_string();
         tab_bar = tab_bar.child(
@@ -5749,7 +5754,11 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
                 )
                 .child(prov_bar),
         )
-        .child(grid)
+        .child(if s.plugins_tab == "mods" {
+            crate::mods_ui::render_mods_catalog(s, k, &query)
+        } else {
+            grid.into()
+        })
         .into()
 }
 
@@ -9840,7 +9849,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
             .child(text("+".to_string()).font(type_::LABEL).color(k.c.text_muted))
             .on_press(|s: &mut ShellState| {
                 // cycle through panes not yet open, matching upstream add-panel order.
-                for cand in ["terminal", "browser", "explorer", "sidechat", "device"] {
+                for cand in ["terminal", "browser", "mods", "explorer", "sidechat", "device"] {
                     if !s.dock_panes.iter().any(|p| p == cand) {
                         s.dock_panes.push(cand.to_string());
                         s.dock_active = cand.to_string();
@@ -10181,6 +10190,7 @@ fn dock_pane_label(kind: &str) -> &'static str {
         "canvas" => "Synara Design",
         "terminal" => "Terminal",
         "browser" => "Browser",
+        "mods" => "Mods",
         "explorer" => "Files",
         "sidechat" => "Side chats",
         "device" => "iOS Simulator",
@@ -10190,6 +10200,7 @@ fn dock_pane_label(kind: &str) -> &'static str {
 
 fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellState) -> El {
     match kind {
+        "mods" => crate::mods_ui::render_mods_dock_pane(s, k),
         "canvas" => col().key("dock-canvas")
             .grow(1.0)
             .center()

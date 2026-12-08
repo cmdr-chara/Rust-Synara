@@ -799,6 +799,7 @@ async fn intercept_todo(
         && !text.contains("server.refreshProviders")
         && !text.contains("server.updateProvider")
         && !text.contains("canvas.")
+        && !text.contains("mods.")
     {
         return None;
     }
@@ -866,6 +867,7 @@ async fn intercept_todo(
         && tag != "orchestration.subscribeDomainEvents"
         && tag != "secretRequest.answer"
         && !crate::design_canvas_rpc::handles(tag)
+        && !crate::mods::handles(tag)
         && !tag.starts_with("mind.")
         && !crate::orchestration_reads::handles(tag)
         && !crate::orchestration_engine::handles(tag)
@@ -1947,6 +1949,10 @@ async fn intercept_todo(
             .map_err(error_json)
     } else if tag == "server.getConfig" {
         Ok(Some(crate::server_lifecycle::get_config()))
+    } else if crate::mods::handles(tag) {
+        crate::mods::handle(tag, &payload)
+            .map(Some)
+            .map_err(|msg| error_json(crate::todo::WsErr(msg, Some("ModError"))))
     } else if tag.starts_with("stats.") {
         crate::stats::handle(tag, &payload)
             .map(Some)

@@ -828,3 +828,30 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     assert!(rtc.presented("sb-computer-browser").is_some(), "Settings > Computer use browser runtime card must render");
     assert!(rtc.presented("sb-comp-eng-obscura").is_none(), "No manual switcher in Settings");
 }
+
+#[test]
+fn synara_mods_composer_band_dock_and_catalog_render() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.dock_panes = vec!["mods".into()];
+    s.dock_active = "mods".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("mod-band-token-weather-0").is_some(), "Token Weather composer.band must render");
+    assert!(rt.presented("dock-mods-pane").is_some(), "Mods dock pane must render");
+    assert!(rt.presented("dock-mod-card-token-weather-0").is_some(), "Token Weather dock card must render");
+    assert!(rt.presented("dock-mod-card-blast-radius-1").is_some(), "Blast Radius dock card must render");
+
+    let mut sm = crate::state::ShellState::default();
+    sm.dark_theme = true;
+    sm.tour_step = -1;
+    sm.surface = "plugins".into();
+    sm.plugins_tab = "mods".into();
+    let mut rtm = rune::Runtime::new(sm, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
+    rtm.frame(0.0);
+    assert!(rtm.presented("plugins-tab-mods").is_some(), "Mods tab must render in Plugins & Skills");
+    assert!(rtm.presented("mod-card-token-weather").is_some(), "Token Weather mod card must render");
+    assert!(rtm.presented("mod-card-blast-radius").is_some(), "Blast Radius mod card must render");
+    assert!(rtm.presented("mod-toggle-blast-radius").is_some(), "Mod capability approval toggle must render");
+}

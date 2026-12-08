@@ -704,12 +704,19 @@ pub fn composer(s: &ShellState, t: &Synara) -> El {
 /// Centered wrapper: the composer column fills the available chat pane up to
 /// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
 pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
+    let stack = col()
+        .key("composer-wrap-stack")
+        .grow(1.0)
+        .max_w(CHAT_COLUMN_MAX)
+        .min_w(0.0)
+        .child(crate::mods_ui::render_composer_bands(s, t))
+        .child(composer(s, t));
     row().key("composer-wrap")
         .w_full()
         .px(20.0)
         .py(12.0)
         .center()
-        .child(composer(s, t).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+        .child(stack)
 }
 
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,

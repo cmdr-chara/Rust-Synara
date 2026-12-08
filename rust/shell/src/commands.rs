@@ -57,6 +57,17 @@ pub enum ShellCommand {
     BrowserNavigate(String),
     BrowserOpenNative(String),
     FetchProviderUsage,
+    ModsRefresh,
+    ModSetEnabled {
+        mod_id: String,
+        enabled: bool,
+        approved_capabilities: Vec<String>,
+    },
+    ModDispatchAction {
+        mod_id: String,
+        action_id: String,
+        payload: Value,
+    },
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -894,6 +905,17 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     fetch_provider_usage(&client, &handle);
                 }
                 ShellCommand::FetchProviderUsage => fetch_provider_usage(&client, &handle),
+                ShellCommand::ModsRefresh => mods_refresh(&client, &handle),
+                ShellCommand::ModSetEnabled {
+                    mod_id,
+                    enabled,
+                    approved_capabilities,
+                } => mods_set_enabled(&client, &handle, &mod_id, enabled, approved_capabilities),
+                ShellCommand::ModDispatchAction {
+                    mod_id,
+                    action_id,
+                    payload,
+                } => mods_dispatch_action(&client, &handle, &mod_id, &action_id, payload),
                 ShellCommand::FetchTodos => fetch_todos(&client, &handle),
                 ShellCommand::FetchAutomations => fetch_automations(&client, &handle),
                 ShellCommand::FetchCodeReview => fetch_code_review(&client, &handle),
@@ -1136,6 +1158,15 @@ fn model_selection(handle: &AppHandle<ShellState>) -> Value {
 }
 
 fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").trim();
+        let args = parts.next().unwrap_or("").trim();
+        if !cmd.is_empty() && mods_run_slash(client, handle, cmd, args) {
+            return;
+        }
+    }
     let tid = handle_thread_target(handle);
     let tid = match tid {
         Some(t) => t,
@@ -1743,6 +1774,188 @@ fn fetch_provider_usage(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             });
         }
     }
+}
+
+fn mod_ui_context(handle: &AppHandle<ShellState>) -> Value {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let msg_count = s.messages.len();
+        let _ = tx.send(json!({
+            "threadId": s.selected_thread,
+            "model": s.model_slug,
+            "messageCount": msg_count,
+            "usedTokens": (msg_count as u64).saturating_mul(650),
+            "maxTokens": 200_000,
+        }));
+    });
+    rx.recv().unwrap_or_else(|_| json!({}))
+}
+
+fn parse_mod_list(v: &Value) -> Vec<crate::mods_ui::ShellModItem> {
+    let Some(arr) = v.get("mods").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let m = item.get("manifest")?;
+            let id = m.get("id")?.as_str()?.to_string();
+            let name = m.get("name")?.as_str()?.to_string();
+            let version = m.get("version").and_then(|x| x.as_str()).unwrap_or("0.1.0").to_string();
+            let description = m.get("description").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let author = m.get("author").and_then(|x| x.as_str()).unwrap_or("Local").to_string();
+            let builtin = m.get("builtin").and_then(|x| x.as_bool()).unwrap_or(false);
+            let enabled = item.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            let needs_reapproval = item.get("needsReapproval").and_then(|x| x.as_bool()).unwrap_or(false);
+            let capabilities = m
+                .get("capabilities")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let commands = m
+                .get("commands")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            Some(crate::mods_ui::ShellModCommand {
+                                name: c.get("name")?.as_str()?.to_string(),
+                                description: c
+                                    .get("description")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(crate::mods_ui::ShellModItem {
+                id,
+                name,
+                version,
+                description,
+                author,
+                builtin,
+                enabled,
+                needs_reapproval,
+                capabilities,
+                commands,
+            })
+        })
+        .collect()
+}
+
+fn parse_mod_slots(v: &Value) -> Vec<crate::mods_ui::ShellSlotRender> {
+    v.get("slots")
+        .cloned()
+        .and_then(|arr| serde_json::from_value(arr).ok())
+        .unwrap_or_default()
+}
+
+fn mods_refresh(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let ctx = mod_ui_context(handle);
+    let mods = client
+        .call_result("mods.list", json!({}))
+        .ok()
+        .flatten()
+        .map(|v| parse_mod_list(&v));
+    let slots = client
+        .call_result("mods.evaluateUi", ctx)
+        .ok()
+        .flatten()
+        .map(|v| parse_mod_slots(&v));
+    handle.update(move |s, _tx| {
+        if let Some(list) = mods {
+            if !list.is_empty() {
+                s.mods = list;
+            }
+        }
+        if let Some(sl) = slots {
+            s.mod_slots = sl;
+        }
+    });
+}
+
+fn mods_set_enabled(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    mod_id: &str,
+    enabled: bool,
+    approved_capabilities: Vec<String>,
+) {
+    let _ = client.call_result(
+        "mods.setEnabled",
+        json!({
+            "modId": mod_id,
+            "enabled": enabled,
+            "approvedCapabilities": approved_capabilities,
+        }),
+    );
+    mods_refresh(client, handle);
+}
+
+fn mods_dispatch_action(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    mod_id: &str,
+    action_id: &str,
+    payload: Value,
+) {
+    if let Ok(Some(res)) = client.call_result(
+        "mods.dispatchAction",
+        json!({
+            "modId": mod_id,
+            "actionId": action_id,
+            "payload": payload,
+        }),
+    ) {
+        if let Some(msg) = res.get("message").and_then(|x| x.as_str()).map(str::to_string) {
+            let title = format!("Mod · {mod_id}");
+            handle.update(move |s, _tx| {
+                s.toasts.push(crate::state::ToastRow {
+                    id: s.toasts.len() as u64 + 1,
+                    title,
+                    body: msg,
+                    provider_actions: false,
+                });
+            });
+        }
+    }
+    mods_refresh(client, handle);
+}
+
+fn mods_run_slash(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    command: &str,
+    args: &str,
+) -> bool {
+    let ctx = mod_ui_context(handle);
+    if let Ok(Some(res)) = client.call_result(
+        "mods.runSlash",
+        json!({
+            "command": command,
+            "args": args,
+            "context": ctx,
+        }),
+    ) {
+        if res.get("handled").and_then(|x| x.as_bool()).unwrap_or(false) {
+            if let Some(msg) = res.get("message").and_then(|x| x.as_str()).map(str::to_string) {
+                let title = format!("/{command}");
+                handle.update(move |s, _tx| {
+                    s.toasts.push(crate::state::ToastRow {
+                        id: s.toasts.len() as u64 + 1,
+                        title,
+                        body: msg,
+                        provider_actions: false,
+                    });
+                });
+            }
+            mods_refresh(client, handle);
+            return true;
+        }
+    }
+    false
 }
 
 // upstream sort-aware rendering hooks: expose the ISO helpers to the view layer.

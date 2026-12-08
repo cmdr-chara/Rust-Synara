@@ -5020,6 +5020,13 @@ fn harness_status_tool(args: &Value, caller_thread: Option<&str>) -> Result<Valu
             "exposed": "ego-lite",
             "fallback": "wkwebview",
         },
+        "mods": {
+            "active": crate::mods::list_mods()
+                .into_iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.manifest.id)
+                .collect::<Vec<_>>(),
+        },
         "thread": thread_info,
     }))
 }
