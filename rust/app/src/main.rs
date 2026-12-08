@@ -5,6 +5,7 @@ mod acp_runner;
 mod agent_canvas_tools;
 mod agent_gateway_mcp;
 mod agent_gateway_synara;
+mod secret_requests;
 mod attachments_http;
 mod auth_connections;
 mod auth_http;
@@ -15,6 +16,7 @@ mod automation_executor;
 mod automation_schedule;
 mod beta_import;
 mod beta_operational_issue;
+mod bots;
 mod browser_automation;
 mod browser_frame;
 mod canvas_asset_http;
@@ -29,6 +31,7 @@ mod claude_workflow_runtime;
 mod claude_workflow_script;
 mod codex_runner;
 mod codex_usage;
+mod commandcode_runner;
 mod computer_approval;
 mod computer_audit;
 mod computer_control;
@@ -79,6 +82,7 @@ mod local_image;
 mod mcp_connectors;
 mod mcp_oauth;
 mod migrations;
+mod mind;
 mod native_ws;
 mod omp_import;
 mod opencode_runner;
@@ -102,8 +106,11 @@ mod provider_attachments;
 mod provider_cache;
 mod provider_env;
 mod provider_instances;
+mod quota_failover;
 mod provider_resume;
 mod provider_usage;
+mod devcontainer;
+mod gitlab_mrs;
 mod pull_requests;
 mod remote_client;
 mod remote_connections;
@@ -155,6 +162,7 @@ static DATABASE_LIFECYCLE_LOCK: std::sync::OnceLock<
 
 #[tokio::main]
 async fn main() {
+    secret_requests::sweep_expired_secret_files();
     let args: Vec<String> = std::env::args().collect();
     if args
         .get(1)
@@ -327,6 +335,10 @@ async fn main() {
                 Err(e) => eprintln!("host identity unreadable: {e}"),
             }
         }
+        let cancelled_secret_requests = secret_requests::resolve_orphaned_secret_requests();
+        if cancelled_secret_requests > 0 {
+            eprintln!("startup recovery: cancelled {cancelled_secret_requests} orphaned secret request(s)");
+        }
         let orphans = orchestration_engine::recover_orphaned_turns();
         if !orphans.is_empty() {
             let crash_resumed = orchestration_engine::resume_orphaned_turns(&orphans);
@@ -457,6 +469,10 @@ async fn main() {
                 if fired > 0 {
                     eprintln!("usage-limit recovery: resumed {fired} thread(s) after reset");
                 }
+                let failed_over = quota_failover::fire_due_quota_failovers();
+                if failed_over > 0 {
+                    eprintln!("quota failover: restarted {failed_over} thread(s) on the fallback provider");
+                }
                 let woken = orchestration_engine::fire_due_thread_snoozes();
                 if woken > 0 {
                     eprintln!("thread snooze: woke {woken} thread(s) past deadline");
@@ -484,6 +500,7 @@ async fn main() {
         crate::pull_requests::spawn_auto_fix_watcher();
         crate::sidechat_expiry::spawn_expiry_watcher();
         crate::hub_work::spawn_admission_loop();
+        crate::bots::spawn_settlement_loop();
         std::thread::spawn(|| {
             loop {
                 crate::remote_connections::retry_reconnecting_once();
@@ -514,6 +531,7 @@ async fn main() {
     crate::claude_runner::drop_all_resources();
     crate::opencode_runner::drop_all_resources();
     crate::pi_runner::drop_all_resources();
+    crate::commandcode_runner::drop_all_resources();
     crate::browser_automation::shutdown_browser_automation().await;
     crate::computer_shield::stop_shared_host();
     if let Some(lock) = DATABASE_LIFECYCLE_LOCK

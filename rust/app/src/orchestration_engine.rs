@@ -1416,6 +1416,9 @@ pub(crate) fn sanitize_provider_options(value: &Value) -> Value {
         "opencode",
         "pi",
         "omp",
+        "copilot",
+        "acp",
+        "commandcode",
     ];
     let mut out = obj.clone();
     let mut changed = false;
@@ -1468,6 +1471,7 @@ struct ThreadRow {
     archived_at: Option<String>,
     deleted_at: Option<String>,
     interaction_mode: String,
+    runtime_mode: String,
     claude_cache_review: Option<String>,
     parent_thread_id: Option<String>,
     snoozed_until: Option<String>,
@@ -1480,7 +1484,7 @@ struct ThreadRow {
 
 fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr> {
     conn.query_row(
-        "SELECT project_id, archived_at, deleted_at, interaction_mode, claude_cache_review_json, \
+        "SELECT project_id, archived_at, deleted_at, interaction_mode, runtime_mode, claude_cache_review_json, \
          parent_thread_id, snoozed_until, snooze_reminder_at, latest_turn_id, \
          latest_user_message_at, latest_human_message_at, updated_at \
          FROM projection_threads WHERE thread_id = ?1",
@@ -1491,14 +1495,15 @@ fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr
                 archived_at: r.get(1)?,
                 deleted_at: r.get(2)?,
                 interaction_mode: r.get(3)?,
-                claude_cache_review: r.get(4)?,
-                parent_thread_id: r.get(5)?,
-                snoozed_until: r.get(6)?,
-                snooze_reminder_at: r.get(7)?,
-                latest_turn_id: r.get(8)?,
-                latest_user_message_at: r.get(9)?,
-                latest_human_message_at: r.get(10)?,
-                updated_at: r.get(11)?,
+                runtime_mode: r.get(4)?,
+                claude_cache_review: r.get(5)?,
+                parent_thread_id: r.get(6)?,
+                snoozed_until: r.get(7)?,
+                snooze_reminder_at: r.get(8)?,
+                latest_turn_id: r.get(9)?,
+                latest_user_message_at: r.get(10)?,
+                latest_human_message_at: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         },
     )
@@ -1736,6 +1741,7 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     crate::claude_runner::drop_thread_resources(&thread_id);
     crate::opencode_runner::drop_thread_resources(&thread_id);
     crate::pi_runner::drop_thread_resources(&thread_id);
+    crate::commandcode_runner::drop_thread_resources(&thread_id);
     crate::terminal::close_thread_sessions(&thread_id);
     // Reclaim the managed worktree while the projection row still names it.
     // Dirty worktrees are left in place with their data, matching upstream:
@@ -1931,7 +1937,8 @@ pub(crate) fn thread_meta_update(command: &Map<String, Value>) -> Result<Value, 
             || crate::codex_runner::has_running_turn(&thread_id)
             || crate::claude_runner::has_running_turn(&thread_id)
             || crate::opencode_runner::has_running_turn(&thread_id)
-            || crate::pi_runner::has_running_turn(&thread_id);
+            || crate::pi_runner::has_running_turn(&thread_id)
+            || crate::commandcode_runner::has_running_turn(&thread_id);
         if session_running || provider_turn_live {
             return Err(err(format!(
                 "Thread '{thread_id}' still has a running turn."
@@ -2049,7 +2056,8 @@ pub(crate) fn thread_meta_update(command: &Map<String, Value>) -> Result<Value, 
                         || crate::codex_runner::has_running_turn(&thread_id)
                         || crate::claude_runner::has_running_turn(&thread_id)
                         || crate::opencode_runner::has_running_turn(&thread_id)
-                        || crate::pi_runner::has_running_turn(&thread_id);
+                        || crate::pi_runner::has_running_turn(&thread_id)
+                        || crate::commandcode_runner::has_running_turn(&thread_id);
                     let sidechat_expired: bool = conn
                         .query_row(
                             "SELECT sidechat_expired_at FROM projection_threads WHERE thread_id = ?1",
@@ -2434,6 +2442,43 @@ fn resolve_workspace_fields(
     )
 }
 
+fn validate_selected_provider_instance(model_selection: &Value) -> Result<(), WsErr> {
+    let Some(instance_id) = model_selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let provider = model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("codex");
+    let settings = crate::server_settings::current();
+    let Some(instance) = crate::provider_instances::resolve_instance(
+        &settings,
+        Some(instance_id),
+        Some(provider),
+    ) else {
+        return Err(err(format!(
+            "Unknown provider instance '{instance_id}'."
+        )));
+    };
+    if instance.driver != provider {
+        return Err(err(format!(
+            "Unknown provider instance '{instance_id}' for provider '{provider}'."
+        )));
+    }
+    if !instance.enabled {
+        return Err(err(format!(
+            "Provider instance '{}' is disabled.",
+            instance.instance_id
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let command_id =
         s(command, "commandId").ok_or_else(|| err("thread.create missing commandId"))?;
@@ -2512,6 +2557,7 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
         .filter(|v| v.is_object())
         .map(model_selection_with_provider_default)
         .unwrap_or_else(|| default_model_selection());
+    validate_selected_provider_instance(&model_selection)?;
     let runtime_mode = command
         .get("runtimeMode")
         .and_then(|v| v.as_str())
@@ -2817,24 +2863,20 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
 
     let dispatch_mode = s(command, "dispatchMode").unwrap_or_else(|| "queue".into());
     let dispatch_origin = s(command, "dispatchOrigin").unwrap_or_else(|| "user".into());
-    let runtime_mode = if has_precondition {
-        conn.query_row(
-            "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
-            params![thread_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten()
-        .map(|m| json!(m))
-        .unwrap_or(Value::Null)
-    } else {
-        opt(command, "runtimeMode")
+    // A client may omit per-turn overrides; durable events still carry the
+    // thread's current modes because replay validates them as authoritative.
+    let runtime_mode = match opt(command, "runtimeMode") {
+        Value::Null => json!(row.runtime_mode.clone()),
+        value => value,
     };
-    let interaction_mode = if has_precondition {
-        json!(row.interaction_mode.clone())
-    } else {
-        opt(command, "interactionMode")
+    let interaction_mode = match opt(command, "interactionMode") {
+        Value::Null => json!(row.interaction_mode.clone()),
+        value => value,
     };
+    let _ = has_precondition;
+    if let Some(ms) = command.get("modelSelection").filter(|v| v.is_object()) {
+        validate_selected_provider_instance(ms)?;
+    }
     let active_provider: Option<String> = command
         .get("modelSelection")
         .and_then(|m| m.get("provider"))
@@ -2862,7 +2904,8 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         || crate::codex_runner::has_running_turn(&thread_id)
         || crate::claude_runner::has_running_turn(&thread_id)
         || crate::opencode_runner::has_running_turn(&thread_id)
-        || crate::pi_runner::has_running_turn(&thread_id);
+        || crate::pi_runner::has_running_turn(&thread_id)
+        || crate::commandcode_runner::has_running_turn(&thread_id);
     // Codex app-server and Claude streaming-input both accept native mid-turn
     // input. Unsupported steers queue and interrupt the active turn instead
     // of spawning a parallel provider turn.
@@ -2870,7 +2913,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         && provider_turn_live
         && matches!(
             active_provider.as_deref(),
-            Some("codex" | "claudeAgent" | "pi" | "opencode")
+            Some("codex" | "claudeAgent" | "pi" | "opencode" | "devin" | "devinCloud")
         );
     let should_queue = row.parent_thread_id.is_none()
         && (row.claude_cache_review.is_some() || (provider_turn_live && !native_steer));
@@ -2968,7 +3011,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     "threadId": thread_id,
                     "status": "starting",
                     "providerName": start_provider.as_deref(),
-                    "runtimeMode": command.get("runtimeMode").cloned().unwrap_or(Value::Null),
+                    "runtimeMode": runtime_mode.clone(),
                     "activeTurnId": null,
                     "lastError": null,
                     "updatedAt": created_at,
@@ -3154,6 +3197,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
             Some("pi") => crate::pi_runner::steer_turn(&thread_id, &text),
             Some("claudeAgent") => crate::claude_runner::steer_turn(&thread_id, &text),
             Some("opencode") => crate::opencode_runner::steer_turn(&thread_id, &text),
+            Some("devin") | Some("devinCloud") => crate::acp_runner::steer_turn(&thread_id, &text),
             _ => false,
         };
         if !delivered {
@@ -3222,6 +3266,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 .is_some_and(crate::pi_runner::supports_provider)
             || provider
                 .as_deref()
+                .is_some_and(crate::commandcode_runner::supports_provider)
+            || provider
+                .as_deref()
                 .is_some_and(crate::acp_runner::supports_provider)
         {
             let cwd: Option<String> = conn
@@ -3258,6 +3305,13 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     );
                 } else if crate::pi_runner::supports_provider(&pname) {
                     crate::pi_runner::start_turn(
+                        thread_id.clone(),
+                        message_id.clone(),
+                        text.clone(),
+                        cwd,
+                    );
+                } else if crate::commandcode_runner::supports_provider(&pname) {
+                    crate::commandcode_runner::start_turn(
                         thread_id.clone(),
                         message_id.clone(),
                         text.clone(),
@@ -3310,7 +3364,8 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
         || crate::codex_runner::has_running_turn(&thread_id)
         || crate::claude_runner::has_running_turn(&thread_id)
         || crate::opencode_runner::has_running_turn(&thread_id)
-        || crate::pi_runner::has_running_turn(&thread_id);
+        || crate::pi_runner::has_running_turn(&thread_id)
+        || crate::commandcode_runner::has_running_turn(&thread_id);
     if provider_turn_live {
         return Err(err(format!(
             "Thread '{thread_id}' already has a turn in flight."
@@ -3355,10 +3410,16 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
             "Thread '{thread_id}' has no provider to resume with."
         )));
     };
+    // Quota failover: the reactor restarts the turn on the configured
+    // fallback provider instead of the dead one.
+    let provider = s(command, "providerOverride")
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(provider);
     let supported = crate::codex_runner::supports_provider(&provider)
         || crate::claude_runner::supports_provider(&provider)
         || crate::opencode_runner::supports_provider(&provider)
         || crate::pi_runner::supports_provider(&provider)
+        || crate::commandcode_runner::supports_provider(&provider)
         || crate::acp_runner::supports_provider(&provider);
     if !supported {
         return Err(err(format!("Provider '{provider}' cannot resume turns.")));
@@ -3424,6 +3485,8 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
         crate::opencode_runner::start_turn(thread_id.clone(), message_id, continuation, cwd);
     } else if crate::pi_runner::supports_provider(&provider) {
         crate::pi_runner::start_turn(thread_id.clone(), message_id, continuation, cwd);
+    } else if crate::commandcode_runner::supports_provider(&provider) {
+        crate::commandcode_runner::start_turn(thread_id.clone(), message_id, continuation, cwd);
     } else {
         crate::acp_runner::start_turn(provider, thread_id.clone(), message_id, continuation, cwd);
     }
@@ -3510,6 +3573,20 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         }
     }
     fired
+}
+
+/// crate-internal re-exports for the quota-failover reactor (kept narrow on
+/// purpose: the reactor must not reach into engine internals beyond these).
+pub fn open_state_rw_pub() -> Result<rusqlite::Connection, WsErr> {
+    open_state_rw()
+}
+
+pub fn iso_now_ms_pub() -> String {
+    iso_now_ms()
+}
+
+pub fn thread_turn_resume_pub(command: &Map<String, Value>) -> Result<Value, WsErr> {
+    thread_turn_resume(command)
 }
 
 /// Oversized goals would blow up every provider turn (the persisted goal is
@@ -3941,6 +4018,7 @@ fn cancel_any_provider_turn(thread_id: &str) {
     crate::claude_runner::cancel_turn(thread_id);
     crate::opencode_runner::cancel_turn(thread_id);
     crate::pi_runner::cancel_turn(thread_id);
+    crate::commandcode_runner::cancel_turn(thread_id);
 }
 
 /// After a provider turn completes, start the oldest queued user message
@@ -3997,6 +4075,8 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         crate::opencode_runner::start_turn(tid, message_id, text, cwd);
     } else if crate::pi_runner::supports_provider(&provider) {
         crate::pi_runner::start_turn(tid, message_id, text, cwd);
+    } else if crate::commandcode_runner::supports_provider(&provider) {
+        crate::commandcode_runner::start_turn(tid, message_id, text, cwd);
     } else if crate::acp_runner::supports_provider(&provider) {
         crate::acp_runner::start_turn(provider, tid, message_id, text, cwd);
     }
@@ -5750,11 +5830,14 @@ fn auto_runtime_issue(runtime_mode: &str, model_sel: &Value) -> Option<String> {
             provider,
             "devin" | "cursor" | "antigravity" | "grok" | "droid" | "omp"
         );
-    let supported =
-        provider == "codex" || provider == "claudeAgent" || provider == "devin" || local_gate;
+    let supported = provider == "codex"
+        || provider == "claudeAgent"
+        || provider == "devin"
+        || provider == "antigravity"
+        || local_gate;
     if !supported {
         return Some(format!(
-            "Provider \"{provider}\" does not support Auto runtime mode. Auto is available only for Codex, Claude Code and Devin."
+            "Provider \"{provider}\" does not support Auto runtime mode. Auto is available only for Codex, Claude Code, Devin and Antigravity."
         ));
     }
     if provider == "claudeAgent"
@@ -7158,6 +7241,9 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
             .is_some_and(crate::pi_runner::supports_provider)
         || provider
             .as_deref()
+            .is_some_and(crate::commandcode_runner::supports_provider)
+        || provider
+            .as_deref()
             .is_some_and(crate::acp_runner::supports_provider)
     {
         let message = conn
@@ -7188,6 +7274,8 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 crate::opencode_runner::start_turn(thread_id.clone(), message_id, text, cwd);
             } else if crate::pi_runner::supports_provider(&pname) {
                 crate::pi_runner::start_turn(thread_id.clone(), message_id, text, cwd);
+            } else if crate::commandcode_runner::supports_provider(&pname) {
+                crate::commandcode_runner::start_turn(thread_id.clone(), message_id, text, cwd);
             } else {
                 crate::acp_runner::start_turn(pname, thread_id.clone(), message_id, text, cwd);
             }

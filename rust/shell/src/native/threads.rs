@@ -32,11 +32,16 @@ impl Native {
         if let Some(value) = detail.as_ref() {
             let thread = get(value, "thread");
             let thread_id = str_at(thread, "id");
-            if !thread_id.is_empty()
-                && self.selected_thread.as_deref() == Some(thread_id)
-                && valid_cached_thread_detail(thread_id, value)
-            {
-                queue_thread_detail_cache_write(thread_id.to_string(), value.clone());
+            if !thread_id.is_empty() && self.selected_thread.as_deref() == Some(thread_id) {
+                let options = get(get(thread, "modelSelection"), "options");
+                self.fast_mode = options
+                    .get("fastMode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || str_at(options, "speed") == "ultrafast";
+                if valid_cached_thread_detail(thread_id, value) {
+                    queue_thread_detail_cache_write(thread_id.to_string(), value.clone());
+                }
             }
         }
         self.detail = detail;
@@ -233,6 +238,14 @@ impl Native {
         cx.notify();
     }
 
+    pub(super) fn toggle_mute(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if !self.muted_threads.remove(&thread_id) {
+            self.muted_threads.insert(thread_id);
+        }
+        self.persist_sidebar_ui(cx);
+        cx.notify();
+    }
+
     pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = str_at(
             get(self.detail.as_ref().unwrap_or(&Value::Null), "thread"),
@@ -391,6 +404,88 @@ impl Native {
             .detach();
     }
 
+    /// Spawn a read-only Devin Quick Review in the source thread's workspace.
+    /// The Rust backend already supports ordinary thread.create/turn.start;
+    /// upstream's review agent-type is spawn configuration, so the review
+    /// scope travels in the first prompt exactly like the web implementation.
+    pub(super) fn quick_review_thread(&mut self, tid: String, cx: &mut Context<Self>) {
+        let Some(source) = self.snapshot.as_ref().and_then(|snapshot| {
+            arr(snapshot, "threads")
+                .iter()
+                .find(|thread| str_at(thread, "id") == tid)
+                .cloned()
+        }) else {
+            return;
+        };
+        let client = self.client.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let Some(client) = ensure_client(&client) else {
+                    return;
+                };
+                let review_thread_id = uuid();
+                let title = str_at(&source, "title").trim().split_whitespace().collect::<Vec<_>>().join(" ");
+                let title = if title.is_empty() {
+                    "Review".to_string()
+                } else {
+                    format!("Review: {title}")
+                };
+                let created_at = now_iso();
+                let mut create = json!({
+                    "type": "thread.create",
+                    "commandId": uuid(),
+                    "threadId": review_thread_id,
+                    "projectId": str_at(&source, "projectId"),
+                    "title": title,
+                    "modelSelection": get(&source, "modelSelection"),
+                    "runtimeMode": str_at(&source, "runtimeMode"),
+                    "interactionMode": str_at(&source, "interactionMode"),
+                    "envMode": if str_at(&source, "envMode").is_empty() {
+                        if str_at(&source, "worktreePath").is_empty() { "local" } else { "worktree" }
+                    } else {
+                        str_at(&source, "envMode")
+                    },
+                    "branch": get(&source, "branch"),
+                    "worktreePath": get(&source, "worktreePath"),
+                    "workingDirectory": get(&source, "workingDirectory"),
+                    "associatedWorktreePath": get(&source, "associatedWorktreePath"),
+                    "associatedWorktreeBranch": get(&source, "associatedWorktreeBranch"),
+                    "associatedWorktreeRef": get(&source, "associatedWorktreeRef"),
+                    "createBranchFlowCompleted": get(&source, "createBranchFlowCompleted"),
+                    "creationSource": "quickReview",
+                    "sourceThreadId": str_at(&source, "id"),
+                    "createdAt": created_at,
+                });
+                for key in ["branch", "worktreePath", "workingDirectory", "associatedWorktreePath", "associatedWorktreeBranch", "associatedWorktreeRef"] {
+                    if create.get(key).is_some_and(Value::is_null) {
+                        create[key] = Value::Null;
+                    }
+                }
+                let created = client.call("orchestration.dispatchCommand", create);
+                if created.is_none() {
+                    return;
+                }
+                let prompt = "Review the changes in this working tree: the uncommitted changes (staged and unstaged) plus the committed diff of the current branch against its base branch.\n\nInspect them with git (status, diff, and the merge-base diff against the base branch) and read the affected files for context. Report findings ordered by severity with file and line references; focus on bugs, regressions, and correctness or security risks.\n\nThis is a read-only review. Do not modify files or commit anything.";
+                let turn = json!({
+                    "type": "thread.turn.start",
+                    "commandId": uuid(),
+                    "threadId": review_thread_id,
+                    "message": {
+                        "messageId": uuid(),
+                        "role": "user",
+                        "text": prompt,
+                        "attachments": [],
+                    },
+                    "runtimeMode": str_at(&source, "runtimeMode"),
+                    "interactionMode": str_at(&source, "interactionMode"),
+                    "createdAt": now_iso(),
+                });
+                client.call("orchestration.dispatchCommand", turn);
+            })
+            .detach();
+        cx.notify();
+    }
+
     /// Upstream resolveThreadWorkspaceCwd: worktree threads resolve to their
     /// worktreePath (or a workingDirectory inside it); local threads resolve
     /// to workingDirectory or the project's workspaceRoot.
@@ -526,6 +621,7 @@ impl Native {
 
     pub(super) fn open_split_thread(&mut self, thread_id: String, cx: &mut Context<Self>) {
         let old = self.split_stream_id.take();
+        self.split_open = true;
         self.split_thread = Some(thread_id.clone());
         self.focused_pane = 1;
         self.split_detail = None;
@@ -682,5 +778,187 @@ impl Native {
         })
         .detach();
         cx.notify();
+    }
+}
+
+/// Port of upstream `nestAgentCreatedThreadEntries` (Sidebar.logic.ts): reorder
+/// a project's threads depth-first so agent-created children (creationSource
+/// "synara_mcp" with a sourceThreadId in the same project) sit directly under
+/// the thread that created them. Pinned threads are detached (stay top-level);
+/// collapsed parents hide their whole subtree; cycles degrade to top-level.
+///
+/// Returns rows as (thread index in the input, depth, direct child count,
+/// children-collapsed) in render order.
+pub(super) fn nest_agent_created(
+    threads: &[serde_json::Value],
+    collapsed: &std::collections::HashSet<String>,
+    detached: &std::collections::HashSet<String>,
+) -> Vec<(usize, usize, usize, bool)> {
+    fn is_agent_child(t: &serde_json::Value) -> bool {
+        str_at(t, "creationSource") == "synara_mcp"
+            && !str_at(t, "sourceThreadId").is_empty()
+            && str_at(t, "sourceThreadId") != str_at(t, "id")
+    }
+    let project_of: std::collections::HashMap<String, String> = threads
+        .iter()
+        .map(|t| {
+            (
+                str_at(t, "id").to_string(),
+                str_at(t, "projectId").to_string(),
+            )
+        })
+        .collect();
+    let mut children_of: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (idx, t) in threads.iter().enumerate() {
+        let id = str_at(t, "id").to_string();
+        let parent = str_at(t, "sourceThreadId").to_string();
+        let same_project = project_of
+            .get(&parent)
+            .map(|p| p == &str_at(t, "projectId").to_string())
+            .unwrap_or(false);
+        if is_agent_child(t) && same_project && !detached.contains(&id) {
+            children_of.entry(parent).or_default().push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+    let mut out: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    fn mark_hidden(
+        idx: usize,
+        children_of: &std::collections::HashMap<String, Vec<usize>>,
+        threads: &[serde_json::Value],
+        visited: &mut std::collections::HashSet<usize>,
+    ) {
+        if !visited.insert(idx) {
+            return;
+        }
+        let id = str_at(&threads[idx], "id").to_string();
+        if let Some(kids) = children_of.get(&id) {
+            for &c in kids {
+                mark_hidden(c, children_of, threads, visited);
+            }
+        }
+    }
+    fn visit(
+        idx: usize,
+        depth: usize,
+        children_of: &std::collections::HashMap<String, Vec<usize>>,
+        threads: &[serde_json::Value],
+        collapsed: &std::collections::HashSet<String>,
+        visited: &mut std::collections::HashSet<usize>,
+        out: &mut Vec<(usize, usize, usize, bool)>,
+    ) {
+        if !visited.insert(idx) {
+            return;
+        }
+        let id = str_at(&threads[idx], "id").to_string();
+        let kids: Vec<usize> = children_of.get(&id).cloned().unwrap_or_default();
+        let is_collapsed = !kids.is_empty() && collapsed.contains(&id);
+        out.push((idx, depth, kids.len(), is_collapsed));
+        if is_collapsed {
+            for &c in &kids {
+                mark_hidden(c, children_of, threads, visited);
+            }
+            return;
+        }
+        for &c in &kids {
+            visit(c, depth + 1, children_of, threads, collapsed, visited, out);
+        }
+    }
+    for &r in &roots {
+        visit(
+            r,
+            0,
+            &children_of,
+            threads,
+            collapsed,
+            &mut visited,
+            &mut out,
+        );
+    }
+    // Cycles (A<->B) have no root; surface unvisited threads at top level.
+    for idx in 0..threads.len() {
+        visit(
+            idx,
+            0,
+            &children_of,
+            threads,
+            collapsed,
+            &mut visited,
+            &mut out,
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::nest_agent_created;
+    use serde_json::json;
+
+    fn thread(id: &str, parent: Option<&str>, source: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "projectId": "p1",
+            "sourceThreadId": parent,
+            "creationSource": source,
+        })
+    }
+
+    #[test]
+    fn children_nest_under_parent_depth_first() {
+        let threads = vec![
+            thread("c1", Some("a"), "synara_mcp"),
+            thread("a", None, ""),
+            thread("g1", Some("c1"), "synara_mcp"),
+            thread("b", None, ""),
+        ];
+        let rows = nest_agent_created(&threads, &Default::default(), &Default::default());
+        let order: Vec<(usize, usize)> = rows.iter().map(|r| (r.0, r.1)).collect();
+        // a(1) -> c1(0) -> g1(2), then b(3)
+        assert_eq!(order, vec![(1, 0), (0, 1), (2, 2), (3, 0)]);
+        assert_eq!(rows[0].2, 1); // a has one direct child
+    }
+
+    #[test]
+    fn collapsed_parent_hides_subtree() {
+        let threads = vec![
+            thread("a", None, ""),
+            thread("c1", Some("a"), "synara_mcp"),
+            thread("g1", Some("c1"), "synara_mcp"),
+        ];
+        let collapsed: std::collections::HashSet<String> = ["a".to_string()].into_iter().collect();
+        let rows = nest_agent_created(&threads, &collapsed, &Default::default());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].3);
+    }
+
+    #[test]
+    fn pinned_child_stays_top_level() {
+        let threads = vec![thread("a", None, ""), thread("c1", Some("a"), "synara_mcp")];
+        let detached: std::collections::HashSet<String> = ["c1".to_string()].into_iter().collect();
+        let rows = nest_agent_created(&threads, &Default::default(), &detached);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.1 == 0));
+    }
+
+    #[test]
+    fn non_agent_children_do_not_nest() {
+        let threads = vec![thread("a", None, ""), thread("c1", Some("a"), "user")];
+        let rows = nest_agent_created(&threads, &Default::default(), &Default::default());
+        assert!(rows.iter().all(|r| r.1 == 0));
+    }
+
+    #[test]
+    fn cycles_surface_at_top_level() {
+        let threads = vec![
+            thread("a", Some("b"), "synara_mcp"),
+            thread("b", Some("a"), "synara_mcp"),
+        ];
+        let rows = nest_agent_created(&threads, &Default::default(), &Default::default());
+        assert_eq!(rows.len(), 2);
     }
 }

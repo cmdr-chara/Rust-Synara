@@ -31,6 +31,7 @@ impl Native {
         self.view_inbox = false;
         self.view_settings = false;
         self.view_tasks = false;
+        self.view_mind = false;
         self.view_kanban = false;
         self.view_pullreq = false;
         self.view_autom = false;
@@ -44,6 +45,31 @@ impl Native {
         self.project_card_seq += 1;
     }
 
+    pub(super) fn open_new_bot_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_create_open = true;
+        self.bot_editing_id = None;
+        self.bot_edit_base_revision = None;
+        self.bot_delete_confirm = false;
+        self.bot_stop_all_confirm = false;
+        self.bot_create_error = None;
+        self.bot_autonomy_ask = false;
+        self.bot_scope_picker_open = false;
+        self.bot_task_picker_open = false;
+        self.bot_skills_picker_open = false;
+        self.bot_mascot_shape = "circle".to_string();
+        self.bot_mascot_color = "#ff6b0d".to_string();
+        self.bot_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_role_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_instructions_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_paths_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_projects_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_task_provider_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_task_model_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_task_instance_id.clear();
+        self.bot_skills_input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
     /// Rail route toggle: open that surface (closing the others); clicking
     /// the active one again returns to the transcript.
     pub(super) fn open_route(&mut self, which: u8, cx: &mut Context<Self>) {
@@ -54,6 +80,7 @@ impl Native {
             4 => self.view_autom,
             5 => self.view_studio,
             6 => self.view_spaces,
+            7 => self.view_mind,
             _ => false,
         };
         self.clear_views();
@@ -65,6 +92,7 @@ impl Native {
                 4 => self.view_autom = true,
                 5 => self.view_studio = true,
                 6 => self.view_spaces = true,
+                7 => self.view_mind = true,
                 _ => {}
             }
         }
@@ -73,6 +101,13 @@ impl Native {
         }
         if self.view_pullreq {
             self.fetch_github_inbox(cx);
+        }
+        if self.view_mind {
+            self.fetch_mind(cx);
+        }
+        if self.view_studio {
+            self.fetch_bots(cx);
+            self.start_bots_polling(cx);
         }
         if self.view_tasks || self.view_kanban {
             self.fetch_inbox(cx);
@@ -153,8 +188,9 @@ impl Native {
     }
 
     pub(super) fn open_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("common:shareDetailsRequired")));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::t("common:shareDetailsRequired"))
+        });
         self.feedback_input = Some(input.clone());
         self.feedback_category = None;
         self.feedback_open = true;
@@ -230,7 +266,8 @@ impl Native {
                         this.feedback_toast = Some((crate::i18n::t("common:feedbackSent"), false));
                     }
                     Err(_) => {
-                        this.feedback_toast = Some((crate::i18n::t("common:couldNotSendFeedback"), true));
+                        this.feedback_toast =
+                            Some((crate::i18n::t("common:couldNotSendFeedback"), true));
                     }
                 }
                 cx.spawn(async move |this2: WeakEntity<Self>, cx2: &mut AsyncApp| {

@@ -9,7 +9,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     slider::{Slider, SliderEvent, SliderState},
@@ -569,6 +569,42 @@ impl Native {
         self.apply_theme_pack(cx);
     }
 
+    /// Upstream setCodeThemeId: selecting a preset merges its seed onto the
+    /// variant pack — accent, ink (foreground), surface (background) and the
+    /// semantic diff/skill colors — and records the preset id. Seeds only
+    /// exist for the variants the preset ships upstream.
+    pub(super) fn tp_apply_preset(&mut self, dark: bool, preset_id: &str, cx: &mut Context<Self>) {
+        let variant = if dark { "dark" } else { "light" };
+        if !self.theme_packs.is_object() {
+            self.theme_packs = json!({});
+        }
+        {
+            let packs = self.theme_packs.as_object_mut().unwrap();
+            let pack = packs
+                .entry(variant.to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(o) = pack.as_object_mut() {
+                o.insert("codeThemeId".to_string(), json!(preset_id));
+                if let Some(seed) = crate::theme_presets::seed(preset_id, variant) {
+                    for (seed_key, pack_key) in [
+                        ("accent", "accent"),
+                        ("ink", "foreground"),
+                        ("surface", "background"),
+                        ("diffAdded", "diffAdded"),
+                        ("diffRemoved", "diffRemoved"),
+                        ("skill", "skill"),
+                    ] {
+                        if let Some(v) = seed.get(seed_key).and_then(Value::as_str) {
+                            o.insert(pack_key.to_string(), json!(v));
+                        }
+                    }
+                }
+            }
+        }
+        self.persist_appearance(cx);
+        self.apply_theme_pack(cx);
+    }
+
     /// Slider write-back for opacity/blur/contrast (upstream
     /// setWindowTranslucency / updateThemePack contrast).
     pub(super) fn tp_slider_change(&mut self, key: &str, v: f32, cx: &mut Context<Self>) {
@@ -789,6 +825,78 @@ impl Native {
         .detach();
     }
 
+
+    /// Saves a user-registered external ACP agent as a provider instance.
+    /// Args are intentionally simple whitespace-separated beta UI input; the
+    /// backend stores them as the upstream argv array without shell expansion.
+    pub(super) fn save_acp_agent(&mut self, cx: &mut Context<Self>) {
+        let name = self.acp_agent_name_input.read(cx).value().trim().to_string();
+        let command = self
+            .acp_agent_command_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let args = self
+            .acp_agent_args_input
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if name.is_empty() || command.is_empty() {
+            return;
+        }
+        let mut slug = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if slug.is_empty() {
+            slug = "agent".to_string();
+        }
+        if slug == "acp" || crate::native::provider_instances_reserved_id(&slug) {
+            slug = format!("{slug}-agent");
+        }
+        let settings = get(&self.settings_data, "settings").clone();
+        let instances = get(&settings, "providerInstances");
+        if !get(instances, &slug).is_null() {
+            slug = format!("{slug}-{}", uuid::Uuid::new_v4().simple().to_string()[..6].to_string());
+        }
+        let entry = json!({
+            "driver": "acp",
+            "enabled": true,
+            "displayName": name,
+            "config": {
+                "command": command,
+                "args": args,
+                "modelConfigId": "model",
+                "effortConfigId": "thinking",
+            }
+        });
+        let patch = json!({"providerInstances": {slug.clone(): entry.clone()}});
+        if let Some(obj) = get_mut(&mut self.settings_data, "settings").and_then(Value::as_object_mut) {
+            let instances = obj.entry("providerInstances".to_string()).or_insert_with(|| json!({}));
+            if let Some(map) = instances.as_object_mut() {
+                map.insert(slug.clone(), entry);
+            }
+        }
+        self.acp_agent_form_open = false;
+        cx.notify();
+        let cell = self.client.clone();
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = ensure_client(&cell).and_then(|c| c.call("server.updateSettings", patch));
+                })
+                .await;
+        })
+        .detach();
+    }
+
     /// Settings key read with the upstream default (ChatsSettingsView rows).
     pub(super) fn setting_bool(&self, key: &str, default: bool) -> bool {
         if is_client_setting_key(key) {
@@ -809,6 +917,231 @@ impl Native {
             .map(str::to_string)
             .or_else(|| v.as_i64().map(|n| n.to_string()))
             .unwrap_or_else(|| default.to_string())
+    }
+
+    /// Ordered effort ladder for one provider model. A catalog entry wins even
+    /// when it is empty (the provider exposes no ordered effort); before the
+    /// lazy catalog lands, the established five-step ladder is the fallback.
+    pub(super) fn effort_ladder_for(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Vec<(String, String)> {
+        match self.model_efforts.get(&model_effort_key(provider, model)) {
+            Some(levels) => ordered_effort_ladder(levels),
+            None => fallback_effort_ladder(),
+        }
+    }
+
+    pub(super) fn draft_effort_index(&self, ladder: &[(String, String)]) -> Option<usize> {
+        if ladder.is_empty() {
+            None
+        } else {
+            Some(self.composer_effort_idx.min(ladder.len() - 1))
+        }
+    }
+
+    pub(super) fn thread_effort_position(
+        &self,
+        ladder: &[(String, String)],
+        options: &Value,
+    ) -> Option<(usize, String)> {
+        let effort = {
+            let value = str_at(options, "effort");
+            if value.is_empty() {
+                let reasoning = str_at(options, "reasoningEffort");
+                if reasoning.is_empty() {
+                    str_at(options, "thought_level")
+                } else {
+                    reasoning
+                }
+            } else {
+                value
+            }
+        };
+        ladder
+            .iter()
+            .position(|(value, _)| value == effort)
+            .map(|index| (index, effort.to_string()))
+    }
+
+    /// Commit one ladder position. Drafts only move the picker state; started
+    /// threads persist the provider-specific option through thread.meta.update,
+    /// matching upstream's trait commit path.
+    pub(super) fn commit_effort_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.selected_thread.clone() else {
+            let ladder = self.effort_ladder_for(&self.composer_model.0, &self.composer_model.1);
+            if !ladder.is_empty() {
+                self.composer_effort_idx = index.min(ladder.len() - 1);
+                cx.notify();
+            }
+            return;
+        };
+        let detail = self.detail.clone().unwrap_or(Value::Null);
+        let mut selection = get(get(&detail, "thread"), "modelSelection").clone();
+        let provider = str_at(&selection, "provider").to_string();
+        let model = str_at(&selection, "model").to_string();
+        if provider.is_empty() || model.is_empty() {
+            return;
+        }
+        let ladder = self.effort_ladder_for(&provider, &model);
+        let Some((value, _)) = ladder.get(index.min(ladder.len().saturating_sub(1))) else {
+            return;
+        };
+        let value = value.clone();
+        let Some(selection_obj) = selection.as_object_mut() else {
+            return;
+        };
+        let options = selection_obj
+            .entry("options".to_string())
+            .or_insert_with(|| json!({}));
+        let Some(options_obj) = options.as_object_mut() else {
+            return;
+        };
+        if provider == "claudeAgent" {
+            options_obj.insert("effort".to_string(), json!(value));
+            options_obj.remove("reasoningEffort");
+            options_obj.remove("thought_level");
+        } else if provider == "devin" && model.contains("-sidekick-") {
+            options_obj.insert("thought_level".to_string(), json!(value));
+            options_obj.remove("reasoningEffort");
+            options_obj.remove("effort");
+        } else {
+            options_obj.insert("reasoningEffort".to_string(), json!(value));
+            options_obj.remove("effort");
+            options_obj.remove("thought_level");
+        }
+        self.composer_effort_idx = index;
+        if let Some(detail_mut) = self.detail.as_mut() {
+            if let Some(thread_obj) =
+                get_mut(detail_mut, "thread").and_then(|thread| thread.as_object_mut())
+            {
+                thread_obj.insert("modelSelection".to_string(), selection.clone());
+            }
+        }
+        cx.notify();
+        let cell = self.client.clone();
+        let payload = json!({
+            "type": "thread.meta.update",
+            "commandId": uuid(),
+            "threadId": thread_id,
+            "modelSelection": selection,
+        });
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = ensure_client(&cell)
+                        .and_then(|client| client.call("orchestration.dispatchCommand", payload));
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    /// Persist the fast/speed trait on started threads, just like effort.
+    /// Fusion exposes speed as Devin's independent ACP axis; legacy matrix
+    /// models keep the older boolean fastMode trait.
+    pub(super) fn commit_fast_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.fast_mode = enabled;
+        let Some(thread_id) = self.selected_thread.clone() else {
+            cx.notify();
+            return;
+        };
+        let detail = self.detail.clone().unwrap_or(Value::Null);
+        let mut selection = get(get(&detail, "thread"), "modelSelection").clone();
+        let provider = str_at(&selection, "provider").to_string();
+        let model = str_at(&selection, "model").to_string();
+        if provider.is_empty() || model.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(selection_obj) = selection.as_object_mut() else {
+            cx.notify();
+            return;
+        };
+        let options = selection_obj
+            .entry("options".to_string())
+            .or_insert_with(|| json!({}));
+        let Some(options_obj) = options.as_object_mut() else {
+            cx.notify();
+            return;
+        };
+        if provider == "devin" && model.contains("-sidekick-") {
+            options_obj.remove("fastMode");
+            if enabled {
+                options_obj.insert("speed".to_string(), json!("ultrafast"));
+            } else {
+                options_obj.remove("speed");
+            }
+        } else {
+            options_obj.remove("speed");
+            if enabled {
+                options_obj.insert("fastMode".to_string(), json!(true));
+            } else {
+                options_obj.remove("fastMode");
+            }
+        }
+        if let Some(detail_mut) = self.detail.as_mut() {
+            if let Some(thread_obj) =
+                get_mut(detail_mut, "thread").and_then(|thread| thread.as_object_mut())
+            {
+                thread_obj.insert("modelSelection".to_string(), selection.clone());
+            }
+        }
+        cx.notify();
+        let cell = self.client.clone();
+        let payload = json!({
+            "type": "thread.meta.update",
+            "commandId": uuid(),
+            "threadId": thread_id,
+            "modelSelection": selection,
+        });
+        cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = ensure_client(&cell)
+                        .and_then(|client| client.call("orchestration.dispatchCommand", payload));
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(super) fn step_composer_effort(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let (ladder, current) = if self.selected_thread.is_some() {
+            let detail = self.detail.clone().unwrap_or(Value::Null);
+            let selection = get(get(&detail, "thread"), "modelSelection");
+            let provider = str_at(selection, "provider").to_string();
+            let model = str_at(selection, "model").to_string();
+            let ladder = self.effort_ladder_for(&provider, &model);
+            let current = self
+                .thread_effort_position(&ladder, get(selection, "options"))
+                .map(|(index, _)| index)
+                .unwrap_or_else(|| self.composer_effort_idx.min(ladder.len().saturating_sub(1)));
+            (ladder, current)
+        } else {
+            let ladder = self.effort_ladder_for(&self.composer_model.0, &self.composer_model.1);
+            let current = self.composer_effort_idx.min(ladder.len().saturating_sub(1));
+            (ladder, current)
+        };
+        if let Some(next) = step_effort_ladder_index(current, direction, ladder.len()) {
+            if next != current {
+                self.commit_effort_index(next, cx);
+            }
+        }
+    }
+
+    pub(super) fn wheel_composer_effort(
+        &mut self,
+        delta_y_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let (state, direction) = accumulate_effort_wheel(self.effort_wheel, delta_y_px, now);
+        self.effort_wheel = state;
+        if direction != 0 {
+            self.step_composer_effort(direction, cx);
+        }
     }
 
     /// One-key appSettings write-through (same path as set_keep_awake):
@@ -1052,6 +1385,16 @@ impl Native {
                 "show-debug-task-banner": self.feature_flags[2],
             },
             "whatsNewLastSeenVersion": self.wn_seen.clone(),
+            "collapsedThreadIds": self
+                .collapsed_threads
+                .iter()
+                .cloned()
+                .collect::<Vec<String>>(),
+            "mutedThreadIds": self
+                .muted_threads
+                .iter()
+                .cloned()
+                .collect::<Vec<String>>(),
         });
         if let Some(obj) =
             get_mut(&mut self.settings_data, "settings").and_then(|s| s.as_object_mut())

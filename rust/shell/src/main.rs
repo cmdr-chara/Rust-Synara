@@ -8,7 +8,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use gpui_webview::WebView;
 
-actions!(shell, [QuitApp, HideApp, HideOthers, ToggleAlwaysOnTop]);
+actions!(
+    shell,
+    [QuitApp, HideApp, HideOthers, ToggleAlwaysOnTop, NewWindow, OpenSynBot, NewSynBot, StopAllSynBots]
+);
 
 mod appsnap;
 mod backdrop;
@@ -22,10 +25,12 @@ mod desktop_identity;
 mod feature_tour;
 mod i18n;
 mod lsp;
+mod mermaid;
 mod native;
 mod product_analytics;
 mod reliability;
 mod rtl;
+mod theme_presets;
 mod updater;
 mod voice;
 mod window_material;
@@ -109,12 +114,55 @@ fn set_main_ns_window_always_on_top(always_on_top: bool) -> bool {
     true
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn set_dock_badge_count(count: usize) {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+    use std::ffi::CString;
+
+    unsafe {
+        let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let dock_tile: *mut Object = msg_send![app, dockTile];
+        if dock_tile.is_null() {
+            return;
+        }
+        if count == 0 {
+            let () = msg_send![dock_tile, setBadgeLabel: std::ptr::null_mut::<Object>()];
+            return;
+        }
+        let text = CString::new(count.min(99).to_string()).unwrap_or_else(|_| CString::new("99").unwrap());
+        let label: *mut Object = msg_send![class!(NSString), alloc];
+        let label: *mut Object = msg_send![label, initWithUTF8String: text.as_ptr()];
+        let () = msg_send![dock_tile, setBadgeLabel: label];
+        let () = msg_send![label, release];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_dock_badge_count(_count: usize) {}
+
 #[cfg(not(target_os = "macos"))]
 fn capture_main_ns_window(_window: &Window) {}
 
 #[cfg(not(target_os = "macos"))]
 fn set_main_ns_window_always_on_top(_always_on_top: bool) -> bool {
     false
+}
+
+pub(crate) static SYNBOT_MENU_ACTION: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn take_synbot_menu_action() -> Option<&'static str> {
+    SYNBOT_MENU_ACTION.lock().ok().and_then(|mut action| action.take())
+}
+
+fn queue_synbot_menu_action(action: &'static str, cx: &mut App) {
+    if let Ok(mut pending) = SYNBOT_MENU_ACTION.lock() {
+        *pending = Some(action);
+    }
+    cx.refresh_windows();
 }
 
 fn install_menus(cx: &mut App) {
@@ -142,10 +190,61 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Toggle Browser", native::ToggleBrowser),
             MenuItem::action("Toggle Computer", native::ToggleComputer),
             MenuItem::separator(),
+            MenuItem::action("New Window", NewWindow),
+            MenuItem::separator(),
             MenuItem::action("Always on Top", ToggleAlwaysOnTop)
                 .checked(ALWAYS_ON_TOP.load(std::sync::atomic::Ordering::Relaxed)),
         ]),
+        Menu::new("SynBot").items([
+            MenuItem::action("Open SynBot", OpenSynBot),
+            MenuItem::action("New Bot…", NewSynBot),
+            MenuItem::separator(),
+            MenuItem::action("Stop All Bots…", StopAllSynBots),
+        ]),
     ]);
+}
+
+/// Thread a newly opened window should select once its shell is up.
+/// Set by the thread context menu right before opening the window.
+pub(crate) static PENDING_NEW_WINDOW_THREAD: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn build_window_options(cx: &mut App) -> WindowOptions {
+    WindowOptions {
+        // Electron parity: frameless transparent titlebar — the app's own
+        // top strip is the drag region and the traffic lights overlay it
+        // instead of a native 28px title band pushing the content down.
+        titlebar: Some(gpui::TitlebarOptions {
+            appears_transparent: true,
+            // Same cluster origin as upstream Electron: x=16, and y so the
+            // 14px lights center vertically in the 44px shell top band.
+            traffic_light_position: Some(gpui::point(px(16.), px(15.))),
+            ..Default::default()
+        }),
+        window_background: window_material::background_for_pack(
+            window_material::current_translucency(),
+            &serde_json::json!({}),
+        ),
+        // New shell windows cascade instead of stacking exactly on top of
+        // one another: each additional window shifts 28px down-right from
+        // the centered position, wrapping after six steps.
+        window_bounds: {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static CASCADE: AtomicU32 = AtomicU32::new(0);
+            let step = CASCADE.fetch_add(1, Ordering::Relaxed) % 6;
+            let base = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let shift = px(28. * step as f32);
+            Some(if step == 0 {
+                WindowBounds::Maximized(base)
+            } else {
+                WindowBounds::Windowed(Bounds {
+                    origin: gpui::point(base.origin.x + shift, base.origin.y + shift),
+                    size: base.size,
+                })
+            })
+        },
+        ..Default::default()
+    }
 }
 
 fn boot_backend() -> backend::BackendLaunch {
@@ -208,6 +307,7 @@ impl Shell {
                     startup_mark("native.new.entered");
                     let native = native::Native::new(window, cx);
                     startup_mark("native.new.done");
+                    native.update(cx, |n, cx| n.open_pending_window_thread(cx));
                     native
                 },
                 address_input: address_input.clone(),
@@ -528,6 +628,15 @@ fn main() {
         });
         cx.on_action(|_: &HideApp, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &NewWindow, cx| {
+            let options = build_window_options(cx);
+            if let Err(err) = gpui_kit::open_window(options, cx, Shell::new) {
+                eprintln!("new window failed: {err}");
+            }
+        });
+        cx.on_action(|_: &OpenSynBot, cx| queue_synbot_menu_action("open", cx));
+        cx.on_action(|_: &NewSynBot, cx| queue_synbot_menu_action("new", cx));
+        cx.on_action(|_: &StopAllSynBots, cx| queue_synbot_menu_action("stop-all", cx));
         cx.on_action(|_: &ToggleAlwaysOnTop, cx| {
             let next = !ALWAYS_ON_TOP.load(std::sync::atomic::Ordering::Relaxed);
             if set_main_ns_window_always_on_top(next) {
@@ -537,28 +646,7 @@ fn main() {
         });
         let persisted_window = window_state::load();
         startup_mark("window.state.loaded");
-        let mut options = WindowOptions {
-            // Electron parity: frameless transparent titlebar — the app's own
-            // top strip is the drag region and the traffic lights overlay it
-            // instead of a native 28px title band pushing the content down.
-            titlebar: Some(gpui::TitlebarOptions {
-                appears_transparent: true,
-                // Same cluster origin as upstream Electron: x=16, and y so the
-                // 14px lights center vertically in the 44px shell top band.
-                traffic_light_position: Some(gpui::point(px(16.), px(15.))),
-                ..Default::default()
-            }),
-            window_background: window_material::background_for_pack(
-                window_material::current_translucency(),
-                &serde_json::json!({}),
-            ),
-            window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
-                None,
-                size(px(1440.), px(900.)),
-                cx,
-            ))),
-            ..Default::default()
-        };
+        let mut options = build_window_options(cx);
         if let Some(bounds) = persisted_window.window_bounds {
             options.window_bounds = Some(bounds);
         }

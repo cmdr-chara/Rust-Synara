@@ -520,6 +520,261 @@ fn parse_devin_models_output(output: &str) -> Vec<Value> {
     Vec::new()
 }
 
+#[derive(Clone, Debug)]
+struct DevinPairingVariant {
+    uid: String,
+    lead: String,
+    effort: String,
+    sidekick: String,
+    speed: &'static str,
+    canonical: bool,
+    label: Option<String>,
+}
+
+fn humanize_devin_token(value: &str) -> String {
+    value
+        .split(|ch| ch == '-' || ch == '_' || ch == '/' || ch == '.')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "gpt" => "GPT".to_string(),
+            "swe" => "SWE".to_string(),
+            "ai" => "AI".to_string(),
+            "xhigh" => "Extra High".to_string(),
+            other => {
+                let mut chars = other.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn devin_pairing_speed(core: &str) -> (&str, &'static str) {
+    for (suffix, speed) in [
+        ("-ultrafast", "ultrafast"),
+        ("-lightning", "ultrafast"),
+        ("-priority", "fast"),
+        ("-fast", "fast"),
+    ] {
+        if let Some(stripped) = core.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                return (stripped, speed);
+            }
+        }
+    }
+    (core, "standard")
+}
+
+fn devin_pairing_effort(lead_core: &str) -> Option<(String, String)> {
+    const KNOWN: &[&str] = &[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive", "thinking",
+    ];
+    let (lead, effort) = lead_core.rsplit_once('-')?;
+    KNOWN
+        .contains(&effort)
+        .then(|| (lead.to_string(), effort.to_string()))
+}
+
+fn parse_devin_pairing_variants(slug: &str, variants: &[Value]) -> Vec<DevinPairingVariant> {
+    struct RawEntry {
+        uid: String,
+        label: Option<String>,
+        lead_core: String,
+        sidekick: String,
+        speed: &'static str,
+    }
+    let direct = format!("{slug}-");
+    let dotted = format!("{}-", slug.replace('.', "-"));
+    let raw_entries = variants
+        .iter()
+        .filter_map(|variant| {
+            let uid = variant.get("model").and_then(Value::as_str)?.trim();
+            if uid.is_empty() {
+                return None;
+            }
+            let rest = if let Some(rest) = uid.strip_prefix(&direct) {
+                rest
+            } else if dotted != direct {
+                uid.strip_prefix(&dotted)?
+            } else {
+                return None;
+            };
+            let (lead_part, sidekick) = rest.split_once("-sidekick-")?;
+            if lead_part.trim().is_empty() || sidekick.trim().is_empty() {
+                return None;
+            }
+            let (core, speed) = devin_pairing_speed(lead_part.trim());
+            if core.is_empty() {
+                return None;
+            }
+            Some(RawEntry {
+                uid: uid.to_string(),
+                label: variant
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                lead_core: core.to_string(),
+                sidekick: sidekick.trim().to_string(),
+                speed,
+            })
+        })
+        .collect::<Vec<_>>();
+    if raw_entries.is_empty() {
+        return Vec::new();
+    }
+    let mut known_leads = raw_entries
+        .iter()
+        .filter_map(|entry| devin_pairing_effort(&entry.lead_core).map(|(lead, _)| lead))
+        .collect::<Vec<_>>();
+    known_leads.sort_by_key(|lead| std::cmp::Reverse(lead.len()));
+    known_leads.dedup();
+    let mut parsed = raw_entries
+        .into_iter()
+        .map(|entry| {
+            let (lead, effort) =
+                if let Some((lead, effort)) = devin_pairing_effort(&entry.lead_core) {
+                    (lead, effort)
+                } else if let Some(lead) = known_leads
+                    .iter()
+                    .find(|lead| entry.lead_core.starts_with(&format!("{lead}-")))
+                {
+                    (lead.clone(), entry.lead_core[lead.len() + 1..].to_string())
+                } else {
+                    (entry.lead_core.clone(), String::new())
+                };
+            DevinPairingVariant {
+                uid: entry.uid,
+                lead,
+                effort,
+                sidekick: entry.sidekick,
+                speed: entry.speed,
+                canonical: false,
+                label: entry.label,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut canonical_keys = std::collections::HashSet::new();
+    for index in 0..parsed.len() {
+        if parsed[index].speed != "standard" {
+            continue;
+        }
+        let key = format!("{}\0{}", parsed[index].lead, parsed[index].sidekick);
+        if canonical_keys.insert(key) {
+            parsed[index].canonical = true;
+        }
+    }
+    parsed
+}
+
+fn canonical_pairing_for_parts(
+    variants: &[DevinPairingVariant],
+    raw: &DevinPairingVariant,
+) -> Option<String> {
+    if raw.canonical {
+        return Some(raw.uid.clone());
+    }
+    variants
+        .iter()
+        .find(|candidate| {
+            candidate.canonical && candidate.lead == raw.lead && candidate.sidekick == raw.sidekick
+        })
+        .map(|candidate| candidate.uid.clone())
+}
+
+
+fn strip_label_suffix_case_insensitive<'a>(mut text: &'a str, suffix: &str) -> &'a str {
+    if text.len() > suffix.len() && text.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+        text = text[..text.len() - suffix.len()].trim_end();
+    }
+    text
+}
+
+fn devin_pairing_compact_label(variant: &DevinPairingVariant) -> String {
+    if let Some(label) = variant.label.as_deref() {
+        if let Some((lead_label, sidekick_label)) = label.split_once(" + ") {
+            let mut lead = lead_label.trim();
+            if variant.speed == "ultrafast" {
+                lead = strip_label_suffix_case_insensitive(lead, " Ultrafast");
+                lead = strip_label_suffix_case_insensitive(lead, " Lightning");
+            } else if variant.speed == "fast" {
+                lead = strip_label_suffix_case_insensitive(lead, " Fast");
+                lead = strip_label_suffix_case_insensitive(lead, " Priority");
+            }
+            if !variant.effort.is_empty() {
+                let effort_label = match variant.effort.as_str() {
+                    "none" => " None",
+                    "minimal" => " Minimal",
+                    "low" => " Low",
+                    "medium" => " Medium",
+                    "high" => " High",
+                    "xhigh" => " Extra High",
+                    "max" => " Max",
+                    "ultra" => " Ultra",
+                    "adaptive" => " Adaptive",
+                    "thinking" => " Thinking",
+                    _ => "",
+                };
+                if !effort_label.is_empty() {
+                    lead = strip_label_suffix_case_insensitive(lead, effort_label);
+                }
+            }
+            if !lead.is_empty() && !sidekick_label.trim().is_empty() {
+                return format!("{} + {}", lead, sidekick_label.trim());
+            }
+        }
+    }
+    format!(
+        "{} + {}",
+        humanize_devin_token(&variant.lead),
+        humanize_devin_token(&variant.sidekick)
+    )
+}
+
+fn devin_pairing_variants(slug: &str, variants: &[Value]) -> Vec<Value> {
+    parse_devin_pairing_variants(slug, variants)
+        .into_iter()
+        .filter(|variant| variant.canonical)
+        .map(|variant| {
+            let compact = devin_pairing_compact_label(&variant);
+            json!({
+                "model": variant.uid,
+                "label": variant.label.unwrap_or(compact.clone()),
+                "compactLabel": compact,
+                "lead": variant.lead,
+                "sidekick": variant.sidekick,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn canonical_devin_pairing_model(model: &str, selection: &Value) -> Option<String> {
+    let explicit = selection
+        .pointer("/options/modelVariant")
+        .and_then(Value::as_str)
+        .unwrap_or(model);
+    if !model.contains("-sidekick-") && !explicit.contains("-sidekick-") {
+        return None;
+    }
+    let models = devin_discovery_result();
+    let families = models.get("models").and_then(Value::as_array)?;
+    for family in families {
+        let variants = family.get("modelVariants").and_then(Value::as_array)?;
+        let slug = family.get("slug").and_then(Value::as_str).unwrap_or("");
+        let parsed = parse_devin_pairing_variants(slug, variants);
+        let Some(raw) = parsed
+            .iter()
+            .find(|variant| variant.uid == explicit || variant.uid == model)
+        else {
+            continue;
+        };
+        return canonical_pairing_for_parts(&parsed, raw);
+    }
+    None
+}
+
 fn devin_effort_label(value: &str) -> &'static str {
     match value {
         "none" => "None",
@@ -551,15 +806,21 @@ fn merge_devin_models(families: Vec<Value>) -> Vec<Value> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut efforts = variants
-            .iter()
-            .filter_map(|variant| {
-                infer_devin_effort(
-                    variant.get("model").and_then(Value::as_str).unwrap_or(""),
-                    variant.get("label").and_then(Value::as_str),
-                )
-            })
-            .collect::<Vec<_>>();
+        let pairing_variants = devin_pairing_variants(slug, &variants);
+        let has_pairing = !pairing_variants.is_empty();
+        let mut efforts = if has_pairing {
+            vec!["low", "medium", "high", "xhigh", "max"]
+        } else {
+            variants
+                .iter()
+                .filter_map(|variant| {
+                    infer_devin_effort(
+                        variant.get("model").and_then(Value::as_str).unwrap_or(""),
+                        variant.get("label").and_then(Value::as_str),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         efforts.sort_by_key(|effort| {
             effort_order
                 .iter()
@@ -583,7 +844,7 @@ fn merge_devin_models(families: Vec<Value>) -> Vec<Value> {
         } else {
             Vec::new()
         };
-        let has_fast = variants.iter().any(|variant| {
+        let has_fast = !has_pairing && variants.iter().any(|variant| {
             is_devin_fast_variant(
                 variant.get("model").and_then(Value::as_str).unwrap_or(""),
                 variant.get("label").and_then(Value::as_str),
@@ -615,7 +876,23 @@ fn merge_devin_models(families: Vec<Value>) -> Vec<Value> {
                     .map(|effort| json!({"value": effort, "label": devin_effort_label(effort)}))
                     .collect::<Vec<_>>()
             );
-            model["defaultReasoningEffort"] = json!(efforts[0]);
+            model["defaultReasoningEffort"] = json!(if has_pairing { "max" } else { efforts[0] });
+        }
+        if has_pairing {
+            model["pairingVariants"] = json!(pairing_variants);
+            model["optionDescriptors"] = json!([
+                {"id":"thought_level","label":"Thinking","type":"select","currentValue":"max","options":[
+                    {"id":"low","label":"Low"},
+                    {"id":"medium","label":"Medium"},
+                    {"id":"high","label":"High"},
+                    {"id":"xhigh","label":"Extra High"},
+                    {"id":"max","label":"Max","isDefault":true},
+                ]},
+                {"id":"speed","label":"Speed","type":"select","currentValue":"standard","options":[
+                    {"id":"standard","label":"Standard","isDefault":true},
+                    {"id":"ultrafast","label":"Ultrafast"},
+                ]},
+            ]);
         }
         if has_fast {
             model["supportsFastMode"] = json!(true);
@@ -633,6 +910,9 @@ fn merge_devin_models(families: Vec<Value>) -> Vec<Value> {
                 let variant_model = variant.get("model").and_then(Value::as_str)?;
                 let label = variant.get("label").and_then(Value::as_str);
                 let mut object = json!({"model": variant_model});
+                if let Some(label) = label {
+                    object["label"] = json!(label);
+                }
                 if let Some(effort) = infer_devin_effort(variant_model, label) {
                     object["reasoningEffort"] = json!(effort);
                 }
@@ -1264,6 +1544,17 @@ fn pi_discovery_result(payload: &Value) -> Result<Value, WsErr> {
     }))
 }
 
+fn commandcode_discovery_result(payload: &Value) -> Result<Value, WsErr> {
+    let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let instance = payload.get("instanceId").and_then(Value::as_str);
+    let models = crate::commandcode_runner::discover_models(cwd, instance)?;
+    Ok(json!({
+        "models": models,
+        "source": "commandcode.cli",
+        "cached": false,
+    }))
+}
+
 fn merge_opencode_models(server_models: Vec<Value>, cli_models: Vec<Value>) -> Vec<Value> {
     let mut models = server_models;
     for cli_model in cli_models {
@@ -1341,7 +1632,12 @@ fn dynamic_discovery_result(provider: &str, payload: &Value) -> Option<Result<Va
         .get("forceReload")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let cache_key = format!("models:{provider}:{cwd}");
+    let instance_key = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(provider);
+    let cache_key = format!("models:{provider}:{instance_key}:{cwd}");
     if let Some(cached) = cached_discovery(&cache_key, force_reload) {
         return Some(Ok(cached));
     }
@@ -1359,6 +1655,7 @@ fn dynamic_discovery_result_uncached(
     match provider {
         "opencode" => Some(opencode_discovery_result(payload)),
         "pi" => Some(pi_discovery_result(payload)),
+        "commandcode" => Some(commandcode_discovery_result(payload)),
         "codex" => Some(codex_discovery_result(payload)),
         "devin" => Some(Ok(devin_discovery_result())),
         "devinCloud" => Some(Ok(json!({
@@ -1374,6 +1671,17 @@ fn dynamic_discovery_result_uncached(
                 Ok(result) => Ok(result),
                 Err(_) => antigravity_discovery_result(),
             })
+        }
+        "copilot" => {
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+            Some(crate::acp_runner::discover_copilot_models(cwd))
+        }
+        "acp" => {
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+            Some(crate::acp_runner::discover_generic_acp_models(
+                cwd,
+                payload.get("instanceId").and_then(Value::as_str),
+            ))
         }
         "cursor" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
@@ -1478,6 +1786,12 @@ fn composer_capabilities(payload: &Value) -> Result<Value, WsErr> {
         "cursor" => {
             json!({"provider":provider,"supportsSkillMentions":true,"supportsSkillDiscovery":true,"supportsNativeSlashCommandDiscovery":false,"supportsPluginMentions":false,"supportsPluginDiscovery":false,"supportsRuntimeModelList":true,"supportsThreadCompaction":false,"supportsThreadImport":true})
         }
+        "acp" => {
+            json!({"provider":provider,"supportsSkillMentions":false,"supportsSkillDiscovery":false,"supportsNativeSlashCommandDiscovery":true,"supportsPluginMentions":false,"supportsPluginDiscovery":false,"supportsRuntimeModelList":true,"supportsThreadCompaction":false,"supportsThreadImport":false})
+        }
+        "copilot" => {
+            json!({"provider":provider,"supportsSkillMentions":true,"supportsSkillDiscovery":true,"supportsNativeSlashCommandDiscovery":false,"supportsPluginMentions":false,"supportsPluginDiscovery":false,"supportsRuntimeModelList":true,"supportsThreadCompaction":false,"supportsThreadImport":true})
+        }
         "devin" => {
             json!({"provider":provider,"supportsSkillMentions":false,"supportsSkillDiscovery":false,"supportsNativeSlashCommandDiscovery":true,"supportsPluginMentions":false,"supportsPluginDiscovery":false,"supportsRuntimeModelList":true,"supportsThreadCompaction":true,"supportsThreadImport":false})
         }
@@ -1498,6 +1812,9 @@ fn composer_capabilities(payload: &Value) -> Result<Value, WsErr> {
         }
         "pi" => {
             json!({"provider":provider,"supportsSkillMentions":true,"supportsSkillDiscovery":true,"supportsNativeSlashCommandDiscovery":true,"supportsPluginMentions":false,"supportsPluginDiscovery":false,"supportsRuntimeModelList":true,"supportsThreadCompaction":true,"supportsThreadImport":false})
+        }
+        "commandcode" => {
+            json!({"provider":provider,"supportsSkillMentions":false,"supportsSkillDiscovery":false,"supportsNativeSlashCommandDiscovery":false,"supportsPluginMentions":false,"supportsPluginDiscovery":false,"supportsRuntimeModelList":true,"supportsThreadCompaction":false,"supportsThreadImport":false})
         }
         _ => return Err(err(format!("unsupported provider '{provider}'"))),
     };
@@ -1569,7 +1886,7 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
             "cached": false,
         }));
     }
-    if matches!(provider, "devin" | "omp" | "droid") {
+    if matches!(provider, "devin" | "omp" | "droid" | "antigravity") {
         let force_reload = payload
             .get("forceReload")
             .and_then(Value::as_bool)
@@ -1774,7 +2091,7 @@ fn compact_thread(payload: &Value) -> Result<Value, WsErr> {
         "pi" => crate::pi_runner::compact_thread(thread_id)?,
         "codex" => crate::codex_runner::compact_thread(thread_id)?,
         "claudeAgent" => crate::claude_runner::compact_thread(thread_id)?,
-        "devin" | "grok" => crate::acp_runner::compact_thread(thread_id)?,
+        "devin" | "grok" | "antigravity" => crate::acp_runner::compact_thread(thread_id)?,
         _ => false,
     };
     Ok(json!({"compacted": compacted}))
@@ -2316,11 +2633,251 @@ fn refresh_external_mcp_pairing(payload: &Value) -> Result<Value, WsErr> {
     make_setup(&conn, &rec, &pairing_code, &pairing_expires_at)
 }
 
+
+fn command_output_with_timeout(
+    binary: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let unique = format!(
+        "synara-devin-probe-{}-{}",
+        std::process::id(),
+        now_ms_i64()
+    );
+    let stdout_path = std::env::temp_dir().join(format!("{unique}.out"));
+    let stderr_path = std::env::temp_dir().join(format!("{unique}.err"));
+    let stdout = std::fs::File::create(&stdout_path).ok()?;
+    let stderr = std::fs::File::create(&stderr_path).ok()?;
+    let mut child = std::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(_) => break None,
+        }
+    }?;
+    let stdout_bytes = std::fs::read(&stdout_path).unwrap_or_default();
+    let stderr_bytes = std::fs::read(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_file(stdout_path);
+    let _ = std::fs::remove_file(stderr_path);
+    Some(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+fn doctor_check_text(check: &Value) -> Option<String> {
+    let label = check.get("check").and_then(Value::as_str)?.trim();
+    let detail = check
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let code = check
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if label.is_empty() {
+        return None;
+    }
+    let label = code.map_or_else(|| label.to_string(), |code| format!("{label} ({code})"));
+    Some(match detail {
+        Some(detail) => format!("{label}: {}", detail.chars().take(160).collect::<String>()),
+        None => label,
+    })
+}
+
+fn doctor_check_list(checks: &[&Value]) -> String {
+    let rendered: Vec<String> = checks.iter().take(3).filter_map(|v| doctor_check_text(v)).collect();
+    let remainder = checks.len().saturating_sub(3);
+    if remainder > 0 {
+        format!("{}; and {remainder} more", rendered.join("; "))
+    } else {
+        rendered.join("; ")
+    }
+}
+
+/// Best-effort interpretation of `devin doctor --json`: failures degrade the
+/// provider, warnings become a ready-state notice, malformed/unavailable
+/// output carries no health signal.
+fn devin_doctor_impact(stdout: &[u8]) -> Option<(&'static str, String)> {
+    if stdout.len() > 1024 * 1024 {
+        return None;
+    }
+    let report: Value = serde_json::from_slice(stdout).ok()?;
+    let ok = report.get("ok").and_then(Value::as_bool)?;
+    let checks = report.get("checks").and_then(Value::as_array)?;
+    let mut failing = Vec::new();
+    let mut warning = Vec::new();
+    for check in checks {
+        let status = check
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if status == "fail" {
+            failing.push(check);
+        } else if status != "pass" && status != "skip" {
+            warning.push(check);
+        }
+    }
+    if !failing.is_empty() {
+        let subject = if failing.len() == 1 {
+            "a failing environment check".to_string()
+        } else {
+            format!("{} failing environment checks", failing.len())
+        };
+        return Some((
+            "degraded",
+            format!(
+                "Devin doctor reports {subject}: {}.",
+                doctor_check_list(&failing)
+            ),
+        ));
+    }
+    if !warning.is_empty() {
+        let subject = if warning.len() == 1 {
+            "a warning".to_string()
+        } else {
+            format!("{} warnings", warning.len())
+        };
+        return Some((
+            "notice",
+            format!(
+                "Devin doctor reports {subject}: {}.",
+                doctor_check_list(&warning)
+            ),
+        ));
+    }
+    if !ok {
+        return Some((
+            "degraded",
+            "Devin doctor reports the environment is unhealthy without naming a failing check. Run `devin doctor` for the full report.".to_string(),
+        ));
+    }
+    Some(("none", String::new()))
+}
+
+fn probe_devin_doctor(binary: &str) -> Option<(&'static str, String)> {
+    let output = command_output_with_timeout(
+        binary,
+        &["doctor", "--json", "--process-model", "in-process"],
+        std::time::Duration::from_secs(10),
+    )?;
+    devin_doctor_impact(&output.stdout)
+}
+
+fn devin_version(binary: &str) -> Option<String> {
+    let output = command_output_with_timeout(binary, &["--version"], std::time::Duration::from_secs(5))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+}
+
+fn devin_status_snapshot(provider: &str, binary: &str, enabled: bool) -> Value {
+    let installed = binary_on_path(binary);
+    let mut message_parts = Vec::new();
+    let mut status = if installed { "ready" } else { "error" };
+    let mut auth_status = "unknown";
+    let has_key = crate::acp_runner::devin_has_headless_credentials();
+    if installed {
+        if let Some((kind, message)) = probe_devin_doctor(binary) {
+            if kind == "degraded" {
+                status = "warning";
+                message_parts.push(message);
+            } else if kind == "notice" {
+                message_parts.push(message);
+            }
+        }
+        if has_key {
+            auth_status = "authenticated";
+        } else {
+            message_parts.push(
+                "Devin CLI is installed. Run `devin auth login` to authenticate locally, or set WINDSURF_API_KEY before starting a session.".to_string(),
+            );
+        }
+    } else {
+        message_parts.push(format!(
+            "Devin CLI (`{binary}`) is not installed or not on PATH."
+        ));
+    }
+    let mut snapshot = json!({
+        "provider": provider,
+        "instanceId": provider,
+        "driver": provider,
+        "displayName": if provider == "devinCloud" { "Devin Cloud" } else { "Devin" },
+        "enabled": enabled,
+        "installed": installed,
+        "status": status,
+        "available": installed && enabled,
+        "authStatus": auth_status,
+        "checkedAt": iso_now(),
+    });
+    if installed && has_key {
+        snapshot["authType"] = json!("apiKey");
+        snapshot["authLabel"] = json!("Devin API Key");
+    }
+    if let Some(version) = installed.then(|| devin_version(binary)).flatten() {
+        snapshot["version"] = json!(version);
+    }
+    if !message_parts.is_empty() {
+        snapshot["message"] = json!(message_parts.join(" "));
+    }
+    snapshot
+}
+
+fn refresh_devin_statuses(
+    dir: &std::path::Path,
+    settings: Option<&Value>,
+) -> Result<(), WsErr> {
+    std::fs::create_dir_all(dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
+    for provider in ["devin", "devinCloud"] {
+        let binary = settings
+            .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/binaryPath")))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("devin");
+        let enabled = settings
+            .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/enabled")))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let snapshot = devin_status_snapshot(provider, binary, enabled);
+        if let Ok(text) = serde_json::to_string_pretty(&snapshot) {
+            std::fs::write(dir.join(format!("{provider}.json")), text)
+                .map_err(|e| err(format!("write {provider} provider status: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 /// `server.refreshProviders`: re-probe each provider's configured binary and
 /// rewrite its provider-status snapshot in place, preserving fields only a
 /// live probe can know (auth, version advisory).
 fn refresh_providers() -> Result<Value, WsErr> {
     let dir = std::path::PathBuf::from(state_dir()).join("provider-status");
+    std::fs::create_dir_all(&dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Ok(json!({"providers": []}));
     };
@@ -2391,6 +2948,7 @@ fn refresh_providers() -> Result<Value, WsErr> {
             let _ = std::fs::write(&path, t);
         }
     }
+    refresh_devin_statuses(&dir, settings.as_ref())?;
     Ok(json!({"providers": provider_statuses()}))
 }
 
@@ -2511,4 +3069,87 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devin_doctor_impact_maps_failures() {
+        let report = br#"{"ok":false,"checks":[{"check":"Git","status":"fail","detail":"missing","code":"git"},{"check":"Node","status":"pass"}]}"#;
+        let (kind, message) = devin_doctor_impact(report).unwrap();
+        assert_eq!(kind, "degraded");
+        assert!(message.contains("Git (git): missing"));
+    }
+
+    #[test]
+    fn devin_doctor_impact_maps_unknown_status_to_notice() {
+        let report = br#"{"ok":true,"checks":[{"check":"Future","status":"new-status"}]}"#;
+        let (kind, message) = devin_doctor_impact(report).unwrap();
+        assert_eq!(kind, "notice");
+        assert!(message.contains("Future"));
+    }
+
+    #[test]
+    fn devin_pairing_catalog_uses_canonical_standard_speed_values() {
+        let families = vec![json!({
+            "slug": "fusion",
+            "name": "Devin Fusion",
+            "variants": [
+                {"model": "fusion-claude-opus-5-5-high-sidekick-swe-2-medium", "label": "Claude Opus 5.5 High + SWE 2 Medium"},
+                {"model": "fusion-claude-opus-5-5-high-fast-sidekick-swe-2-medium", "label": "Claude Opus 5.5 High Fast + SWE 2 Medium"},
+                {"model": "fusion-claude-opus-5-5-medium-sidekick-swe-2-medium", "label": "Claude Opus 5.5 Medium + SWE 2 Medium"}
+            ]
+        })];
+        let models = merge_devin_models(families);
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        let pairing = model
+            .get("pairingVariants")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(pairing.len(), 1);
+        assert_eq!(
+            pairing[0].get("model").and_then(Value::as_str),
+            Some("fusion-claude-opus-5-5-high-sidekick-swe-2-medium")
+        );
+        assert_eq!(
+            pairing[0].get("compactLabel").and_then(Value::as_str),
+            Some("Claude Opus 5.5 + SWE 2 Medium")
+        );
+        assert!(model.get("supportsFastMode").is_none());
+        let efforts = model
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(
+            efforts
+                .iter()
+                .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            model.get("defaultReasoningEffort").and_then(Value::as_str),
+            Some("max")
+        );
+        let descriptors = model
+            .get("modelVariants")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert!(
+            descriptors
+                .iter()
+                .all(|variant| variant.get("label").is_some())
+        );
+    }
+
+    #[test]
+    fn devin_pairing_parts_reject_non_pairing_models() {
+        let non_pairing = vec![json!({"model": "swe-2-1"}), json!({"model": "fusion-opus"})];
+        assert!(devin_pairing_variants("swe-2-1", &non_pairing).is_empty());
+        assert!(devin_pairing_variants("fusion", &non_pairing).is_empty());
+    }
 }

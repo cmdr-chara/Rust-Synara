@@ -10,7 +10,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     slider::{Slider, SliderEvent, SliderState},
@@ -127,6 +127,13 @@ impl Native {
                 .unwrap_or_default();
             let is_pinned = self.pinned_threads.contains(&menu_tid);
             let ws_path = self.thread_workspace_cwd(&menu_tid);
+            let can_quick_review = ws_path.is_some()
+                && self.snapshot.as_ref().is_some_and(|snapshot| {
+                    arr(snapshot, "threads").iter().any(|thread| {
+                        str_at(thread, "id") == menu_tid
+                            && str_at(get(thread, "modelSelection"), "provider") == "devin"
+                    })
+                });
             let row = |id: &'static str,
                        label: String,
                        cb: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static>| {
@@ -134,9 +141,11 @@ impl Native {
                     "ctx-rename" => Some(icons::PENCIL),
                     "ctx-pin" => Some(icons::PIN),
                     "ctx-clearnotif" => Some(icons::S_BELL),
+                    "ctx-mute" => Some(icons::S_BELL_OFF),
                     "ctx-markunread" => Some(icons::EYE),
                     "ctx-markdone" => Some(icons::CHECK),
                     "ctx-handoff" => Some(icons::HANDOFF),
+                    "ctx-quick-review" => Some(icons::SEARCH),
                     "ctx-stop-agent" => Some(icons::ROBOT),
                     "ctx-open-term" => Some(icons::TERMINAL),
                     "ctx-open-cloud" => Some(icons::CLOUD),
@@ -156,11 +165,13 @@ impl Native {
                         | "ctx-cl-others"
                         | "ctx-rename"
                         | "ctx-pin"
+                        | "ctx-mute"
                         | "ctx-clearnotif"
                         | "ctx-markunread"
                         | "ctx-markdone"
                         | "ctx-snooze-cancel"
                         | "ctx-handoff"
+                        | "ctx-quick-review"
                         | "ctx-stop-agent"
                         | "ctx-open-term"
                         | "ctx-open-cloud"
@@ -377,7 +388,9 @@ impl Native {
                             .pb_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(crate::i18n::t("common:thisPermanentlyClearsConversationHistoryForThisThread")),
+                            .child(crate::i18n::t(
+                                "common:thisPermanentlyClearsConversationHistoryForThisThread",
+                            )),
                     )
                     .child(
                         crate::rtl::h_flex_dir()
@@ -501,6 +514,40 @@ impl Native {
                             this.toggle_pin(tid_pin.clone(), cx);
                         }),
                     ))
+                    .child({
+                        let tid_mute = menu_tid.clone();
+                        let mute_label = if self.muted_threads.contains(&menu_tid) {
+                            crate::i18n::t_text("Unmute thread")
+                        } else {
+                            crate::i18n::t_text("Mute thread")
+                        };
+                        row(
+                            "ctx-mute",
+                            mute_label,
+                            Box::new(move |this, _w, cx| {
+                                this.toggle_mute(tid_mute.clone(), cx);
+                            }),
+                        )
+                    })
+                    .child({
+                        let tid_win = menu_tid.clone();
+                        row(
+                            "ctx-open-window",
+                            crate::i18n::t_text("Open in new window"),
+                            Box::new(move |this, _w, cx| {
+                                if let Ok(mut slot) = crate::PENDING_NEW_WINDOW_THREAD.lock() {
+                                    *slot = Some(tid_win.clone());
+                                }
+                                let options = crate::build_window_options(cx);
+                                if let Err(err) =
+                                    gpui_kit::open_window(options, cx, crate::Shell::new)
+                                {
+                                    eprintln!("open in new window failed: {err}");
+                                }
+                                let _ = this;
+                            }),
+                        )
+                    })
                     .when_some(clear.clone(), |m, (is_key, val)| {
                         let tid_c = menu_tid.clone();
                         m.child(row(
@@ -604,6 +651,16 @@ impl Native {
                             this.lineage(tid_hand.clone(), true, None, cx);
                         }),
                     ))
+                    .when(can_quick_review, |m| {
+                        let tid_review = menu_tid.clone();
+                        m.child(row(
+                            "ctx-quick-review",
+                            "Quick Review".to_string(),
+                            Box::new(move |this, _w, cx| {
+                                this.quick_review_thread(tid_review.clone(), cx);
+                            }),
+                        ))
+                    })
                     .when(can_stop_agent, |m| {
                         let tid_stop = menu_tid.clone();
                         m.child(row(
@@ -633,7 +690,8 @@ impl Native {
                     + if clear.is_some() { 30.0 } else { 0.0 }
                     + if unread_stamp.is_some() { 30.0 } else { 0.0 }
                     + 30.0
-                    + if is_snoozed { 30.0 } else { 0.0 };
+                    + if is_snoozed { 30.0 } else { 0.0 }
+                    + if can_quick_review { 30.0 } else { 0.0 };
                 menu = menu.child(prow("ctx-fork", "fork", "Fork", y));
                 y += 34.0;
                 // Copy group has separatorBefore:true upstream.
@@ -1207,7 +1265,11 @@ impl Native {
                         .text_sm()
                         .cursor_pointer()
                         .hover(|d| d.bg(theme.secondary))
-                        .child(div().flex_1().child(crate::i18n::t("workspace:moveToSpace")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(crate::i18n::t("workspace:moveToSpace")),
+                        )
                         .child(div().text_color(theme.muted_foreground).child("›"))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.ctx_sub = Some(("pspace".to_string(), my + 130.));
@@ -1599,6 +1661,14 @@ impl Native {
                             this.project_card = None;
                             cx.notify();
                         }
+                    }))
+                    .on_scroll(cx.listener(|this, _ev, _w, cx| {
+                        if this.project_card.is_some() || this.hover_project.is_some() {
+                            this.project_card = None;
+                            this.hover_project = None;
+                            this.project_card_seq += 1;
+                            cx.notify();
+                        }
                     })),
             );
             let projects_arr = arr(self.snapshot.as_ref().unwrap_or(&Value::Null), "projects");
@@ -1784,14 +1854,14 @@ impl Native {
             };
             // Rows: the open provider tab's catalog slice, or its seeded list.
             let active_prov = self.model_picker_provider.clone();
-            let mut rows: Vec<(String, String, String)> = self
+            let mut rows: Vec<(String, String, String, String)> = self
                 .model_catalog
                 .iter()
-                .filter(|(_, _, prov)| *prov == active_prov)
+                .filter(|(_, _, prov, _)| *prov == active_prov)
                 .cloned()
                 .collect();
             if rows.is_empty() {
-                rows = match active_prov.as_str() {
+                rows = (match active_prov.as_str() {
                     "devin" => vec![
                         ("swe-2-1".into(), "SWE 2.1".into(), "devin".into()),
                         ("adaptive".into(), "Adaptive".into(), "devin".into()),
@@ -1821,6 +1891,11 @@ impl Native {
                             "claudeAgent".into(),
                         ),
                     ],
+                    "commandcode" => vec![(
+                        "deepseek/deepseek-v4.1-flash".into(),
+                        "DeepSeek V4.1 Flash".into(),
+                        "commandcode".into(),
+                    )],
                     _ => vec![
                         ("gpt-6.2-sol".into(), "Sol 6.2".into(), "codex".into()),
                         ("gpt-6-astra".into(), "6 Astra".into(), "codex".into()),
@@ -1830,13 +1905,19 @@ impl Native {
                         ("gpt-5.4-mini".into(), "5.4 Mini".into(), "codex".into()),
                         ("gpt-5.3-codex".into(), "5.3 Codex".into(), "codex".into()),
                     ],
-                };
+                })
+                .into_iter()
+                .map(|(slug, name, prov): (String, String, String)| {
+                    let instance = prov.clone();
+                    (slug, name, prov, instance)
+                })
+                .collect();
             }
             let query = self.model_picker_search.read(cx).value().to_lowercase();
             let cur_slug = self.composer_model.1.clone();
             let mut list = v_flex().w_full().py(px(4.));
             let mut idx = 0;
-            for (slug, name, prov) in rows.iter() {
+            for (slug, name, prov, inst) in rows.iter() {
                 if !query.is_empty() && !name.to_lowercase().contains(query.as_str()) {
                     continue;
                 }
@@ -1850,6 +1931,7 @@ impl Native {
                 let slug_c = slug.clone();
                 let name_c = name.clone();
                 let prov_c = prov.clone();
+                let inst_c = inst.clone();
                 let star_rows = crate::rtl::h_flex_dir()
                     .gap_1()
                     .items_center()
@@ -1911,7 +1993,7 @@ impl Native {
                         if prov_c == "devin" && slug_c == "swe-2-1" {
                             this.composer_effort_idx = 4;
                         }
-                        this.composer_model = (prov_c.clone(), slug_c.clone(), name_c.clone());
+                        this.composer_model = (prov_c.clone(), slug_c.clone(), name_c.clone(), inst_c.clone());
                         this.composer_model_defaulted = false;
                         this.model_picker_open = false;
                         cx.notify();
@@ -1934,6 +2016,9 @@ impl Native {
                                         break;
                                     }
                                 }
+                                if inst != prov {
+                                    n = format!("{n} · {inst}");
+                                }
                                 n
                             }),
                     )
@@ -1944,6 +2029,29 @@ impl Native {
                 .appearance(false)
                 .w_full()
                 .text_size(px(12.));
+            let (picker_provider, picker_model) = if self.selected_thread.is_some() {
+                let picker_detail = self.detail.clone().unwrap_or(Value::Null);
+                let selection = get(
+                    get(&picker_detail, "thread"),
+                    "modelSelection",
+                );
+                let provider = str_at(selection, "provider").to_string();
+                let model = str_at(selection, "model").to_string();
+                if provider.is_empty() || model.is_empty() {
+                    (self.composer_model.0.clone(), self.composer_model.1.clone())
+                } else {
+                    (provider, model)
+                }
+            } else {
+                (self.composer_model.0.clone(), self.composer_model.1.clone())
+            };
+            let picker_ladder = self.effort_ladder_for(&picker_provider, &picker_model);
+            let picker_effort_count = picker_ladder.len();
+            let picker_effort_idx = self.draft_effort_index(&picker_ladder).unwrap_or(0);
+            let picker_effort_label = picker_ladder
+                .get(picker_effort_idx)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_default();
             let _ = panel_bg;
             let panel = v_flex()
                 .w(px(300.))
@@ -2007,6 +2115,10 @@ impl Native {
                                 ("devin", icons::P_DEVIN),
                                 ("devinCloud", icons::P_DEVIN),
                                 ("claudeAgent", icons::P_CLAUDE),
+                                ("pi", icons::P_PI),
+                                ("copilot", icons::P_COPILOT),
+                                ("commandcode", icons::ZAP),
+                                ("acp", icons::S_PLUGIN),
                             ]
                             .into_iter()
                             .map(|(prov, icon)| {
@@ -2077,7 +2189,8 @@ impl Native {
                         .child(list),
                 )
                 // effort section
-                .child(
+                .when(picker_effort_count >= 2, |panel| {
+                    panel.child(
                     v_flex()
                         .w_full()
                         .px(px(10.))
@@ -2104,11 +2217,7 @@ impl Native {
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(accent_orange)
-                                        .child({
-                                            const EFFORTS: [&str; 5] =
-                                                ["Minimal", "Low", "Medium", "High", "Max"];
-                                            EFFORTS[self.composer_effort_idx.min(4)].to_string()
-                                        }),
+                                        .child(picker_effort_label.clone()),
                                 )
                                 .child(div().w(px(24.)).flex().justify_flex_end().child(
                                     svg_icon(icons::UNDO).size(px(13.)).text_color(muted_fg),
@@ -2121,8 +2230,8 @@ impl Native {
                         // inner width; the thumb centre sits exactly on the
                         // active stop.
                         .child({
-                            let idx = self.composer_effort_idx.min(4);
-                            let frac = idx as f32 / 4.0;
+                            let idx = picker_effort_idx.min(picker_effort_count - 1);
+                            let frac = idx as f32 / (picker_effort_count - 1) as f32;
                             let stop_x = 14.0 + frac * 252.0;
                             let mut track = div()
                                 .id("effort-slider")
@@ -2130,6 +2239,19 @@ impl Native {
                                 .h(px(28.))
                                 .mt(px(4.))
                                 .cursor_pointer()
+                                .on_scroll(cx.listener(
+                                    |this, ev: &gpui::ScrollEvent, _w, cx| {
+                                        if ev.modifiers.control {
+                                            return;
+                                        }
+                                        let delta_y = match &ev.delta {
+                                            gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                                            gpui::ScrollDelta::Lines(delta) => delta.y * 16.0,
+                                        };
+                                        cx.stop_propagation();
+                                        this.wheel_composer_effort(delta_y, cx);
+                                    },
+                                ))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, ev: &gpui::MouseDownEvent, _w, cx| {
@@ -2170,8 +2292,8 @@ impl Native {
                                         .rounded(px(12.))
                                         .bg(accent_orange),
                                 )
-                                .children((0..5).map(|i| {
-                                    let f = i as f32 / 4.0;
+                                .children((0..picker_effort_count).map(|i| {
+                                    let f = i as f32 / (picker_effort_count - 1) as f32;
                                     let x = 14.0 + f * 252.0 - 2.0;
                                     let covered = x + 2.0 <= stop_x + 1.0;
                                     div()
@@ -2200,11 +2322,11 @@ impl Native {
                                         .bg(gpui::white())
                                         .shadow_sm(),
                                 );
-                            // stop click zones: five invisible slabs each
-                            // covering one stop's segment — simpler and more
-                            // reliable than coordinate math on the track.
-                            for i in 0..5usize {
-                                let f = i as f32 / 4.0;
+                            // Stop click zones: invisible slabs each covering one
+                            // stop's segment — simpler and more reliable than
+                            // coordinate math on the track.
+                            for i in 0..picker_effort_count {
+                                let f = i as f32 / (picker_effort_count - 1) as f32;
                                 let cx_pos = 14.0 + f * 252.0;
                                 track = track.child(
                                     div()
@@ -2219,8 +2341,7 @@ impl Native {
                                             cx.listener(
                                                 move |this, _ev: &gpui::MouseDownEvent, _w, cx| {
                                                     cx.stop_propagation();
-                                                    this.composer_effort_idx = i;
-                                                    cx.notify();
+                                                    this.commit_effort_index(i, cx);
                                                 },
                                             ),
                                         ),
@@ -2228,7 +2349,8 @@ impl Native {
                             }
                             track
                         }),
-                );
+                    )
+                });
             let panel = panel.on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|_this, _ev: &gpui::MouseDownEvent, _w, cx| {
@@ -2436,16 +2558,18 @@ impl Native {
                         }),
                 );
             }
-            dlg =
-                dlg.child(
-                    crate::rtl::h_flex_dir()
-                        .w_full()
-                        .px(px(20.))
-                        .py(px(16.))
-                        .gap_2()
-                        .justify_flex_end()
-                        .child(Button::new("ren-cancel").ghost().label(crate::i18n::t("common:form_cancel")).on_click(
-                            cx.listener(|this, _ev, _w, cx| {
+            dlg = dlg.child(
+                crate::rtl::h_flex_dir()
+                    .w_full()
+                    .px(px(20.))
+                    .py(px(16.))
+                    .gap_2()
+                    .justify_flex_end()
+                    .child(
+                        Button::new("ren-cancel")
+                            .ghost()
+                            .label(crate::i18n::t("common:form_cancel"))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.renaming = false;
                                 this.rename_input = None;
                                 this.proj_rename = None;
@@ -2453,26 +2577,26 @@ impl Native {
                                 this.proj_relocate = None;
                                 this.proj_relocate_input = None;
                                 cx.notify();
-                            }),
-                        ))
-                        .child(
-                            Button::new("ren-save")
-                                .primary()
-                                .label(if is_relocate { "Change path" } else { "Save" })
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    if !can_save {
-                                        return;
-                                    }
-                                    if this.proj_relocate.is_some() {
-                                        this.commit_project_relocate(cx);
-                                    } else if this.proj_rename.is_some() {
-                                        this.commit_project_rename(cx);
-                                    } else {
-                                        this.commit_rename(cx);
-                                    }
-                                })),
-                        ),
-                );
+                            })),
+                    )
+                    .child(
+                        Button::new("ren-save")
+                            .primary()
+                            .label(if is_relocate { "Change path" } else { "Save" })
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if !can_save {
+                                    return;
+                                }
+                                if this.proj_relocate.is_some() {
+                                    this.commit_project_relocate(cx);
+                                } else if this.proj_rename.is_some() {
+                                    this.commit_project_rename(cx);
+                                } else {
+                                    this.commit_rename(cx);
+                                }
+                            })),
+                    ),
+            );
             ren_overlay = ren_overlay.child(
                 v_flex()
                     .size_full()
@@ -2621,7 +2745,7 @@ impl Native {
             let mut last_group = "";
             let group_label = |kind: &str, query_empty: bool| -> &'static str {
                 match kind {
-                    "project" => "Projects",  // logic key unchanged; label translated at render
+                    "project" => "Projects", // logic key unchanged; label translated at render
                     "thread" => {
                         if query_empty {
                             "Recent chats"
@@ -2972,7 +3096,9 @@ impl Native {
                                                             .border_1()
                                                             .border_color(theme.border)
                                                             .text_size(px(13.))
-                                                            .child(crate::i18n::t("common:form_cancel")),
+                                                            .child(crate::i18n::t(
+                                                                "common:form_cancel",
+                                                            )),
                                                     ),
                                             )
                                             .child(
@@ -2995,7 +3121,9 @@ impl Native {
                                                             })
                                                             .text_size(px(13.))
                                                             .text_color(theme.background)
-                                                            .child(crate::i18n::t("computer:form_save")),
+                                                            .child(crate::i18n::t(
+                                                                "computer:form_save",
+                                                            )),
                                                     ),
                                             ),
                                     ),
@@ -3015,7 +3143,11 @@ impl Native {
                 .map(|i| !i.read(cx).value().trim().is_empty())
                 .unwrap_or(false)
                 && !self.feedback_sending;
-            let mut pills = crate::rtl::h_flex_dir().w_full().px(px(20.)).gap_1p5().flex_wrap();
+            let mut pills = crate::rtl::h_flex_dir()
+                .w_full()
+                .px(px(20.))
+                .gap_1p5()
+                .flex_wrap();
             for (i, (_v, label, _lead)) in Self::FEEDBACK_CATEGORIES.iter().enumerate() {
                 let sel = self.feedback_category == Some(i);
                 pills = pills.child(
@@ -3362,7 +3494,9 @@ impl Native {
                         .pb(px(8.))
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
-                        .child(crate::i18n::t("common:theChatReturnsWithAReminderAtThisTime")),
+                        .child(crate::i18n::t(
+                            "common:theChatReturnsWithAReminderAtThisTime",
+                        )),
                 );
             if let Some(inp) = self.snooze_dlg_input.clone() {
                 dlg = dlg.child(
@@ -3374,27 +3508,32 @@ impl Native {
                         .child(div().flex_1().child(Input::new(&inp))),
                 );
             }
-            dlg =
-                dlg.child(
-                    crate::rtl::h_flex_dir()
-                        .w_full()
-                        .px(px(20.))
-                        .py(px(16.))
-                        .gap_2()
-                        .justify_flex_end()
-                        .child(Button::new("snz-cancel").ghost().label(crate::i18n::t("common:form_cancel")).on_click(
-                            cx.listener(|this, _ev, _w, cx| {
+            dlg = dlg.child(
+                crate::rtl::h_flex_dir()
+                    .w_full()
+                    .px(px(20.))
+                    .py(px(16.))
+                    .gap_2()
+                    .justify_flex_end()
+                    .child(
+                        Button::new("snz-cancel")
+                            .ghost()
+                            .label(crate::i18n::t("common:form_cancel"))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.close_snooze_dialog(cx);
-                            }),
-                        ))
-                        .child(Button::new("snz-save").primary().label(crate::i18n::t("workspace:snooze")).on_click(
-                            cx.listener(move |this, _ev, _w, cx| {
+                            })),
+                    )
+                    .child(
+                        Button::new("snz-save")
+                            .primary()
+                            .label(crate::i18n::t("workspace:snooze"))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 if can_save {
                                     this.commit_snooze_dialog(cx);
                                 }
-                            }),
-                        )),
-                );
+                            })),
+                    ),
+            );
             snz_overlay = snz_overlay.child(
                 v_flex()
                     .size_full()
@@ -3730,7 +3869,9 @@ impl Native {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_size(px(13.)).child(crate::i18n::t_text(label)))
+                                    .child(
+                                        div().text_size(px(13.)).child(crate::i18n::t_text(label)),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.))
@@ -4209,7 +4350,9 @@ impl Native {
                 let f0 = arr(entry, "features").first();
                 let title = f0
                     .map(|f| str_at(f, "title").to_string())
-                    .unwrap_or_else(|| crate::i18n::t_with("common:whatSNewInV", &[("value0", APP_VERSION)]));
+                    .unwrap_or_else(|| {
+                        crate::i18n::t_with("common:whatSNewInV", &[("value0", APP_VERSION)])
+                    });
                 let desc = f0.map(|f| str_at(f, "description").to_string());
                 wn_pop_overlay = wn_pop_overlay.child(
                     v_flex()
@@ -4460,10 +4603,9 @@ impl Native {
                             .child(
                                 v_flex()
                                     .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(crate::i18n::t("common:whatsNew_completeChangelog")),
+                                        div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                                            crate::i18n::t("common:whatsNew_completeChangelog"),
+                                        ),
                                     )
                                     .child(
                                         div()
@@ -4524,7 +4666,10 @@ impl Native {
                                                 div()
                                                     .text_base()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(crate::i18n::t_with("workspace:version", &[("value0", ver)])),
+                                                    .child(crate::i18n::t_with(
+                                                        "workspace:version",
+                                                        &[("value0", ver)],
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -4748,23 +4893,27 @@ impl Native {
                             .child(Input::new(&input).appearance(false)),
                     )
                     .child(
-                        crate::rtl::h_flex_dir().p(px(12.)).justify_flex_end().items_center().child(
-                            div()
-                                .id("tp-import-apply")
-                                .h(px(32.))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .rounded(px(8.))
-                                .bg(theme.foreground)
-                                .text_color(theme.background)
-                                .text_sm()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _e, _w, cx| {
-                                    this.commit_theme_pack_import(dark, cx);
-                                }))
-                                .child(crate::i18n::t("workspace:theme_import")),
-                        ),
+                        crate::rtl::h_flex_dir()
+                            .p(px(12.))
+                            .justify_flex_end()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("tp-import-apply")
+                                    .h(px(32.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(theme.foreground)
+                                    .text_color(theme.background)
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                        this.commit_theme_pack_import(dark, cx);
+                                    }))
+                                    .child(crate::i18n::t("workspace:theme_import")),
+                            ),
                     );
                 tp_overlay = tp_overlay.child(
                     v_flex()
@@ -5535,7 +5684,10 @@ impl Native {
                     footer = footer.child(fl);
                 }
                 let has_failed = !failed.is_empty();
-                let mut btns = crate::rtl::h_flex_dir().gap(px(8.)).justify_flex_end().pt(px(4.));
+                let mut btns = crate::rtl::h_flex_dir()
+                    .gap(px(8.))
+                    .justify_flex_end()
+                    .pt(px(4.));
                 if dlg.running {
                     btns = btns.child(
                         Button::new("imp-stop")

@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 mod providers;
 pub use providers::*;
@@ -23,7 +23,17 @@ pub struct LspClient {
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
     notifications: Arc<Mutex<Vec<(String, Value)>>>,
     next_id: AtomicU64,
-    _child: Mutex<Child>,
+    child: Mutex<Child>,
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        // Language servers are children of this process but do not exit with
+        // it on their own — kill them so closing the shell leaves no orphans.
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+    }
 }
 
 impl LspClient {
@@ -39,7 +49,8 @@ impl LspClient {
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("lsp stdin missing")?));
         let stdout = child.stdout.take().ok_or("lsp stdout missing")?;
 
-        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let notifications: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         {
             let pending = pending.clone();
@@ -132,7 +143,7 @@ impl LspClient {
             pending,
             notifications,
             next_id: AtomicU64::new(1),
-            _child: Mutex::new(child),
+            child: Mutex::new(child),
         });
 
         client.request(
@@ -207,7 +218,10 @@ impl LspClient {
             }
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(format!("{method}: no response within {}s", timeout.as_secs()))
+                Err(format!(
+                    "{method}: no response within {}s",
+                    timeout.as_secs()
+                ))
             }
         }
     }

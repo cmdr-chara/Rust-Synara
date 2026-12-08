@@ -639,7 +639,8 @@ async fn upgrade(
 }
 
 fn owner_only_rpc(tag: &str, payload: &serde_json::Value) -> bool {
-    tag.starts_with("account.")
+    tag.starts_with("mind.")
+        || tag.starts_with("account.")
         || tag.starts_with("hosts.")
         || (tag == "server.updateSettings"
             && (payload.get("legacyProviders").is_some()
@@ -720,6 +721,8 @@ async fn intercept_todo(
     session_role: &str,
 ) -> Option<Option<ClientMessage>> {
     if !text.contains("\"todo.")
+        && !text.contains("\"mind.")
+        && !text.contains("secretRequest.answer")
         && !text.contains("\"server.get")
         && !text.contains("\"shell.openInEditor\"")
         && !text.contains("\"git.")
@@ -777,6 +780,7 @@ async fn intercept_todo(
         && !text.contains("automation.")
         && !text.contains("studio.")
         && !text.contains("projectAgent.")
+        && !text.contains("bots.")
         && !text.contains("provider.")
         && !text.contains("computer.")
         && !text.contains("account.")
@@ -860,7 +864,9 @@ async fn intercept_todo(
         && tag != "orchestration.subscribeShell"
         && tag != "orchestration.subscribeThread"
         && tag != "orchestration.subscribeDomainEvents"
+        && tag != "secretRequest.answer"
         && !crate::design_canvas_rpc::handles(tag)
+        && !tag.starts_with("mind.")
         && !crate::orchestration_reads::handles(tag)
         && !crate::orchestration_engine::handles(tag)
         && !crate::provider_cache::handles(tag)
@@ -882,6 +888,8 @@ async fn intercept_todo(
         && tag != "projectAgent.subscribe"
         && !crate::studio::handles(tag)
         && !crate::project_agent::handles(tag)
+        && !crate::bots::handles(tag)
+        && tag != "bots.subscribe"
         && !tag.starts_with("stats.")
         && !tag.starts_with("terminal.")
     {
@@ -1593,6 +1601,39 @@ async fn intercept_todo(
         }
         return Some(None);
     }
+    if tag == "bots.subscribe" {
+        let tx = native_tx.clone();
+        let rid = request_id.clone();
+        let task = tokio::spawn(async move {
+            let mut last: Option<serde_json::Value> = None;
+            loop {
+                match crate::bots::snapshot() {
+                    Ok(snapshot) => {
+                        let events = match last.as_ref() {
+                            None => vec![serde_json::json!({"type":"snapshot","snapshot":snapshot.clone()})],
+                            Some(previous) => crate::bots::diff_events(previous, &snapshot),
+                        };
+                        if !events.is_empty() {
+                            let chunk = serde_json::json!({
+                                "_tag": "Chunk", "requestId": rid,
+                                "values": events,
+                            });
+                            if tx.send(ClientMessage::Text(chunk.to_string().into())).is_err() {
+                                return;
+                            }
+                        }
+                        last = Some(snapshot);
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+        });
+        if let Ok(mut map) = streams.lock() {
+            map.insert(rpc_id_key(&request_id), task);
+        }
+        return Some(None);
+    }
     if tag == "terminal.subscribeEvents" {
         let mut rx = crate::terminal::subscribe();
         let tx = native_tx.clone();
@@ -1842,7 +1883,11 @@ async fn intercept_todo(
         }
         return Some(None);
     }
-    let outcome = if tag == "filesystem.browse" {
+    let outcome = if tag == "secretRequest.answer" {
+        crate::secret_requests::answer_secret_request(&payload)
+            .map(Some)
+            .map_err(error_json)
+    } else if tag == "filesystem.browse" {
         crate::fs_browse::browse(&payload)
             .map(Some)
             .map_err(error_json)
@@ -1990,6 +2035,8 @@ async fn intercept_todo(
         crate::orchestration_engine::handle(tag, &payload)
             .map(Some)
             .map_err(error_json)
+    } else if tag.starts_with("mind.") {
+        crate::mind::handle_rpc(tag, &payload).map_err(error_json)
     } else if crate::design_canvas_rpc::handles(tag) {
         crate::design_canvas_rpc::handle(tag, &payload)
             .map(Some)
@@ -2077,6 +2124,10 @@ async fn intercept_todo(
             .map_err(error_json)
     } else if crate::project_agent::handles(tag) {
         crate::project_agent::handle(tag, &payload)
+            .map(Some)
+            .map_err(error_json)
+    } else if crate::bots::handles(tag) {
+        crate::bots::handle(tag, &payload)
             .map(Some)
             .map_err(error_json)
     } else if crate::automation::handles(tag) {
@@ -2378,6 +2429,14 @@ mod admission_tests {
         assert!(!super::owner_only_rpc(
             "server.updateSettings",
             &serde_json::json!({})
+        ));
+        assert!(super::owner_only_rpc(
+            "mind.update",
+            &serde_json::json!({"projectId":"project","memoryId":"memory","text":"fact"})
+        ));
+        assert!(super::owner_only_rpc(
+            "mind.list",
+            &serde_json::json!({"projectId":"project"})
         ));
         assert!(!super::owner_only_rpc(
             "orchestration.getSnapshot",

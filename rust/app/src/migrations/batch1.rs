@@ -2993,6 +2993,207 @@ fn m146(conn: &Connection) -> Result<(), WsErr> {
     Ok(())
 }
 
+
+// 147 MindProjectMemory
+fn m147(conn: &Connection) -> Result<(), WsErr> {
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS mind_memories (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 500),
+      type TEXT NOT NULL CHECK (type IN ('semantic','episodic','procedural','decision')),
+      text_hash TEXT NOT NULL,
+      peak_weight REAL NOT NULL CHECK (peak_weight BETWEEN 0 AND 1),
+      access_count INTEGER NOT NULL DEFAULT 0 CHECK (access_count >= 0),
+      pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1)),
+      created_at TEXT NOT NULL,
+      last_accessed_at TEXT NOT NULL,
+      source_thread_id TEXT,
+      source_provider TEXT,
+      UNIQUE (project_id, text_hash)
+    )",
+    )?;
+    execute_lenient(conn, "CREATE INDEX idx_mind_memories_project ON mind_memories(project_id,pinned,last_accessed_at)")?;
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS mind_journal (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL,
+      memory_id TEXT NOT NULL,
+      op TEXT NOT NULL CHECK (op IN ('remember','confirm','forget','pin','unpin','prune')),
+      actor TEXT NOT NULL,
+      thread_id TEXT,
+      turn_id TEXT,
+      created_at TEXT NOT NULL
+    )",
+    )?;
+    execute_lenient(conn, "CREATE INDEX idx_mind_journal_turn ON mind_journal(memory_id,op,turn_id)")?;
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS mind_profiles (
+      project_id TEXT PRIMARY KEY,
+      text TEXT NOT NULL CHECK (length(text) <= 500),
+      opted_in INTEGER NOT NULL CHECK (opted_in IN (0,1)),
+      updated_at TEXT NOT NULL
+    )",
+    )?;
+    Ok(())
+}
+
+// 149 SynBotTaskModelSelection
+fn m149(conn: &Connection) -> Result<(), WsErr> {
+    if !column_exists(conn, "bot_profiles", "task_model_selection_json") {
+        execute(
+            conn,
+            "ALTER TABLE bot_profiles ADD COLUMN task_model_selection_json TEXT",
+        )?;
+    }
+    Ok(())
+}
+
+// 148 SynBot
+fn m148(conn: &Connection) -> Result<(), WsErr> {
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS bot_profiles (
+      project_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK (kind IN ('main','bot')),
+      role TEXT NOT NULL,
+      mascot_shape TEXT NOT NULL,
+      mascot_color TEXT NOT NULL,
+      scope_json TEXT NOT NULL,
+      autonomy TEXT NOT NULL CHECK (autonomy IN ('auto','ask')),
+      pinned_skills_json TEXT NOT NULL,
+      pinned INTEGER NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )",
+    )?;
+    execute_lenient(
+        conn,
+        "CREATE UNIQUE INDEX idx_bot_profiles_one_main ON bot_profiles(kind) WHERE kind='main'",
+    )?;
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS bot_delegations (
+      delegation_id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL,
+      root_id TEXT NOT NULL,
+      depth INTEGER NOT NULL,
+      chain_json TEXT NOT NULL,
+      from_project_id TEXT NOT NULL,
+      from_thread_id TEXT NOT NULL,
+      from_turn_id TEXT,
+      to_project_id TEXT NOT NULL,
+      to_thread_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      brief TEXT NOT NULL,
+      source_messages_json TEXT NOT NULL,
+      human_rooted INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      result_summary TEXT,
+      task_ids_json TEXT NOT NULL,
+      reported_at TEXT,
+      report_message_id TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      settled_at TEXT,
+      updated_at TEXT NOT NULL
+    )",
+    )?;
+    execute_lenient(conn, "CREATE UNIQUE INDEX idx_bot_delegations_message ON bot_delegations(message_id)")?;
+    execute_lenient(conn, "CREATE INDEX idx_bot_delegations_target ON bot_delegations(to_thread_id,state)")?;
+    execute_lenient(conn, "CREATE INDEX idx_bot_delegations_requester ON bot_delegations(from_thread_id,from_turn_id)")?;
+    execute_lenient(conn, "CREATE INDEX idx_bot_delegations_request ON bot_delegations(request_id)")?;
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS bot_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      settings_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )",
+    )?;
+    Ok(())
+}
+
+
+// 150 MindSearchAndReceipts
+fn m150(conn: &Connection) -> Result<(), WsErr> {
+    execute(
+        conn,
+        "CREATE VIRTUAL TABLE IF NOT EXISTS mind_memories_fts USING fts5(text, content='mind_memories', content_rowid='rowid', tokenize='unicode61')",
+    )?;
+    execute(
+        conn,
+        "CREATE TRIGGER IF NOT EXISTS mind_memories_fts_insert AFTER INSERT ON mind_memories BEGIN INSERT INTO mind_memories_fts(rowid, text) VALUES (new.rowid, new.text); END",
+    )?;
+    execute(
+        conn,
+        "CREATE TRIGGER IF NOT EXISTS mind_memories_fts_update AFTER UPDATE OF text ON mind_memories BEGIN INSERT INTO mind_memories_fts(mind_memories_fts, rowid, text) VALUES ('delete', old.rowid, old.text); INSERT INTO mind_memories_fts(rowid, text) VALUES (new.rowid, new.text); END",
+    )?;
+    execute(
+        conn,
+        "CREATE TRIGGER IF NOT EXISTS mind_memories_fts_delete AFTER DELETE ON mind_memories BEGIN INSERT INTO mind_memories_fts(mind_memories_fts, rowid, text) VALUES ('delete', old.rowid, old.text); END",
+    )?;
+    execute(
+        conn,
+        "INSERT INTO mind_memories_fts(mind_memories_fts) VALUES('rebuild')",
+    )?;
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS mind_operation_receipts (
+      project_id TEXT NOT NULL,
+      operation_id TEXT NOT NULL,
+      op TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (project_id, operation_id)
+    )",
+    )?;
+    Ok(())
+}
+
+
+// 151 MindProvenanceAndRevisions
+fn m151(conn: &Connection) -> Result<(), WsErr> {
+    if !column_exists(conn, "mind_memories", "provenance_kind") {
+        execute(
+            conn,
+            "ALTER TABLE mind_memories ADD COLUMN provenance_kind TEXT NOT NULL DEFAULT 'user' CHECK (provenance_kind IN ('user','agent'))",
+        )?;
+        execute(
+            conn,
+            "UPDATE mind_memories SET provenance_kind='agent' WHERE source_thread_id IS NOT NULL AND source_provider IS NOT NULL",
+        )?;
+    }
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS mind_text_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      memory_id TEXT NOT NULL,
+      old_hash TEXT NOT NULL,
+      new_hash TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )",
+    )?;
+    execute_lenient(conn, "CREATE INDEX idx_mind_text_revisions_memory ON mind_text_revisions(memory_id)")?;
+    execute(
+        conn,
+        "CREATE TABLE IF NOT EXISTS mind_profile_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL,
+      text_hash TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )",
+    )?;
+    execute_lenient(conn, "CREATE INDEX idx_mind_profile_revisions_project ON mind_profile_revisions(project_id)")?;
+    Ok(())
+}
+
 pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
     vec![
         (1, "OrchestrationEvents", m001),
@@ -3141,5 +3342,10 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (144, "ProjectionThreadsPullRequestLinks", m144),
         (145, "ProjectionThreadSessionSteering", m145),
         (146, "AgentGatewayOperationWaves", m146),
+        (147, "MindProjectMemory", m147),
+        (148, "SynBot", m148),
+        (149, "SynBotTaskModelSelection", m149),
+        (150, "MindSearchAndReceipts", m150),
+        (151, "MindProvenanceAndRevisions", m151),
     ]
 }

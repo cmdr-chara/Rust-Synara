@@ -3,8 +3,8 @@
 //! getThreadDetailSnapshot / dispatchCommand relayed upstream).
 
 mod canvas_render;
-use serde_json::{json, Value};
 use crate::rtl::RtlStyledExt as _;
+use serde_json::{json, Value};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-        input::{EditorState, Input, InputEvent, InputState},
+    input::{EditorState, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     slider::{SliderEvent, SliderState},
@@ -36,10 +36,13 @@ mod chrome;
 mod composer;
 mod dialogs;
 mod explorer;
+#[cfg(test)]
+mod effort_tests;
 mod git;
 #[cfg(test)]
 mod git_prompt_tests;
 mod keybindings;
+mod mermaid_view;
 mod overlays;
 mod palette;
 mod panes;
@@ -119,6 +122,9 @@ mod icons {
     pub const PIN: &[u8] = include_bytes!("../../assets/icons/pin.svg");
     pub const PANEL_TOP_OPEN: &[u8] = include_bytes!("../../assets/icons/panel-top-open.svg");
     pub const LAYOUT_RIGHT: &[u8] = include_bytes!("../../assets/icons/layout-right.svg");
+    // Upstream SidebarTrigger glyphs (hugeicons LayoutLeftIcon / LayoutAlignLeftIcon).
+    pub const LAYOUT_LEFT: &[u8] = include_bytes!("../../assets/icons/layout-left.svg");
+    pub const LAYOUT_ALIGN_LEFT: &[u8] = include_bytes!("../../assets/icons/layout-align-left.svg");
     pub const PIN_FILL: &[u8] = include_bytes!("../../assets/icons/pin-fill.svg");
     pub const STAR: &[u8] = include_bytes!("../../assets/icons/star.svg");
     pub const STAR_FILLED: &[u8] = include_bytes!("../../assets/icons/star-filled.svg");
@@ -128,6 +134,7 @@ mod icons {
     pub const P_CURSOR: &[u8] = include_bytes!("../../assets/icons/cursor.svg");
     pub const P_GROK: &[u8] = include_bytes!("../../assets/icons/grok.svg");
     pub const P_PI: &[u8] = include_bytes!("../../assets/icons/pi.svg");
+    pub const P_COPILOT: &[u8] = include_bytes!("../../assets/icons/copilot.svg");
     pub const P_OPENCODE: &[u8] = include_bytes!("../../assets/icons/opencode.svg");
     pub const P_DROID: &[u8] = include_bytes!("../../assets/icons/droid.svg");
     pub const P_DEVIN: &[u8] = include_bytes!("../../assets/icons/devin.svg");
@@ -156,6 +163,7 @@ mod icons {
     pub const S_LAYOUT_SIDEBAR: &[u8] = include_bytes!("../../assets/icons/layout-sidebar.svg");
     pub const S_CHAT_BUBBLES: &[u8] = include_bytes!("../../assets/icons/chat-bubbles.svg");
     pub const S_BELL: &[u8] = include_bytes!("../../assets/icons/bell.svg");
+    pub const S_BELL_OFF: &[u8] = include_bytes!("../../assets/icons/bell-off.svg");
     pub const S_SHORTCUT: &[u8] = include_bytes!("../../assets/icons/shortcut.svg");
     pub const S_PUZZLE: &[u8] = include_bytes!("../../assets/icons/puzzle.svg");
     pub const S_BRAIN: &[u8] = include_bytes!("../../assets/icons/brain.svg");
@@ -883,6 +891,7 @@ fn inbox_groups(
     threads: &[Value],
     dismissed: &std::collections::HashMap<String, String>,
     visited: &std::collections::HashMap<String, String>,
+    muted: &std::collections::HashSet<String>,
 ) -> (
     Vec<(&'static str, Value)>,
     Vec<Value>,
@@ -893,6 +902,11 @@ fn inbox_groups(
     let mut listed = std::collections::HashSet::new();
     for t in threads {
         if !get(t, "snoozedUntil").is_null() || !is_activity_thread(t) {
+            continue;
+        }
+        // Muted threads never surface in the attention inbox: the community
+        // use case is silencing noisy agent threads without archiving them.
+        if muted.contains(str_at(t, "id")) {
             continue;
         }
         if let Some(kind) = inbox_needs_you_kind(t, dismissed, visited) {
@@ -932,6 +946,7 @@ fn inbox_groups(
         .iter()
         .filter(|t| {
             get(t, "snoozedUntil").is_null()
+                && !muted.contains(str_at(t, "id"))
                 && is_activity_thread(t)
                 && !listed.contains(str_at(t, "id"))
                 && thread_running_for_activity(t)
@@ -940,6 +955,123 @@ fn inbox_groups(
         .collect();
     working.sort_by(|a, b| by_updated(a, b));
     (needs_you, working, finished, failed)
+}
+
+// ── Composer reasoning-effort ladder helpers (upstream composerTraits +
+// ComposerEffortBars.logic, reduced to the native fixed-point control) ─────
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct EffortWheelState {
+    accumulated_px: f32,
+    last_at: Option<std::time::Instant>,
+}
+
+const EFFORT_WHEEL_STEP_PX: f32 = 40.0;
+const EFFORT_WHEEL_GESTURE_GAP_MS: u128 = 250;
+
+pub(super) fn model_effort_key(provider: &str, model: &str) -> String {
+    format!("{provider}\u{1f}{model}")
+}
+
+pub(super) fn effort_label(value: &str) -> String {
+    match value {
+        "off" => "Off",
+        "none" => "None",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra High",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+fn ordered_effort_rank(value: &str) -> Option<usize> {
+    [
+        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ]
+    .iter()
+    .position(|candidate| *candidate == value)
+}
+
+/// Canonical low-to-high ladder. Unknown or unordered values make the model
+/// picker-only upstream; the native composer keeps the same rule so bars never
+/// pretend a named variant select is a scale.
+pub(super) fn ordered_effort_ladder(
+    levels: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = levels
+        .iter()
+        .filter(|(value, _)| ordered_effort_rank(value).is_some())
+        .cloned()
+        .collect();
+    out.sort_by_key(|(value, _)| ordered_effort_rank(value).unwrap_or(usize::MAX));
+    out.dedup_by(|a, b| a.0 == b.0);
+    if out.len() < 2 {
+        Vec::new()
+    } else {
+        out
+    }
+}
+
+pub(super) fn fallback_effort_ladder() -> Vec<(String, String)> {
+    ["minimal", "low", "medium", "high", "max"]
+        .into_iter()
+        .map(|value| (value.to_string(), effort_label(value)))
+        .collect()
+}
+
+pub(super) fn step_effort_ladder_index(
+    index: usize,
+    direction: i32,
+    level_count: usize,
+) -> Option<usize> {
+    if level_count == 0 {
+        return None;
+    }
+    let next = if direction.is_negative() {
+        index.saturating_sub(1)
+    } else {
+        index.saturating_add(1)
+    };
+    Some(next.min(level_count - 1))
+}
+
+/// Wheel up (negative delta) means more effort. Trackpad travel accumulates;
+/// reversing direction or pausing starts a fresh gesture, matching upstream.
+pub(super) fn accumulate_effort_wheel(
+    state: EffortWheelState,
+    delta_y_px: f32,
+    now: std::time::Instant,
+) -> (EffortWheelState, i32) {
+    if delta_y_px == 0.0 {
+        return (state, 0);
+    }
+    let fresh = state
+        .last_at
+        .map(|last| now.duration_since(last).as_millis() > EFFORT_WHEEL_GESTURE_GAP_MS)
+        .unwrap_or(true);
+    let carried = if fresh || state.accumulated_px.signum() == -delta_y_px.signum() {
+        0.0
+    } else {
+        state.accumulated_px
+    };
+    let accumulated = carried + delta_y_px;
+    let direction = if accumulated.abs() >= EFFORT_WHEEL_STEP_PX {
+        if accumulated < 0.0 { 1 } else { -1 }
+    } else {
+        0
+    };
+    (
+        EffortWheelState {
+            accumulated_px: if direction == 0 { accumulated } else { 0.0 },
+            last_at: Some(now),
+        },
+        direction,
+    )
 }
 
 // ── GitHub inbox list helpers (upstream githubInbox.logic.ts +
@@ -1093,8 +1225,8 @@ fn provider_icon_16(pid: &str, mono: &'static [u8], ink: Hsla) -> gpui::AnyEleme
     };
     match file {
         Some(file) => gpui::img(asset_dir().join(format!("icons/{file}.svg")))
-        .size(px(16.))
-        .into_any_element(),
+            .size(px(16.))
+            .into_any_element(),
         None => svg_icon(mono)
             .size(px(16.))
             .text_color(ink)
@@ -1336,6 +1468,11 @@ pub(crate) struct OpenFile {
     pub lsp: Option<(std::sync::Arc<crate::lsp::LspClient>, String, i32)>,
 }
 
+
+pub(crate) fn provider_instances_reserved_id(id: &str) -> bool {
+    PROVIDER_ORDER.iter().any(|provider| *provider == id)
+}
+
 pub struct Native {
     focus_handle: FocusHandle,
     client: SharedClient,
@@ -1389,6 +1526,9 @@ pub struct Native {
     dev_cmd: Entity<InputState>,
     runtime_mode: &'static str,
     chats_collapsed: bool,
+    /// Thread ids whose agent-created children are folded away in the sidebar.
+    collapsed_threads: std::collections::HashSet<String>,
+    muted_threads: std::collections::HashSet<String>,
     /// "Show more" paging per sidebar list (upstream THREAD_PREVIEW_PAGE_SIZE=5):
     /// number of extra revealed pages, keyed by project id ("chats" for the
     /// Chats group, "pinned" for the Pinned section).
@@ -1400,15 +1540,54 @@ pub struct Native {
     settings_section: &'static str,
     view_inbox: bool,
     view_tasks: bool,
+    view_mind: bool,
     view_kanban: bool,
     view_pullreq: bool,
     view_autom: bool,
     view_studio: bool,
     view_spaces: bool,
+    bots_snapshot: Value,
+    bots_loading: bool,
+    bot_proofs: std::collections::HashMap<String, Value>,
+    bot_proof_errors: std::collections::HashMap<String, String>,
+    bot_proof_loading: Option<String>,
+    bot_merge_confirm: Option<String>,
+    bot_statuses: std::collections::HashMap<String, String>,
+    bots_polling: bool,
+    bot_create_open: bool,
+    bot_create_error: Option<String>,
+    bot_editing_id: Option<String>,
+    bot_edit_base_revision: Option<i64>,
+    bot_delete_confirm: bool,
+    bot_stop_all_confirm: bool,
+    bot_autonomy_ask: bool,
+    bot_mascot_shape: String,
+    bot_mascot_color: String,
+    bot_settings_open: bool,
+    bot_scope_picker_open: bool,
+    bot_task_picker_open: bool,
+    bot_skills_picker_open: bool,
+    bot_name_input: Entity<InputState>,
+    bot_role_input: Entity<InputState>,
+    bot_instructions_input: Entity<InputState>,
+    bot_paths_input: Entity<InputState>,
+    bot_projects_input: Entity<InputState>,
+    bot_task_provider_input: Entity<InputState>,
+    bot_task_model_input: Entity<InputState>,
+    bot_task_instance_id: String,
+    bot_skills_input: Entity<InputState>,
     inbox_items: Vec<Value>,
     inbox_errors: Vec<Value>,
     inbox_loading: bool,
     inbox_tasks: Vec<Value>,
+    mind_memories: Vec<Value>,
+    mind_loading: bool,
+    mind_query: String,
+    mind_project_filter: Option<String>,
+    mind_profile: Value,
+    mind_editing: Option<String>,
+    mind_history_for: Option<String>,
+    mind_history_entries: Vec<Value>,
     inbox_recap: Option<Value>,
     inbox_recap_prev: Option<Value>,
     inbox_usage: Vec<Value>,
@@ -1423,7 +1602,7 @@ pub struct Native {
     interaction_mode: &'static str,
     fast_mode: bool,
     /// Composer model selection: (provider, model slug, display label).
-    composer_model: (String, String, String),
+    composer_model: (String, String, String, String),
     /// True while the composer still carries the CLI-detected startup default;
     /// the first explicit picker selection clears it so late provider statuses
     /// never override the user.
@@ -1434,9 +1613,13 @@ pub struct Native {
     model_picker_search: Entity<InputState>,
     /// Catalog rows (slug, display name, provider) from provider.listModels,
     /// empty until the first successful fetch.
-    model_catalog: Vec<(String, String, String)>,
+    model_catalog: Vec<(String, String, String, String)>,
+    /// Supported reasoning-effort ladders by provider/model key. Presence with
+    /// an empty ladder means the catalog explicitly exposed no ordered effort.
+    model_efforts: std::collections::HashMap<String, Vec<(String, String)>>,
     /// Effort ladder index for the picker slider (upstream trait effort).
     composer_effort_idx: usize,
+    effort_wheel: EffortWheelState,
     /// Provider tab open in the model picker (upstream ComposerModelPickerTab).
     model_picker_provider: String,
     queued_turns: Vec<String>,
@@ -1458,6 +1641,8 @@ pub struct Native {
     /// True while a thread drag hovers the composer (ring highlight).
     composer_thread_over: bool,
     transcript_scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
+    sidebar_scroll_y: f32,
     editing_message_id: Option<String>,
     pending_revert: Option<(String, i64)>,
     /// Appearance settings (upstream appSettings, persisted under
@@ -1555,6 +1740,16 @@ pub struct Native {
     blame_pop: Option<(Value, f32, f32)>,
     changes_loading: bool,
     changes_unavailable: bool,
+    /// Paged commit-history rows backing the Git History graph tab.
+    git_history: Vec<Value>,
+    git_history_loading: bool,
+    git_history_error: Option<String>,
+    git_history_has_more: bool,
+    git_history_selected: Option<String>,
+    git_history_message: String,
+    git_history_diff_state: Option<Entity<gpui_kit::component::diff::DiffState>>,
+    git_history_diff_loading: bool,
+    git_history_scroll: ScrollHandle,
     // Right dock pane tabs (upstream RightDock/SurfaceContentTabs):
     // 0 = Git, 1 = Subagents, 2 = Background tasks, 3 = Side chats.
     dock_tab: usize,
@@ -1629,6 +1824,14 @@ pub struct Native {
     settings_nav_scroll: ScrollHandle,
     dock_tabs_scroll: ScrollHandle,
     settings_data: Value,
+    /// Inline external ACP agent registration form in Settings → Accounts.
+    acp_agent_form_open: bool,
+    mind_search_input: Entity<InputState>,
+    mind_edit_input: Entity<InputState>,
+    mind_profile_input: Entity<InputState>,
+    acp_agent_name_input: Entity<InputState>,
+    acp_agent_command_input: Entity<InputState>,
+    acp_agent_args_input: Entity<InputState>,
     /// Shell-local equivalents of upstream web `localStorage` app settings.
     /// Server-owned settings stay in `settings_data`; client-only keys live here.
     client_settings: Value,
@@ -1820,6 +2023,11 @@ pub struct Native {
     pi_drafts: std::collections::HashMap<String, std::collections::HashMap<String, PiDraft>>,
     pi_qidx: std::collections::HashMap<String, usize>,
     pi_responding: bool,
+    /// Private input and submission state for an agent secret request card.
+    /// The typed value is sent only through secretRequest.answer; it is never
+    /// inserted into the composer, transcript, or orchestration payload.
+    secret_input: Entity<InputState>,
+    secret_responding: bool,
     // Git actions (upstream GitActionsControl + GitCommitDialog/GitCreatePrDialog).
     git_dialog: Option<GitDialog>,
     git_msg_input: Option<Entity<InputState>>,
@@ -1867,6 +2075,31 @@ enum GitDialog {
 struct PiDraft {
     options: Vec<String>,
     custom: String,
+}
+
+/// Newest unresolved private secret request for a thread. Resolution is
+/// derived from the `secret.resolved` activity because the raw secret itself
+/// must never reach projections or the shell.
+fn active_secret_request(thread_v: &Value) -> Option<Value> {
+    let activities = arr(thread_v, "activities");
+    let resolved: std::collections::HashSet<String> = activities
+        .iter()
+        .filter(|a| str_at(a, "kind") == "secret.resolved")
+        .map(|a| str_at(get(a, "payload"), "requestId").to_string())
+        .filter(|rid| !rid.is_empty())
+        .collect();
+    activities.iter().rev().find_map(|a| {
+        if str_at(a, "kind") != "secret.requested" {
+            return None;
+        }
+        let payload = get(a, "payload");
+        let rid = str_at(payload, "requestId");
+        if rid.is_empty() || resolved.contains(rid) {
+            None
+        } else {
+            Some(payload.clone())
+        }
+    })
 }
 
 /// The first actionable blocking userInput prompt of a thread detail
@@ -2102,7 +2335,7 @@ const AUTOM_KINDS: &[&str] = &["Once", "Interval", "Daily", "Weekdays", "Weekly"
 const AUTOM_DAYS: &[&str] = &["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 // Upstream DEFAULT_PROVIDER_ORDER (PROVIDER_DESCRIPTORS order).
-const PROVIDER_ORDER: [&str; 11] = [
+const PROVIDER_ORDER: [&str; 13] = [
     "codex",
     "claudeAgent",
     "cursor",
@@ -2114,6 +2347,8 @@ const PROVIDER_ORDER: [&str; 11] = [
     "devin",
     "devinCloud",
     "omp",
+    "copilot",
+    "acp",
 ];
 
 const SETTINGS_SEARCH_ORDER: &[(&str, &str)] = &[
@@ -2190,6 +2425,8 @@ fn provider_icon(provider: &str) -> &'static [u8] {
         "cursor" => icons::P_CURSOR,
         "opencode" => icons::P_OPENCODE,
         "omp" => icons::P_OMP,
+        "copilot" => icons::P_COPILOT,
+        "commandcode" => icons::ZAP,
         "droid" => icons::P_DROID,
         "antigravity" => icons::P_ANTIGRAVITY,
         "grok" => icons::P_GROK,
@@ -3314,9 +3551,25 @@ fn desktop_update_state_from_result(result: &Value) -> Option<crate::updater::Up
 }
 
 impl Native {
+    /// Select the thread a thread-context-menu "Open in new window" stashed
+    /// for this window, if any. No-op for ordinary windows.
+    pub(crate) fn open_pending_window_thread(&mut self, cx: &mut Context<Self>) {
+        let pending = crate::PENDING_NEW_WINDOW_THREAD
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(tid) = pending {
+            self.open_thread(tid, cx);
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
             let composer = cx.new(|cx| InputState::new(window, cx).placeholder(""));
+            let secret_input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(crate::i18n::t("computer:masterPassword"))
+            });
+            secret_input.update(cx, |state, cx| state.set_masked(true, window, cx));
             cx.subscribe_in(
                 &composer,
                 window,
@@ -3367,8 +3620,10 @@ impl Native {
                 },
             )
             .detach();
-            let settings_search =
-                cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("settings:settings_searchPlaceholder")));
+            let settings_search = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(crate::i18n::t("settings:settings_searchPlaceholder"))
+            });
             cx.subscribe_in(
                 &settings_search,
                 window,
@@ -3398,7 +3653,27 @@ impl Native {
                 },
             )
             .detach();
-            let file_search = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("workspace:editor_searchFiles")));
+            let mind_search_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search memories"));
+            let mind_edit_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Memory text"));
+            let mind_profile_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Project profile for recall"));
+            let acp_agent_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Display name"));
+            let acp_agent_command_input = cx.new(|cx| InputState::new(window, cx).placeholder("Executable, e.g. agent-cli"));
+            let acp_agent_args_input = cx.new(|cx| InputState::new(window, cx).placeholder("Arguments (space-separated), e.g. acp --verbose"));
+            let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot name"));
+            let bot_role_input = cx.new(|cx| InputState::new(window, cx).placeholder("Role, e.g. Frontend specialist"));
+            let bot_instructions_input = cx.new(|cx| InputState::new(window, cx).placeholder("Instructions (optional)"));
+            let bot_paths_input = cx.new(|cx| InputState::new(window, cx).placeholder("Scope paths, comma-separated (optional)"));
+            let bot_projects_input = cx.new(|cx| InputState::new(window, cx).placeholder("Scope project ids, comma-separated (blank = all)"));
+            let bot_task_provider_input = cx.new(|cx| InputState::new(window, cx).placeholder("Task provider, optional (e.g. commandcode)"));
+            let bot_task_model_input = cx.new(|cx| InputState::new(window, cx).placeholder("Task model, optional (blank = chat engine)"));
+            let bot_skills_input = cx.new(|cx| InputState::new(window, cx).placeholder("Pinned skills, comma-separated name=path (optional)"));
+            let file_search = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(crate::i18n::t("workspace:editor_searchFiles"))
+            });
             cx.subscribe_in(
                 &file_search,
                 window,
@@ -3428,8 +3703,9 @@ impl Native {
                 },
             )
             .detach();
-            let gh_search =
-                cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("git:searchOrPasteAPRLink")));
+            let gh_search = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(crate::i18n::t("git:searchOrPasteAPRLink"))
+            });
             cx.subscribe_in(
                 &gh_search,
                 window,
@@ -3474,14 +3750,18 @@ impl Native {
                 .detach();
                 tp_sliders.insert(id, st);
             }
-            let vault_master_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("computer:masterPassword")));
+            let vault_master_input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(crate::i18n::t("computer:masterPassword"))
+            });
             vault_master_input.update(cx, |state, cx| state.set_masked(true, window, cx));
-            let vault_confirm_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("computer:confirmMasterPassword")));
+            let vault_confirm_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(crate::i18n::t("computer:confirmMasterPassword"))
+            });
             vault_confirm_input.update(cx, |state, cx| state.set_masked(true, window, cx));
-            let vault_reveal_input =
-                cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("computer:masterPassword")));
+            let vault_reveal_input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(crate::i18n::t("computer:masterPassword"))
+            });
             vault_reveal_input.update(cx, |state, cx| state.set_masked(true, window, cx));
             cx.subscribe_in(
                 &vault_master_input,
@@ -3551,21 +3831,62 @@ impl Native {
                 dev_cmd: cx.new(|cx| InputState::new(window, cx).placeholder("Dev server command")),
                 runtime_mode: "full-access",
                 chats_collapsed: true,
+                collapsed_threads: std::collections::HashSet::new(),
+                muted_threads: std::collections::HashSet::new(),
                 preview_pages: std::collections::HashMap::new(),
                 collapsed_projects: std::collections::HashSet::new(),
                 view_settings: false,
                 settings_section: "general",
                 view_inbox: false,
                 view_tasks: false,
+                view_mind: false,
                 view_kanban: false,
                 view_pullreq: false,
                 view_autom: false,
                 view_studio: false,
                 view_spaces: false,
+                bots_snapshot: Value::Null,
+                bots_loading: false,
+                bot_proofs: std::collections::HashMap::new(),
+                bot_proof_errors: std::collections::HashMap::new(),
+                bot_proof_loading: None,
+                bot_merge_confirm: None,
+                bot_statuses: std::collections::HashMap::new(),
+                bots_polling: false,
+                bot_create_open: false,
+                bot_create_error: None,
+                bot_editing_id: None,
+                bot_edit_base_revision: None,
+                bot_delete_confirm: false,
+                bot_stop_all_confirm: false,
+                bot_autonomy_ask: false,
+                bot_mascot_shape: "circle".to_string(),
+                bot_mascot_color: "#ff6b0d".to_string(),
+                bot_settings_open: false,
+                bot_scope_picker_open: false,
+                bot_task_picker_open: false,
+                bot_skills_picker_open: false,
+                bot_name_input,
+                bot_role_input,
+                bot_instructions_input,
+                bot_paths_input,
+                bot_projects_input,
+                bot_task_provider_input,
+                bot_task_model_input,
+                bot_task_instance_id: String::new(),
+                bot_skills_input,
                 inbox_items: Vec::new(),
                 inbox_errors: Vec::new(),
                 inbox_loading: false,
                 inbox_tasks: Vec::new(),
+                mind_memories: Vec::new(),
+                mind_loading: false,
+                mind_query: String::new(),
+                mind_project_filter: None,
+                mind_profile: Value::Null,
+                mind_editing: None,
+                mind_history_for: None,
+                mind_history_entries: Vec::new(),
                 inbox_recap: None,
                 inbox_recap_prev: None,
                 inbox_usage: Vec::new(),
@@ -3581,13 +3902,16 @@ impl Native {
                     "codex".to_string(),
                     "gpt-6.2-sol".to_string(),
                     "GPT-6.2 Sol".to_string(),
+                    "codex".to_string(),
                 ),
                 composer_model_defaulted: true,
                 model_picker_open: false,
                 model_picker_search: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Search models...")),
                 model_catalog: Vec::new(),
+                model_efforts: std::collections::HashMap::new(),
                 composer_effort_idx: 2,
+                effort_wheel: EffortWheelState::default(),
                 model_picker_provider: "codex".to_string(),
                 queued_turns: Vec::new(),
                 queue_paused: false,
@@ -3599,6 +3923,8 @@ impl Native {
                 tab_drop_target: None,
                 composer_thread_over: false,
                 transcript_scroll: ScrollHandle::new(),
+                sidebar_scroll: ScrollHandle::new(),
+                sidebar_scroll_y: 0.0,
                 editing_message_id: None,
                 pending_revert: None,
                 appearance_mode: 0,
@@ -3677,6 +4003,15 @@ impl Native {
                 blame_pop: None,
                 changes_loading: false,
                 changes_unavailable: false,
+                git_history: Vec::new(),
+                git_history_loading: false,
+                git_history_error: None,
+                git_history_has_more: false,
+                git_history_selected: None,
+                git_history_message: String::new(),
+                git_history_diff_state: None,
+                git_history_diff_loading: false,
+                git_history_scroll: ScrollHandle::new(),
                 dock_tab: 0,
                 canvas_works: Vec::new(),
                 canvas_open: None,
@@ -3686,10 +4021,10 @@ impl Native {
                 canvas_tool: 0,
                 canvas_draw: None,
                 canvas_token_input: None,
-            canvas_opacity_digit: None,
-            canvas_viewport_size: Rc::new(Cell::new((0.0, 0.0))),
-            canvas_frame_multi: Vec::new(),
-            canvas_style_clipboard: None,
+                canvas_opacity_digit: None,
+                canvas_viewport_size: Rc::new(Cell::new((0.0, 0.0))),
+                canvas_frame_multi: Vec::new(),
+                canvas_style_clipboard: None,
                 canvas_pen: Vec::new(),
                 canvas_pen_cursor: None,
                 canvas_undo: Vec::new(),
@@ -3727,6 +4062,13 @@ impl Native {
                 settings_nav_scroll: ScrollHandle::new(),
                 dock_tabs_scroll: ScrollHandle::new(),
                 settings_data: Value::Null,
+                acp_agent_form_open: false,
+                mind_search_input,
+                mind_edit_input,
+                mind_profile_input,
+                acp_agent_name_input,
+                acp_agent_command_input,
+                acp_agent_args_input,
                 client_settings: settings::load_client_settings(),
                 settings_loading: false,
                 vault_snapshot: None,
@@ -3860,6 +4202,8 @@ impl Native {
                 pi_drafts: std::collections::HashMap::new(),
                 pi_qidx: std::collections::HashMap::new(),
                 pi_responding: false,
+                secret_input,
+                secret_responding: false,
                 find_open: false,
                 find_input: None,
                 find_query: String::new(),
@@ -4142,6 +4486,19 @@ impl Render for Native {
         }
         self.notification_window = Some(window.window_handle());
         self.notification_window_active = window.is_window_active();
+        if let Some(action) = crate::take_synbot_menu_action() {
+            if !self.view_studio {
+                self.open_route(5, cx);
+            }
+            match action {
+                "new" => self.open_new_bot_editor(window, cx),
+                "stop-all" => {
+                    self.bot_stop_all_confirm = true;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
         let theme = cx.theme().clone();
         // Dark-aware chrome colors: upstream paints the top strip, rail well
         // and hairlines from the theme, not fixed light grays.
@@ -4227,6 +4584,7 @@ impl Render for Native {
         let panes::NativePanes {
             settings_pane,
             tasks_pane,
+            mind_pane,
             kanban_pane,
             pullreq_pane,
             autom_pane,
@@ -4501,6 +4859,8 @@ impl Render for Native {
             main = main.child(div().flex_1().min_h_0().child(files_pane));
         } else if self.view_inbox {
             main = main.child(div().flex_1().min_h_0().child(inbox_pane));
+        } else if self.view_mind {
+            main = main.child(div().flex_1().child(mind_pane));
         } else if self.view_tasks {
             main = main.child(div().flex_1().child(tasks_pane));
         } else if self.view_kanban {
@@ -4519,7 +4879,186 @@ impl Render for Native {
         } else if self.view_autom {
             main = main.child(div().flex_1().child(autom_pane));
         } else if self.view_studio {
-            main = main.child(div().flex_1().child(studio_pane));
+            if self.split_open {
+                let ratio = self.split_ratio.clamp(0.30, 0.65);
+                let left = div()
+                    .id("synbot-task-left")
+                    .w(gpui::relative(ratio))
+                    .min_w_0()
+                    .h_full()
+                    .child(studio_pane);
+                let divider = div()
+                    .id("synbot-task-divider")
+                    .w(px(9.))
+                    .h_full()
+                    .msd(px(-4.))
+                    .med(px(-4.))
+                    .cursor_col_resize()
+                    .child(div().w(px(1.)).h_full().msd(px(4.)).bg(theme.border))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _ev, _w, cx| {
+                            this.split_dragging = true;
+                            cx.notify();
+                        }),
+                    );
+                let mut task_meta = v_flex().w_full();
+                if let Some(worker) = self.split_thread.clone() {
+                    if let Some(entry) = arr(&self.bots_snapshot, "tasks")
+                        .iter()
+                        .find(|entry| str_at(get(entry, "task"), "workerThreadId") == worker)
+                        .cloned()
+                    {
+                        let task = get(&entry, "task");
+                        let state = str_at(task, "state").to_string();
+                        let title = str_at(task, "title").to_string();
+                        let pr_url = str_at(task, "pullRequestUrl").to_string();
+                        let bot = arr(&self.bots_snapshot, "bots")
+                            .iter()
+                            .find(|bot| str_at(bot, "id") == str_at(&entry, "botId"))
+                            .cloned();
+                        let bot_name = bot
+                            .as_ref()
+                            .map(|bot| str_at(bot, "name").to_string())
+                            .unwrap_or_else(|| "Bot".to_string());
+                        let mascot_shape = bot
+                            .as_ref()
+                            .map(|bot| str_at(bot, "mascotShape").to_string())
+                            .unwrap_or_else(|| "circle".to_string());
+                        let mascot_color = bot
+                            .as_ref()
+                            .map(|bot| str_at(bot, "mascotColor").to_string())
+                            .unwrap_or_default();
+                        let record = get(task, "record");
+                        let start_time = {
+                            let admitted = str_at(record, "admittedAt");
+                            if admitted.is_empty() { str_at(record, "createdAt").to_string() } else { admitted.to_string() }
+                        };
+                        let end_time = if matches!(state.as_str(), "completed" | "failed" | "cancelled") {
+                            str_at(record, "updatedAt")
+                        } else {
+                            ""
+                        };
+                        let elapsed = clock_elapsed(&start_time, end_time);
+                        let mut row = crate::rtl::h_flex_dir()
+                            .w_full()
+                            .h(px(30.))
+                            .px_3()
+                            .items_center()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .w(px(17.))
+                                    .text_center()
+                                    .text_size(px(13.))
+                                    .line_height(px(17.))
+                                    .text_color(panes::parse_bot_color(&mascot_color, theme.accent))
+                                    .child(panes::bot_shape_glyph(&mascot_shape)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.accent)
+                                    .child(state),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{bot_name} · {title}")),
+                            );
+                        if let Some(elapsed) = elapsed {
+                            row = row.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(elapsed),
+                            );
+                        }
+                        if !pr_url.is_empty() {
+                            let pr_url_open = pr_url.clone();
+                            row = row.child(
+                                div()
+                                    .id("synbot-task-open-pr")
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(theme.accent)
+                                    .child("PR")
+                                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                        cx.open_url(&pr_url_open);
+                                    })),
+                            );
+                        }
+                        task_meta = task_meta.child(row);
+                        let merge_proof_enabled = get(&self.bots_snapshot, "settings")
+                            .get("mergeProofEnabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if merge_proof_enabled && !pr_url.is_empty() {
+                            if self.bot_proof_loading.as_deref() == Some(worker.as_str()) {
+                                task_meta = task_meta.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Reading merge proof…"),
+                                );
+                            } else if let Some(error) = self.bot_proof_errors.get(&worker).cloned() {
+                                task_meta = task_meta.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .text_size(px(11.))
+                                        .text_color(theme.danger)
+                                        .child(error),
+                                );
+                            } else if let Some(proof) = self.bot_proofs.get(&worker).cloned() {
+                                let confirming = self.bot_merge_confirm.as_deref() == Some(worker.as_str());
+                                task_meta = task_meta.child(
+                                    div().px_2().py_2().border_b_1().border_color(theme.border).child(
+                                        panes::bot_proof_panel(
+                                            &proof,
+                                            &worker,
+                                            "synbot-task-pane",
+                                            confirming,
+                                            &theme,
+                                            subtle,
+                                            cx,
+                                        ),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                let right = v_flex()
+                    .id("synbot-task-right")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .child(task_meta)
+                    .child(div().flex_1().min_h_0().child(split_pane))
+                    .child(split_bar);
+                main = main.child(
+                    crate::rtl::h_flex_dir()
+                        .id("synbot-task-cols")
+                        .flex_1()
+                        .h_full()
+                        .child(left)
+                        .child(divider)
+                        .child(right),
+                );
+            } else {
+                main = main.child(div().flex_1().child(studio_pane));
+            }
         } else {
             if self.view_browser {
                 let mut browser_surface = v_flex().flex_1().min_h_0().w_full().bg(content_bg);
@@ -4586,50 +5125,52 @@ impl Render for Native {
                 // Control strip: enable / emergency stop, status text.
                 let enable_thread = thread_for_control.clone();
                 let stop_thread = thread_for_control.clone();
-                let strip =
-                    crate::rtl::h_flex_dir()
-                        .w_full()
-                        .h(px(36.))
-                        .px_3()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(theme.muted_foreground)
-                                .child("Computer"),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("cua-enable")
-                                .compact()
-                                .label("Enable control")
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    let client_cell = this.client.clone();
-                                    let thread = enable_thread.clone();
-                                    cx.spawn(async move |_this, cx: &mut AsyncApp| {
-                                        let cell = client_cell.clone();
-                                        if let Some(client) = cx
+                let strip = crate::rtl::h_flex_dir()
+                    .w_full()
+                    .h(px(36.))
+                    .px_3()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme.muted_foreground)
+                            .child("Computer"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cua-enable")
+                            .compact()
+                            .label("Enable control")
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                let client_cell = this.client.clone();
+                                let thread = enable_thread.clone();
+                                cx.spawn(async move |_this, cx: &mut AsyncApp| {
+                                    let cell = client_cell.clone();
+                                    if let Some(client) = cx
+                                        .background_executor()
+                                        .spawn(async move { ensure_client(&cell) })
+                                        .await
+                                    {
+                                        let thread2 = thread.clone();
+                                        let _ = cx
                                             .background_executor()
-                                            .spawn(async move { ensure_client(&cell) })
-                                            .await
-                                        {
-                                            let thread2 = thread.clone();
-                                            let _ = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    crate::cua::enable_control(&client, &thread2)
-                                                })
-                                                .await;
-                                        }
-                                    })
-                                    .detach();
-                                })),
-                        )
-                        .child(Button::new("cua-stop").compact().label(crate::i18n::t("chat:stop")).on_click(
-                            cx.listener(move |this, _ev, _w, cx| {
+                                            .spawn(async move {
+                                                crate::cua::enable_control(&client, &thread2)
+                                            })
+                                            .await;
+                                    }
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        Button::new("cua-stop")
+                            .compact()
+                            .label(crate::i18n::t("chat:stop"))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 let client_cell = this.client.clone();
                                 let thread = stop_thread.clone();
                                 cx.spawn(async move |_this, cx: &mut AsyncApp| {
@@ -4649,20 +5190,20 @@ impl Render for Native {
                                     }
                                 })
                                 .detach();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(if connected {
+                                format!("live · frame {seq}")
+                            } else if let Some(e) = &error {
+                                format!("offline · {e}")
+                            } else {
+                                "connecting…".to_string()
                             }),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground)
-                                .child(if connected {
-                                    format!("live · frame {seq}")
-                                } else if let Some(e) = &error {
-                                    format!("offline · {e}")
-                                } else {
-                                    "connecting…".to_string()
-                                }),
-                        );
+                    );
                 cua_surface = cua_surface.child(strip);
                 if let Some(input) = &self.cua_input {
                     cua_surface = cua_surface.child(
@@ -4836,7 +5377,13 @@ impl Render for Native {
                     .child(right);
                 main = main.child(cols);
                 if self.find_open {
-                    main = main.child(div().absolute().top(px(8.)).inset_ed(px(8.)).child(find_bar));
+                    main = main.child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .inset_ed(px(8.))
+                            .child(find_bar),
+                    );
                 }
             } else {
                 // Status banners anchor the top of the chat column, ahead of
@@ -4890,7 +5437,13 @@ impl Render for Native {
                     }
                 }
                 if self.find_open {
-                    main = main.child(div().absolute().top(px(8.)).inset_ed(px(8.)).child(find_bar));
+                    main = main.child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .inset_ed(px(8.))
+                            .child(find_bar),
+                    );
                 }
                 // Inline revert confirmation (upstream native confirm dialog):
                 // "Revert this thread to checkpoint N?"
@@ -5037,6 +5590,22 @@ impl Render for Native {
             |id: &'static str, icon: &'static [u8], active: bool, _cx: &mut Context<Self>| {
                 div()
                     .id(ElementId::Name(id.into()))
+                    .role(gpui::Role::Button)
+                    .aria_label(match id {
+                        "nav-home" => "Home",
+                        "nav-inbox" => "Inbox",
+                        "nav-spaces" => "Projects",
+                        "nav-mind" => "Mind",
+                        "nav-tasks" => "Tasks",
+                        "nav-pullrequests" => "Code review",
+                        "nav-automations" => "Automations",
+                        "nav-studio" => "Studio",
+                        "nav-sidebartoggle" => "Toggle sidebar",
+                        "nav-handoff" => "Git actions",
+                        "nav-env" => "Environment panel",
+                        "nav-dock" => "Changes panel",
+                        _ => id,
+                    })
                     .size(px(36.))
                     .flex()
                     .items_center()
@@ -5057,6 +5626,7 @@ impl Render for Native {
             && !self.view_settings
             && !self.view_inbox
             && !self.view_tasks
+            && !self.view_mind
             && !self.view_kanban
             && !self.view_pullreq
             && !self.view_autom
@@ -5095,6 +5665,13 @@ impl Render for Native {
                 rail_btn("nav-spaces", icons::SPACES, self.view_spaces, cx).on_click(
                     cx.listener(|this, _ev, _w, cx| {
                         this.open_route(6, cx);
+                    }),
+                ),
+            )
+            .child(
+                rail_btn("nav-mind", icons::S_BRAIN, self.view_mind, cx).on_click(
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.open_route(7, cx);
                     }),
                 ),
             )
@@ -5465,6 +6042,8 @@ impl Render for Native {
             || self.view_kanban
             || self.view_autom
             || self.view_pullreq
+            || self.view_spaces
+            || self.view_mind
             || self.view_studio;
         // 44px shell band. On macOS the first 90px are reserved for the
         // native traffic-light cluster, matching upstream's desktop gutter;
@@ -5482,18 +6061,37 @@ impl Render for Native {
             .ped(px(19.))
             .bg(well_bg)
             .child(div().w(px(strip_gutter)).flex_none())
+            // Upstream SidebarTrigger: ghost icon-xs button, `sm:size-6` (24px)
+            // with a size-4 glyph at muted-foreground/75 x svg opacity-80,
+            // rounded-sm (6px).
             .child(
                 div()
-                    .w(px(36.))
+                    .id("nav-sidebartoggle")
+                    .size(px(24.))
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|h| h.bg(theme.secondary))
                     .child(
-                        rail_btn("nav-sidebartoggle", icons::SIDEBAR_LEFT, false, cx).on_click(
-                            cx.listener(|this, _ev, _w, cx| {
-                                this.sidebar_collapsed = !this.sidebar_collapsed;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                        svg_icon(if self.sidebar_collapsed {
+                            icons::LAYOUT_ALIGN_LEFT
+                        } else {
+                            icons::LAYOUT_LEFT
+                        })
+                        .size(px(16.))
+                        .text_color({
+                            let mut c = theme.muted_foreground;
+                            c.a *= 0.6;
+                            c
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                        cx.notify();
+                    })),
             )
             // Sidebar well (rail + panel) keeps the left of the strip clear;
             // open-thread tabs start where the content pane starts.
@@ -5506,6 +6104,10 @@ impl Render for Native {
                         // wide; the rest of the left shell column is rail (51px) +
                         // panel width.
                         px((51.0 + self.side_panel_w() - strip_gutter - 36.0).max(0.0))
+                        // The leading control starts after the gutter and is 24px
+                        // wide; the rest of the left shell column is rail (51px) +
+                        // panel width.
+                        px((51.0 + self.side_panel_w() - strip_gutter - 24.0).max(0.0))
                     })
                     .flex_none(),
             )
@@ -6260,6 +6862,19 @@ pub fn native_hydrate_settings(this: &mut Native, cx: &mut Context<Native>) {
     }
     if let Some(m) = get(&su, "coachmarks").as_object() {
         this.coachmarks_seen = m.keys().cloned().collect();
+    }
+    if let Some(ids) = get(&su, "collapsedThreadIds").as_array() {
+        this.collapsed_threads = ids
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+    }
+    if let Some(ids) = get(&su, "mutedThreadIds").as_array() {
+        for v in ids {
+            if let Some(s) = v.as_str() {
+                this.muted_threads.insert(s.to_string());
+            }
+        }
     }
     if let Some(m) = get(&su, "featureFlags").as_object() {
         const FF_KEYS: [&str; 3] = [

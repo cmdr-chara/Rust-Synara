@@ -10,7 +10,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     slider::{Slider, SliderEvent, SliderState},
@@ -104,6 +104,15 @@ impl Native {
         };
 
         // ---- sidebar ----
+        let sidebar_y = f32::from(self.sidebar_scroll.offset().y);
+        if sidebar_y != self.sidebar_scroll_y {
+            self.sidebar_scroll_y = sidebar_y;
+            if self.project_card.is_some() || self.hover_project.is_some() {
+                self.project_card = None;
+                self.hover_project = None;
+                self.project_card_seq += 1;
+            }
+        }
         let mut sidebar = v_flex()
             .w_full()
             .h_full()
@@ -113,7 +122,10 @@ impl Native {
             // Card interior below the top strip — the first row lands ~4px
             // under the card's top edge like the upstream panel.
             .pt(px(4.))
-            .overflow_y_scrollbar();
+            .id("workspace-sidebar")
+            .track_scroll(&self.sidebar_scroll)
+            .overflow_y_scroll()
+            .vertical_scrollbar(&self.sidebar_scroll);
         let query = self.search.read(cx).value().to_string().to_lowercase();
         // Header: bold wordmark + chevron (workspace switcher), search +
         // new-thread icon buttons on the right — mirrors the web sidebar.
@@ -157,12 +169,16 @@ impl Native {
                                             PopupMenuItem::element(|_, _| {
                                                 v_flex()
                                                     .gap_0p5()
-                                                    .child(div().text_size(px(13.)).child(crate::i18n::t("settings:navGroup_synara")))
+                                                    .child(div().text_size(px(13.)).child(
+                                                        crate::i18n::t("settings:navGroup_synara"),
+                                                    ))
                                                     .child(
                                                         div()
                                                             .text_size(px(11.))
                                                             .text_color(rgba(0x777777aa))
-                                                            .child(crate::i18n::t("workspace:buildDebugAndShip")),
+                                                            .child(crate::i18n::t(
+                                                                "workspace:buildDebugAndShip",
+                                                            )),
                                                     )
                                             })
                                             .checked(true)
@@ -171,14 +187,20 @@ impl Native {
                                         .item(
                                             PopupMenuItem::element(|_, _| {
                                                 v_flex()
-                                                    .gap_0p5()
-                                                    .child(div().text_size(px(13.)).child(crate::i18n::t("common:hubs")))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgba(0x777777aa))
-                                                            .child(crate::i18n::t("workspace:coordinatedWorkAcrossRepos")),
-                                                    )
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .child(crate::i18n::t("common:hubs")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgba(0x777777aa))
+                                                        .child(crate::i18n::t(
+                                                            "workspace:coordinatedWorkAcrossRepos",
+                                                        )),
+                                                )
                                             })
                                             .on_click(move |_, _w, cx| {
                                                 let _ = w2.update(cx, |this, cx| {
@@ -241,7 +263,11 @@ impl Native {
                         .size(px(16.))
                         .text_color(theme.foreground),
                 )
-                .child(div().text_size(px(13.)).child(crate::i18n::t("chat:sections_newThread")))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .child(crate::i18n::t("chat:sections_newThread")),
+                )
                 .on_click(cx.listener(|this, _ev, _w, cx| this.new_thread(cx))),
         );
         let all_threads: Vec<Value> =
@@ -270,6 +296,8 @@ impl Native {
                           pinned: &[String],
                           selected: Option<&str>,
                           indent: f32,
+                          child_count: usize,
+                          children_collapsed: bool,
                           cx: &mut Context<Self>|
          -> Stateful<Div> {
             let tid = str_at(thread, "id").to_string();
@@ -282,6 +310,9 @@ impl Native {
             let provider_icon = provider_icon(&thread_provider);
             let mut el = crate::rtl::h_flex_dir()
                 .id(ElementId::Name(format!("thread-{tid}").into()))
+                .role(gpui::Role::Button)
+                .aria_label(title.to_string())
+                .aria_selected(is_sel)
                 .w_full()
                 .h(px(28. * self.density_scale()))
                 .psd(px(indent))
@@ -290,6 +321,37 @@ impl Native {
                 .items_center()
                 .cursor_pointer()
                 .rounded(px(6.))
+                .when(child_count > 0, |row| {
+                    let tid_chev = tid.clone();
+                    row.child(
+                        div()
+                            .id(ElementId::Name(format!("chev-{tid_chev}").into()))
+                            .size(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.muted.opacity(0.35)))
+                            .child(
+                                svg_icon(if children_collapsed {
+                                    icons::CHEVRON_RIGHT
+                                } else {
+                                    icons::CHEVRON_DOWN
+                                })
+                                .size(px(10.))
+                                .text_color(theme.muted_foreground),
+                            )
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                if !this.collapsed_threads.remove(&tid_chev) {
+                                    this.collapsed_threads.insert(tid_chev.clone());
+                                }
+                                this.persist_sidebar_ui(cx);
+                                cx.notify();
+                            })),
+                    )
+                })
                 .child(
                     svg_icon(provider_icon)
                         .size(px(14.))
@@ -402,7 +464,17 @@ impl Native {
                 // Upstream trailing slot: status glyph (SidebarStatusTrailingGlyph)
                 // then the pin affordance. Completed -> accent dot, Reminder ->
                 // clock, approval/input/plan -> colored status dot.
-                if let Some(k) =
+                let is_muted_row = self.muted_threads.contains(str_at(thread, "id"));
+                if is_muted_row {
+                    // Muted threads keep their row but never light up: a dimmed
+                    // bell marks the silence instead of the status glyph.
+                    el = el.child(
+                        svg_icon(icons::S_BELL_OFF)
+                            .size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            ,
+                    );
+                } else if let Some(k) =
                     inbox_needs_you_kind(thread, &self.dismissed_status, &self.visited_threads)
                 {
                     let label = needs_you_label(thread, k);
@@ -544,6 +616,8 @@ impl Native {
                     &pinned_ids,
                     selected_tid.as_deref(),
                     8.,
+                    0,
+                    false,
                     cx,
                 ));
             }
@@ -578,7 +652,11 @@ impl Native {
                     .px(px(8.))
                     .text_size(px(13.))
                     .text_color(theme.muted_foreground)
-                    .child(div().text_center().child(crate::i18n::t("common:emptyStates_noProjects"))),
+                    .child(
+                        div()
+                            .text_center()
+                            .child(crate::i18n::t("common:emptyStates_noProjects")),
+                    ),
             );
         }
         // Projects: only real (non-chat) projects appear here — chat-kind
@@ -697,6 +775,8 @@ impl Native {
                 .id(ElementId::Name(
                     format!("project-{}", str_at(project, "id")).into(),
                 ))
+                .role(gpui::Role::Button)
+                .aria_label(format!("{} project", str_at(project, "title")))
                 .cursor_pointer()
                 .rounded_md()
                 .px_2()
@@ -777,13 +857,20 @@ impl Native {
             }
             let pages = *self.preview_pages.get(&pid_key).unwrap_or(&0) as usize;
             let visible = 5 + pages * 5;
-            for thread in kids.iter().take(visible) {
+            // Upstream nestAgentCreatedThreadEntries: agent-created children
+            // sit indented under the thread that created them.
+            let detached: std::collections::HashSet<String> = pinned_ids.iter().cloned().collect();
+            let nested =
+                super::threads::nest_agent_created(&kids, &self.collapsed_threads, &detached);
+            for (idx, depth, child_count, collapsed) in nested.iter().take(visible) {
                 sidebar = sidebar.child(thread_row(
-                    thread,
+                    &kids[*idx],
                     &theme,
                     &pinned_ids,
                     selected_tid.as_deref(),
-                    34.,
+                    34. + (*depth as f32) * 14.,
+                    *child_count,
+                    *collapsed,
                     cx,
                 ));
             }
@@ -801,6 +888,8 @@ impl Native {
                     page_row = page_row.child(
                         div()
                             .id(ElementId::Name(format!("pgm-{pid_key}").into()))
+                            .role(gpui::Role::Button)
+                            .aria_label("Show more threads")
                             .cursor_pointer()
                             .text_size(px(13.))
                             .text_color(theme.muted_foreground)
@@ -816,6 +905,8 @@ impl Native {
                     page_row = page_row.child(
                         div()
                             .id(ElementId::Name(format!("pgl-{pid_key}").into()))
+                            .role(gpui::Role::Button)
+                            .aria_label("Show fewer threads")
                             .cursor_pointer()
                             .text_size(px(13.))
                             .text_color(theme.muted_foreground)
@@ -835,6 +926,8 @@ impl Native {
         sidebar = sidebar.child(
             div()
                 .id("chats-toggle")
+                .role(gpui::Role::Button)
+                .aria_label(if self.chats_collapsed { "Expand chats" } else { "Collapse chats" })
                 .mt_2()
                 .cursor_pointer()
                 .text_size(px(13.))
@@ -883,13 +976,21 @@ impl Native {
         {
             let pages = *self.preview_pages.get("chats").unwrap_or(&0) as usize;
             let visible = 5 + pages * 5;
-            for thread in chat_threads.iter().take(visible) {
+            let detached: std::collections::HashSet<String> = pinned_ids.iter().cloned().collect();
+            let nested = super::threads::nest_agent_created(
+                &chat_threads,
+                &self.collapsed_threads,
+                &detached,
+            );
+            for (idx, depth, child_count, collapsed) in nested.iter().take(visible) {
                 sidebar = sidebar.child(thread_row(
-                    thread,
+                    &chat_threads[*idx],
                     &theme,
                     &pinned_ids,
                     selected_tid.as_deref(),
-                    8.,
+                    8. + (*depth as f32) * 14.,
+                    *child_count,
+                    *collapsed,
                     cx,
                 ));
             }
@@ -1175,7 +1276,10 @@ impl Native {
                 .map(|p| str_at(p, "title").to_string())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "this folder".to_string());
-            Some(crate::i18n::t_with("chat:whatShouldWeDoIn", &[("value0", &name)]))
+            Some(crate::i18n::t_with(
+                "chat:whatShouldWeDoIn",
+                &[("value0", &name)],
+            ))
         } else {
             None
         };
@@ -1468,33 +1572,39 @@ impl Native {
                 if self.open_files[fi].editor.is_none() {
                     let ed = cx.new(|cx| EditorState::new(window, cx));
                     let path_for_dirty = self.open_files[fi].path.clone();
-                    cx.subscribe_in(&ed, window, move |this: &mut Self, _state, event, _w, cx| {
-                        if let InputEvent::Change = event {
-                            let mut sync = None;
-                            if let Some(f) =
-                                this.open_files.iter_mut().find(|f| f.path == path_for_dirty)
-                            {
-                                f.dirty = true;
-                                if let Some((client, uri, version)) = f.lsp.as_mut() {
-                                    *version += 1;
-                                    sync = Some((client.clone(), uri.clone(), *version));
-                                }
-                            }
-                            // Full-sync the buffer to the language server on
-                            // every change (TextDocumentSyncKind::Full).
-                            if let Some((client, uri, version)) = sync {
-                                if let Some(f) =
-                                    this.open_files.iter().find(|f| f.path == path_for_dirty)
+                    cx.subscribe_in(
+                        &ed,
+                        window,
+                        move |this: &mut Self, _state, event, _w, cx| {
+                            if let InputEvent::Change = event {
+                                let mut sync = None;
+                                if let Some(f) = this
+                                    .open_files
+                                    .iter_mut()
+                                    .find(|f| f.path == path_for_dirty)
                                 {
-                                    if let Some(ed) = f.editor.clone() {
-                                        let text = ed.read(cx).value().to_string();
-                                        crate::lsp::did_change(&client, &uri, version, &text);
+                                    f.dirty = true;
+                                    if let Some((client, uri, version)) = f.lsp.as_mut() {
+                                        *version += 1;
+                                        sync = Some((client.clone(), uri.clone(), *version));
                                     }
                                 }
+                                // Full-sync the buffer to the language server on
+                                // every change (TextDocumentSyncKind::Full).
+                                if let Some((client, uri, version)) = sync {
+                                    if let Some(f) =
+                                        this.open_files.iter().find(|f| f.path == path_for_dirty)
+                                    {
+                                        if let Some(ed) = f.editor.clone() {
+                                            let text = ed.read(cx).value().to_string();
+                                            crate::lsp::did_change(&client, &uri, version, &text);
+                                        }
+                                    }
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    })
+                        },
+                    )
                     .detach();
                     self.open_files[fi].editor = Some(ed);
                     self.ensure_lsp(fi, cx);
@@ -1528,7 +1638,11 @@ impl Native {
                             .unwrap_or(tf.path.as_str())
                             .to_string();
                         let is_active = ti == fi;
-                        let label = if tf.dirty { format!("{name} ●") } else { name };
+                        let label = if tf.dirty {
+                            format!("{name} ●")
+                        } else {
+                            name
+                        };
                         let mut tab = div()
                             .id(ElementId::Name(format!("filetab-{ti}").into()))
                             .cursor_pointer()
@@ -1563,30 +1677,28 @@ impl Native {
                     }
                     files_pane = files_pane.child(tabs);
                 }
-                let mut header = crate::rtl::h_flex_dir()
-                    .gap_2()
-                    .child(
-                        Button::new("back-to-files")
-                            .ghost()
-                            .label("‹")
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                let mut header =
+                    crate::rtl::h_flex_dir()
+                        .gap_2()
+                        .child(Button::new("back-to-files").ghost().label("‹").on_click(
+                            cx.listener(|this, _ev, _w, cx| {
                                 this.file_browser_open = true;
                                 cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("close-file")
-                            .ghost()
-                            .label("x")
-                            .on_click(cx.listener(|this, _ev, _w, cx| this.close_file(cx))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(p),
-                    );
+                            }),
+                        ))
+                        .child(
+                            Button::new("close-file")
+                                .ghost()
+                                .label("x")
+                                .on_click(cx.listener(|this, _ev, _w, cx| this.close_file(cx))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(p),
+                        );
                 header = header.child(
                     Button::new("find-in-file")
                         .ghost()
@@ -1609,16 +1721,19 @@ impl Native {
                                 .label(crate::i18n::t("computer:form_save"))
                                 .on_click(cx.listener(|this, _ev, _w, cx| this.save_file(cx))),
                         )
-                        .child(Button::new("cancel-edit").ghost().label(crate::i18n::t("common:form_cancel")).on_click(
-                            cx.listener(|this, _ev, _w, cx| {
-                                let i = this.active_file;
-                                if let Some(f) = this.open_files.get_mut(i) {
-                                    f.editing = false;
-                                    f.synced = None;
-                                }
-                                cx.notify();
-                            }),
-                        ));
+                        .child(
+                            Button::new("cancel-edit")
+                                .ghost()
+                                .label(crate::i18n::t("common:form_cancel"))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    let i = this.active_file;
+                                    if let Some(f) = this.open_files.get_mut(i) {
+                                        f.editing = false;
+                                        f.synced = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        );
                 } else {
                     header = header.child(
                         Button::new("open-in-editor")
@@ -1629,15 +1744,18 @@ impl Native {
                                 cx.notify();
                             })),
                     );
-                    header = header.child(Button::new("edit-file").ghost().label(crate::i18n::t("desktop:profile_edit")).on_click(
-                        cx.listener(|this, _ev, _w, cx| {
-                            let i = this.active_file;
-                            if let Some(f) = this.open_files.get_mut(i) {
-                                f.editing = true;
-                            }
-                            cx.notify();
-                        }),
-                    ));
+                    header = header.child(
+                        Button::new("edit-file")
+                            .ghost()
+                            .label(crate::i18n::t("desktop:profile_edit"))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                let i = this.active_file;
+                                if let Some(f) = this.open_files.get_mut(i) {
+                                    f.editing = true;
+                                }
+                                cx.notify();
+                            })),
+                    );
                 }
                 files_pane = files_pane.child(header);
                 files_pane = files_pane.child(
@@ -1963,6 +2081,7 @@ impl Native {
                 &activity_threads,
                 &self.dismissed_status,
                 &self.visited_threads,
+                &self.muted_threads,
             );
             let needs_count = needs_you.len();
             let sub = if needs_count == 0 {
@@ -2389,7 +2508,10 @@ impl Native {
                 if failed_turns > 0.0 {
                     parts.push(txt(", and ".into()));
                     parts.push(stg_t(
-                        crate::i18n::t_with("chat:failed", &[("value0", plural(failed_turns, "turn", "turns"))]),
+                        crate::i18n::t_with(
+                            "chat:failed",
+                            &[("value0", plural(failed_turns, "turn", "turns"))],
+                        ),
                         "bad",
                     ));
                 }
@@ -2407,7 +2529,10 @@ impl Native {
                         "Nothing ran yet today. Yesterday your agents used ".into()
                     ));
                 }
-                parts.push(stg(crate::i18n::t_with("chat:tokens3", &[("count", fmt_compact(prev_tokens))])));
+                parts.push(stg(crate::i18n::t_with(
+                    "chat:tokens3",
+                    &[("count", fmt_compact(prev_tokens))],
+                )));
                 if let Some(bm) = prev_models.first() {
                     parts.push(txt(", mostly with ".into()));
                     parts.push(stg(str_at(bm, "model").to_string()));
@@ -2764,7 +2889,10 @@ impl Native {
                                 div()
                                     .text_size(px(19.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(crate::i18n::t_with("chat:tokens3", &[("count", fmt_compact(tokens))])),
+                                    .child(crate::i18n::t_with(
+                                        "chat:tokens3",
+                                        &[("count", fmt_compact(tokens))],
+                                    )),
                             )
                             .child(
                                 div()
@@ -2783,7 +2911,10 @@ impl Native {
             }
             if work_ms >= 1_000.0 {
                 let (detail, tone) = if failed_turns > 0.0 {
-                    (crate::i18n::t_with("chat:failed", &[("value0", failed_turns as i64)]), "bad")
+                    (
+                        crate::i18n::t_with("chat:failed", &[("value0", failed_turns as i64)]),
+                        "bad",
+                    )
                 } else if let Some(b) = busiest {
                     (format!("Mostly {}", b.to_lowercase()), "")
                 } else {
@@ -2881,7 +3012,10 @@ impl Native {
                                         div()
                                             .text_size(px(19.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(crate::i18n::t_with("chat:tokens3", &[("count", fmt_compact(prev_tokens))])),
+                                            .child(crate::i18n::t_with(
+                                                "chat:tokens3",
+                                                &[("count", fmt_compact(prev_tokens))],
+                                            )),
                                     ),
                             )
                             .child(
@@ -3156,7 +3290,11 @@ impl Native {
                                 "Sign in to automatically save private recaps across your devices.",
                             ),
                         )
-                        .child(Button::new("inbox-signin").outline().label(crate::i18n::t("chat:providerModelPicker_signIn"))),
+                        .child(
+                            Button::new("inbox-signin")
+                                .outline()
+                                .label(crate::i18n::t("chat:providerModelPicker_signIn")),
+                        ),
                 );
             }
             inbox_pane = inbox_pane.child(page);
@@ -3241,8 +3379,16 @@ impl Native {
                                 crate::rtl::h_flex_dir()
                                     .mt(px(6.))
                                     .gap(px(16.))
-                                    .child(div().text_size(px(13.)).child(crate::i18n::t("common:providerReviewUpdates")))
-                                    .child(div().text_size(px(13.)).child(crate::i18n::t("common:providerUpdateAll"))),
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .child(crate::i18n::t("common:providerReviewUpdates")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .child(crate::i18n::t("common:providerUpdateAll")),
+                                    ),
                             ),
                     )
                     .child(
@@ -3577,8 +3723,8 @@ impl Native {
                         .checked(fast_on)
                         .on_click(move |_, _w, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.fast_mode = !this.fast_mode;
-                                cx.notify();
+                                let next = !this.fast_mode;
+                                this.commit_fast_mode(next, cx);
                             });
                         }),
                 )
@@ -3657,7 +3803,9 @@ impl Native {
                             PopupMenuItem::element(move |_, _| {
                                 v_flex()
                                     .gap_0p5()
-                                    .child(div().text_size(px(13.)).child(crate::i18n::t_text(label)))
+                                    .child(
+                                        div().text_size(px(13.)).child(crate::i18n::t_text(label)),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.))
@@ -3741,27 +3889,25 @@ impl Native {
         // Upstream: a thread chip shows the effort only when the thread's
         // modelSelection pins one in its options; drafts always reflect the
         // picker slider.
-        let chip_effort: Option<usize> = if in_thread {
-            let options = get(get(thread_v, "modelSelection"), "options");
-            let eff = {
-                let effort = str_at(options, "effort");
-                if effort.is_empty() {
-                    str_at(options, "reasoningEffort")
-                } else {
-                    effort
-                }
-            };
-            match eff {
-                "minimal" => Some(0),
-                "low" => Some(1),
-                "medium" => Some(2),
-                "high" => Some(3),
-                "max" => Some(4),
-                _ => None,
-            }
+        let chip_model = if in_thread {
+            str_at(get(thread_v, "modelSelection"), "model").to_string()
         } else {
-            Some(self.composer_effort_idx.min(4))
+            self.composer_model.1.clone()
         };
+        let chip_ladder = self.effort_ladder_for(&chip_provider, &chip_model);
+        let chip_effort: Option<(usize, String)> = if in_thread {
+            self.thread_effort_position(
+                &chip_ladder,
+                get(get(thread_v, "modelSelection"), "options"),
+            )
+        } else {
+            self.draft_effort_index(&chip_ladder).and_then(|index| {
+                chip_ladder
+                    .get(index)
+                    .map(|(value, _)| (index, value.clone()))
+            })
+        };
+        let effort_bars_enabled = self.setting_bool("composerEffortBars", true);
         let theme_chip = theme.clone();
         let build_model_chip =
             move |cx: &mut Context<Self>| {
@@ -3790,12 +3936,80 @@ impl Native {
                                 .text_color(fg)
                                 .child(model_label.clone()),
                         )
-                        .children(chip_effort.map(|idx| {
-                            div().text_size(px(12.)).text_color(eff_muted).child({
-                                const EFFORTS: [&str; 5] =
-                                    ["Minimal", "Low", "Medium", "High", "Max"];
-                                EFFORTS[idx].to_string()
-                            })
+                        .children(chip_effort.clone().map(|(idx, effort_value)| {
+                            if effort_bars_enabled && chip_ladder.len() >= 2 {
+                                let count = chip_ladder.len();
+                                let mut bars = crate::rtl::h_flex_dir()
+                                    .id("composer-effort-bars")
+                                    .h(px(20.))
+                                    .items_end()
+                                    .gap(px(1.))
+                                    .cursor_pointer()
+                                    .on_scroll(cx.listener(
+                                        |this, ev: &gpui::ScrollEvent, _w, cx| {
+                                            if ev.modifiers.control {
+                                                return;
+                                            }
+                                            let delta_y = match &ev.delta {
+                                                gpui::ScrollDelta::Pixels(delta) => {
+                                                    f32::from(delta.y)
+                                                }
+                                                gpui::ScrollDelta::Lines(delta) => delta.y * 16.0,
+                                            };
+                                            cx.stop_propagation();
+                                            this.wheel_composer_effort(delta_y, cx);
+                                        },
+                                    ));
+                                for i in 0..count {
+                                    let height = if count == 1 {
+                                        10.0
+                                    } else {
+                                        4.0 + (6.0 * i as f32 / (count - 1) as f32)
+                                    };
+                                    let filled = i <= idx;
+                                    bars = bars.child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("composer-effort-bar-{i}").into(),
+                                            ))
+                                            .w(px(7.))
+                                            .h_full()
+                                            .flex()
+                                            .items_end()
+                                            .justify_center()
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(
+                                                    move |this,
+                                                          _ev: &gpui::MouseDownEvent,
+                                                          _w,
+                                                          cx| {
+                                                        cx.stop_propagation();
+                                                        this.commit_effort_index(i, cx);
+                                                    },
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(3.))
+                                                    .h(px(height))
+                                                    .rounded(px(1.))
+                                                    .bg(eff_muted.opacity(if filled {
+                                                        1.0
+                                                    } else {
+                                                        0.25
+                                                    })),
+                                            ),
+                                    );
+                                }
+                                bars.into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(eff_muted)
+                                    .child(effort_label(&effort_value))
+                                    .into_any_element()
+                            }
                         }))
                         .child(
                             svg_icon(icons::CHEVRON_DOWN)
@@ -3806,17 +4020,46 @@ impl Native {
                             this.model_picker_open = !this.model_picker_open;
                             if this.model_picker_open {
                                 // Open on the tab of the current model's provider.
-                                this.model_picker_provider = this.composer_model.0.clone();
+                                let picker_detail = this.detail.clone().unwrap_or(Value::Null);
+                                let thread_provider = str_at(
+                                    get(get(&picker_detail, "thread"), "modelSelection"),
+                                    "provider",
+                                );
+                                this.model_picker_provider = if this.selected_thread.is_some()
+                                    && !thread_provider.is_empty()
+                                {
+                                    thread_provider.to_string()
+                                } else {
+                                    this.composer_model.0.clone()
+                                };
                             }
                             if this.model_picker_open && this.model_catalog.is_empty() {
                                 // Lazy-fill the catalog from the backend once per
                                 // provider; rows render when they land.
                                 if let Some(client) = ensure_client(&this.client) {
-                                    let mut out: Vec<(String, String, String)> = Vec::new();
-                                    for prov in ["codex", "devin", "devinCloud", "claudeAgent"] {
+                                    let mut out: Vec<(String, String, String, String)> = Vec::new();
+                                    this.model_efforts.clear();
+                                    let settings = client
+                                        .call("server.getSettings", json!({}))
+                                        .unwrap_or(Value::Null);
+                                    let mut targets: Vec<(&str, String)> = Vec::new();
+                                    for prov in ["codex", "devin", "devinCloud", "claudeAgent", "pi", "copilot", "commandcode", "acp"] {
+                                        targets.push((prov, prov.to_string()));
+                                        if let Some(entries) = settings.get("providerInstances").and_then(Value::as_object) {
+                                            for (instance_id, entry) in entries {
+                                                if str_at(entry, "driver") == prov
+                                                    && entry.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                                                    && instance_id != prov
+                                                {
+                                                    targets.push((prov, instance_id.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (prov, instance_id) in targets {
                                         if let Some(v) = client.call(
                                 "provider.listModels",
-                                json!({"provider": prov, "instanceId": prov, "cwd": null}),
+                                json!({"provider": prov, "instanceId": instance_id, "cwd": null}),
                             ) {
                                 let rows = v
                                     .get("models")
@@ -3831,7 +4074,52 @@ impl Native {
                                         if n.is_empty() { slug.to_string() } else { n.to_string() }
                                     };
                                     if !slug.is_empty() {
-                                        out.push((slug.to_string(), name, prov.to_string()));
+                                        let efforts = arr(&m, "supportedReasoningEfforts")
+                                            .iter()
+                                            .filter_map(|effort| {
+                                                let value = str_at(effort, "value");
+                                                if value.is_empty() {
+                                                    return None;
+                                                }
+                                                let label = {
+                                                    let explicit = str_at(effort, "label");
+                                                    if explicit.is_empty() {
+                                                        effort_label(value)
+                                                    } else {
+                                                        explicit.to_string()
+                                                    }
+                                                };
+                                                Some((value.to_string(), label))
+                                            })
+                                            .collect::<Vec<_>>();
+                                        let pairing_rows = arr(&m, "pairingVariants");
+                                        if pairing_rows.is_empty() {
+                                            this.model_efforts.insert(
+                                                model_effort_key(prov, slug),
+                                                efforts,
+                                            );
+                                            out.push((slug.to_string(), name, prov.to_string(), instance_id.clone()));
+                                        } else {
+                                            for pairing in pairing_rows {
+                                                let pair_slug = str_at(pairing, "model");
+                                                if pair_slug.is_empty() {
+                                                    continue;
+                                                }
+                                                let pair_name = {
+                                                    let compact = str_at(pairing, "compactLabel");
+                                                    if compact.is_empty() {
+                                                        str_at(pairing, "label").to_string()
+                                                    } else {
+                                                        compact.to_string()
+                                                    }
+                                                };
+                                                this.model_efforts.insert(
+                                                    model_effort_key(prov, pair_slug),
+                                                    efforts.clone(),
+                                                );
+                                                out.push((pair_slug.to_string(), pair_name, prov.to_string(), instance_id.clone()));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -4335,7 +4623,8 @@ impl Native {
                                     }
                                 }
                                 "fast" => {
-                                    this.fast_mode = !this.fast_mode;
+                                    let next = !this.fast_mode;
+                                    this.commit_fast_mode(next, cx);
                                     this.set_draft("", w, cx);
                                 }
                                 "goal" => this.insert_goal(w, cx),
@@ -4550,6 +4839,24 @@ impl Native {
                         )
                         .child(
                             div()
+                                .id(ElementId::Name(format!("queued-steer-{i}").into()))
+                                .flex_none()
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_md()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .hover(|d| d.bg(theme.secondary))
+                                .child(crate::i18n::t("chat:queuedActions_steer"))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.steer_queued(i, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
                                 .id(ElementId::Name(format!("queued-rm-{i}").into()))
                                 .flex_none()
                                 .cursor_pointer()
@@ -4575,8 +4882,10 @@ impl Native {
         if !in_thread {
             if self.project_picker_open {
                 if self.project_picker_input.is_none() {
-                    let input =
-                        cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::t("workspace:projectPicker_searchProjects")));
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(crate::i18n::t("workspace:projectPicker_searchProjects"))
+                    });
                     self.project_picker_input = Some(input);
                 }
                 let query = self
@@ -4621,12 +4930,9 @@ impl Native {
                                     cx.notify();
                                 }),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.foreground)
-                                    .child(crate::i18n::t("workspace:projectPicker_dontWorkInProject")),
-                            ),
+                            .child(div().text_size(px(12.)).text_color(theme.foreground).child(
+                                crate::i18n::t("workspace:projectPicker_dontWorkInProject"),
+                            )),
                     );
                 }
                 for p in arr(self.snapshot.as_ref().unwrap_or(&Value::Null), "projects") {
@@ -4755,38 +5061,42 @@ impl Native {
                 .unwrap_or_else(|| "Work in a project".to_string());
             // Upstream empty-landing controls tray: the workspace folder
             // chip hugs the left edge and the "Temporary" toggle the right.
-            let mut controls = crate::rtl::h_flex_dir().w_full().items_center().pb(px(4.)).child(
-                div()
-                    .id("landing-project-picker")
-                    .px_2()
-                    .py(px(4.))
-                    .rounded(px(999.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.muted))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _e, _w, cx| {
-                            this.project_picker_open = !this.project_picker_open;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        crate::rtl::h_flex_dir()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                svg_icon(icons::FOLDER)
-                                    .size(px(12.))
-                                    .text_color(theme.muted_foreground),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(chip_label),
-                            ),
-                    ),
-            );
+            let mut controls = crate::rtl::h_flex_dir()
+                .w_full()
+                .items_center()
+                .pb(px(4.))
+                .child(
+                    div()
+                        .id("landing-project-picker")
+                        .px_2()
+                        .py(px(4.))
+                        .rounded(px(999.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.muted))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _e, _w, cx| {
+                                this.project_picker_open = !this.project_picker_open;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    svg_icon(icons::FOLDER)
+                                        .size(px(12.))
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(chip_label),
+                                ),
+                        ),
+                );
             if effective_project_id.is_some() {
                 let temp_active = self.landing_temporary;
                 controls = controls.child(div().flex_1()).child(
@@ -5155,9 +5465,15 @@ impl Native {
                             let m = str_at(&st, "message").to_string();
                             if m.is_empty() {
                                 if is_err {
-                                    crate::i18n::t_with("chat:providerIsUnavailable", &[("value0", &label)])
+                                    crate::i18n::t_with(
+                                        "chat:providerIsUnavailable",
+                                        &[("value0", &label)],
+                                    )
                                 } else {
-                                    crate::i18n::t_with("chat:providerHasLimitedAvailability", &[("value0", &label)])
+                                    crate::i18n::t_with(
+                                        "chat:providerHasLimitedAvailability",
+                                        &[("value0", &label)],
+                                    )
                                 }
                             } else {
                                 m
@@ -5670,6 +5986,9 @@ impl Native {
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.split_thread = None;
                                 this.split_detail = None;
+                                if this.view_studio {
+                                    this.split_open = false;
+                                }
                                 cx.notify();
                             })),
                     );
@@ -5736,10 +6055,12 @@ impl Native {
                     list = list.child(row);
                 }
                 split_pane = split_pane.child(
-                    div()
-                        .flex_1()
-                        .overflow_y_scrollbar()
-                        .child(crate::rtl::h_flex_dir().w_full().justify_center().child(list)),
+                    div().flex_1().overflow_y_scrollbar().child(
+                        crate::rtl::h_flex_dir()
+                            .w_full()
+                            .justify_center()
+                            .child(list),
+                    ),
                 );
             }
             // Dropping a dragged sidebar thread assigns it to this pane

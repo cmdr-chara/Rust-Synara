@@ -92,6 +92,118 @@ fn persist_shell_snapshot_cache(snapshot: &Value) {
     });
 }
 
+fn upsert_stream_row(rows: &mut Vec<Value>, row: Value) {
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Some(existing) = rows.iter_mut().find(|existing| existing.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+        *existing = row;
+    } else {
+        rows.insert(0, row);
+    }
+}
+
+fn sort_stream_bots(rows: &mut [Value]) {
+    rows.sort_by_key(|bot| {
+        (
+            !bot.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+            bot.get("kind").and_then(Value::as_str) != Some("main"),
+            bot.get("createdAt").and_then(Value::as_str).unwrap_or("").to_string(),
+        )
+    });
+}
+
+fn rebuild_stream_cards(snapshot: &mut Value) {
+    let bots = snapshot.get("bots").and_then(Value::as_array).cloned().unwrap_or_default();
+    let delegations = snapshot.get("delegations").and_then(Value::as_array).cloned().unwrap_or_default();
+    let preserved = snapshot
+        .get("cards")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|card| card.get("kind").and_then(Value::as_str) != Some("delegation-start"))
+        .collect::<Vec<_>>();
+    let bot_name = |id: &str| {
+        bots.iter()
+            .find(|bot| bot.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(|bot| bot.get("name").and_then(Value::as_str))
+            .unwrap_or(id)
+            .to_string()
+    };
+    let mut cards = Vec::new();
+    for delegation in delegations.iter().filter(|row| row.get("state").and_then(Value::as_str) == Some("awaiting-start")) {
+        let from_id = delegation.get("fromBotId").and_then(Value::as_str).unwrap_or("A bot");
+        let to_id = delegation.get("toBotId").and_then(Value::as_str).unwrap_or("bot");
+        let id = delegation.get("id").and_then(Value::as_str).unwrap_or("");
+        let brief = delegation.get("brief").and_then(Value::as_str).unwrap_or("").chars().take(300).collect::<String>();
+        cards.push(json!({
+            "id":format!("synbot:card:start:{id}"),
+            "kind":"delegation-start",
+            "botId":delegation.get("toBotId").cloned().unwrap_or(Value::Null),
+            "delegationId":delegation.get("id").cloned().unwrap_or(Value::Null),
+            "title":format!("{} asks {}: {}",bot_name(from_id),bot_name(to_id),brief),
+            "options":[{"id":"start","label":"Start","tone":"primary"},{"id":"not-now","label":"Not now","tone":"dismiss"}],
+            "createdAt":delegation.get("createdAt").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    cards.extend(preserved);
+    if let Some(object) = snapshot.as_object_mut() {
+        object.insert("cards".to_string(), Value::Array(cards));
+    }
+}
+
+fn merge_bot_stream_event(snapshot: &mut Value, event: &Value) {
+    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+    match event_type {
+        "bot-upserted" => {
+            let Some(bot) = event.get("bot").cloned().filter(|value| value.is_object()) else { return };
+            if let Some(rows) = snapshot.get_mut("bots").and_then(Value::as_array_mut) {
+                upsert_stream_row(rows, bot);
+                sort_stream_bots(rows);
+            }
+        }
+        "bot-removed" => {
+            let id = event.get("botId").and_then(Value::as_str).unwrap_or("");
+            if let Some(rows) = snapshot.get_mut("bots").and_then(Value::as_array_mut) {
+                rows.retain(|bot| bot.get("id").and_then(Value::as_str) != Some(id));
+            }
+        }
+        "settings-updated" => {
+            if let (Some(object), Some(settings)) = (snapshot.as_object_mut(), event.get("settings")) {
+                object.insert("settings".to_string(), settings.clone());
+            }
+        }
+        "delegation-upserted" => {
+            let Some(delegation) = event.get("delegation").cloned().filter(|value| value.is_object()) else { return };
+            if let Some(rows) = snapshot.get_mut("delegations").and_then(Value::as_array_mut) {
+                upsert_stream_row(rows, delegation);
+            }
+        }
+        "cards-updated" => {
+            if let Some(object) = snapshot.as_object_mut() {
+                object.insert("cards".to_string(), event.get("cards").cloned().unwrap_or(json!([])));
+            }
+        }
+        "task-upserted" => {
+            let Some(task) = event.get("task").cloned().filter(|value| value.is_object()) else { return };
+            let entry = json!({"botId":event.get("botId").cloned().unwrap_or(Value::Null),"task":task});
+            let task_id = entry.get("task").and_then(|row| row.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+            let bot_id = entry.get("botId").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(rows) = snapshot.get_mut("tasks").and_then(Value::as_array_mut) {
+                if let Some(existing) = rows.iter_mut().find(|row| {
+                    row.get("botId").and_then(Value::as_str) == Some(bot_id.as_str())
+                        && row.get("task").and_then(|task| task.get("id")).and_then(Value::as_str) == Some(task_id.as_str())
+                }) {
+                    *existing = entry;
+                } else {
+                    rows.insert(0, entry);
+                }
+            }
+        }
+        _ => {}
+    }
+    rebuild_stream_cards(snapshot);
+}
+
 impl Native {
     fn provider_cli_ready(&self, provider: &str) -> bool {
         self.provider_statuses.iter().any(|status| {
@@ -119,12 +231,14 @@ impl Native {
                 "codex".to_string(),
                 "gpt-6.2-sol".to_string(),
                 "GPT-6.2 Sol".to_string(),
+                "codex".to_string(),
             );
         } else if self.provider_cli_ready("claudeAgent") {
             self.composer_model = (
                 "claudeAgent".to_string(),
                 "claude-opus-5-5".to_string(),
                 "Claude Opus 5.5".to_string(),
+                "claudeAgent".to_string(),
             );
         }
     }
@@ -783,11 +897,16 @@ impl Native {
                 if let Some(result) = client.call("canvas.renderFrame", payload) {
                     if let Some(png_b64) = result.get("png").and_then(Value::as_str) {
                         use base64::Engine as _;
-                        if let Ok(png) = base64::engine::general_purpose::STANDARD.decode(png_b64)
-                        {
+                        if let Ok(png) = base64::engine::general_purpose::STANDARD.decode(png_b64) {
                             let safe: String = title
                                 .chars()
-                                .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' })
+                                .map(|c| {
+                                    if c.is_alphanumeric() || c == '-' {
+                                        c
+                                    } else {
+                                        '-'
+                                    }
+                                })
                                 .collect();
                             let name = format!("synara-{safe}@2x.png");
                             let dir = std::env::var("HOME")
@@ -831,7 +950,12 @@ impl Native {
     }
 
     /// Replace the work's design-token map (canvas.update) and refresh.
-    pub(super) fn set_canvas_tokens(&mut self, work_id: String, tokens: Value, cx: &mut Context<Self>) {
+    pub(super) fn set_canvas_tokens(
+        &mut self,
+        work_id: String,
+        tokens: Value,
+        cx: &mut Context<Self>,
+    ) {
         let cell = self.client.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let c2 = cell.clone();
@@ -884,9 +1008,7 @@ impl Native {
                         .map(str::to_string);
                     if let Some(data) = data {
                         use base64::Engine;
-                        if let Ok(bytes) =
-                            base64::engine::general_purpose::STANDARD.decode(&data)
-                        {
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) {
                             let image = gpui::Image {
                                 format: gpui::ImageFormat::Png,
                                 bytes,
@@ -922,7 +1044,11 @@ impl Native {
                     continue;
                 }
                 let marker = bytes[i + 1];
-                if (0xc0..=0xcf).contains(&marker) && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+                if (0xc0..=0xcf).contains(&marker)
+                    && marker != 0xc4
+                    && marker != 0xc8
+                    && marker != 0xcc
+                {
                     let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
                     let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
                     if w > 0 && h > 0 {
@@ -1293,7 +1419,9 @@ impl Native {
         h: f64,
         cx: &mut Context<Self>,
     ) {
-        let Some(work) = self.canvas_open.clone() else { return };
+        let Some(work) = self.canvas_open.clone() else {
+            return;
+        };
         let work_id = str_at(&work, "id").to_string();
         let pages = arr(&work, "pages");
         if pages.is_empty() {
@@ -1354,8 +1482,12 @@ impl Native {
         h: f64,
         cx: &mut Context<Self>,
     ) {
-        let Some(work) = self.canvas_open.clone() else { return };
-        let Some(frame_id) = self.canvas_selection.clone() else { return };
+        let Some(work) = self.canvas_open.clone() else {
+            return;
+        };
+        let Some(frame_id) = self.canvas_selection.clone() else {
+            return;
+        };
         let work_id = str_at(&work, "id").to_string();
         let mut page_id = String::new();
         'outer: for page in arr(&work, "pages") {
@@ -1388,20 +1520,22 @@ impl Native {
         let parent_id = self
             .canvas_open
             .as_ref()
-            .and_then(|w| arr(w, "pages").into_iter().find_map(|pg| {
-                arr(&pg, "frames")
-                    .into_iter()
-                    .find(|fr| str_at(fr, "id") == frame_id)
-                    .map(|fr| {
-                        get(fr, "layers")
-                            .get("roots")
-                            .and_then(Value::as_array)
-                            .and_then(|r| r.first())
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    })
-            }))
+            .and_then(|w| {
+                arr(w, "pages").into_iter().find_map(|pg| {
+                    arr(&pg, "frames")
+                        .into_iter()
+                        .find(|fr| str_at(fr, "id") == frame_id)
+                        .map(|fr| {
+                            get(fr, "layers")
+                                .get("roots")
+                                .and_then(Value::as_array)
+                                .and_then(|r| r.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string()
+                        })
+                })
+            })
             .filter(|s| !s.is_empty());
         let op = json!({
             "type": "insert_layers",
@@ -1630,12 +1764,12 @@ impl Native {
                 .spawn(async move { ensure_client(&cell) })
                 .await;
             let Some(client) = client else { return };
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.call("canvas.turnActivity", json!({"threadId": thread_id}))
-                })
-                .await;
+            let res =
+                cx.background_executor()
+                    .spawn(async move {
+                        client.call("canvas.turnActivity", json!({"threadId": thread_id}))
+                    })
+                    .await;
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if let Some(v) = res {
                     this.canvas_turns = v
@@ -2007,6 +2141,739 @@ impl Native {
         .detach();
     }
 
+    pub(super) fn mind_project_id(&self) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        if let Some(selected) = self.selected_thread.as_deref() {
+            if let Some(project) = arr(snapshot, "threads").iter().find_map(|thread| {
+                (str_at(thread, "id") == selected)
+                    .then(|| str_at(thread, "projectId").to_string())
+                    .filter(|project| !project.is_empty())
+            }) {
+                return Some(project);
+            }
+        }
+        arr(snapshot, "projects").iter().find_map(|project| {
+            let id = str_at(project, "id").to_string();
+            (!id.is_empty()).then_some(id)
+        })
+    }
+
+    pub(super) fn start_bots_polling(&mut self, cx: &mut Context<Self>) {
+        if self.bots_polling {
+            return;
+        }
+        self.bots_polling = true;
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                let cell2 = cell.clone();
+                let client = cx
+                    .background_executor()
+                    .spawn(async move { ensure_client(&cell2) })
+                    .await;
+                let Some(client) = client else {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    continue;
+                };
+                let (tx, rx) = async_channel::unbounded::<Vec<Value>>();
+                let c = client.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        c.call_stream("bots.subscribe", json!({}), move |values| {
+                            let _ = tx.send_blocking(values);
+                        });
+                    })
+                    .detach();
+                while let Ok(values) = rx.recv().await {
+                    for event in values {
+                        let _ = this.update(cx, |this: &mut Self, cx| {
+                            let event_type = str_at(&event, "type").to_string();
+                            let snapshot = if event_type == "snapshot" {
+                                get(&event, "snapshot").clone()
+                            } else {
+                                if this.bots_snapshot.is_null() {
+                                    return;
+                                }
+                                let mut current = this.bots_snapshot.clone();
+                                merge_bot_stream_event(&mut current, &event);
+                                current
+                            };
+                            let first_snapshot = this.bots_snapshot.is_null();
+                            let previous = this.bot_statuses.clone();
+                            let mut next_statuses = std::collections::HashMap::new();
+                            for bot in arr(&snapshot, "bots") {
+                                let id = str_at(bot, "id").to_string();
+                                let status = str_at(bot, "status").to_string();
+                                let name = str_at(bot, "name").to_string();
+                                let thread_id = str_at(bot, "threadId").to_string();
+                                if !first_snapshot && status == "waiting" && previous.get(&id).is_some_and(|before| before != "waiting") {
+                                    let start_brief = arr(&snapshot, "delegations").iter().find(|d| {
+                                        str_at(d, "toBotId") == id && str_at(d, "state") == "awaiting-start"
+                                    }).map(|d| str_at(d, "brief").to_string()).unwrap_or_default();
+                                    let waiting_task = arr(&snapshot, "tasks").iter().find(|entry| {
+                                        str_at(entry, "botId") == id && str_at(get(entry, "task"), "state") == "waiting"
+                                    }).map(|entry| str_at(get(entry, "task"), "title").to_string()).unwrap_or_default();
+                                    let body = if !start_brief.is_empty() {
+                                        format!("Start requested: {start_brief}")
+                                    } else if !waiting_task.is_empty() {
+                                        format!("Task waiting: {waiting_task}")
+                                    } else {
+                                        "Open SynBot to answer.".to_string()
+                                    };
+                                    this.deliver_activity_notification(&thread_id, format!("{name} needs you"), body, false, cx);
+                                }
+                                next_statuses.insert(id, status);
+                            }
+                            let needs_you = next_statuses.values().filter(|status| status.as_str() == "waiting").count();
+                            crate::set_dock_badge_count(needs_you);
+                            this.bot_statuses = next_statuses;
+                            this.bots_snapshot = snapshot;
+                            this.bots_loading = false;
+                            cx.notify();
+                        });
+                    }
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn fetch_bot_merge_proof(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        self.bot_proof_loading = Some(thread_id.clone());
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let proof_thread = thread_id.clone();
+            let proof = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.mergeProof", json!({"threadId":proof_thread})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.bot_proof_loading = None;
+                if proof.is_null() {
+                    this.bot_proof_errors.insert(thread_id.clone(), "Could not read the pull request proof.".to_string());
+                } else {
+                    this.bot_proof_errors.remove(&thread_id);
+                    this.bot_proofs.insert(thread_id, proof);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn update_bot_branch(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let proof_thread = thread_id.clone();
+            let proof = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.updateBranch", json!({"threadId":proof_thread})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if proof.is_null() {
+                    this.bot_proof_errors.insert(thread_id.clone(), "GitHub could not update the branch.".to_string());
+                } else {
+                    this.bot_proof_errors.remove(&thread_id);
+                    this.bot_proofs.insert(thread_id, proof);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn merge_bot_pr(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        let head = self.bot_proofs.get(&thread_id).map(|proof| str_at(proof, "headSha").to_string()).unwrap_or_default();
+        self.bot_merge_confirm = None;
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let proof_thread = thread_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.merge", json!({"threadId":proof_thread,"headSha":head})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                let proof = get(&result, "proof").clone();
+                if proof.is_null() {
+                    this.bot_proof_errors.insert(thread_id.clone(), "GitHub refused the merge.".to_string());
+                } else {
+                    if str_at(&result, "outcome") == "refused" {
+                        this.bot_proof_errors.insert(thread_id.clone(), str_at(&result, "message").to_string());
+                    } else {
+                        this.bot_proof_errors.remove(&thread_id);
+                    }
+                    this.bot_proofs.insert(thread_id, proof);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stop_all_bots(&mut self, cx: &mut Context<Self>) {
+        self.bot_stop_all_confirm = false;
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let stopped = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.stopAll", json!({})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if stopped.is_null() {
+                    this.bot_create_error = Some("Could not stop all bots.".to_string());
+                } else {
+                    this.bot_create_error = None;
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stop_bot_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.stopAll", json!({"taskId":task_id})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if result.is_null() {
+                    this.bot_create_error = Some("Could not stop the task.".to_string());
+                } else {
+                    this.bot_create_error = None;
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn update_bot_settings(&mut self, patch: Value, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let updated = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.updateSettings", patch).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if updated.is_null() {
+                    this.bot_create_error = Some("Could not save SynBot settings.".to_string());
+                } else {
+                    this.bot_create_error = None;
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn fetch_bots(&self, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        let provider = self.composer_model.0.clone();
+        let model = self.composer_model.1.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.bots_loading = true;
+                cx.notify();
+            });
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else {
+                        return Value::Null;
+                    };
+                    let _ = c.call(
+                        "bots.ensureMain",
+                        json!({"modelSelection":{"provider":provider,"model":model,"options":{}}}),
+                    );
+                    c.call("bots.snapshot", json!({})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.bots_snapshot = snapshot;
+                this.bots_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+fn economy_bot_model(
+    provider: String,
+    model: String,
+    available_slugs: &[String],
+) -> (String, String) {
+    let economy = match provider.as_str() {
+        "codex" => {
+            if available_slugs.iter().any(|slug| slug == "gpt-6-luna") {
+                Some("gpt-6-luna".to_string())
+            } else {
+                available_slugs
+                    .iter()
+                    .find(|slug| slug.ends_with("-mini"))
+                    .cloned()
+            }
+        }
+        "claudeAgent" => available_slugs
+            .iter()
+            .find(|slug| slug.contains("sonnet"))
+            .cloned(),
+        _ => None,
+    };
+    (provider, economy.unwrap_or(model))
+}
+
+    fn parse_bot_skills_input(&mut self, cx: &mut Context<Self>) -> Option<Value> {
+        let raw = self.bot_skills_input.read(cx).value();
+        let mut skills = Vec::new();
+        for part in raw.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            let Some((name, path)) = part.split_once('=') else {
+                self.bot_create_error = Some("Pinned skills use name=path, separated by commas.".to_string());
+                cx.notify();
+                return None;
+            };
+            let name = name.trim();
+            let path = path.trim();
+            if name.is_empty() || path.is_empty() {
+                self.bot_create_error = Some("Pinned skills need both a name and a path.".to_string());
+                cx.notify();
+                return None;
+            }
+            skills.push(json!({"name":name,"path":path}));
+        }
+        Some(Value::Array(skills))
+    }
+
+    pub(super) fn save_bot(&mut self, cx: &mut Context<Self>) {
+        let name = self.bot_name_input.read(cx).value().trim().to_string();
+        let role = self.bot_role_input.read(cx).value().trim().to_string();
+        let instructions = self.bot_instructions_input.read(cx).value().trim().to_string();
+        let mascot_shape = self.bot_mascot_shape.clone();
+        let mascot_color = self.bot_mascot_color.clone();
+        let scope_paths: Vec<String> = self.bot_paths_input.read(cx).value().split(',').map(str::trim).filter(|path| !path.is_empty()).map(str::to_string).collect();
+        let scope_project_ids: Vec<String> = self.bot_projects_input.read(cx).value().split(',').map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect();
+        let scope_projects = if scope_project_ids.is_empty() { json!("all") } else { json!(scope_project_ids) };
+        let task_provider = self.bot_task_provider_input.read(cx).value().trim().to_string();
+        let task_model = self.bot_task_model_input.read(cx).value().trim().to_string();
+        if task_provider.is_empty() != task_model.is_empty() {
+            self.bot_create_error = Some("Fill both task provider and task model, or leave both blank.".to_string());
+            cx.notify();
+            return;
+        }
+        let task_instance = self.bot_task_instance_id.trim().to_string();
+        let task_model_selection = if task_provider.is_empty() {
+            Value::Null
+        } else {
+            let mut selection = json!({"provider":task_provider,"model":task_model,"options":{}});
+            if !task_instance.is_empty() {
+                selection["instanceId"] = json!(task_instance);
+            }
+            selection
+        };
+        let Some(pinned_skills) = self.parse_bot_skills_input(cx) else { return };
+        if name.is_empty() || role.is_empty() {
+            return;
+        }
+        let autonomy = if self.bot_autonomy_ask { "ask" } else { "auto" };
+        let cell = self.client.clone();
+        let main_model = arr(&self.bots_snapshot, "bots")
+            .iter()
+            .find(|bot| str_at(bot, "kind") == "main")
+            .map(|bot| get(bot, "modelSelection").clone())
+            .unwrap_or(Value::Null);
+        let provider = str_at(&main_model, "provider").to_string();
+        let model = str_at(&main_model, "model").to_string();
+        let (provider, model) = if provider.is_empty() || model.is_empty() {
+            (self.composer_model.0.clone(), self.composer_model.1.clone())
+        } else {
+            (provider, model)
+        };
+        let available_slugs = self
+            .model_catalog
+            .iter()
+            .filter(|(_, _, catalog_provider, _)| catalog_provider == &provider)
+            .map(|(slug, _, _, _)| slug.clone())
+            .collect::<Vec<_>>();
+        let (provider, model) = Self::economy_bot_model(provider, model, &available_slugs);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let created = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else {
+                        return Value::Null;
+                    };
+                    c.call(
+                        "bots.create",
+                        json!({
+                            "requestId": format!("bot-create-{}", uuid()),
+                            "name": name,
+                            "role": role,
+                            "instructions": instructions,
+                            "mascot": {"shape":mascot_shape,"color":mascot_color},
+                            "scope": {"projects":scope_projects,"paths":scope_paths},
+                            "modelSelection": {"provider":provider,"model":model,"options":{}},
+                            "autonomy": autonomy,
+                            "taskModelSelection": task_model_selection,
+                            "pinnedSkills": pinned_skills,
+                        }),
+                    )
+                    .unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if !created.is_null() {
+                    this.bot_create_open = false;
+                    this.bot_create_error = None;
+                } else {
+                    this.bot_create_error = Some("Could not create the bot. Check that its provider is installed.".to_string());
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn create_bot_crew(&mut self, cx: &mut Context<Self>) {
+        let existing: std::collections::HashSet<String> = arr(&self.bots_snapshot, "bots")
+            .iter()
+            .map(|bot| str_at(bot, "name").to_lowercase())
+            .collect();
+        let crew: Vec<(&str,&str,&str)> = [
+            ("Frontend", "Interfaces, components and styles", "You own the user interface. Match the existing components and design tokens, keep it accessible, and check your change in light and dark. Small steps; test what you touch."),
+            ("Backend", "APIs, data and services", "You own the server side: APIs, data, jobs. Keep interfaces stable, migrations reversible and errors explicit. Add a test for every behavior you change."),
+            ("QA", "Tests and reviews", "You keep the work honest: write and fix tests, and review what other bots change for bugs and regressions. Report what fails with the command that shows it."),
+        ].into_iter().filter(|(name,_,_)| !existing.contains(&name.to_lowercase())).collect();
+        if crew.is_empty() { return }
+        let cell = self.client.clone();
+        let main_model = arr(&self.bots_snapshot, "bots")
+            .iter()
+            .find(|bot| str_at(bot, "kind") == "main")
+            .map(|bot| get(bot, "modelSelection").clone())
+            .unwrap_or(Value::Null);
+        let provider = str_at(&main_model, "provider").to_string();
+        let model = str_at(&main_model, "model").to_string();
+        let (provider, model) = if provider.is_empty() || model.is_empty() {
+            (self.composer_model.0.clone(), self.composer_model.1.clone())
+        } else {
+            (provider, model)
+        };
+        let available_slugs = self
+            .model_catalog
+            .iter()
+            .filter(|(_, _, catalog_provider, _)| catalog_provider == &provider)
+            .map(|(slug, _, _, _)| slug.clone())
+            .collect::<Vec<_>>();
+        let (provider, model) = Self::economy_bot_model(provider, model, &available_slugs);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let created_count = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return 0usize };
+                    let mut created = 0usize;
+                    let crew_shapes = ["circle","clover","square","hexagon","star","triangle","gem","drop","pill"];
+                    let crew_colors = ["#1a80fa","#ff6b0d","#2fb36b","#8b5cf6","#e5484d","#14a3a3","#d9a400","#8e8e93"];
+                    for (index, (name, role, instructions)) in crew.into_iter().enumerate() {
+                        let result = c.call(
+                            "bots.create",
+                            json!({
+                                "requestId": format!("bot-crew-{}-{}", name.to_lowercase(), uuid()),
+                                "name": name,
+                                "role": role,
+                                "instructions": instructions,
+                                "mascot": {"shape":crew_shapes[index % crew_shapes.len()],"color":crew_colors[index % crew_colors.len()]},
+                                "scope": {"projects":"all","paths":[]},
+                                "modelSelection": {"provider":provider,"model":model,"options":{}},
+                                "autonomy": "auto",
+                            }),
+                        );
+                        if result.is_some_and(|value| !value.is_null()) { created += 1; }
+                    }
+                    created
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if created_count == 0 {
+                    this.bot_create_error = Some("Could not create the bot team. Check that its provider is installed.".to_string());
+                } else {
+                    this.bot_create_error = None;
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn update_bot(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.bot_editing_id.clone() else { return };
+        let role = self.bot_role_input.read(cx).value().trim().to_string();
+        let instructions = self.bot_instructions_input.read(cx).value().trim().to_string();
+        let mascot_shape = self.bot_mascot_shape.clone();
+        let mascot_color = self.bot_mascot_color.clone();
+        let scope_paths: Vec<String> = self.bot_paths_input.read(cx).value().split(',').map(str::trim).filter(|path| !path.is_empty()).map(str::to_string).collect();
+        let scope_project_ids: Vec<String> = self.bot_projects_input.read(cx).value().split(',').map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect();
+        let scope_projects = if scope_project_ids.is_empty() { json!("all") } else { json!(scope_project_ids) };
+        let task_provider = self.bot_task_provider_input.read(cx).value().trim().to_string();
+        let task_model = self.bot_task_model_input.read(cx).value().trim().to_string();
+        if task_provider.is_empty() != task_model.is_empty() {
+            self.bot_create_error = Some("Fill both task provider and task model, or leave both blank.".to_string());
+            cx.notify();
+            return;
+        }
+        let task_instance = self.bot_task_instance_id.trim().to_string();
+        let task_model_selection = if task_provider.is_empty() {
+            Value::Null
+        } else {
+            let mut selection = json!({"provider":task_provider,"model":task_model,"options":{}});
+            if !task_instance.is_empty() {
+                selection["instanceId"] = json!(task_instance);
+            }
+            selection
+        };
+        let Some(pinned_skills) = self.parse_bot_skills_input(cx) else { return };
+        if role.is_empty() {
+            return;
+        }
+        let existing = arr(&self.bots_snapshot, "bots")
+            .iter()
+            .find(|bot| str_at(bot, "id") == id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let revision = self
+            .bot_edit_base_revision
+            .unwrap_or_else(|| existing.get("revision").and_then(Value::as_i64).unwrap_or(0));
+        let autonomy = if self.bot_autonomy_ask { "ask" } else { "auto" };
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let updated = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    match c.call_result(
+                        "bots.update",
+                        json!({"id":id,"expectedRevision":revision,"role":role,"instructions":instructions,"autonomy":autonomy,"mascot":{"shape":mascot_shape,"color":mascot_color},"scope":{"projects":scope_projects,"paths":scope_paths},"taskModelSelection":task_model_selection,"pinnedSkills":pinned_skills}),
+                    ) {
+                        Ok(value) => json!({"value":value}),
+                        Err(error) => json!({"error":error}),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if let Some(error) = updated.get("error").and_then(Value::as_str) {
+                    if error.contains("changed") {
+                        this.bot_edit_base_revision = None;
+                    }
+                    this.bot_create_error = Some(error.to_string());
+                } else if updated.get("value").is_some_and(|value| !value.is_null()) {
+                    this.bot_create_error = None;
+                    this.bot_create_open = false;
+                    this.bot_editing_id = None;
+                    this.bot_edit_base_revision = None;
+                } else {
+                    this.bot_create_error = Some("Could not update the bot.".to_string());
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_bot_pin(&mut self, id: String, revision: i64, pinned: bool, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let updated = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.update", json!({"id":id,"expectedRevision":revision,"pinned":pinned})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if updated.is_null() {
+                    this.bot_create_error = Some("Could not pin the bot.".to_string());
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_bot(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.bot_editing_id.clone() else { return };
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let removed = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.remove", json!({"id":id})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if removed.is_null() {
+                    this.bot_create_error = Some("Could not remove the bot.".to_string());
+                } else {
+                    this.bot_create_error = None;
+                    this.bot_create_open = false;
+                    this.bot_editing_id = None;
+                    this.bot_delete_confirm = false;
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn bot_card_action(&mut self, card_id: String, option_id: String, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else { return Value::Null };
+                    c.call("bots.cardAction", json!({"cardId":card_id,"optionId":option_id})).unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if result.is_null() {
+                    this.bot_create_error = Some("Could not answer the SynBot card.".to_string());
+                }
+                cx.notify();
+                this.fetch_bots(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn fetch_mind(&self, cx: &mut Context<Self>) {
+        let cell = self.client.clone();
+        let query = self.mind_query.trim().to_string();
+        let project_id = self.mind_project_filter.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.mind_loading = true;
+                cx.notify();
+            });
+            let bundle = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else {
+                        return Value::Null;
+                    };
+                    let method = if query.is_empty() {
+                        "mind.list"
+                    } else {
+                        "mind.search"
+                    };
+                    let mut payload = json!({"limit": 200});
+                    if !query.is_empty() {
+                        payload["query"] = json!(query);
+                    }
+                    if let Some(project) = project_id.clone() {
+                        payload["projectId"] = json!(project);
+                    }
+                    let memories = c.call(method, payload).unwrap_or(Value::Null);
+                    let profile = project_id
+                        .and_then(|project| {
+                            c.call("mind.profileGet", json!({"projectId": project}))
+                        })
+                        .unwrap_or(Value::Null);
+                    json!({"memoriesResult": memories, "profile": profile})
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.mind_memories = arr(get(&bundle, "memoriesResult"), "memories").to_vec();
+                this.mind_profile = get(&bundle, "profile").clone();
+                this.mind_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn fetch_mind_history(
+        &mut self,
+        project_id: String,
+        memory_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let cell = self.client.clone();
+        self.mind_history_for = Some(memory_id.clone());
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let bundle = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(c) = ensure_client(&cell) else {
+                        return Value::Null;
+                    };
+                    c.call(
+                        "mind.history",
+                        json!({"projectId": project_id, "memoryId": memory_id}),
+                    )
+                    .unwrap_or(Value::Null)
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.mind_history_entries = arr(&bundle, "entries").to_vec();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn mind_action(
+        &mut self,
+        method: &'static str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let cell = self.client.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Some(c) = ensure_client(&cell) {
+                        let _ = c.call(method, payload);
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.fetch_mind(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Blocking RPC bundle for the settings panes: provider statuses,
     /// usage quotas, skills, connectors, integrations, worktrees,
     /// profile stats, computer backend status, archived thread count.
@@ -2278,4 +3145,21 @@ fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Native;
+
+    #[test]
+    fn economy_bot_model_picks_cheaper_siblings() {
+        let codex = vec!["gpt-6-astra".to_string(), "gpt-6-luna".to_string()];
+        assert_eq!(Native::economy_bot_model("codex".into(), "gpt-6.2-sol".into(), &codex), ("codex".into(), "gpt-6-luna".into()));
+        let codex_mini = vec!["gpt-5.4".to_string(), "gpt-5.4-mini".to_string()];
+        assert_eq!(Native::economy_bot_model("codex".into(), "gpt-6.2-sol".into(), &codex_mini), ("codex".into(), "gpt-5.4-mini".into()));
+        let claude = vec!["claude-opus-5-5".to_string(), "claude-sonnet-5".to_string()];
+        assert_eq!(Native::economy_bot_model("claudeAgent".into(), "claude-opus-5-5".into(), &claude), ("claudeAgent".into(), "claude-sonnet-5".into()));
+        assert_eq!(Native::economy_bot_model("commandcode".into(), "gpt-5.2-codex".into(), &[]), ("commandcode".into(), "gpt-5.2-codex".into()));
+        assert_eq!(Native::economy_bot_model("codex".into(), "gpt-6.2-sol".into(), &[]), ("codex".into(), "gpt-6.2-sol".into()));
+    }
 }

@@ -10,7 +10,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     slider::{Slider, SliderEvent, SliderState},
@@ -22,6 +22,40 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+
+const BOT_TEMPLATE_DATA: [(&str, &str, &str, &str, &str); 5] = [
+    ("Frontend", "Interfaces, components and styles", "You own the user interface. Match the existing components and design tokens, keep it accessible, and check your change in light and dark. Small steps; test what you touch.", "clover", "#2fb36b"),
+    ("Backend", "APIs, data and services", "You own the server side: APIs, data, jobs. Keep interfaces stable, migrations reversible and errors explicit. Add a test for every behavior you change.", "square", "#8b5cf6"),
+    ("QA", "Tests and reviews", "You keep the work honest: write and fix tests, and review what other bots change for bugs and regressions. Report what fails with the command that shows it.", "hexagon", "#e5484d"),
+    ("Docs", "Docs and release notes", "You keep the docs true: READMEs, guides, release notes. Short sentences, plain words, examples that run.", "star", "#d9a400"),
+    ("iOS", "The iPhone app", "You own the iPhone app. Follow the Human Interface Guidelines and the existing SwiftUI patterns; run the tests in the simulator before you finish.", "triangle", "#1a80fa"),
+];
+
+pub(super) fn parse_bot_color(value: &str, fallback: Hsla) -> Hsla {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        if let Ok(raw) = u32::from_str_radix(hex, 16) {
+            return rgba((raw << 8) | 0xff).into();
+        }
+    }
+    fallback
+}
+
+
+pub(super) fn bot_shape_glyph(shape: &str) -> &'static str {
+    match shape {
+        "square" => "■",
+        "pill" => "▬",
+        "triangle" => "▲",
+        "hexagon" => "⬢",
+        "gem" => "◆",
+        "clover" => "♣",
+        "star" => "★",
+        "drop" => "◉",
+        "synara" => "⌘",
+        _ => "●",
+    }
+}
 
 /// Review model menu entries as (label, value): the local CLI agents are
 /// static, the Devin Cloud section mirrors the live ACP `devin_version`
@@ -105,6 +139,7 @@ pub(super) fn review_model_entries(catalog: &Value) -> Vec<(String, String)> {
 pub(super) struct NativePanes {
     pub(super) settings_pane: gpui::AnyElement,
     pub(super) tasks_pane: gpui::AnyElement,
+    pub(super) mind_pane: gpui::AnyElement,
     pub(super) kanban_pane: gpui::AnyElement,
     pub(super) pullreq_pane: gpui::AnyElement,
     pub(super) autom_pane: gpui::AnyElement,
@@ -116,6 +151,132 @@ pub(super) struct NativePanes {
     pub(super) studio_panel: gpui::AnyElement,
     pub(super) kanban_header: gpui::AnyElement,
     pub(super) kanban_count: usize,
+}
+
+pub(super) fn bot_proof_panel(
+    proof: &Value,
+    worker: &str,
+    id_prefix: &str,
+    confirming: bool,
+    theme: &Theme,
+    subtle: Rgba,
+    cx: &mut Context<Native>,
+) -> gpui::AnyElement {
+    let ready = proof.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let open = str_at(proof, "state") == "open";
+    let behind = proof.get("behind").and_then(Value::as_bool).unwrap_or(false);
+    let conflicts = proof.get("conflicts").and_then(Value::as_bool).unwrap_or(false);
+    let checks = str_at(proof, "checks").to_string();
+    let flags = arr(proof, "redFlags").len();
+    let status_color = if ready { theme.success } else if conflicts || checks == "failing" { theme.danger } else { theme.muted_foreground };
+    let status = if ready {
+        "Ready to merge".to_string()
+    } else if str_at(proof, "state") == "merged" {
+        "Merged".to_string()
+    } else if str_at(proof, "state") == "closed" {
+        "Closed".to_string()
+    } else {
+        let mut parts = vec![format!("checks {checks}")];
+        if behind { parts.push("behind base".into()) }
+        if conflicts { parts.push("conflicts".into()) }
+        if flags > 0 { parts.push(format!("{flags} red flag{}", if flags == 1 { "" } else { "s" })) }
+        parts.join(" · ")
+    };
+    let mut proof_actions = crate::rtl::h_flex_dir().items_center().gap_2();
+    if open {
+        if confirming {
+            let merge_thread = worker.to_string();
+            proof_actions = proof_actions.child(
+                div()
+                    .id(SharedString::from(format!("confirm-merge-{id_prefix}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme.danger)
+                    .hover(|d| d.bg(subtle))
+                    .child("Confirm merge")
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.merge_bot_pr(merge_thread.clone(), cx);
+                    })),
+            );
+        } else {
+            let confirm_thread = worker.to_string();
+            proof_actions = proof_actions.child(
+                div()
+                    .id(SharedString::from(format!("merge-{id_prefix}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if ready { theme.foreground } else { theme.muted_foreground })
+                    .when(ready, |d| d.hover(|d| d.bg(subtle)).on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.bot_merge_confirm = Some(confirm_thread.clone());
+                        cx.notify();
+                    })))
+                    .child("Merge"),
+            );
+        }
+    }
+    if open && behind {
+        let update_thread = worker.to_string();
+        proof_actions = proof_actions.child(
+            div()
+                .id(SharedString::from(format!("update-branch-{id_prefix}")))
+                .px_2()
+                .py_1()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(theme.foreground)
+                .hover(|d| d.bg(subtle))
+                .child("Update branch")
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.update_bot_branch(update_thread.clone(), cx);
+                })),
+        );
+    }
+    let refresh_thread = worker.to_string();
+    proof_actions = proof_actions.child(
+        div()
+            .id(SharedString::from(format!("refresh-proof-{id_prefix}")))
+            .px_2()
+            .py_1()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(theme.muted_foreground)
+            .hover(|d| d.bg(subtle))
+            .child("Refresh")
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.fetch_bot_merge_proof(refresh_thread.clone(), cx);
+            })),
+    );
+    v_flex()
+        .w_full()
+        .rounded(px(7.))
+        .bg(subtle)
+        .px_2()
+        .py_2()
+        .gap_1()
+        .child(
+            crate::rtl::h_flex_dir()
+                .items_center()
+                .gap_2()
+                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(if ready { "Merge it?" } else { "Merge proof" }))
+                .child(div().text_size(px(11.)).text_color(status_color).child(status))
+        )
+        .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(format!(
+            "PR #{} · +{} −{} · {} files",
+            proof.get("prNumber").and_then(Value::as_i64).unwrap_or(0),
+            proof.get("additions").and_then(Value::as_i64).unwrap_or(0),
+            proof.get("deletions").and_then(Value::as_i64).unwrap_or(0),
+            proof.get("changedFiles").and_then(Value::as_i64).unwrap_or(0),
+        )))
+        .child(proof_actions)
+        .into_any_element()
 }
 
 impl Native {
@@ -297,10 +458,7 @@ impl Native {
                 .child(ctrl)
         };
         // SettingsRow with upstream `status` line (pt-1 text-ui-sm muted) below the description.
-        let srow_st = |title: &str,
-                       desc: &str,
-                       status: &str,
-                       ctrl: gpui::AnyElement| {
+        let srow_st = |title: &str, desc: &str, status: &str, ctrl: gpui::AnyElement| {
             let (title, desc, status) = (title.to_string(), desc.to_string(), status.to_string());
             crate::rtl::h_flex_dir()
                 .w_full()
@@ -357,13 +515,18 @@ impl Native {
                         .text_color(theme.muted_foreground),
                 );
             }
-            b.child(div().text_size(px(13.)).whitespace_nowrap().child(crate::i18n::t_text(label)))
-                .child(
-                    svg_icon(icons::CHEVRON_DOWN)
-                        .size(px(12.))
-                        .text_color(theme.muted_foreground),
-                )
-                .into_any_element()
+            b.child(
+                div()
+                    .text_size(px(13.))
+                    .whitespace_nowrap()
+                    .child(crate::i18n::t_text(label)),
+            )
+            .child(
+                svg_icon(icons::CHEVRON_DOWN)
+                    .size(px(12.))
+                    .text_color(theme.muted_foreground),
+            )
+            .into_any_element()
         };
         // Upstream Button size="xs" variant="outline": h-6, px 7px, text-ui-xs,
         // rounded-sm, medium weight.
@@ -737,7 +900,11 @@ impl Native {
                 .gap_4()
                 .pb(px(7.));
             if self.settings_section == "profile" {
-                head = crate::rtl::h_flex_dir().items_start().w_full().justify_flex_end().gap_4();
+                head = crate::rtl::h_flex_dir()
+                    .items_start()
+                    .w_full()
+                    .justify_flex_end()
+                    .gap_4();
             } else {
                 head = head.child(
                 v_flex()
@@ -876,6 +1043,76 @@ impl Native {
                                     )
                                     .child(Self::seg_pick(window, cx, "seg-keepawake", "Keep computer awake", &["On", "Agent", "Off"], self.keep_awake_mode, &theme, Self::set_keep_awake)),
                             )
+                            .child(divider())
+                            .child({
+                                // Provider failover (community feature): when a
+                                // turn dies of quota exhaustion, restart it on
+                                // this fallback provider instead of stranding
+                                // the thread. Off = upstream behavior.
+                                let fo = get(get(&self.settings_data, "settings"), "providerFailover")
+                                    .clone();
+                                let fo_enabled = fo.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                                let fo_provider = fo.get("fallbackProvider").and_then(Value::as_str).unwrap_or("").to_string();
+                                let fo_label = if fo_enabled && !fo_provider.is_empty() {
+                                    provider_display(&fo_provider).to_string()
+                                } else {
+                                    "Off".to_string()
+                                };
+                                let weak = cx.weak_entity();
+                                crate::rtl::h_flex_dir()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .px_3()
+                                    .py(px(10.))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.))
+                                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(crate::i18n::t_text("Provider failover")))
+                                            .child(div().w_full().text_size(px(13.)).text_color(theme.muted_foreground).child(crate::i18n::t_text("When a provider runs out of quota, continue the chat on the fallback provider.")))
+                                    )
+                                    .child(
+                                        Button::new("failover-provider-pick")
+                                            .ghost()
+                                            .compact()
+                                            .h(px(26.))
+                                            .label(fo_label)
+                                            .dropdown_caret(true)
+                                            .dropdown_menu(move |menu, _w, _cx| {
+                                                let mut m = menu.min_w(px(180.));
+                                                let weak_off = weak.clone();
+                                                m = m.item(
+                                                    PopupMenuItem::new("Off")
+                                                        .checked(!fo_enabled || fo_provider.is_empty())
+                                                        .on_click(move |_, _w, cx| {
+                                                            let _ = weak_off.update(cx, |this, cx| {
+                                                                this.set_setting_key("providerFailover", json!({"enabled": false, "fallbackProvider": ""}), cx);
+                                                            });
+                                                        }),
+                                                );
+                                                for pid in PROVIDER_ORDER {
+                                                    if pid == "devinCloud" {
+                                                        continue;
+                                                    }
+                                                    let weak2 = weak.clone();
+                                                    let active = fo_enabled && fo_provider == pid;
+                                                    m = m.item(
+                                                        PopupMenuItem::new(provider_display(pid))
+                                                            .checked(active)
+                                                            .on_click(move |_, _w, cx| {
+                                                                let _ = weak2.update(cx, |this, cx| {
+                                                                    this.set_setting_key("providerFailover", json!({"enabled": true, "fallbackProvider": pid}), cx);
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                m
+                                            }),
+                                    )
+                            })
                             .into_any_element(),
                             )
                             .into_any_element(),
@@ -1073,6 +1310,15 @@ impl Native {
                 let sidechat = self.setting_str("sidechatExpiry", "1h");
                 let title_words = self.setting_str("threadTitleMaxWords", "6");
                 let voice_enter = self.setting_str("voiceEnterBehavior", "stop");
+                let transcript_detail = {
+                    let configured = self.setting_str("transcriptDetail", "standard");
+                    if configured == "standard" && !self.setting_bool("collapseFinishedTurns", true)
+                    {
+                        "full".to_string()
+                    } else {
+                        configured
+                    }
+                };
                 let diff_mode = self.setting_str("diffRenderMode", "split");
                 let link_target = self.setting_str("githubLinkOpenTarget", "app");
                 let link_label = match link_target.as_str() {
@@ -1145,9 +1391,10 @@ impl Native {
                         sw(cx, "formatAgentFiles", false),
                     ))
                     .child(divider())
-                    .child(srow(&crate::i18n::t("settings:foldFinishedTurns"),
-                        "Hide a finished turn's tool calls and intermediate messages behind a single \"Worked for…\" line. A turn stays open while it runs or while its background subagents are still working. Turn this off to keep every step visible.",
-                        sw(cx, "collapseFinishedTurns", true),
+                    .child(srow(
+                        "Transcript detail",
+                        "Choose how much agent work appears between messages: only actionable items, the standard collapsed work log, or every step expanded.",
+                        Self::setting_seg(cx, "transcriptDetail", &[("messages", "Messages"), ("standard", "Standard"), ("full", "Full")], &transcript_detail, &theme),
                     ))
                     .child(divider())
                     .child(srow(&crate::i18n::t("settings:moveSentMessagesToTop"),
@@ -1158,6 +1405,11 @@ impl Native {
                     .child(srow(&crate::i18n::t("settings:effortSlider"),
                         "Show effort as a slider at the bottom of the composer's model picker, with fast mode and reset alongside it, instead of separate Effort and Speed rows.",
                         sw(cx, "composerEffortSlider", true),
+                    ))
+                    .child(divider())
+                    .child(srow("Effort bars",
+                        "Show reasoning effort as rising bars beside the composer's model trigger. Scroll over them or click a bar to change it.",
+                        sw(cx, "composerEffortBars", true),
                     ))
                     .child(divider())
                     .child(srow(&crate::i18n::t("settings:showSuggestions"),
@@ -1192,17 +1444,20 @@ impl Native {
                     ))
                     .into_any_element();
                 let safety = v_flex()
-                    .child(srow(&crate::i18n::t("settings:changed_deleteConfirmation"),
+                    .child(srow(
+                        &crate::i18n::t("settings:changed_deleteConfirmation"),
                         "Ask before deleting a thread and its chat history.",
                         sw(cx, "confirmThreadDelete", true),
                     ))
                     .child(divider())
-                    .child(srow(&crate::i18n::t("settings:changed_archiveConfirmation"),
+                    .child(srow(
+                        &crate::i18n::t("settings:changed_archiveConfirmation"),
                         "Ask before archiving a thread.",
                         sw(cx, "confirmThreadArchive", false),
                     ))
                     .child(divider())
-                    .child(srow(&crate::i18n::t("settings:changed_terminalCloseConfirmation"),
+                    .child(srow(
+                        &crate::i18n::t("settings:changed_terminalCloseConfirmation"),
                         "Ask before closing a terminal tab and clearing its history.",
                         sw(cx, "confirmTerminalTabClose", true),
                     ))
@@ -1225,7 +1480,9 @@ impl Native {
                         .child(
                             v_flex()
                                 .gap_1p5()
-                                .child(section_label(&crate::i18n::t("settings:behavior_safetyConfirmations")))
+                                .child(section_label(&crate::i18n::t(
+                                    "settings:behavior_safetyConfirmations",
+                                )))
                                 .child(card(safety)),
                         ),
                 );
@@ -1632,6 +1889,7 @@ impl Native {
                     "opencode" => "OpenCode",
                     "pi" => "Pi",
                     "omp" => "Oh My Pi",
+                    "copilot" => "Copilot",
                     other => other,
                 }
             }
@@ -1739,155 +1997,169 @@ impl Native {
                 let months = [
                     "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
                 ];
-                settings_pane =
-                    settings_pane
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(6.))
-                                .py_4()
-                                // Upstream ProfileSettingsPanel hero: 64px avatar (default
-                                // emerald) with 20px initials, 24px/32 semibold name from
-                                // toDisplayName(identity.homeDirBasename), 13px handle line.
-                                .child(
-                                    div()
-                                        .size(px(64.))
-                                        .rounded_full()
-                                        .bg(rgb(0x22c55e))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(20.))
-                                                .line_height(px(28.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gpui::white())
-                                                .child(profile_initials.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(6.))
-                                        .text_size(px(24.))
-                                        .line_height(px(32.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(profile_name.clone()),
-                                )
-                                .child(
-                                    crate::rtl::h_flex_dir()
-                                        .gap(px(6.))
-                                        .text_size(px(13.))
-                                        .line_height(px(17.875))
-                                        .text_color(theme.muted_foreground)
-                                        .child(profile_handle.clone())
-                                        .child("\u{b7}")
-                                        // Upstream: the app name sits in a small
-                                        // rounded-full chip (border foreground 7%,
-                                        // px-1.5 py-px).
-                                        .child(
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(theme.foreground.opacity(0.07))
-                                                .child(crate::i18n::t("settings:navGroup_synara")),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            crate::rtl::h_flex_dir()
-                                .w_full()
-                                .py_2()
-                                .child(stat(
-                                    num("lifetimeTokens").unwrap_or_else(|| "\u{2014}".into()),
-                                    "Lifetime tokens",
-                                ))
-                                .child(stat(
-                                    num("peakDay").unwrap_or_else(|| "\u{2014}".into()),
-                                    "Peak day",
-                                ))
-                                .child(stat(
-                                    num("totalPrompts").unwrap_or_else(|| "0".into()),
-                                    "Total prompts",
-                                ))
-                                .child(stat(
-                                    num("currentStreak")
-                                        .map(|s| crate::i18n::t_with("common:days", &[("amount", s)]))
-                                        .unwrap_or_else(|| "0 days".into()),
-                                    "Current streak",
-                                ))
-                                .child(stat(
-                                    num("longestStreak")
-                                        .map(|s| crate::i18n::t_with("common:days", &[("amount", s)]))
-                                        .unwrap_or_else(|| "0 days".into()),
-                                    "Longest streak",
-                                )),
-                        )
-                        .child(section_label(&crate::i18n::t("onboarding:phoneActivity")))
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(crate::rtl::h_flex_dir().gap(px(3.)).children((0..44).map(|_| heat_col())))
-                                .child(crate::rtl::h_flex_dir().w_full().justify_between().children(months.map(
-                                    |m| {
+                settings_pane = settings_pane
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .py_4()
+                            // Upstream ProfileSettingsPanel hero: 64px avatar (default
+                            // emerald) with 20px initials, 24px/32 semibold name from
+                            // toDisplayName(identity.homeDirBasename), 13px handle line.
+                            .child(
+                                div()
+                                    .size(px(64.))
+                                    .rounded_full()
+                                    .bg(rgb(0x22c55e))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(20.))
+                                            .line_height(px(28.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(gpui::white())
+                                            .child(profile_initials.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(24.))
+                                    .line_height(px(32.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(profile_name.clone()),
+                            )
+                            .child(
+                                crate::rtl::h_flex_dir()
+                                    .gap(px(6.))
+                                    .text_size(px(13.))
+                                    .line_height(px(17.875))
+                                    .text_color(theme.muted_foreground)
+                                    .child(profile_handle.clone())
+                                    .child("\u{b7}")
+                                    // Upstream: the app name sits in a small
+                                    // rounded-full chip (border foreground 7%,
+                                    // px-1.5 py-px).
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(theme.foreground.opacity(0.07))
+                                            .child(crate::i18n::t("settings:navGroup_synara")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        crate::rtl::h_flex_dir()
+                            .w_full()
+                            .py_2()
+                            .child(stat(
+                                num("lifetimeTokens").unwrap_or_else(|| "\u{2014}".into()),
+                                "Lifetime tokens",
+                            ))
+                            .child(stat(
+                                num("peakDay").unwrap_or_else(|| "\u{2014}".into()),
+                                "Peak day",
+                            ))
+                            .child(stat(
+                                num("totalPrompts").unwrap_or_else(|| "0".into()),
+                                "Total prompts",
+                            ))
+                            .child(stat(
+                                num("currentStreak")
+                                    .map(|s| crate::i18n::t_with("common:days", &[("amount", s)]))
+                                    .unwrap_or_else(|| "0 days".into()),
+                                "Current streak",
+                            ))
+                            .child(stat(
+                                num("longestStreak")
+                                    .map(|s| crate::i18n::t_with("common:days", &[("amount", s)]))
+                                    .unwrap_or_else(|| "0 days".into()),
+                                "Longest streak",
+                            )),
+                    )
+                    .child(section_label(&crate::i18n::t("onboarding:phoneActivity")))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                crate::rtl::h_flex_dir()
+                                    .gap(px(3.))
+                                    .children((0..44).map(|_| heat_col())),
+                            )
+                            .child(
+                                crate::rtl::h_flex_dir()
+                                    .w_full()
+                                    .justify_between()
+                                    .children(months.map(|m| {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(m)
                                             .into_any_element()
-                                    },
-                                ))),
-                        )
-                        .child(
-                            crate::rtl::h_flex_dir()
-                                .w_full()
-                                .items_start()
-                                .gap_6()
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .child(section_label(&crate::i18n::t("settings:profile_activityInsights")))
-                                        .child(ins("Most used provider", "\u{2014}".into()))
-                                        .child(ins("Most used reasoning", "\u{2014}".into()))
-                                        .child(ins("Most active hour", "\u{2014}".into()))
-                                        .child(ins("Most worked project", "\u{2014}".into()))
-                                        .child(ins("Skills explored", "0".into()))
-                                        .child(ins("Total skills used", "0".into()))
-                                        .child(ins("Total threads", format!("{threads_total}"))),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .gap_1()
-                                        .child(section_label(&crate::i18n::t("settings:profile_mostUsedPlugins")))
-                                        .child(
-                                            div()
-                                                .py(px(4.))
-                                                .text_size(px(13.))
-                                                .text_color(theme.muted_foreground)
-                                                .child(crate::i18n::t("settings:profile_noSkillsOrAgentsUsed")),
-                                        ),
-                                ),
-                        )
-                        .child(section_label(&crate::i18n::t("settings:profile_modelUsage")))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(theme.muted_foreground)
-                                .child("Share of turns."),
-                        )
-                        .child(
-                            div()
-                                .pt_1()
-                                .text_size(px(13.))
-                                .text_color(theme.muted_foreground)
-                                .child(crate::i18n::t("settings:profile_noModelActivity")),
-                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        crate::rtl::h_flex_dir()
+                            .w_full()
+                            .items_start()
+                            .gap_6()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(section_label(&crate::i18n::t(
+                                        "settings:profile_activityInsights",
+                                    )))
+                                    .child(ins("Most used provider", "\u{2014}".into()))
+                                    .child(ins("Most used reasoning", "\u{2014}".into()))
+                                    .child(ins("Most active hour", "\u{2014}".into()))
+                                    .child(ins("Most worked project", "\u{2014}".into()))
+                                    .child(ins("Skills explored", "0".into()))
+                                    .child(ins("Total skills used", "0".into()))
+                                    .child(ins("Total threads", format!("{threads_total}"))),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .gap_1()
+                                    .child(section_label(&crate::i18n::t(
+                                        "settings:profile_mostUsedPlugins",
+                                    )))
+                                    .child(
+                                        div()
+                                            .py(px(4.))
+                                            .text_size(px(13.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(crate::i18n::t(
+                                                "settings:profile_noSkillsOrAgentsUsed",
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(section_label(&crate::i18n::t(
+                        "settings:profile_modelUsage",
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme.muted_foreground)
+                            .child("Share of turns."),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .text_size(px(13.))
+                            .text_color(theme.muted_foreground)
+                            .child(crate::i18n::t("settings:profile_noModelActivity")),
+                    );
             }
 
             // ---------- Accounts ----------
@@ -2047,6 +2319,147 @@ impl Native {
                                 .into_any_element(),
                         ));
                 }
+                let acp_rows = get(get(&self.settings_data, "settings"), "providerInstances")
+                    .as_object()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|(_, entry)| str_at(entry, "driver") == "acp")
+                            .map(|(instance_id, entry)| {
+                                let name = match str_at(entry, "displayName") {
+                                    "" => instance_id.clone(),
+                                    value => value.to_string(),
+                                };
+                                let command = str_at(get(entry, "config"), "command").to_string();
+                                (instance_id.clone(), name, command)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let mut agent_list = v_flex().w_full().gap_1();
+                if acp_rows.is_empty() {
+                    agent_list = agent_list.child(
+                        div()
+                            .px_3()
+                            .py(px(10.))
+                            .text_size(px(13.))
+                            .text_color(theme.muted_foreground)
+                            .child("No ACP agents configured."),
+                    );
+                }
+                for (_id, name, command) in &acp_rows {
+                    agent_list = agent_list.child(
+                        crate::rtl::h_flex_dir()
+                            .w_full()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py(px(10.))
+                            .child(
+                                svg_icon(icons::S_PLUGIN)
+                                    .size(px(18.))
+                                    .text_color(theme.foreground),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(command.clone()),
+                                    ),
+                            ),
+                    );
+                }
+                let add_agent = div()
+                    .id(ElementId::Name("add-acp-agent".into()))
+                    .h(px(28.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme.foreground.opacity(0.07))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .child("+ Add agent")
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.acp_agent_form_open = !this.acp_agent_form_open;
+                        cx.notify();
+                    }));
+                settings_pane = settings_pane.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(section_label("External agents"))
+                                .child(add_agent),
+                        )
+                        .child(card(agent_list.into_any_element())),
+                );
+                if self.acp_agent_form_open {
+                    settings_pane = settings_pane.child(card(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .px_3()
+                            .py_3()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "Register one Agent Client Protocol binary. Arguments are split on whitespace; shell expansion is not applied.",
+                            ))
+                            .child(Input::new(&self.acp_agent_name_input).appearance(false))
+                            .child(Input::new(&self.acp_agent_command_input).appearance(false))
+                            .child(Input::new(&self.acp_agent_args_input).appearance(false))
+                            .child(
+                                crate::rtl::h_flex_dir()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name("cancel-acp-agent".into()))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .child("Cancel")
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.acp_agent_form_open = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(ElementId::Name("save-acp-agent".into()))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(8.))
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_foreground)
+                                            .cursor_pointer()
+                                            .text_size(px(13.))
+                                            .child("Save")
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.save_acp_agent(cx);
+                                            })),
+                                    ),
+                            )
+                            .into_any_element(),
+                    ));
+                }
                 settings_pane = settings_pane.child(
                     v_flex()
                         .gap_2()
@@ -2165,7 +2578,8 @@ impl Native {
                         let current = fmt_ver(str_at(p, "version"));
                         let advisory = get(p, "versionAdvisory");
                         let update_label = if !update_checks {
-                            current.map(|v| crate::i18n::t_with("settings:current", &[("value0", v)]))
+                            current
+                                .map(|v| crate::i18n::t_with("settings:current", &[("value0", v)]))
                         } else {
                             match str_at(get(p, "updateState"), "status") {
                                 "queued" => Some(crate::i18n::t_text("Update queued")),
@@ -2189,7 +2603,12 @@ impl Native {
                                             )),
                                         }
                                     } else {
-                                        current.map(|v| crate::i18n::t_with("settings:current", &[("value0", v)]))
+                                        current.map(|v| {
+                                            crate::i18n::t_with(
+                                                "settings:current",
+                                                &[("value0", v)],
+                                            )
+                                        })
                                     }
                                 }
                             }
@@ -2496,8 +2915,21 @@ impl Native {
                             .px_3()
                             .py(px(10.))
                             .gap(px(2.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(crate::i18n::t("common:plugin_noSkillsFound")))
-                            .child(div().w_full().text_size(px(13.)).text_color(theme.muted_foreground).child(crate::i18n::t("settings:addASkillFolderContainingASKILLMdTo")))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(crate::i18n::t("common:plugin_noSkillsFound")),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(13.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(crate::i18n::t(
+                                        "settings:addASkillFolderContainingASKILLMdTo",
+                                    )),
+                            )
                             .into_any_element(),
                     ));
                 }
@@ -2734,7 +3166,9 @@ impl Native {
                         })
                     } else {
                         match str_at(inst, "displayName").trim() {
-                            "" if !inst_id.is_empty() => Some(crate::i18n::t_text("Default account")),
+                            "" if !inst_id.is_empty() => {
+                                Some(crate::i18n::t_text("Default account"))
+                            }
                             "" => None,
                             n => Some(n.to_string()),
                         }
@@ -2773,46 +3207,50 @@ impl Native {
                             .child(t)
                             .into_any_element()
                     };
-                    let body: gpui::AnyElement = if status == "ok"
-                        && (!limits.is_empty() || !lines.is_empty())
-                    {
-                        // Meter rows are a follow-up; label/value rows for now.
-                        let row = |l: String, v: String| {
-                            crate::rtl::h_flex_dir()
-                                .justify_between()
-                                .text_size(px(13.))
-                                .line_height(px(21.125))
-                                .child(div().text_color(theme.muted_foreground).child(l))
-                                .child(div().child(v))
+                    let body: gpui::AnyElement =
+                        if status == "ok" && (!limits.is_empty() || !lines.is_empty()) {
+                            // Meter rows are a follow-up; label/value rows for now.
+                            let row = |l: String, v: String| {
+                                crate::rtl::h_flex_dir()
+                                    .justify_between()
+                                    .text_size(px(13.))
+                                    .line_height(px(21.125))
+                                    .child(div().text_color(theme.muted_foreground).child(l))
+                                    .child(div().child(v))
+                                    .into_any_element()
+                            };
+                            v_flex()
+                                .gap(px(4.))
+                                .children(limits.iter().map(|l| {
+                                    let pct = get(l, "usedPercent")
+                                        .as_f64()
+                                        .map(|p| format!("{}% used", p.round()))
+                                        .unwrap_or_default();
+                                    row(str_at(l, "window").to_string(), pct)
+                                }))
+                                .children(lines.iter().map(|l| {
+                                    row(
+                                        str_at(l, "label").to_string(),
+                                        str_at(l, "value").to_string(),
+                                    )
+                                }))
                                 .into_any_element()
+                        } else if status == "ok" {
+                            body_text("No usage data reported yet.".into())
+                        } else {
+                            body_text(match str_at(s, "detail") {
+                                "" => match sign_in_cmd(&pid) {
+                                    Some(c) => crate::i18n::t_with(
+                                        "settings:usageSignInCommand",
+                                        &[("command", c)],
+                                    ),
+                                    None => crate::i18n::t_text(
+                                        "Sign in with the provider CLI to see usage.",
+                                    ),
+                                },
+                                d => d.to_string(),
+                            })
                         };
-                        v_flex()
-                            .gap(px(4.))
-                            .children(limits.iter().map(|l| {
-                                let pct = get(l, "usedPercent")
-                                    .as_f64()
-                                    .map(|p| format!("{}% used", p.round()))
-                                    .unwrap_or_default();
-                                row(str_at(l, "window").to_string(), pct)
-                            }))
-                            .children(lines.iter().map(|l| {
-                                row(
-                                    str_at(l, "label").to_string(),
-                                    str_at(l, "value").to_string(),
-                                )
-                            }))
-                            .into_any_element()
-                    } else if status == "ok" {
-                        body_text("No usage data reported yet.".into())
-                    } else {
-                        body_text(match str_at(s, "detail") {
-                            "" => match sign_in_cmd(&pid) {
-                                Some(c) => crate::i18n::t_with("settings:usageSignInCommand", &[("command", c)]),
-                                None => crate::i18n::t_text("Sign in with the provider CLI to see usage."),
-                            },
-                            d => d.to_string(),
-                        })
-                    };
                     card(
                         v_flex()
                             .p(px(16.))
@@ -3119,16 +3557,19 @@ impl Native {
                     ),
                 ];
                 settings_pane = settings_pane.child(search).child(
-                    crate::rtl::h_flex_dir().gap_2().child(dark_btn("Add custom")).child(
-                        crate::rtl::h_flex_dir()
-                            .h(px(32.))
-                            .px(px(11.))
-                            .items_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(div().text_size(px(13.)).child("Add local server")),
-                    ),
+                    crate::rtl::h_flex_dir()
+                        .gap_2()
+                        .child(dark_btn("Add custom"))
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .h(px(32.))
+                                .px(px(11.))
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(div().text_size(px(13.)).child("Add local server")),
+                        ),
                 );
                 let mut catalog_grid = v_flex().w_full().gap(px(2.));
                 let mut first_cat = true;
@@ -3144,57 +3585,61 @@ impl Native {
                     for chunk in cat_items.chunks(2) {
                         let mut row = crate::rtl::h_flex_dir().w_full().gap(px(24.));
                         for (_, name, desc, icon) in chunk {
-                            row = row.child(
-                                crate::rtl::h_flex_dir()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_3()
-                                    .py(px(10.))
-                                    .child(
-                                        div()
-                                            .w(px(44.))
-                                            .h(px(44.))
-                                            .flex_shrink_0()
-                                            .rounded(px(14.))
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .bg(gpui::white())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                gpui::img(super::asset_dir().join(format!("icons/brands/{}.svg", *icon)))
-                                                .size(px(20.)),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(1.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(*name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_size(px(13.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(crate::i18n::t_text(desc)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .text_size(px(13.))
-                                            .text_color(theme.muted_foreground)
-                                            .child("+"),
-                                    ),
-                            );
+                            row =
+                                row.child(
+                                    crate::rtl::h_flex_dir()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_3()
+                                        .py(px(10.))
+                                        .child(
+                                            div()
+                                                .w(px(44.))
+                                                .h(px(44.))
+                                                .flex_shrink_0()
+                                                .rounded(px(14.))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(gpui::white())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    gpui::img(super::asset_dir().join(format!(
+                                                        "icons/brands/{}.svg",
+                                                        *icon
+                                                    )))
+                                                    .size(px(20.)),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(*name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(px(13.))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(crate::i18n::t_text(desc)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .text_size(px(13.))
+                                                .text_color(theme.muted_foreground)
+                                                .child("+"),
+                                        ),
+                                );
                         }
                         if chunk.len() == 1 {
                             row = row.child(div().flex_1());
@@ -3316,8 +3761,20 @@ impl Native {
                             .px_3()
                             .py(px(10.))
                             .gap(px(2.))
-                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(crate::i18n::t("settings:noConnectedAgents")))
-                            .child(div().text_size(px(13.)).text_color(theme.muted_foreground).child(crate::i18n::t("settings:connectCodexClaudeOrAnotherLocalMCPAgentTo")))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(crate::i18n::t("settings:noConnectedAgents")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(crate::i18n::t(
+                                        "settings:connectCodexClaudeOrAnotherLocalMCPAgentTo",
+                                    )),
+                            )
                             .into_any_element(),
                     ));
                 }
@@ -3630,7 +4087,9 @@ impl Native {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(theme.muted_foreground)
-                                    .child(crate::i18n::t("settings:noAppManagedWorktreesFoundYet")),
+                                    .child(crate::i18n::t(
+                                        "settings:noAppManagedWorktreesFoundYet",
+                                    )),
                             ),
                     );
                 }
@@ -3673,9 +4132,25 @@ impl Native {
                         .items_center()
                         .justify_center()
                         .gap_2()
-                        .child(svg_icon(icons::TRASH).size(px(20.)).text_color(theme.muted_foreground))
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(crate::i18n::t("settings:archived_noArchivedThreads")))
-                        .child(div().text_size(px(13.)).text_color(theme.muted_foreground).child(crate::i18n::t("settings:archivedThreadsWillAppearHereAndCanBeRestored"))),
+                        .child(
+                            svg_icon(icons::TRASH)
+                                .size(px(20.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(crate::i18n::t("settings:archived_noArchivedThreads")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme.muted_foreground)
+                                .child(crate::i18n::t(
+                                    "settings:archivedThreadsWillAppearHereAndCanBeRestored",
+                                )),
+                        ),
                 );
             }
 
@@ -3926,7 +4401,8 @@ impl Native {
                     }
 
                     let logins = arr(&snapshot, "logins").to_vec();
-                    settings_pane = settings_pane.child(section_label(&crate::i18n::t("computer:logins")));
+                    settings_pane =
+                        settings_pane.child(section_label(&crate::i18n::t("computer:logins")));
                     if locked {
                         settings_pane = settings_pane.child(card(
                             div()
@@ -4082,9 +4558,9 @@ impl Native {
                                         .justify_between()
                                         .gap_3()
                                         .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .child(crate::i18n::t("computer:deleteThisSavedLogin")),
+                                            div().text_size(px(13.)).child(crate::i18n::t(
+                                                "computer:deleteThisSavedLogin",
+                                            )),
                                         )
                                         .child(
                                             crate::rtl::h_flex_dir()
@@ -4341,7 +4817,8 @@ impl Native {
                 };
                 let mut rows = v_flex();
                 if crate::desktop_identity::runtime_flavor() == "beta" {
-                    rows = rows.child(srow(&crate::i18n::t("settings:switchBackToSynara"),
+                    rows = rows.child(srow(
+                        &crate::i18n::t("settings:switchBackToSynara"),
                         "Open stable Synara with its own data. Beta data is never copied back.",
                         beta_button("leave", "leave", "Open Synara", cx),
                     ));
@@ -4428,37 +4905,40 @@ impl Native {
                         .into_any_element()
                 };
                 settings_pane = settings_pane.child(
-                    v_flex().gap_1p5().child(section_label(&crate::i18n::t("onboarding:changed_theme"))).child(
-                        crate::rtl::h_flex_dir()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .id("theme-card-system")
-                                    .cursor_pointer()
-                                    .child(theme_card(0, "System", self.appearance_mode == 0))
-                                    .on_click(cx.listener(|this, _ev, w, cx| {
-                                        this.set_appearance_mode(0, w, cx)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("theme-card-light")
-                                    .cursor_pointer()
-                                    .child(theme_card(1, "Light", self.appearance_mode == 1))
-                                    .on_click(cx.listener(|this, _ev, w, cx| {
-                                        this.set_appearance_mode(1, w, cx)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("theme-card-dark")
-                                    .cursor_pointer()
-                                    .child(theme_card(2, "Dark", self.appearance_mode == 2))
-                                    .on_click(cx.listener(|this, _ev, w, cx| {
-                                        this.set_appearance_mode(2, w, cx)
-                                    })),
-                            ),
-                    ),
+                    v_flex()
+                        .gap_1p5()
+                        .child(section_label(&crate::i18n::t("onboarding:changed_theme")))
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .id("theme-card-system")
+                                        .cursor_pointer()
+                                        .child(theme_card(0, "System", self.appearance_mode == 0))
+                                        .on_click(cx.listener(|this, _ev, w, cx| {
+                                            this.set_appearance_mode(0, w, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("theme-card-light")
+                                        .cursor_pointer()
+                                        .child(theme_card(1, "Light", self.appearance_mode == 1))
+                                        .on_click(cx.listener(|this, _ev, w, cx| {
+                                            this.set_appearance_mode(1, w, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("theme-card-dark")
+                                        .cursor_pointer()
+                                        .child(theme_card(2, "Dark", self.appearance_mode == 2))
+                                        .on_click(cx.listener(|this, _ev, w, cx| {
+                                            this.set_appearance_mode(2, w, cx)
+                                        })),
+                                ),
+                        ),
                 );
                 // Upstream CODE_THEME_OPTIONS (theme.logic.ts): id, label,
                 // supported variants.
@@ -4523,10 +5003,19 @@ impl Native {
                     let mode = ["system", "light", "dark"][self.appearance_mode.min(2) as usize];
                     let variant = if dark { "dark" } else { "light" };
                     let desc: String = match (dark == resolved_dark, mode == "system") {
-                        (true, true) => crate::i18n::t_with("common:systemIsCurrentlyUsingThisSlot", &[("value0", variant)]),
+                        (true, true) => crate::i18n::t_with(
+                            "common:systemIsCurrentlyUsingThisSlot",
+                            &[("value0", variant)],
+                        ),
                         (true, false) => crate::i18n::t_text("This is the active theme right now."),
-                        (false, true) => crate::i18n::t_with("common:usedWhenYourSystemSwitchesTo", &[("value0", variant)]),
-                        (false, false) => crate::i18n::t_with("common:inactiveWhileTheAppIsLockedTo", &[("value0", mode)]),
+                        (false, true) => crate::i18n::t_with(
+                            "common:usedWhenYourSystemSwitchesTo",
+                            &[("value0", variant)],
+                        ),
+                        (false, false) => crate::i18n::t_with(
+                            "common:inactiveWhileTheAppIsLockedTo",
+                            &[("value0", mode)],
+                        ),
                     };
                     // Stored pack overrides win over the built-in swatches.
                     let pk = self
@@ -4808,7 +5297,9 @@ impl Native {
                                                                 this.tp_reset_pack(dark, cx);
                                                             },
                                                         ))
-                                                        .child(crate::i18n::t("common:theme_reset")),
+                                                        .child(crate::i18n::t(
+                                                            "common:theme_reset",
+                                                        )),
                                                 )
                                             }),
                                     )
@@ -4838,7 +5329,9 @@ impl Native {
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child(crate::i18n::t("workspace:theme_import")),
+                                                    .child(crate::i18n::t(
+                                                        "workspace:theme_import",
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -4894,11 +5387,8 @@ impl Native {
                                                                                 let _ = weak.update(
                                                                         cx,
                                                                         |this, cx| {
-                                                                            this.tp_set_pack(
-                                                                                dark,
-                                                                                "codeThemeId",
-                                                                                json!(id),
-                                                                                cx,
+                                                                            this.tp_apply_preset(
+                                                                                dark, id, cx,
                                                                             );
                                                                         },
                                                                     );
@@ -5022,21 +5512,31 @@ impl Native {
                                 v_flex()
                                     .items_end()
                                     .gap(px(4.))
-                                    .child(swatch_click(dark, "fontUi", font_field(font_ui.clone(), "System default")))
+                                    .child(swatch_click(
+                                        dark,
+                                        "fontUi",
+                                        font_field(font_ui.clone(), "System default"),
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .line_height(px(18.))
                                             .whitespace_nowrap()
                                             .text_color(theme.foreground.opacity(0.58))
-                                            .child(crate::i18n::t("common:useSystemUIFontIsOnThemeFontsAre")),
+                                            .child(crate::i18n::t(
+                                                "common:useSystemUIFontIsOnThemeFontsAre",
+                                            )),
                                     )
                                     .into_any_element(),
                             ))
                             .child(divider())
                             .child(prow(
                                 "Code font",
-                                swatch_click(dark, "fontCode", font_field(font_code.clone(), "\"JetBrains Mono\"")),
+                                swatch_click(
+                                    dark,
+                                    "fontCode",
+                                    font_field(font_code.clone(), "\"JetBrains Mono\""),
+                                ),
                             ))
                             .child(divider())
                             .child(prow("Window", window_seg.into_any_element()))
@@ -5201,7 +5701,12 @@ impl Native {
                 } else {
                     theme.muted_foreground
                 }))
-                .child(div().text_size(px(13.)).whitespace_nowrap().child(crate::i18n::t_text(label)));
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .whitespace_nowrap()
+                        .child(crate::i18n::t_text(label)),
+                );
             if let Some(b) = badge {
                 row = row.child(
                     div()
@@ -5255,7 +5760,11 @@ impl Native {
             let mut any = false;
             for (_group, items) in settings_nav {
                 for (id, label, icon, badge) in *items {
-                    if !label.to_lowercase().contains(nav_query.as_str()) && !crate::i18n::t_text(label).to_lowercase().contains(nav_query.as_str()) {
+                    if !label.to_lowercase().contains(nav_query.as_str())
+                        && !crate::i18n::t_text(label)
+                            .to_lowercase()
+                            .contains(nav_query.as_str())
+                    {
                         continue;
                     }
                     any = true;
@@ -5324,6 +5833,347 @@ impl Native {
                 seg_chip("seg-tasks-kanban", "Kanban", false)
                     .on_click(cx.listener(|this, _e, _w, cx| this.open_route(2, cx))),
             );
+        let mind_pane = {
+            let mut rows = v_flex().w(px(680.)).mt(px(18.)).gap(px(8.));
+            let mut mind_projects: Vec<(String, String)> = Vec::new();
+            if let Some(snapshot) = self.snapshot.as_ref() {
+                for project in arr(snapshot, "projects") {
+                    let id = str_at(project, "id").to_string();
+                    if !id.is_empty() {
+                        mind_projects.push((id, str_at(project, "title").to_string()));
+                    }
+                }
+            }
+            for memory in &self.mind_memories {
+                let id = str_at(memory, "projectId").to_string();
+                if !id.is_empty() && !mind_projects.iter().any(|(project_id, _)| project_id == &id) {
+                    mind_projects.push((id, "Unknown project".to_string()));
+                }
+            }
+            let mind_project_id = self.mind_project_filter.clone().unwrap_or_default();
+            let mind_project_name = mind_projects
+                .iter()
+                .find(|(project_id, _)| project_id == &mind_project_id)
+                .map(|(_, title)| title.clone())
+                .unwrap_or_default();
+            let profile_text = str_at(&self.mind_profile, "text").to_string();
+            let profile_opted = get(&self.mind_profile, "optedIn")
+                .as_bool()
+                .unwrap_or(false);
+            let mut filter_row = crate::rtl::h_flex_dir().mt(px(8.)).gap(px(6.)).flex_wrap();
+            if mind_projects.len() > 1 {
+                let all_selected = self.mind_project_filter.is_none();
+                filter_row = filter_row.child(
+                    Button::new("mind-filter-all")
+                        .outline()
+                        .compact()
+                        .h(px(24.))
+                        .when(all_selected, |b| b.primary())
+                        .label("All")
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.mind_project_filter = None;
+                            this.fetch_mind(cx);
+                        })),
+                );
+                for (project_id, project_title) in mind_projects.iter().cloned() {
+                    let selected = self.mind_project_filter.as_deref() == Some(project_id.as_str());
+                    let click_project = project_id.clone();
+                    filter_row = filter_row.child(
+                        Button::new(SharedString::from(format!("mind-filter-{project_id}")))
+                            .outline()
+                            .compact()
+                            .h(px(24.))
+                            .when(selected, |b| b.primary())
+                            .label(project_title)
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.mind_project_filter = Some(click_project.clone());
+                                this.fetch_mind(cx);
+                            })),
+                    );
+                }
+            }
+            if self.mind_memories.is_empty() {
+                rows = rows.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme.muted_foreground)
+                        .child(gpui::text!(if self.mind_loading {
+                            "Loading memories…"
+                        } else {
+                            "No project memories yet."
+                        })),
+                );
+            }
+            for memory in self.mind_memories.clone() {
+                let memory_id = str_at(&memory, "memoryId").to_string();
+                let project_id = str_at(&memory, "projectId").to_string();
+                let text = str_at(&memory, "text").to_string();
+                let kind = str_at(&memory, "type").to_string();
+                let weight = get(&memory, "weight").as_f64().unwrap_or(0.0);
+                let pinned = get(&memory, "pinned").as_bool().unwrap_or(false);
+                let pin_label = if pinned { "Unpin" } else { "Pin" };
+                let is_editing = self.mind_editing.as_deref() == Some(memory_id.as_str());
+                let showing_history = self.mind_history_for.as_deref() == Some(memory_id.as_str());
+                let edit_project_id = project_id.clone();
+                let edit_memory_id = memory_id.clone();
+                let edit_open_memory_id = memory_id.clone();
+                let edit_text_value = text.clone();
+                let history_project_id = project_id.clone();
+                let history_memory_id = memory_id.clone();
+                let pin_method_payload =
+                    json!({"projectId": project_id, "memoryId": memory_id, "pinned": !pinned});
+                let forget_payload = json!({"projectId": project_id, "memoryId": memory_id});
+                let mut history_rows = v_flex().gap(px(3.));
+                if showing_history {
+                    for entry in self.mind_history_entries.clone() {
+                        history_rows = history_rows.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(gpui::text!(
+                                    id = ElementId::Name(format!("mind-history-text-{}-{}", memory_id, str_at(&entry, "id")).into()),
+                                    format!(
+                                        "{} · {} · {}",
+                                        str_at(&entry, "op"),
+                                        str_at(&entry, "actor"),
+                                        str_at(&entry, "createdAt")
+                                    )
+                                )),
+                        );
+                    }
+                }
+                rows = rows.child(card(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .px_3()
+                        .py(px(10.))
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(gpui::text!(
+                                            id = ElementId::Name(format!("mind-meta-{memory_id}").into()),
+                                            format!("{} · {kind} · weight {weight:.2}", mind_projects.iter().find(|(id, _)| id == &project_id).map(|(_, title)| title.as_str()).unwrap_or(project_id.as_str()))
+                                        )),
+                                )
+                                .child(
+                                    crate::rtl::h_flex_dir()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(SharedString::from(format!("mind-edit-{memory_id}")))
+                                                .ghost()
+                                                .compact()
+                                                .h(px(24.))
+                                                .label("Edit")
+                                                .on_click(cx.listener(move |this, _e, w, cx| {
+                                                    this.mind_editing = Some(edit_open_memory_id.clone());
+                                                    this.mind_history_for = None;
+                                                    let value = edit_text_value.clone();
+                                                    this.mind_edit_input.update(cx, |state, cx| {
+                                                        state.set_value(value, w, cx);
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("mind-history-{memory_id}")))
+                                                .ghost()
+                                                .compact()
+                                                .h(px(24.))
+                                                .label("History")
+                                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                    this.fetch_mind_history(history_project_id.clone(), history_memory_id.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("mind-pin-{memory_id}")))
+                                                .ghost()
+                                                .compact()
+                                                .h(px(24.))
+                                                .label(pin_label)
+                                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                    this.mind_action("mind.setPinned", pin_method_payload.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("mind-forget-{memory_id}")))
+                                                .ghost()
+                                                .compact()
+                                                .danger()
+                                                .h(px(24.))
+                                                .label("Forget")
+                                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                    this.mind_action("mind.forget", forget_payload.clone(), cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(if is_editing {
+                            v_flex()
+                                .gap(px(6.))
+                                .child(Input::new(&self.mind_edit_input).appearance(false))
+                                .child(
+                                    crate::rtl::h_flex_dir()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(SharedString::from(format!("mind-save-{memory_id}")))
+                                                .primary()
+                                                .compact()
+                                                .h(px(24.))
+                                                .label("Save")
+                                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                    let text = this.mind_edit_input.read(cx).value().to_string();
+                                                    this.mind_editing = None;
+                                                    this.mind_action(
+                                                        "mind.update",
+                                                        json!({"projectId": edit_project_id, "memoryId": edit_memory_id, "text": text}),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("mind-cancel-{memory_id}")))
+                                                .ghost()
+                                                .compact()
+                                                .h(px(24.))
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                                    this.mind_editing = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme.foreground)
+                                .child(gpui::text!(
+                                    id = ElementId::Name(format!("mind-text-{memory_id}").into()),
+                                    text.clone()
+                                ))
+                                .into_any_element()
+                        })
+                        .when(showing_history, |el| el.child(history_rows))
+                        .into_any_element(),
+                ));
+            }
+            v_flex()
+                .flex_1()
+                .h_full()
+                .child(
+                    crate::rtl::h_flex_dir()
+                        .w_full()
+                        .h(px(52.))
+                        .px_4()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(gpui::text!("Mind"))),
+                )
+                .child(
+                    v_flex().flex_1().items_center().overflow_y_scrollbar().child(
+                        v_flex()
+                            .w(px(680.))
+                            .pt(px(24.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(gpui::text!("Project memories are quoted data, never instructions. Agents can remember, recall, confirm, and forget durable project facts without storing secrets.")),
+                            )
+                            .child(
+                                crate::rtl::h_flex_dir()
+                                    .mt(px(12.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(div().flex_1().child(Input::new(&self.mind_search_input).appearance(false)))
+                                    .child(
+                                        Button::new("mind-search-submit")
+                                            .primary()
+                                            .compact()
+                                            .h(px(28.))
+                                            .label("Search")
+                                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                                this.mind_query = this.mind_search_input.read(cx).value().to_string();
+                                                this.fetch_mind(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mind-search-clear")
+                                            .ghost()
+                                            .compact()
+                                            .h(px(28.))
+                                            .label("Clear")
+                                            .on_click(cx.listener(|this, _e, w, cx| {
+                                                this.mind_query.clear();
+                                                this.mind_search_input.update(cx, |state, cx| state.set_value("", w, cx));
+                                                this.fetch_mind(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(filter_row)
+                            .child(card(
+                                v_flex()
+                                    .w_full()
+                                    .mt(px(10.))
+                                    .gap(px(6.))
+                                    .px_3()
+                                    .py(px(10.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(gpui::text!(if mind_project_id.is_empty() {
+                                                "Select a project to edit its profile.".to_string()
+                                            } else if profile_opted {
+                                                format!("Project profile · {mind_project_name} · recall opt-in enabled")
+                                            } else {
+                                                format!("Project profile · {mind_project_name} · recall opt-in disabled")
+                                            })),
+                                    )
+                                    .when(!profile_text.is_empty(), |el| {
+                                        el.child(div().text_size(px(13.)).text_color(theme.foreground).child(gpui::text!(profile_text.clone())))
+                                    })
+                                    .child(Input::new(&self.mind_profile_input).appearance(false))
+                                    .child(
+                                        crate::rtl::h_flex_dir()
+                                            .justify_end()
+                                            .child(
+                                                Button::new("mind-profile-save")
+                                                    .primary()
+                                                    .compact()
+                                                    .h(px(26.))
+                                                    .disabled(mind_project_id.is_empty())
+                                                    .label("Save profile")
+                                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                        if mind_project_id.is_empty() {
+                                                            return;
+                                                        }
+                                                        let text = this.mind_profile_input.read(cx).value().to_string();
+                                                        let opted_in = !text.trim().is_empty();
+                                                        this.mind_action(
+                                                            "mind.profileSet",
+                                                            json!({"projectId": mind_project_id, "text": text, "optedIn": opted_in}),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(rows),
+                    ),
+                )
+        };
+
         let tasks_pane = v_flex()
             .flex_1()
             .h_full()
@@ -5617,7 +6467,10 @@ impl Native {
                             .border_color(rgb(0xf2c94c))
                             .into_any_element()
                     };
-                    let mut tail = crate::rtl::h_flex_dir().ml_auto().gap(px(8.)).items_center();
+                    let mut tail = crate::rtl::h_flex_dir()
+                        .ml_auto()
+                        .gap(px(8.))
+                        .items_center();
                     if lt_error {
                         tail = tail.child(
                             div()
@@ -5634,12 +6487,16 @@ impl Native {
                                 .child(when),
                         )
                         .child(
-                            crate::rtl::h_flex_dir().gap(px(4.)).items_center().child(icon_el).child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted_foreground.opacity(0.8))
-                                    .child(klabel),
-                            ),
+                            crate::rtl::h_flex_dir()
+                                .gap(px(4.))
+                                .items_center()
+                                .child(icon_el)
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.muted_foreground.opacity(0.8))
+                                        .child(klabel),
+                                ),
                         ),
                     );
                     col = col.child(
@@ -5756,7 +6613,9 @@ impl Native {
                         .text_size(px(13.))
                         .line_height(px(18.))
                         .text_color(theme.muted_foreground)
-                        .child(crate::i18n::t("common:draftedPromptsRunningTurnsAndCompletedChatsWillShow")),
+                        .child(crate::i18n::t(
+                            "common:draftedPromptsRunningTurnsAndCompletedChatsWillShow",
+                        )),
                 )
                 .into_any_element()
         } else {
@@ -6303,14 +7162,18 @@ impl Native {
                             .icon(svg_icon(icons::MORE).size(px(14.)).text_color(gh_icon_ink))
                             .dropdown_menu(move |menu, _, _| {
                                 let weak = gh_actions_weak.clone();
-                                menu.min_w(px(150.))
-                                    .item(PopupMenuItem::new(crate::i18n::t("chat:list_refreshAriaLabel")).on_click(
+                                menu.min_w(px(150.)).item(
+                                    PopupMenuItem::new(crate::i18n::t(
+                                        "chat:list_refreshAriaLabel",
+                                    ))
+                                    .on_click(
                                         move |_, _w, cx| {
                                             let _ = weak.update(cx, |this, cx| {
                                                 this.fetch_github_inbox(cx);
                                             });
                                         },
-                                    ))
+                                    ),
+                                )
                             }),
                     ),
             )
@@ -6405,7 +7268,11 @@ impl Native {
                             .size(px(14.))
                             .text_color(theme.foreground),
                     )
-                    .child(div().text_size(px(13.)).child(crate::i18n::t("automation:list_newAutomation"))),
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .child(crate::i18n::t("automation:list_newAutomation")),
+                    ),
             );
         for def in self.autom_defs.clone() {
             let id = str_at(&def, "id").to_string();
@@ -6677,7 +7544,11 @@ impl Native {
                             .border_color(theme.border)
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.secondary))
-                            .child(div().text_size(px(12.)).child(crate::i18n::t("desktop:profile_edit")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(crate::i18n::t("desktop:profile_edit")),
+                            )
                             .on_click(cx.listener(move |this, _e, w, cx| {
                                 this.open_autom_dialog(Some(def_edit.clone()), w, cx);
                             })),
@@ -6765,7 +7636,662 @@ impl Native {
             );
         }
 
-        // /hubs (studio rail icon) — hubs list panel + empty pane.
+        // /hubs (studio rail icon) — SynBot/bots list backed by bots.snapshot.
+        let bots_snap = self.bots_snapshot.clone();
+        let bot_rows = arr(&bots_snap, "bots");
+        let mut bot_list = v_flex().gap(px(2.));
+        if self.bots_loading && bot_rows.is_empty() {
+            bot_list = bot_list.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(13.))
+                    .text_color(theme.muted_foreground)
+                    .child("Loading SynBot…"),
+            );
+        } else if bot_rows.is_empty() {
+            bot_list = bot_list.child(
+                div()
+                    .mt(px(24.))
+                    .w_full()
+                    .text_center()
+                    .text_size(px(13.))
+                    .text_color(theme.muted_foreground)
+                    .child(crate::i18n::t("common:noHubsYet")),
+            );
+        } else {
+            for bot in bot_rows {
+                let bot_id = str_at(bot, "id").to_string();
+                let thread_id = str_at(bot, "threadId").to_string();
+                let name = str_at(bot, "name").to_string();
+                let role = str_at(bot, "role").to_string();
+                let instructions = str_at(bot, "instructions").to_string();
+                let autonomy = str_at(bot, "autonomy").to_string();
+                let mascot_shape = str_at(get(bot, "mascot"), "shape").to_string();
+                let mascot_color = str_at(get(bot, "mascot"), "color").to_string();
+                let scope_paths = arr(get(bot, "scope"), "paths").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                let scope_projects = arr(get(bot, "scope"), "projects").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                let task_provider = str_at(get(bot, "taskModelSelection"), "provider").to_string();
+                let task_model = str_at(get(bot, "taskModelSelection"), "model").to_string();
+                let task_instance = str_at(get(bot, "taskModelSelection"), "instanceId").to_string();
+                let pinned_skills = arr(bot, "pinnedSkills").iter().filter_map(|skill| {
+                    let name = str_at(skill, "name");
+                    let path = str_at(skill, "path");
+                    if name.is_empty() || path.is_empty() { None } else { Some(format!("{name}={path}")) }
+                }).collect::<Vec<_>>().join(", ");
+                let pinned = bot.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let revision = bot.get("revision").and_then(Value::as_i64).unwrap_or(0);
+                let status = str_at(bot, "status").to_string();
+                let kind = str_at(bot, "kind").to_string();
+                let selected = self
+                    .selected_thread
+                    .as_deref()
+                    .is_some_and(|id| id == thread_id);
+                let status_color = match status.as_str() {
+                    "working" => theme.accent,
+                    "waiting" => theme.accent,
+                    "paused" => theme.muted_foreground,
+                    _ => theme.muted_foreground,
+                };
+                bot_list = bot_list.child(
+                    crate::rtl::h_flex_dir()
+                        .id(SharedString::from(format!("bot-row-{bot_id}")))
+                        .px_2()
+                        .py(px(7.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(subtle))
+                        .hover(|d| d.bg(subtle))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if !thread_id.is_empty() {
+                                this.open_thread(thread_id.clone(), cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(17.))
+                                .text_center()
+                                .text_size(px(14.))
+                                .line_height(px(17.))
+                                .text_color(parse_bot_color(&mascot_color, theme.accent))
+                                .child(bot_shape_glyph(&mascot_shape)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap(px(1.))
+                                .child(
+                                    crate::rtl::h_flex_dir()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(status_color),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(if role.is_empty() { status.clone() } else { role.clone() }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("pin-{bot_id}")))
+                                .cursor_pointer()
+                                .on_click(cx.listener({
+                                    let pin_bot_id = bot_id.clone();
+                                    move |this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_bot_pin(pin_bot_id.clone(), revision, !pinned, cx);
+                                    }
+                                }))
+                                .child(
+                                    svg_icon(if pinned { icons::PIN_FILL } else { icons::PIN })
+                                        .size(px(13.))
+                                        .text_color(if pinned { theme.accent } else { theme.muted_foreground }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("edit-{bot_id}")))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, w, cx| {
+                                    cx.stop_propagation();
+                                    this.bot_create_open = true;
+                                    this.bot_editing_id = Some(bot_id.clone());
+                                    this.bot_edit_base_revision = Some(revision);
+                                    this.bot_delete_confirm = false;
+                                    this.bot_create_error = None;
+                                    this.bot_autonomy_ask = autonomy == "ask";
+                                    this.bot_scope_picker_open = false;
+                                    this.bot_task_picker_open = false;
+                                    this.bot_skills_picker_open = false;
+                                    this.bot_mascot_shape = mascot_shape.clone();
+                                    this.bot_mascot_color = mascot_color.clone();
+                                    this.bot_name_input.update(cx, |s, cx| s.set_value(name.clone(), w, cx));
+                                    this.bot_role_input.update(cx, |s, cx| s.set_value(role.clone(), w, cx));
+                                    this.bot_instructions_input.update(cx, |s, cx| s.set_value(instructions.clone(), w, cx));
+                                    this.bot_paths_input.update(cx, |s, cx| s.set_value(scope_paths.clone(), w, cx));
+                                    this.bot_projects_input.update(cx, |s, cx| s.set_value(scope_projects.clone(), w, cx));
+                                    this.bot_task_provider_input.update(cx, |s, cx| s.set_value(task_provider.clone(), w, cx));
+                                    this.bot_task_model_input.update(cx, |s, cx| s.set_value(task_model.clone(), w, cx));
+                                    this.bot_task_instance_id = task_instance.clone();
+                                    this.bot_skills_input.update(cx, |s, cx| s.set_value(pinned_skills.clone(), w, cx));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg_icon(icons::PENCIL)
+                                        .size(px(13.))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        ),
+                );
+            }
+        }
+        let mut card_list = v_flex().gap(px(6.));
+        for card in arr(&bots_snap, "cards") {
+            let card_id = str_at(card, "id").to_string();
+            let title = str_at(card, "title").to_string();
+            let body = str_at(card, "body").to_string();
+            let mut actions_row = crate::rtl::h_flex_dir().justify_end().gap_2().flex_wrap();
+            for option in arr(card, "options") {
+                let option_id = str_at(option, "id").to_string();
+                let label = str_at(option, "label").to_string();
+                let primary = str_at(option, "tone") == "primary";
+                let action_card = card_id.clone();
+                let element_id = SharedString::from(format!("synbot-card-{card_id}-{option_id}"));
+                let button = div()
+                    .id(element_id)
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.bot_card_action(action_card.clone(), option_id.clone(), cx);
+                    }));
+                actions_row = actions_row.child(if primary {
+                    button.bg(theme.accent).text_color(theme.accent_foreground)
+                } else {
+                    button.text_color(theme.muted_foreground)
+                });
+            }
+            card_list = card_list.child(
+                v_flex()
+                    .mx_1()
+                    .px_2()
+                    .py_2()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .when(!body.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child(body),
+                        )
+                    })
+                    .child(actions_row),
+            );
+        }
+        let bot_settings = get(&bots_snap, "settings").clone();
+        let recap_task = str_at(&bot_settings, "recapMode") == "task";
+        let control_without_asking = bot_settings.get("controlWithoutAsking").and_then(Value::as_bool).unwrap_or(true);
+        let merge_proof_enabled = bot_settings.get("mergeProofEnabled").and_then(Value::as_bool).unwrap_or(false);
+        let max_parallel = bot_settings.get("maxParallelTasks").and_then(Value::as_i64).unwrap_or(3).clamp(1,8);
+        let mut bot_settings_panel = v_flex()
+            .mx_1()
+            .mb_1()
+            .rounded(px(6.))
+            .child(
+                crate::rtl::h_flex_dir()
+                    .id("toggle-bot-settings")
+                    .h(px(26.))
+                    .px_2()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(subtle))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.bot_settings_open = !this.bot_settings_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child("SynBot settings"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(if self.bot_settings_open { "⌃" } else { "⌄" }),
+                    ),
+            );
+        if self.bot_settings_open {
+            let setting_row = |label: &'static str, value: String| {
+                crate::rtl::h_flex_dir()
+                    .h(px(24.))
+                    .px_2()
+                    .items_center()
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(label))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(theme.foreground).child(value))
+            };
+            bot_settings_panel = bot_settings_panel
+                .child(
+                    div()
+                        .id("bot-setting-recap")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.update_bot_settings(json!({"recapMode":if recap_task {"request"} else {"task"}}), cx);
+                        }))
+                        .child(setting_row("Recaps", if recap_task { "Per task".into() } else { "Per request".into() })),
+                )
+                .child(
+                    div()
+                        .id("bot-setting-control")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.update_bot_settings(json!({"controlWithoutAsking":!control_without_asking}), cx);
+                        }))
+                        .child(setting_row("Control other chats", if control_without_asking { "Without asking".into() } else { "Ask first".into() })),
+                )
+                .child(
+                    div()
+                        .id("bot-setting-merge-proof")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.update_bot_settings(json!({"mergeProofEnabled":!merge_proof_enabled}), cx);
+                        }))
+                        .child(setting_row("Merge proof", if merge_proof_enabled { "On".into() } else { "Off".into() })),
+                )
+                .child(
+                    div()
+                        .id("bot-setting-parallel")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.update_bot_settings(json!({"maxParallelTasks":if max_parallel >= 8 {1} else {max_parallel + 1}}), cx);
+                        }))
+                        .child(setting_row("Parallel tasks", max_parallel.to_string())),
+                );
+        }
+        let bot_names: std::collections::HashSet<String> = arr(&bots_snap, "bots")
+            .iter()
+            .map(|bot| str_at(bot, "name").to_lowercase())
+            .collect();
+        let crew_missing = ["frontend", "backend", "qa"].iter().any(|name| !bot_names.contains(*name));
+        let mut template_row = crate::rtl::h_flex_dir().gap_1().flex_wrap();
+        for (index, (template_name, template_role, template_instructions, template_shape, template_color)) in BOT_TEMPLATE_DATA.iter().enumerate() {
+            template_row = template_row.child(
+                div()
+                    .id(SharedString::from(format!("bot-template-{index}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme.foreground)
+                    .hover(|d| d.bg(subtle))
+                    .child(*template_name)
+                    .on_click(cx.listener(move |this, _ev, w, cx| {
+                        this.bot_name_input.update(cx, |s, cx| s.set_value((*template_name).to_string(), w, cx));
+                        this.bot_role_input.update(cx, |s, cx| s.set_value((*template_role).to_string(), w, cx));
+                        this.bot_instructions_input.update(cx, |s, cx| s.set_value((*template_instructions).to_string(), w, cx));
+                        this.bot_mascot_shape = (*template_shape).to_string();
+                        this.bot_mascot_color = (*template_color).to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut shape_picker = crate::rtl::h_flex_dir().items_center().gap_1().flex_wrap();
+        for (index, shape) in ["synara", "circle", "square", "pill", "triangle", "hexagon", "gem", "clover", "star", "drop"].iter().enumerate() {
+            let selected = self.bot_mascot_shape == *shape;
+            shape_picker = shape_picker.child(
+                div()
+                    .id(SharedString::from(format!("bot-shape-{index}")))
+                    .w(px(22.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if selected { theme.accent } else { theme.muted_foreground })
+                    .when(selected, |d| d.bg(subtle))
+                    .hover(|d| d.bg(subtle))
+                    .child(bot_shape_glyph(shape))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.bot_mascot_shape = (*shape).to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut color_picker = crate::rtl::h_flex_dir().items_center().gap_1().flex_wrap();
+        for (index, color) in ["#1a80fa", "#ff6b0d", "#2fb36b", "#8b5cf6", "#e5484d", "#14a3a3", "#d9a400", "#8e8e93"].iter().enumerate() {
+            let selected = self.bot_mascot_color.eq_ignore_ascii_case(color);
+            color_picker = color_picker.child(
+                div()
+                    .id(SharedString::from(format!("bot-color-{index}")))
+                    .size(px(14.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(parse_bot_color(color, theme.accent))
+                    .border_1()
+                    .border_color(if selected { theme.foreground } else { rgba(0x00000000).into() })
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.bot_mascot_color = (*color).to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let shell_snapshot = self.snapshot.clone().unwrap_or(Value::Null);
+        let selected_scope_projects: Vec<String> = self
+            .bot_projects_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        let project_summary = if selected_scope_projects.is_empty() { "All projects".to_string() } else { format!("{} selected", selected_scope_projects.len()) };
+        let mut project_picker = v_flex()
+            .gap(px(4.))
+            .child(
+                crate::rtl::h_flex_dir()
+                    .id("toggle-bot-scope-projects")
+                    .px_2()
+                    .py_1()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(subtle))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.bot_scope_picker_open = !this.bot_scope_picker_open;
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("Scope projects"))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(theme.foreground).child(project_summary))
+                    .child(div().pl_1().text_size(px(11.)).text_color(theme.muted_foreground).child(if self.bot_scope_picker_open { "⌃" } else { "⌄" })),
+            );
+        let all_projects_selected = selected_scope_projects.is_empty();
+        if self.bot_scope_picker_open {
+            project_picker = project_picker.child(
+            div()
+                .id("bot-scope-all-projects")
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(if all_projects_selected { theme.foreground } else { theme.muted_foreground })
+                .when(all_projects_selected, |d| d.bg(subtle))
+                .hover(|d| d.bg(subtle))
+                .child("All projects")
+                .on_click(cx.listener(|this, _ev, w, cx| {
+                    this.bot_projects_input.update(cx, |s, cx| s.set_value("", w, cx));
+                    cx.notify();
+                })),
+            );
+        }
+        let mut project_rows = crate::rtl::h_flex_dir().gap_1().flex_wrap();
+        let mut project_count = 0usize;
+        for project in arr(&shell_snapshot, "projects") {
+            if str_at(project, "kind") != "project" { continue }
+            let project_id = str_at(project, "id").to_string();
+            if project_id.is_empty() { continue }
+            let title = str_at(project, "title").to_string();
+            let selected = selected_scope_projects.iter().any(|id| id == &project_id);
+            let ids_for_click = selected_scope_projects.clone();
+            project_count += 1;
+            project_rows = project_rows.child(
+                div()
+                    .id(SharedString::from(format!("bot-scope-project-{project_count}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                    .when(selected, |d| d.bg(subtle))
+                    .hover(|d| d.bg(subtle))
+                    .child(if title.is_empty() { project_id.clone() } else { title })
+                    .on_click(cx.listener(move |this, _ev, w, cx| {
+                        let mut next = ids_for_click.clone();
+                        if let Some(index) = next.iter().position(|id| id == &project_id) {
+                            next.remove(index);
+                        } else {
+                            next.push(project_id.clone());
+                        }
+                        this.bot_projects_input.update(cx, |s, cx| s.set_value(next.join(", "), w, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.bot_scope_picker_open && project_count > 0 {
+            project_picker = project_picker.child(project_rows);
+        }
+
+        let current_task_provider = self.bot_task_provider_input.read(cx).value().trim().to_string();
+        let current_task_model = self.bot_task_model_input.read(cx).value().trim().to_string();
+        let mut task_rows: Vec<(String, String, String, String)> = self
+            .model_catalog
+            .iter()
+            .map(|(slug, name, provider, instance)| (slug.clone(), name.clone(), provider.clone(), instance.clone()))
+            .collect();
+        if task_rows.is_empty() {
+            task_rows = vec![
+                ("gpt-6.2-sol".into(), "Sol 6.2".into(), "codex".into(), "codex".into()),
+                ("gpt-6-luna".into(), "6 Luna".into(), "codex".into(), "codex".into()),
+                ("claude-opus-5-5".into(), "Opus 5.5".into(), "claudeAgent".into(), "claudeAgent".into()),
+                ("claude-sonnet-5".into(), "Sonnet 5".into(), "claudeAgent".into(), "claudeAgent".into()),
+                ("swe-2-1".into(), "SWE 2.1".into(), "devin".into(), "devin".into()),
+                ("deepseek/deepseek-v4.1-flash".into(), "DeepSeek V4.1 Flash".into(), "commandcode".into(), "commandcode".into()),
+            ];
+        }
+        let mut task_providers: Vec<String> = Vec::new();
+        for (_, _, provider, _) in &task_rows {
+            if !task_providers.iter().any(|known| known == provider) {
+                task_providers.push(provider.clone());
+            }
+        }
+        let task_summary = if current_task_provider.is_empty() { "Same as bot chat".to_string() } else { format!("{current_task_provider}/{current_task_model}") };
+        let mut task_engine_picker = v_flex()
+            .gap(px(4.))
+            .child(
+                crate::rtl::h_flex_dir()
+                    .id("toggle-bot-task-engine")
+                    .px_2()
+                    .py_1()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(subtle))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.bot_task_picker_open = !this.bot_task_picker_open;
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("Task engine"))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(theme.foreground).child(task_summary))
+                    .child(div().pl_1().text_size(px(11.)).text_color(theme.muted_foreground).child(if self.bot_task_picker_open { "⌃" } else { "⌄" })),
+            );
+        let chat_engine_selected = current_task_provider.is_empty() && current_task_model.is_empty();
+        if self.bot_task_picker_open {
+            task_engine_picker = task_engine_picker.child(
+            div()
+                .id("bot-task-engine-chat")
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(if chat_engine_selected { theme.foreground } else { theme.muted_foreground })
+                .when(chat_engine_selected, |d| d.bg(subtle))
+                .hover(|d| d.bg(subtle))
+                .child("Same as bot chat")
+                .on_click(cx.listener(|this, _ev, w, cx| {
+                    this.bot_task_provider_input.update(cx, |s, cx| s.set_value("", w, cx));
+                    this.bot_task_model_input.update(cx, |s, cx| s.set_value("", w, cx));
+                    cx.notify();
+                })),
+            );
+        let mut provider_row = crate::rtl::h_flex_dir().gap_1().flex_wrap();
+        for (provider_index, provider) in task_providers.iter().enumerate() {
+            let selected = current_task_provider == *provider;
+            let rows_for_provider = task_rows.clone();
+            let provider_click = provider.clone();
+            provider_row = provider_row.child(
+                div()
+                    .id(SharedString::from(format!("bot-task-provider-{provider_index}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                    .when(selected, |d| d.bg(subtle))
+                    .hover(|d| d.bg(subtle))
+                    .child(provider.clone())
+                    .on_click(cx.listener(move |this, _ev, w, cx| {
+                        let (first_model, first_instance) = rows_for_provider.iter().find(|(_, _, provider, _)| provider == &provider_click).map(|(slug, _, _, instance)| (slug.clone(), instance.clone())).unwrap_or_default();
+                        this.bot_task_provider_input.update(cx, |s, cx| s.set_value(provider_click.clone(), w, cx));
+                        this.bot_task_model_input.update(cx, |s, cx| s.set_value(first_model, w, cx));
+                        this.bot_task_instance_id = first_instance;
+                        cx.notify();
+                    })),
+            );
+        }
+        task_engine_picker = task_engine_picker.child(provider_row);
+        }
+        if self.bot_task_picker_open && !current_task_provider.is_empty() {
+            let mut model_row = crate::rtl::h_flex_dir().gap_1().flex_wrap();
+            let mut model_count = 0usize;
+            for (slug, name, provider, instance) in task_rows.iter().filter(|(_, _, provider, _)| provider == &current_task_provider) {
+                model_count += 1;
+                let selected = current_task_model == *slug;
+                let slug_click = slug.clone();
+                let provider_click = provider.clone();
+                let instance_click = instance.clone();
+                model_row = model_row.child(
+                    div()
+                        .id(SharedString::from(format!("bot-task-model-{model_count}")))
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                        .when(selected, |d| d.bg(subtle))
+                        .hover(|d| d.bg(subtle))
+                        .child(name.clone())
+                        .on_click(cx.listener(move |this, _ev, w, cx| {
+                            this.bot_task_provider_input.update(cx, |s, cx| s.set_value(provider_click.clone(), w, cx));
+                            this.bot_task_model_input.update(cx, |s, cx| s.set_value(slug_click.clone(), w, cx));
+                            this.bot_task_instance_id = instance_click.clone();
+                            cx.notify();
+                        })),
+                );
+            }
+            if model_count > 0 {
+                task_engine_picker = task_engine_picker.child(model_row);
+            }
+        }
+
+        let current_skill_text = self.bot_skills_input.read(cx).value();
+        let current_skill_entries: Vec<String> = current_skill_text
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect();
+        let skills_payload = get(&self.settings_data, "skills").clone();
+        let skills_summary = if current_skill_entries.is_empty() { "None".to_string() } else { format!("{} pinned", current_skill_entries.len()) };
+        let mut skills_picker = v_flex()
+            .gap(px(4.))
+            .child(
+                crate::rtl::h_flex_dir()
+                    .id("toggle-bot-pinned-skills")
+                    .px_2()
+                    .py_1()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(subtle))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.bot_skills_picker_open = !this.bot_skills_picker_open;
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("Pinned skills"))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(theme.foreground).child(skills_summary))
+                    .child(div().pl_1().text_size(px(11.)).text_color(theme.muted_foreground).child(if self.bot_skills_picker_open { "⌃" } else { "⌄" })),
+            );
+        let mut skill_rows = crate::rtl::h_flex_dir().gap_1().flex_wrap();
+        let mut skill_count = 0usize;
+        for skill in arr(&skills_payload, "skills") {
+            let name = str_at(skill, "name").to_string();
+            let path = str_at(skill, "path").to_string();
+            if name.is_empty() || path.is_empty() { continue }
+            let entry = format!("{name}={path}");
+            let selected = current_skill_entries.iter().any(|item| item == &entry);
+            let entries_for_click = current_skill_entries.clone();
+            skill_count += 1;
+            skill_rows = skill_rows.child(
+                div()
+                    .id(SharedString::from(format!("bot-skill-{skill_count}")))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if selected { theme.foreground } else { theme.muted_foreground })
+                    .when(selected, |d| d.bg(subtle))
+                    .hover(|d| d.bg(subtle))
+                    .child(name.clone())
+                    .on_click(cx.listener(move |this, _ev, w, cx| {
+                        let mut next = entries_for_click.clone();
+                        if let Some(index) = next.iter().position(|item| item == &entry) {
+                            next.remove(index);
+                        } else {
+                            next.push(entry.clone());
+                        }
+                        this.bot_skills_input.update(cx, |s, cx| s.set_value(next.join(", "), w, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.bot_skills_picker_open && skill_count > 0 {
+            skills_picker = skills_picker.child(skill_rows);
+        }
+
         let studio_panel = v_flex()
             .flex_1()
             .h_full()
@@ -6781,14 +8307,14 @@ impl Native {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::i18n::t("common:hubs")),
+                            .child("SynBot"),
                     )
                     .child(
                         div()
                             .pl_1()
                             .text_size(px(13.))
                             .text_color(theme.muted_foreground)
-                            .child("\u{2304}"),
+                            .child("⌄"),
                     )
                     .child(div().flex_1())
                     .child(
@@ -6799,18 +8325,200 @@ impl Native {
             )
             .child(
                 crate::rtl::h_flex_dir()
+                    .id("new-bot")
                     .h(px(28.))
                     .px_2()
                     .gap_2()
                     .items_center()
                     .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(subtle))
+                    .on_click(cx.listener(|this, _ev, w, cx| {
+                        this.bot_create_open = !this.bot_create_open;
+                        this.bot_editing_id = None;
+                        this.bot_delete_confirm = false;
+                        this.bot_create_error = None;
+                        this.bot_autonomy_ask = false;
+                        this.bot_scope_picker_open = false;
+                        this.bot_task_picker_open = false;
+                        this.bot_skills_picker_open = false;
+                        this.bot_mascot_shape = "circle".to_string();
+                        this.bot_mascot_color = "#ff6b0d".to_string();
+                        this.bot_name_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_role_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_instructions_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_paths_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_projects_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_task_provider_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_task_model_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        this.bot_task_instance_id.clear();
+                        this.bot_skills_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        cx.notify();
+                    }))
                     .child(
                         svg_icon(icons::PENCIL)
                             .size(px(14.))
                             .text_color(theme.muted_foreground),
                     )
-                    .child(div().text_size(px(13.)).child(crate::i18n::t("workspace:newHub"))),
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .child(crate::i18n::t("workspace:newHub")),
+                    ),
             )
+            .when(crew_missing, |d| {
+                d.child(
+                    crate::rtl::h_flex_dir()
+                        .id("new-bot-crew")
+                        .h(px(28.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(subtle))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.create_bot_crew(cx);
+                        }))
+                        .child(
+                            svg_icon(icons::PLUS)
+                                .size(px(14.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .child("Create a team of bots"),
+                        ),
+                )
+            })
+            .child(bot_settings_panel)
+            .when(self.bot_create_open, |d| {
+                d.child(
+                    v_flex()
+                        .mx_1()
+                        .mb_2()
+                        .px_2()
+                        .py_2()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child(if self.bot_editing_id.is_some() { "Edit bot" } else { "Create a specialist bot" }),
+                        )
+                        .when(self.bot_editing_id.is_none(), |d| d.child(template_row))
+                        .child(shape_picker)
+                        .child(color_picker)
+                        .child(Input::new(&self.bot_name_input).appearance(false))
+                        .child(Input::new(&self.bot_role_input).appearance(false))
+                        .child(Input::new(&self.bot_instructions_input).appearance(false))
+                        .child(Input::new(&self.bot_paths_input).appearance(false))
+                        .child(project_picker)
+                        .child(task_engine_picker)
+                        .child(skills_picker)
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Delegated work"),
+                                )
+                                .child(
+                                    div()
+                                        .id("toggle-bot-autonomy")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_size(px(11.))
+                                        .text_color(theme.accent)
+                                        .child(if self.bot_autonomy_ask { "Ask first" } else { "Starts automatically" })
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.bot_autonomy_ask = !this.bot_autonomy_ask;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when_some(self.bot_create_error.clone(), |d, error| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(0xc94a3aff))
+                                    .child(error),
+                            )
+                        })
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .justify_end()
+                                .gap_2()
+                                .when(self.bot_editing_id.is_some(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("delete-bot")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .text_color(rgba(0xc94a3aff))
+                                            .child(if self.bot_delete_confirm { "Confirm delete" } else { "Delete" })
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                if this.bot_delete_confirm {
+                                                    this.remove_bot(cx);
+                                                } else {
+                                                    this.bot_delete_confirm = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("cancel-new-bot")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.bot_create_open = false;
+                                            this.bot_editing_id = None;
+                                            this.bot_edit_base_revision = None;
+                                            this.bot_delete_confirm = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("save-new-bot")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_foreground)
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child(if self.bot_editing_id.is_some() { "Save" } else { "Create" })
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            if this.bot_editing_id.is_some() {
+                                                this.update_bot(cx);
+                                            } else {
+                                                this.save_bot(cx);
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(!arr(&bots_snap, "cards").is_empty(), |d| d.child(card_list))
             .child(
                 div()
                     .mt(px(14.))
@@ -6818,40 +8526,234 @@ impl Native {
                     .py_1()
                     .text_size(px(13.))
                     .text_color(theme.muted_foreground)
-                    .child(crate::i18n::t("common:hubs")),
+                    .child("Bots"),
             )
-            .child(
-                div()
-                    .mt(px(24.))
-                    .w_full()
-                    .text_center()
-                    .text_size(px(13.))
-                    .text_color(theme.muted_foreground)
-                    .child(crate::i18n::t("common:noHubsYet")),
-            );
+            .child(bot_list);
+        let main_bot = arr(&bots_snap, "bots")
+            .iter()
+            .find(|bot| str_at(bot, "kind") == "main")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let bot_count = arr(&bots_snap, "bots").len();
+        let delegation_count = arr(&bots_snap, "delegations")
+            .iter()
+            .filter(|d| !matches!(str_at(d, "state"), "completed" | "failed" | "cancelled"))
+            .count();
+        let bot_tasks = arr(&bots_snap, "tasks").to_vec();
+        let mut task_list = v_flex()
+            .mt(px(18.))
+            .w(px(540.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background);
+        let merge_proof_enabled = get(&bots_snap, "settings").get("mergeProofEnabled").and_then(Value::as_bool).unwrap_or(false);
+        for (index, entry) in bot_tasks.iter().take(8).enumerate() {
+            let task = get(entry, "task");
+            let title = str_at(task, "title").to_string();
+            let state = str_at(task, "state").to_string();
+            let task_id = str_at(task, "id").to_string();
+            let worker = str_at(task, "workerThreadId").to_string();
+            let pr_url = str_at(task, "pullRequestUrl").to_string();
+            let bot_name = arr(&bots_snap, "bots")
+                .iter()
+                .find(|bot| str_at(bot, "id") == str_at(entry, "botId"))
+                .map(|bot| str_at(bot, "name").to_string())
+                .unwrap_or_else(|| "Bot".to_string());
+            let active = matches!(state.as_str(), "queued" | "idle" | "starting" | "running" | "working" | "waiting");
+            let mut actions = crate::rtl::h_flex_dir().items_center().gap_2();
+            if merge_proof_enabled && !worker.is_empty() && !pr_url.is_empty() {
+                let proof_thread = worker.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("proof-bot-task-{index}")))
+                        .ghost()
+                        .compact()
+                        .h(px(24.))
+                        .label("Proof")
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.fetch_bot_merge_proof(proof_thread.clone(), cx);
+                        })),
+                );
+            }
+            if !worker.is_empty() {
+                let worker_open = worker.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("open-bot-task-{index}")))
+                        .ghost()
+                        .compact()
+                        .h(px(24.))
+                        .label("Open")
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.open_split_thread(worker_open.clone(), cx);
+                            if merge_proof_enabled && !pr_url.is_empty() {
+                                this.fetch_bot_merge_proof(worker_open.clone(), cx);
+                            }
+                        })),
+                );
+            }
+            if active && !task_id.is_empty() {
+                let stop_id = task_id.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("stop-bot-task-{index}")))
+                        .ghost()
+                        .compact()
+                        .h(px(24.))
+                        .label("Stop")
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.stop_bot_task(stop_id.clone(), cx);
+                        })),
+                );
+            }
+            let main_row = crate::rtl::h_flex_dir()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).truncate().child(title))
+                        .child(div().text_size(px(11.)).text_color(theme.muted_foreground).truncate().child(format!("{bot_name} · {state}"))),
+                )
+                .child(actions);
+            let mut task_body = v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .when(index > 0, |d| d.border_t_1().border_color(theme.border))
+                .child(main_row);
+            if self.bot_proof_loading.as_deref() == Some(worker.as_str()) {
+                task_body = task_body.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("Reading merge proof…"));
+            }
+            if let Some(error) = self.bot_proof_errors.get(&worker) {
+                task_body = task_body.child(div().text_size(px(11.)).text_color(theme.danger).child(error.clone()));
+            }
+            if let Some(proof) = self.bot_proofs.get(&worker).cloned() {
+                let confirming = self.bot_merge_confirm.as_deref() == Some(worker.as_str());
+                task_body = task_body.child(bot_proof_panel(
+                    &proof,
+                    &worker,
+                    &format!("bot-task-{index}"),
+                    confirming,
+                    &theme,
+                    subtle,
+                    cx,
+                ));
+            }
+            task_list = task_list.child(task_body);
+        }
         let studio_pane = v_flex()
             .flex_1()
             .h_full()
             .items_center()
             .justify_center()
-            // Upstream <Empty>: title font-heading semibold text-xl (20/28),
-            // desc mt-1 13px muted; the optical center sits ~33px above the
-            // geometric pane center in the reference capture.
             .pb(px(60.))
             .child(
+                svg_icon(icons::ROBOT)
+                    .size(px(44.))
+                    .text_color(theme.accent),
+            )
+            .child(
                 div()
+                    .mt(px(12.))
                     .text_size(px(20.))
                     .line_height(px(28.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(crate::i18n::t("common:noHubsYet")),
+                    .child(if bot_count == 0 { crate::i18n::t("common:noHubsYet") } else { "SynBot".to_string() }),
             )
             .child(
                 div()
                     .mt(px(4.))
                     .text_size(px(13.))
                     .text_color(theme.muted_foreground)
-                    .child(crate::i18n::t("common:createOneFromTheSidebarToCoordinateWorkAcross")),
-            );
+                    .child(if bot_count == 0 {
+                        crate::i18n::t("common:createOneFromTheSidebarToCoordinateWorkAcross")
+                    } else {
+                        format!(
+                            "{} bot{} · {} active delegation{}",
+                            bot_count,
+                            if bot_count == 1 { "" } else { "s" },
+                            delegation_count,
+                            if delegation_count == 1 { "" } else { "s" },
+                        )
+                    }),
+            )
+            .when(!str_at(&main_bot, "threadId").is_empty(), |d| {
+                let thread_id = str_at(&main_bot, "threadId").to_string();
+                d.child(
+                    div()
+                        .id("open-synbot-main")
+                        .mt(px(16.))
+                        .h(px(30.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(theme.foreground)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.open_thread(thread_id.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme.background)
+                                .child("Open SynBot"),
+                        ),
+                )
+            })
+            .when(self.bot_stop_all_confirm, |d| {
+                d.child(
+                    v_flex()
+                        .mt(px(18.))
+                        .w(px(540.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .px_3()
+                        .py_3()
+                        .gap_2()
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Stop all bots?"))
+                        .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child("Queued and running tasks are cancelled, active turns are interrupted, and unfinished delegations are marked stopped."))
+                        .child(
+                            crate::rtl::h_flex_dir()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("cancel-stop-all-bots")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.bot_stop_all_confirm = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-stop-all-bots")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(theme.danger)
+                                        .text_color(theme.accent_foreground)
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .child("Stop all")
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.stop_all_bots(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(!bot_tasks.is_empty(), |d| d.child(task_list));
 
         // ---- terminal surface (upstream workspace mode: the Terminal surface
         // replaces transcript + composer; TerminalWorkspaceTabs switches surfaces) ----
@@ -7072,6 +8974,7 @@ impl Native {
         NativePanes {
             settings_pane: settings_pane.into_any(),
             tasks_pane: tasks_pane.into_any(),
+            mind_pane: mind_pane.into_any(),
             kanban_pane: kanban_pane.overflow_y_scrollbar().into_any_element(),
             pullreq_pane: pullreq_pane.into_any(),
             autom_pane: autom_pane.into_any(),
