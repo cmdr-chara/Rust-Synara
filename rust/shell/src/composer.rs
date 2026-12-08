@@ -687,9 +687,10 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
         &crate::central_icons::CI_ROBOT,
         &crate::central_icons::CI_LOADER,
     ];
+    let panel_w = if s.dock_active == "device" { 356.0 } else { 456.0 };
     let mut panel = col()
         .key("slash-popover")
-        .w(456.0)
+        .w(panel_w)
         .px(6.0)
         .py(6.0)
         .gap(1.0)

@@ -5587,9 +5587,9 @@ fn translucent_sidebar_on(s: &ShellState) -> bool {
 /// `.fill(...)`, so the tint must sit on a child overlay).
 fn wrap_vibrant_sidebar(key: &str, w: f32, dark: bool, corners: [f32; 4], inner: El) -> El {
     let tint = if dark {
-        crate::theme::c("#101012").alpha(0.58)
+        crate::theme::c("#0a0b0b").alpha(0.86)
     } else {
-        crate::theme::c("#f4f4f6").alpha(0.54)
+        crate::theme::c("#f4f4f6").alpha(0.68)
     };
     el().key(key.to_string())
         .w(w)
@@ -9206,10 +9206,12 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
                 s.dock_active = s.dock_panes.last().cloned().unwrap_or_default();
             }),
     );
+    let dock_w = if s.dock_active == "device" { 614.0 } else { 440.0 };
+    let dock_bg = if s.dark_theme { crate::theme::c("#141515") } else { k.c.layer_01 };
     col().key("dock")
-        .w(440.0)
+        .w(dock_w)
         .h_full()
-        .fill(k.c.layer_01)
+        .fill(dock_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
         .child(dock_pane_body(&s.dock_active, k, s.terminal_active, &s.terminal_output, s))
@@ -9928,20 +9930,41 @@ fn dock_device(s: &ShellState, k: &Kit) -> El {
                 .gap(22.0)
                 .py(16.0)
                 .child(
-                    col().key("dock-device-bezel")
-                        .w(248.0)
-                        .h(520.0)
-                        .radius(42.0)
-                        .fill(screen_bg)
-                        .border(2.0, bezel_border)
-                        .center()
-                        .px(28.0)
+                    row().key("dock-device-chassis")
+                        .items_center()
                         .child(
-                            col().key("dock-device-empty-copy")
-                                .items_center()
-                                .gap(2.0)
-                                .child(text("Choose a simulator to").font(type_::MONO_CAPTION).color(muted))
-                                .child(text("start streaming it here.").font(type_::MONO_CAPTION).color(muted)),
+                            col().key("dock-device-left-btns")
+                                .w(3.0)
+                                .h(526.0)
+                                .pt(96.0)
+                                .gap(12.0)
+                                .child(el().key("btn-silent").w(3.0).h(22.0).radius(1.5).fill(bezel_border))
+                                .child(el().key("btn-vol-up").w(3.0).h(44.0).radius(1.5).fill(bezel_border))
+                                .child(el().key("btn-vol-dn").w(3.0).h(44.0).radius(1.5).fill(bezel_border)),
+                        )
+                        .child(
+                            col().key("dock-device-bezel")
+                                .w(252.0)
+                                .h(526.0)
+                                .radius(44.0)
+                                .fill(screen_bg)
+                                .border(2.0, bezel_border)
+                                .center()
+                                .px(28.0)
+                                .child(
+                                    col().key("dock-device-empty-copy")
+                                        .items_center()
+                                        .gap(2.0)
+                                        .child(text("Choose a simulator to").font(type_::MONO_CAPTION).color(muted))
+                                        .child(text("start streaming it here.").font(type_::MONO_CAPTION).color(muted)),
+                                ),
+                        )
+                        .child(
+                            col().key("dock-device-right-btns")
+                                .w(3.0)
+                                .h(526.0)
+                                .pt(142.0)
+                                .child(el().key("btn-power").w(3.0).h(62.0).radius(1.5).fill(bezel_border)),
                         ),
                 )
                 .child(
