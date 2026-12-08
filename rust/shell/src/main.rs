@@ -10905,6 +10905,9 @@ fn main() {
             let mut s = ShellState::default();
             s.dark_theme = dark;
             s.tour_step = -1;
+            if let Ok(v) = std::env::var("OB_STEP") {
+                s.onboarding_step = v.parse().unwrap_or(0);
+            }
             s.models = vec![
                 state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
                 state::ModelOption { provider: "claude".into(), slug: "claude/claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into() },

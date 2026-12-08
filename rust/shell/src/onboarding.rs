@@ -146,6 +146,7 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
     let bg = k.c.bg_base;
     let frame = col().key("onboarding")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .size(win_w, win_h)
         .fill(bg)
         .child({
             match ascii_backdrop_pixels(s.dark_theme) {
@@ -173,7 +174,8 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
             row().key("ob-header")
                 .w_full()
                 .h(44.0)
-                .px(20.0)
+                .pl(if cfg!(target_os = "macos") { 90.0 } else { 20.0 })
+                .pr(20.0)
                 .gap(10.0)
                 .items_center()
                 .border(1.0, k.c.border_base)
