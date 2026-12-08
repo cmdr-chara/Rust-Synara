@@ -1862,31 +1862,54 @@ fn display_font(size: f32) -> rune::TextStyle {
     rune::TextStyle::new(size, 400.0).family(rune::Family::Named("Cal Sans"))
 }
 
-fn hero_pixels(dark: bool) -> &'static rune::Pixels {
-    use std::sync::OnceLock;
-    static DARK: OnceLock<rune::Pixels> = OnceLock::new();
-    static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
-    // upstream EmptyChatBackdrop "temple" ported exactly: the scene jpeg dithered
-    // per-cell through the upstream pipeline (hero_scene.rs). generated at pane size
-    // (window minus the 50pt rail) with quiet zones behind the hero text, the
-    // sponsor banner and the composer, approximating the upstream DOM-measured rects.
+// upstream EmptyChatBackdrop "temple" ported exactly: the scene jpeg dithered
+// per-cell through the upstream pipeline (hero_scene.rs). upstream measures the
+// pane in the DOM and regenerates on resize; here the canvas is regenerated at the
+// pane size quantized up to 64px steps (cached per step, replaced in place so live
+// viewers wake) — a fixed-size canvas left the window bottom undithered on tall
+// windows. quiet zones sit behind the hero text, the sponsor banner and the
+// composer, approximating the upstream DOM-measured rects.
+fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool) -> rune::Pixels {
+    use std::sync::Mutex;
+    struct HeroCache {
+        dims: (u32, u32),
+        pixels: rune::Pixels,
+    }
+    static DARK: Mutex<Option<HeroCache>> = Mutex::new(None);
+    static LIGHT: Mutex<Option<HeroCache>> = Mutex::new(None);
+    let quant = |v: f64| -> u32 { ((v.max(64.0) / 64.0).ceil() * 64.0) as u32 };
+    let dims = (quant(pane_w), quant(pane_h));
     let cell = if dark { &DARK } else { &LIGHT };
-    cell.get_or_init(|| {
-        let pane_w = 1012.0f64;
-        let pane_h = 776.0f64;
-        // quiet zones (pane-relative logical px): hero text block, banner, composer card.
-        let zones = vec![
-            hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
-            hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
-            hero_scene::QuietZone { left: 76.0, top: 570.0, right: 834.0, bottom: 660.0 },
-        ];
-        let accent = if dark { (0x01, 0x69, 0xcc) } else { (0x2e, 0x79, 0xd0) };
-        let scene = hero_scene::build_hero_scene_themed(pane_w, pane_h, accent, &zones, dark);
-        rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
-    })
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_ref() {
+        if cache.dims == dims {
+            return cache.pixels.clone();
+        }
+    }
+    let w = dims.0 as f64;
+    let h = dims.1 as f64;
+    // quiet zones (pane-relative logical px): hero text block, banner, composer card.
+    // horizontally centered on the true pane, vertically proportional so they track
+    // the centered hero content and the bottom composer at any window height.
+    let zones = vec![
+        hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 0.0, right: pane_w / 2.0 + 180.0, bottom: 70.0 },
+        hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: h * 0.5 - 80.0, right: pane_w / 2.0 + 368.0, bottom: h * 0.5 + 80.0 },
+        hero_scene::QuietZone { left: pane_w / 2.0 - 380.0, top: h - 210.0, right: pane_w / 2.0 + 380.0, bottom: h - 20.0 },
+    ];
+    let accent = if dark { (0x01, 0x69, 0xcc) } else { (0x2e, 0x79, 0xd0) };
+    let scene = hero_scene::build_hero_scene_themed(w, h, accent, &zones, dark);
+    let pixels = match guard.as_ref() {
+        Some(cache) => {
+            cache.pixels.replace(scene.width, scene.height, scene.rgba);
+            cache.pixels.clone()
+        }
+        None => rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba),
+    };
+    *guard = Some(HeroCache { dims, pixels: pixels.clone() });
+    pixels
 }
 
-fn hero(s: &ShellState, _k: &Kit, _win_h: f32) -> El {
+fn hero(s: &ShellState, _k: &Kit, win_w: f32, win_h: f32) -> El {
     // upstream empty-state: full-bleed dithered temple backdrop, centered logo
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
@@ -1902,7 +1925,16 @@ fn hero(s: &ShellState, _k: &Kit, _win_h: f32) -> El {
         .child(
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
+                // pane = window minus rail (51) and sidebar (256 when shown), below the
+                // 44px chrome strip, flush with the window bottom.
+                .pixels_fit(
+                    &hero_pixels(
+                        (win_w - 51.0 - if s.sidebar_hidden { 0.0 } else { 256.0 }) as f64,
+                        (win_h - 44.0) as f64,
+                        s.dark_theme,
+                    ),
+                    rune::SurfaceFit::Fill,
+                ),
         )
         .child(
             // grow to fill remaining space above composer_wrap so composer.band strips
@@ -9710,6 +9742,7 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
+    let win_w = cx.window_size().0;
     let win_h = cx.window_size().1;
     let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
     if s.dark_theme {
@@ -9741,7 +9774,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
+    return rune_kit::root(app_shell(s, &k, win_w, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -10676,7 +10709,7 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
         .into()
 }
 
-fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
+fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let chat_surface = s.surface == "chat";
     // upstream chrome layering (measured on the Electron reference): window
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
@@ -10705,7 +10738,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
             .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                 transcript(s, &k, win_h)
             } else {
-                hero(s, &k, win_h)
+                hero(s, &k, win_w, win_h)
             })
                         .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
                             el().key("statusbar-empty").h(0.0)

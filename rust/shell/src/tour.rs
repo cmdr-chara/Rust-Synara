@@ -152,8 +152,8 @@ fn new_thread_preview(k: &Kit, dark: bool) -> El {
                         .radius(9999.0)
                         .fill(k.c.layer_02)
                         .items_center()
-                        .child(rune::icon(crate::provider_icons::PI_OPENCODE, 14.0).color(k.c.text_base))
-                        .child(text("OpenCode").font(rune::TextStyle::new(9.0, 500.0)).color(k.c.text_base)),
+                        .child(rune::icon(crate::provider_icons::PI_CLAUDE, 14.0).color(k.c.text_base))
+                        .child(text("Claude").font(rune::TextStyle::new(9.0, 500.0)).color(k.c.text_base)),
                 )
                 .child(el().key("tour-scene-nt-spacer").grow(1.0))
                 .child(
@@ -553,12 +553,13 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
         .child(el().key("tour-foot-spacer").grow(1.0));
     if idx > 0 {
         footer = footer.child(
-            el().key("tour-back")
+            row().key("tour-back")
                 .role("button")
                 .label("Back")
-                .px(12.0)
-                .py(6.0)
-                .radius(8.0)
+                .h(28.0)
+                .px(9.0)
+                .items_center()
+                .radius(10.0)
                 .fill(k.c.layer_02)
                 .child(text("Back").font(type_::LABEL_MEDIUM).color(k.c.text_base))
                 .on_press(|s: &mut ShellState| {
@@ -567,12 +568,13 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
         );
     }
     footer = footer.child(
-        el().key("tour-next")
+        row().key("tour-next")
             .role("button")
             .label(if last { "Done" } else { "Next" })
-            .px(12.0)
-            .py(6.0)
-            .radius(8.0)
+            .h(28.0)
+            .px(9.0)
+            .items_center()
+            .radius(10.0)
             .fill(next_bg)
             .child(
                 text(if last { "Done" } else { "Next" })
