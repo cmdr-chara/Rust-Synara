@@ -116,6 +116,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                 // the settings rows and the update toast reflect reality.
                 std::thread::spawn(|| {
                     crate::commands::send(crate::commands::ShellCommand::RefreshProviders);
+                    crate::commands::send(crate::commands::ShellCommand::ModsRefresh);
                 });
             }
             if let Ok(test_msg) = std::env::var("SYNARA_TEST_SEND") {

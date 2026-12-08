@@ -795,6 +795,7 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         s.recap_hour_tokens = hour_tokens;
             s.recap_hour_prompts = hour_prompts;
     });
+    mods_refresh(client, handle);
 }
 
 pub fn start_executor(handle: AppHandle<ShellState>) {
