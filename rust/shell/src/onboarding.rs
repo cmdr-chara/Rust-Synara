@@ -159,6 +159,54 @@ fn composite_layers(dark: bool) -> Option<rune::Pixels> {
     Some(rune::Pixels::from_rgba(w, h, rgba))
 }
 
+/// Composite the aspect-video artwork into a full-window transparent bitmap:
+/// width max(100%, 1600px), bottom-anchored, horizontally centered — the upstream
+/// layout math done pixel-exactly, immune to any pinning quirks in the layout tree.
+fn ascii_frame_pixels(dark: bool, win_w: f32, win_h: f32) -> Option<rune::Pixels> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(bool, i32, i32, rune::Pixels)>>> = OnceLock::new();
+    let key = (dark, win_w as i32, win_h as i32);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, _, px)) = guard.iter().find(|(d, w, h, _)| (*d, *w, *h) == key) {
+            return Some(px.clone());
+        }
+    }
+    let src = ascii_backdrop_pixels(dark)?;
+    let (sw, sh) = src.size();
+    let (sw, sh) = (sw as usize, sh as usize);
+    let src_px = src.rgba();
+    let (fw, fh) = (win_w.max(1.0) as usize, win_h.max(1.0) as usize);
+    // upstream: the artwork box is max(100%, 1600px) wide at 16:9
+    let art_w = fw.max(1600);
+    let art_h = art_w * 9 / 16;
+    let x_off = (fw as i64 - art_w as i64) / 2;
+    let y_off = fh as i64 - art_h as i64;
+    let mut out = vec![0u8; fw * fh * 4];
+    for dy in 0..fh {
+        let ay = dy as i64 - y_off;
+        if ay < 0 || ay >= art_h as i64 {
+            continue;
+        }
+        let sy = (ay as usize).min(art_h - 1) * sh / art_h;
+        for dx in 0..fw {
+            let ax = dx as i64 - x_off;
+            if ax < 0 || ax >= art_w as i64 {
+                continue;
+            }
+            let sx = (ax as usize).min(art_w - 1) * sw / art_w;
+            let si = (sy * sw + sx) * 4;
+            let di = (dy * fw + dx) * 4;
+            out[di..di + 4].copy_from_slice(&src_px[si..si + 4]);
+        }
+    }
+    let px = rune::Pixels::from_rgba(fw as u32, fh as u32, out);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push((key.0, key.1, key.2, px.clone()));
+    Some(px)
+}
+
 fn ascii_backdrop_pixels(dark: bool) -> Option<rune::Pixels> {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<(Option<rune::Pixels>, Option<rune::Pixels>)>> = OnceLock::new();
@@ -194,27 +242,20 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
         .size(win_w, win_h)
         .fill(bg)
         .child({
-            match ascii_backdrop_pixels(s.dark_theme) {
+            // upstream OnboardingAsciiBackdrop: width max(100%, 1600px), aspect-video,
+            // bottom-anchored, horizontally centered. The artwork is composited into a
+            // bitmap sized exactly to the window — pinned pixel elements render 1:1 at
+            // bitmap size (same pattern as the home hero backdrop), so scaling or flex
+            // anchoring inside the layout tree is never involved.
+            match ascii_frame_pixels(s.dark_theme, win_w, win_h) {
                 Some(px) => {
-                    // upstream OnboardingAsciiBackdrop: width max(100%, 1600px), aspect-video,
-                    // bottom-anchored, horizontally centered.
-                    let w = win_w.max(1600.0);
-                    let h = w * 9.0 / 16.0;
-                    // full-bleed wrap + flex bottom-align: partial pin bottoms do not
-                    // anchor to the frame in rune flow layout, so bottom-justify instead.
-                    col().key("ob-ascii-wrap")
+                    let mut img = el().key("ob-ascii")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .w_full()
-                        .h_full()
-                        .justify_end()
-                        .items_center()
-                        .child(
-                            el().key("ob-ascii")
-                                .size(w, h)
-                                .pixels_fit(&px, rune::SurfaceFit::Fill)
-                                .opacity(if s.dark_theme { 0.85 } else { 1.0 }),
-                        )
-                        .into()
+                        .pixels_fit(&px, rune::SurfaceFit::Fill);
+                    if s.dark_theme {
+                        img = img.opacity(0.85);
+                    }
+                    img.into()
                 }
                 None => {
                     eprintln!("[onboarding] ascii backdrop composite failed");
@@ -308,7 +349,7 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
 
     let inline_actions = step == "welcome" || step == "ready";
 
-    let mut content = col().key("ob-hero-content").gap(16.0).w(760.0_f32.min(col_w - 64.0));
+    let mut content = col().key("ob-hero-content").gap(16.0).grow(1.0).min_w(0.0).max_w(760.0);
     if show_number {
         content = content.child(
             text(number.to_string())
@@ -331,9 +372,11 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
                 ),
         )
         .child(
-            el().key("ob-desc-wrap").w(640.0_f32.min(col_w - 64.0)).child(
+            el().key("ob-desc-wrap").w_full().max_w(640.0).child(
                 text(description)
                     .wrap()
+                    .w_full()
+                    .max_w(640.0)
                     .font(rune::TextStyle::new(14.0, 400.0).lh(22.75))
                     .color(k.c.text_muted),
             ),
@@ -357,6 +400,7 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
         hero.child(
             row().key("ob-hero-split")
                 .w_full()
+                .gap(24.0)
                 .justify_between()
                 .items_end()
                 .child(content)
