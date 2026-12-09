@@ -74,6 +74,28 @@ fn onboarding_seen() -> bool {
     onboarding_marker_path().exists()
 }
 
+pub(crate) fn disabled_providers_path() -> std::path::PathBuf {
+    let home = std::env::var("SYNARA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".synara")
+        });
+    home.join("disabled-providers.json")
+}
+
+pub(crate) fn load_disabled_providers() -> Vec<String> {
+    std::fs::read_to_string(disabled_providers_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_disabled_providers(list: &[String]) {
+    if let Ok(t) = serde_json::to_string(list) {
+        let _ = std::fs::write(disabled_providers_path(), t);
+    }
+}
+
 pub(crate) fn mark_onboarding_seen() {
     let p = onboarding_marker_path();
     if let Some(parent) = p.parent() {
@@ -127,6 +149,7 @@ mod state {
         pub import_sources: Vec<(String, String, String, i64, String)>,
         pub import_running: bool,
         pub import_done: bool,
+        pub disabled_providers: Vec<String>,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -463,6 +486,7 @@ mod state {
             import_sources: Vec::new(),
             import_running: false,
             import_done: false,
+            disabled_providers: crate::load_disabled_providers(),
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),

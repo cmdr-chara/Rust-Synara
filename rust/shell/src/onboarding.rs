@@ -1030,15 +1030,20 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
                 ("Not installed", k.c.text_muted.alpha(0.4))
             };
             let icon = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
-            let cell_bg = if installed { k.c.layer_01 } else { k.c.bg_base };
-            let icon_opacity = if installed { 1.0 } else { 0.55 };
+            let disabled = s.disabled_providers.iter().any(|p| p == kind);
+            let enabled = installed && !disabled;
+            let cell_bg = if installed && !disabled { k.c.layer_01 } else { k.c.bg_base };
+            let icon_opacity = if enabled { 1.0 } else { 0.55 };
             // upstream Switch: 36×20 pill, knob 16, accent track when enabled+installed.
-            let (track, knob_x) = if installed {
+            // interactive: installed providers toggle the local disabled list
+            // (backend disabledProviders is a known capability gap; persisted in home).
+            let (track, knob_x) = if enabled {
                 (theme::of(s.dark_theme).accent_orange, 18.0)
             } else {
                 (k.c.text_muted.alpha(0.25), 2.0)
             };
-            let switch = el().key(format!("ob-sw-{kind}"))
+            let kind_owned = kind.to_string();
+            let mut switch = el().key(format!("ob-sw-{kind}"))
                 .size(36.0, 20.0)
                 .radius(9999.0)
                 .fill(track)
@@ -1049,6 +1054,18 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
                         .radius(9999.0)
                         .fill(theme::c("#ffffff")),
                 );
+            if installed {
+                switch = switch
+                    .role("switch")
+                    .on_press(move |s: &mut ShellState| {
+                        if let Some(pos) = s.disabled_providers.iter().position(|p| *p == kind_owned) {
+                            s.disabled_providers.remove(pos);
+                        } else {
+                            s.disabled_providers.push(kind_owned.clone());
+                        }
+                        crate::save_disabled_providers(&s.disabled_providers);
+                    });
+            }
             let mut bottom = col().key(format!("ob-cell-bottom-{kind}")).gap(4.0)
                 .child(
                     text(name.to_string())
