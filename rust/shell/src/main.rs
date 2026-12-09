@@ -2631,7 +2631,8 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 let label_text = if is_live { label.clone() } else { format!("{} {}", label, chev) };
                 let tk = tkey.clone();
                 let row_el = row().key(format!("{tkey}-row"))
-                    .h(20.0)
+                    // upstream trigger measures 28.5px tall, text-ui 13px muted 49%
+                    .h(28.5)
                     .items_center()
                     .child(text(label_text).font(type_::LABEL).color(k.c.text_muted));
                 if is_live {
