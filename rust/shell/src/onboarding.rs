@@ -774,13 +774,22 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
         let pstart = CORE / 2.0 + 4.0;
         let px = center + pstart * cos;
         let py = center + pstart * sin;
-        c = c.child(
-            el().key(format!("ob-packet-{kind}"))
-                .pin(Some(px - pr), Some(py - pr), None, None)
-                .size(pr * 2.0, pr * 2.0)
-                .radius(9999.0)
-                .fill(if live_of(kind) { live_color() } else { k.c.text_base.alpha(0.4) }),
-        );
+        let packet = el().key(format!("ob-packet-{kind}"))
+            .pin(Some(px - pr), Some(py - pr), None, None)
+            .size(pr * 2.0, pr * 2.0)
+            .radius(9999.0)
+            .fill(if live_of(kind) { live_color() } else { k.c.text_base.alpha(0.4) });
+        // upstream scene-packet: live packets flow outward along the link, 2.8s loop
+        let packet = if live_of(kind) {
+            let travel = 70.0f32;
+            packet.looping(
+                rune::LoopSpec::slide(2.8, [0.0, 0.0], [travel * cos, travel * sin])
+                    .easing(rune::Easing::cubic(0.45, 0.0, 0.25, 1.0)),
+            )
+        } else {
+            packet
+        };
+        c = c.child(packet);
     }
 
     // tiles: 72px rounded-18 popover cards with the provider glyph at 36px; live tiles get
@@ -1262,7 +1271,11 @@ fn pocket_stage(k: &Kit) -> El {
                 .pin(Some(480.0), Some(278.0), None, None)
                 .size(6.0, 6.0)
                 .radius(9999.0)
-                .fill(live_color()),
+                .fill(live_color())
+                .looping(
+                    rune::LoopSpec::slide(2.8, [0.0, 0.0], [134.0, 0.0])
+                        .easing(rune::Easing::cubic(0.45, 0.0, 0.25, 1.0)),
+                ),
         );
     }
 
