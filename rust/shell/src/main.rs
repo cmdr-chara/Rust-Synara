@@ -2336,7 +2336,7 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
         let gk = gkey.clone();
         let chev = if open { "⌄" } else { "›" };
         let grow = row().key(format!("{gkey}-row"))
-            .h(20.0)
+            .py(2.0)
             .items_center()
             .gap(6.0)
             .child(text(verb.clone()).font(type_::LABEL).color(k.c.text_muted))
@@ -2411,12 +2411,14 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
     }
     let label = label_text;
     let mut r = row().key(format!("tool-{i}"))
-        .gap(6.0)
+        .gap(8.0)
         .items_center()
-        .h(20.0)
+        .py(4.0)
         .child(
-            rune::icon(kind_icon, 11.0)
-                .color(if failed { crate::theme::c("#e5534b") } else { k.c.text_muted }),
+            el().w(20.0).h(20.0).justify_center().items_center().child(
+                rune::icon(kind_icon, 16.0)
+                    .color(if failed { crate::theme::c("#e5534b") } else { k.c.text_muted }),
+            ),
         )
         .child(
             text(label)
