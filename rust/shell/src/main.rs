@@ -2598,7 +2598,23 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
                             text("bash".to_string())
                                 .font(type_::LABEL)
                                 .color(k.c.text_faint),
-                        ),
+                        )
+                        .child(el().w_full())
+                        .child({
+                            let copy_out: String = tl.output.chars().take(2000).collect();
+                            el().key(format!("toolout-{i}-copy"))
+                                .role("button")
+                                .label("Copy output")
+                                .size(16.0, 16.0)
+                                .center()
+                                .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
+                                    tx.copy(copy_out.clone());
+                                })
+                                .child(
+                                    rune::icon(&rune_theme_opencode::icons::COPY, 11.0)
+                                        .color(k.c.text_faint),
+                                )
+                        }),
                 )
                 .child(
                     col().key(format!("toolout-{i}-bd"))
@@ -2634,16 +2650,16 @@ fn ansi_rich(out: &str, base: rune::Color) -> (String, Vec<rune::Span>) {
             31 | 41 => "#e5534b",
             32 | 42 => "#00a240",
             33 | 43 => "#b57e08",
-            34 | 44 => "#317cff",
-            35 | 45 => "#c678dd",
+            34 | 44 => "#90b8e8",
+            35 | 45 => "#9673b9",
             36 | 46 => "#0891b2",
             37 | 47 => if dark { "#d4d4d4" } else { "#555555" },
             90 => "#6e6e6e",
             91 => "#ff6b61",
             92 => "#2ecc71",
             93 => "#e5a50a",
-            94 => "#5c97ff",
-            95 => "#d98fe0",
+            94 => "#a8ccf0",
+            95 => "#b08fd0",
             96 => "#22b8cf",
             _ => "#888888",
         };
