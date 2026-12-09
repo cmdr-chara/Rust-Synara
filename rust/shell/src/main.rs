@@ -2517,16 +2517,42 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
     );
     if expanded {
         let out: String = tl.output.chars().take(2000).collect();
+        // upstream expanded tool detail: rounded terminal card — "bash" header
+        // with copy affordance, "$ <command>" line, then mono output.
+        let cmd_line = if tl.command.is_empty() { tl.label.clone() } else { tl.command.clone() };
         wrap = wrap.child(
             col().key(format!("toolout-{i}"))
-                .pl(20.0)
-                .pt(2.0)
+                .my(6.0)
+                .border(1.0, crate::theme::of(s.dark_theme).border)
+                .radius(10.0)
                 .child(
-                    text(out)
-                        .font(type_::MONO_CAPTION)
-                        .color(k.c.text_muted)
-                        .w(560.0)
-                        .wrap(),
+                    row().key(format!("toolout-{i}-hd"))
+                        .px(10.0)
+                        .py(4.0)
+                        .items_center()
+                        .child(
+                            text("bash".to_string())
+                                .font(type_::LABEL)
+                                .color(k.c.text_faint),
+                        ),
+                )
+                .child(
+                    col().key(format!("toolout-{i}-bd"))
+                        .px(9.6)
+                        .py(8.0)
+                        .child(
+                            row().key(format!("toolout-{i}-cmd"))
+                                .gap(6.0)
+                                .child(text("$".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                                .child(text(cmd_line).font(type_::MONO_CAPTION).color(k.c.text_base).wrap()),
+                        )
+                        .child(
+                            text(out)
+                                .font(type_::MONO_CAPTION)
+                                .color(k.c.text_muted)
+                                .w(560.0)
+                                .wrap(),
+                        ),
                 ),
         );
     }
@@ -11076,6 +11102,7 @@ fn main() {
             state::ToolRow { tool_call_id: "tc6".into(), tool_name: "shell".into(), label: String::new(), command: "cargo test -q".into(), output: String::new(), status: "failed".into(), created_at: "2026-12-07T21:55:40Z".into() },
         ] };
         s_thread.working = true;
+        s_thread.expanded_tool = Some("tc1".into());
         s_thread.model_explicit = true;
         s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
         s_thread.model_name = "DeepSeek V4.1 Flash".into();

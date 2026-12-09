@@ -509,6 +509,7 @@ fn chat_md(src: String, k: &rune_kit::Kit, dark: bool) -> rune::El {
         .list(20.0, 4.0)
         .rule_margin(24.0, 24.0)
         .quote(t.border, 2.0, 12.8, t.muted_foreground)
+        .link(t.accent_orange)
         .inline_code_font(0.923, 400.0)
         .inline_code_bg(t.foreground.alpha(0.03))
         .code_block_font(rune::TextStyle { size: 12.0, line_height: 18.0, ..k.ty.mono })
