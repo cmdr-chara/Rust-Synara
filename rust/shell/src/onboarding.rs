@@ -319,7 +319,16 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
         content = content.child(actions_row(s, k, step));
     }
 
-    let hero = if inline_actions {
+    let hero = if step == "ready" {
+        hero.child(
+            row().key("ob-hero-split")
+                .w_full()
+                .justify_between()
+                .items_end()
+                .child(content)
+                .child(receipt_card(s, k)),
+        )
+    } else if inline_actions {
         hero.child(content)
     } else {
         hero.child(
@@ -455,16 +464,29 @@ fn capsule_button(key: &str, label_text: &str, primary: bool, enter_hint: bool, 
 
 fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
     let mut r = row().key("ob-actions").pt(6.0).gap(8.0).items_center();
-    if step != "welcome" {
-        r = r.child(
-            capsule_button("ob-back", "Back", false, false, k)
-                .on_press(|s: &mut ShellState| go_back(s)),
-        );
+    if step != "welcome" && step != "ready" {
+        // upstream: Back is an outline capsule on the numbered steps, a ghost on ready.
+        let back = capsule_button("ob-back", "Back", false, false, k);
+        let back = if step == "ready" {
+            // strip the outline: rebuild transparent without border
+            row().key("ob-back")
+                .role("button")
+                .label("Back")
+                .h(36.0)
+                .px(16.0)
+                .items_center()
+                .radius(9999.0)
+                .child(text("Back").font(type_::BODY).color(k.c.text_base))
+                .into()
+        } else {
+            back
+        };
+        r = r.child(back.on_press(|s: &mut ShellState| go_back(s)));
     }
     let pair_joined = step == "pair" && s.pair_status == "joined";
     let (label, primary_action): (&str, fn(&mut ShellState)) = match step {
         "welcome" => ("Get started", |s| go_next(s)),
-        "ready" => ("Explore first", |s| finish(s)),
+        "ready" => ("Open a project", |s| finish(s)),
         "pair" if !pair_joined => ("Later", |s| go_next(s)),
         _ => ("Continue", |s| go_next(s)),
     };
@@ -475,6 +497,23 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
         capsule_button("ob-primary", label, !quiet, show_hint, k)
             .on_press(move |s: &mut ShellState| primary_action(s)),
     );
+    if step == "ready" {
+        r = r.child(
+            capsule_button("ob-explore", "Explore first", false, false, k)
+                .on_press(|s: &mut ShellState| finish(s)),
+        );
+        r = r.child(
+            row().key("ob-back")
+                .role("button")
+                .label("Back")
+                .h(36.0)
+                .px(16.0)
+                .items_center()
+                .radius(9999.0)
+                .child(text("Back").font(type_::BODY).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| go_back(s)),
+        );
+    }
     if step == "pair" && matches!(s.pair_status.as_str(), "ready" | "creating") {
         r = r.child(
             row().key("ob-pair-chip")
@@ -932,7 +971,13 @@ fn tasks_stage(k: &Kit) -> El {
                 .gap(12.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-                .child(dots("ob-browser-dots"))
+                .child(
+                row().key("ob-browser-dots")
+                    .gap(6.0)
+                    .child(el().key("ob-bdot-1").size(10.0, 10.0).radius(9999.0).fill(k.c.text_muted.alpha(0.35)).into())
+                    .child(el().key("ob-bdot-2").size(10.0, 10.0).radius(9999.0).fill(k.c.text_muted.alpha(0.35)).into())
+                    .child(el().key("ob-bdot-3").size(10.0, 10.0).radius(9999.0).fill(k.c.text_muted.alpha(0.35)).into()),
+            )
                 .child(
                     el().key("ob-browser-url")
                         .grow(1.0)
@@ -960,17 +1005,17 @@ fn tasks_stage(k: &Kit) -> El {
     // floating check pill on the browser card
     c = c.child(
         el().key("ob-browser-pill")
-            .pin(Some(575.0 + 420.0 - 120.0), Some(290.0 - 80.0), None, None)
-            .h(26.0)
-            .px(10.0)
+            .pin(Some(575.0 + 420.0 - 128.0), Some(290.0 - 66.0), None, None)
+            .h(30.0)
+            .px(12.0)
             .radius(9999.0)
             .fill(live_color())
             .shadow(6.0, 16.0, live_color().alpha(0.8))
             .center()
             .child(
-                row().key("ob-browser-pillrow").gap(4.0).items_center()
-                    .child(text("✓").font(type_::UI_XS).color(theme::c("#ffffff")))
-                    .child(text("Login works").font(type_::UI_XS).color(theme::c("#ffffff"))),
+                row().key("ob-browser-pillrow").gap(5.0).items_center()
+                    .child(text("✓").font(type_::BODY).color(theme::c("#ffffff")))
+                    .child(text("Login works").font(type_::BODY).color(theme::c("#ffffff"))),
             ),
     );
 
@@ -1016,7 +1061,15 @@ fn tasks_stage(k: &Kit) -> El {
                 .child(
                     col().key(format!("ob-task-text-{i}")).grow(1.0).gap(2.0)
                         .child(text(title.to_string()).font(type_::BODY).color(k.c.text_base))
-                        .child(text(format!("{agent} · {branch}")).font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                        .child(
+                            row().key(format!("ob-task-sub-{i}")).gap(4.0).items_center()
+                                .child({
+                                    let kind = PROVIDERS.iter().find(|(_, n)| n == agent).map(|(knd, _)| *knd).unwrap_or("codex");
+                                    let ic = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
+                                    rune::icon(ic, 10.0).color(k.c.text_muted).into()
+                                })
+                                .child(text(format!("{agent} · {branch}")).font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                        ),
                 )
                 .child(text(status_label).font(type_::UI_XS.mono()).color(status_color)),
         );
@@ -1682,9 +1735,8 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn ready_stage(s: &ShellState, k: &Kit) -> El {
-    // upstream ReadyStep: the provider ring again — now lit for every connected agent —
-    // with the receipt card (check/minus rows) beside it.
+fn receipt_card(s: &ShellState, k: &Kit) -> El {
+    // upstream Receipt: w320 divide-y rows of h10 px-4 — check/minus, label, value.
     let ready_agents = s.provider_rows.iter().filter(|p| p.installed).count();
     let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
     let paired = s.pair_status == "joined";
@@ -1733,10 +1785,14 @@ fn ready_stage(s: &ShellState, k: &Kit) -> El {
                 .child(text(value).font(type_::UI_SM).color(k.c.text_muted)),
         );
     }
+    list.into()
+}
+
+fn ready_stage(s: &ShellState, k: &Kit) -> El {
+    // upstream ReadyStep stage: only the provider ring, centered — the receipt card
+    // lives in the hero aside, not here.
     row().key("ob-ready")
         .center()
-        .gap(48.0)
         .child(provider_ring(s, k))
-        .child(list)
         .into()
 }
