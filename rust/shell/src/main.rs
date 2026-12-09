@@ -2182,10 +2182,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
         // upstream: the List/Kanban segmented control lives in the chrome row
         bar = bar.child(
             row().key("tasks-view-toggle")
-                .gap(2.0)
-                .px(2.0)
-                .py(2.0)
-                .radius(7.0)
+                .gap(4.0)
                 .items_center()
                 .child(
                     el().key("tasks-view-list")
@@ -2193,7 +2190,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                         .label("List view")
                         .px(10.0)
                         .py(4.0)
-                        .radius(8.0)
+                        .radius(6.0)
                         .fill(if s.tasks_view == "list" { k.c.layer_02 } else { crate::theme::c("#000000").alpha(0.0) })
                         .child(text("List".to_string()).font(type_::LABEL).color(if s.tasks_view == "list" { k.c.text_base } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
@@ -2206,7 +2203,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                         .label("Kanban view")
                         .px(10.0)
                         .py(4.0)
-                        .radius(8.0)
+                        .radius(6.0)
                         .fill(if s.tasks_view == "kanban" { k.c.layer_02 } else { crate::theme::c("#000000").alpha(0.0) })
                         .child(text("Kanban".to_string()).font(type_::LABEL).color(if s.tasks_view == "kanban" { k.c.text_base } else { k.c.text_muted }))
                         .on_press(|s: &mut ShellState| {
