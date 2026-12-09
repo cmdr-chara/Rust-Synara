@@ -2309,78 +2309,140 @@ fn tool_group_verb(kind: &str, n: usize) -> String {
     }
 }
 
-fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
-    // upstream groups consecutive same-kind tools into one collapsible row
-    // ("Ran 3 commands >"); singletons render as individual rows.
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for &ti in batch {
+fn phase_summary(s: &crate::state::ShellState, group: &[usize]) -> String {
+    // upstream live phrasing: "Ran 1 command, searched once" — first segment
+    // capitalized, the rest lowercase, kind counts joined with commas.
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for &ti in group {
         let kind = tool_kind_group(&s.tools[ti].tool_name);
-        if let Some(last) = groups.last_mut() {
-            if tool_kind_group(&s.tools[last[0]].tool_name) == kind {
-                last.push(ti);
-                continue;
-            }
+        if let Some(entry) = counts.iter_mut().find(|(k, _)| *k == kind) {
+            entry.1 += 1;
+        } else {
+            counts.push((kind, 1));
         }
-        groups.push(vec![ti]);
     }
-    // upstream: at most 4 rows render inline per work block; the rest fold behind
-    // a muted "more tool calls (N)" toggle that flips to "Show less".
+    let seg = |kind: &str, n: usize, first: bool| -> String {
+        let pl = if n == 1 { "" } else { "s" };
+        match kind {
+            "shell" | "bash" | "terminal" | "command" => format!("{} {} command{}", if first { "Ran" } else { "ran" }, n, pl),
+            "read" | "file_read" | "read_file" => format!("{} {} file{}", if first { "Read" } else { "read" }, n, pl),
+            "write" | "edit" | "file_write" | "write_file" => format!("{} {} file{}", if first { "Edited" } else { "edited" }, n, pl),
+            "search" | "grep" | "glob" => {
+                if n == 1 {
+                    format!("{} once", if first { "Searched" } else { "searched" })
+                } else {
+                    format!("{} {} times", if first { "Searched" } else { "searched" }, n)
+                }
+            }
+            _ => format!("{} tool call{}", n, pl),
+        }
+    };
+    counts
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, n))| seg(kind, *n, i == 0))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
+    // upstream live: the turn's tools collapse into phase summary rows
+    // ("Ran 1 command, searched once ›"); expanding a phase shows the individual
+    // rows. At most 4 rows render inline; the rest fold behind "more tool calls (N)".
     let total_rows = batch.len();
     let fold_key = format!("fold-{}", batch[0]);
     let unfolded = s.expanded_tool.as_deref() == Some(fold_key.as_str());
-    let mut inline_budget = if unfolded { total_rows } else { 4usize.min(total_rows) };
+    let inline_budget = if unfolded { total_rows + 1 } else { 4usize };
     let mut rows_emitted = 0usize;
-    let mut folded_rows: Vec<usize> = Vec::new();
-    let mut gi = 0usize;
-    for group in &groups {
-        let gkey = format!("tg-{}-{}", batch[0], gi);
-        gi += 1;
-        if group.len() == 1 {
+
+    // one contiguous phase per batch segment (phases split on intermediate
+    // assistant messages upstream; the shell model treats the batch as one phase).
+    let gkey = format!("tg-{}", batch[0]);
+    let open = s.expanded_tool.as_deref() == Some(gkey.as_str());
+    let summary = phase_summary(s, batch);
+    let gk = gkey.clone();
+    let chev = if open { "\u{2304}" } else { "\u{203a}" };
+    let grow = row().key(format!("{gkey}-row"))
+        .py(2.0)
+        .items_center()
+        .gap(6.0)
+        .child(
+            el().w(16.0).h(16.0).justify_center().items_center().child(
+                rune::icon(&rune_theme_opencode::icons::TERMINAL, 14.0).color(k.c.text_muted),
+            ),
+        )
+        .child(text(summary.clone()).font(type_::LABEL).color(k.c.text_muted))
+        .child(text(chev.to_string()).font(type_::LABEL).color(k.c.text_faint));
+    list = list.child(
+        el().key(gkey.clone())
+            .role("button")
+            .label(summary.clone())
+            .on_press(move |s: &mut crate::state::ShellState| {
+                if s.expanded_tool.as_deref() == Some(gk.as_str()) {
+                    s.expanded_tool = None;
+                } else {
+                    s.expanded_tool = Some(gk.clone());
+                }
+            })
+            .child(grow),
+    );
+    rows_emitted += 1;
+
+    if open {
+        for &ti in batch {
             if rows_emitted >= inline_budget {
-                folded_rows.push(group[0]);
-                continue;
+                break;
             }
             rows_emitted += 1;
-            list = list.child(tool_row(&s.tools[group[0]], k, 1000 + group[0], s));
-            continue;
-        }
-        let verb = tool_group_verb(&tool_kind_group(&s.tools[group[0]].tool_name), group.len());
-        let open = s.expanded_tool.as_deref() == Some(gkey.as_str());
-        let gk = gkey.clone();
-        let chev = if open { "⌄" } else { "›" };
-        let grow = row().key(format!("{gkey}-row"))
-            .py(2.0)
-            .items_center()
-            .gap(6.0)
-            .child(text(verb.clone()).font(type_::LABEL).color(k.c.text_muted))
-            .child(text(chev.to_string()).font(type_::LABEL).color(k.c.text_faint));
-        list = list.child(
-            el().key(gkey.clone())
-                .role("button")
-                .label(verb.clone())
-                .on_press(move |s: &mut crate::state::ShellState| {
-                    if s.expanded_tool.as_deref() == Some(gk.as_str()) {
-                        s.expanded_tool = None;
-                    } else {
-                        s.expanded_tool = Some(gk.clone());
-                    }
-                })
-                .child(grow),
-        );
-        if open {
-            for &ti in group {
-                if rows_emitted >= inline_budget {
-                    folded_rows.push(ti);
-                    continue;
-                }
-                rows_emitted += 1;
-                list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
-            }
-        } else {
-            rows_emitted += 1; // the collapsed group summary row itself takes one slot
+            list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
         }
     }
-    let hidden = total_rows.saturating_sub(rows_emitted);
+
+    // edited-file rows render whether or not the phase is expanded, matching
+    // upstream inlineEditedFilesFromTurnSummary.
+    for &ti in batch {
+        let tl = &s.tools[ti];
+        if !(tl.tool_name.contains("edit") || tl.tool_name.contains("write")) {
+            continue;
+        }
+        let path = if !tl.label.is_empty() { tl.label.clone() } else { tl.command.clone() };
+        if path.is_empty() {
+            continue;
+        }
+        let mut adds: Option<String> = None;
+        let mut dels: Option<String> = None;
+        for tok in tl.output.split_whitespace() {
+            if let Some(n) = tok.strip_prefix('+') {
+                if n.chars().all(|c| c.is_ascii_digit()) { adds = Some(n.to_string()); }
+            }
+            if let Some(n) = tok.strip_prefix('-') {
+                if n.chars().all(|c| c.is_ascii_digit()) { dels = Some(n.to_string()); }
+            }
+        }
+        let mut fr = row().key(format!("efile-{ti}"))
+            .py(6.0)
+            .pl(12.0)
+            .pr(8.0)
+            .items_center()
+            .gap(8.0)
+            .child(
+                rune::icon(&crate::central_icons::CI_FILE_READ, 16.0)
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(path)
+                    .font(type_::LABEL)
+                    .color(k.c.text_base)
+                    .truncate(),
+            );
+        if let (Some(a), Some(d)) = (adds, dels) {
+            fr = fr.child(text(format!("+{a}")).font(type_::LABEL).color(crate::theme::c("#00a240")))
+                   .child(text(format!("\u{2212}{d}")).font(type_::LABEL).color(crate::theme::c("#e5534b")));
+        }
+        list = list.child(fr);
+    }
+
+    let hidden = if open { total_rows.saturating_sub(rows_emitted) } else { 0 };
     if hidden > 0 || unfolded {
         let flabel = if unfolded {
             "Show less".to_string()
@@ -11091,14 +11153,14 @@ fn main() {
         s_thread.selected_thread = Some("t1".into());
         s_thread.messages = vec![
             state::MessageRow { role: "user".into(), body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(), created_at: "2026-12-07T21:55:00Z".into() },
-            state::MessageRow { role: "assistant".into(), body: "## Parity pass complete\n\nWired the upstream motion tokens and upgraded the composer. The remaining gaps:\n\n- provider detection for **Pi** and *Antigravity*\n- transcript streaming states\n\n> Keep the chat column at 736px and never shrink it.\n\n```rust\nfn chat_margin() -> f32 {\n    0.65 * 16.0 // upstream .chat-markdown rhythm\n}\n```\n\n1. Tour popover anchored\n2. Composer auto-grow\n\nRoot of `apps/server` (`@synara/cli`):\n\n| Type | Entries |\n| --- | --- |\n| **Source** | `src/`, `scripts/`, `integration/`, `perf/` |\n| **Config** | `package.json`, `tsconfig.json`, `vitest.config.ts` |\n| **Build artifacts** | `dist/`, `node_modules/`, `.turbo/` |\n\nDone with `cargo check` clean.".into(), created_at: "2026-12-07T21:56:00Z".into() },
+            state::MessageRow { role: "assistant".into(), body: if std::env::var("SNAP_TOOLS_DEBUG").is_ok() { "Done.".to_string() } else { "## Parity pass complete\n\nWired the upstream motion tokens and upgraded the composer. The remaining gaps:\n\n- provider detection for **Pi** and *Antigravity*\n- transcript streaming states\n\n> Keep the chat column at 736px and never shrink it.\n\n```rust\nfn chat_margin() -> f32 {\n    0.65 * 16.0 // upstream .chat-markdown rhythm\n}\n```\n\n1. Tour popover anchored\n2. Composer auto-grow\n\nRoot of `apps/server` (`@synara/cli`):\n\n| Type | Entries |\n| --- | --- |\n| **Source** | `src/`, `scripts/`, `integration/`, `perf/` |\n| **Config** | `package.json`, `tsconfig.json`, `vitest.config.ts` |\n| **Build artifacts** | `dist/`, `node_modules/`, `.turbo/` |\n\nDone with `cargo check` clean.".to_string() }, created_at: "2026-12-07T21:56:00Z".into() },
         ];
         s_thread.tools = if std::env::var("SNAP_SHORT").is_ok() { vec![] } else { vec![
             state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:30Z".into() },
             state::ToolRow { tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:32Z".into() },
             state::ToolRow { tool_call_id: "tc3".into(), tool_name: "shell".into(), label: String::new(), command: "git push origin Rune".into(), output: String::new(), status: "inProgress".into(), created_at: "2026-12-07T21:55:34Z".into() },
             state::ToolRow { tool_call_id: "tc4".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/main.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:36Z".into() },
-            state::ToolRow { tool_call_id: "tc5".into(), tool_name: "edit".into(), label: String::new(), command: String::new(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:38Z".into() },
+            state::ToolRow { tool_call_id: "tc5".into(), tool_name: "edit".into(), label: "src/visuals.rs".into(), command: String::new(), output: "+42 -7".into(), status: "completed".into(), created_at: "2026-12-07T21:55:38Z".into() },
             state::ToolRow { tool_call_id: "tc6".into(), tool_name: "shell".into(), label: String::new(), command: "cargo test -q".into(), output: String::new(), status: "failed".into(), created_at: "2026-12-07T21:55:40Z".into() },
         ] };
         s_thread.working = true;
