@@ -2612,7 +2612,9 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .max_w(588.0)
                 .min_w(0.0)
                 .fill(user_bubble_fill(s.dark_theme))
-                .radius(16.0)
+                // upstream: radius scales with chat font — 21.56 single-line,
+                // 18.85 multiline (text longer than one line)
+                .radius(if m.body.contains('\n') || m.body.chars().count() > 60 { 18.85 } else { 21.56 })
                 .px(14.0)
                 .py(10.0)
                 .child({
