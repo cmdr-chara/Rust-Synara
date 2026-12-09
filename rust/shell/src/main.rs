@@ -282,6 +282,7 @@ mod state {
     pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
         pub expanded_tool: Option<String>,
+        pub expanded_group: Option<String>,
         pub thread_menu: Option<(String, f32, f32)>,
         pub thread_menu_delete_confirm: Option<String>,
         pub rename_thread: Option<String>,
@@ -624,6 +625,7 @@ mod state {
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
             expanded_tool: None,
+            expanded_group: None,
             thread_menu: None,
             thread_menu_delete_confirm: None,
             rename_thread: None,
@@ -2358,7 +2360,7 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
     // one contiguous phase per batch segment (phases split on intermediate
     // assistant messages upstream; the shell model treats the batch as one phase).
     let gkey = format!("tg-{}", batch[0]);
-    let open = s.expanded_tool.as_deref() == Some(gkey.as_str());
+    let open = s.expanded_group.as_deref() == Some(gkey.as_str());
     let summary = phase_summary(s, batch);
     let gk = gkey.clone();
     let chev = if open { "\u{2304}" } else { "\u{203a}" };
@@ -2378,10 +2380,10 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
             .role("button")
             .label(summary.clone())
             .on_press(move |s: &mut crate::state::ShellState| {
-                if s.expanded_tool.as_deref() == Some(gk.as_str()) {
-                    s.expanded_tool = None;
+                if s.expanded_group.as_deref() == Some(gk.as_str()) {
+                    s.expanded_group = None;
                 } else {
-                    s.expanded_tool = Some(gk.clone());
+                    s.expanded_group = Some(gk.clone());
                 }
             })
             .child(grow),
@@ -2608,17 +2610,104 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
                                 .child(text("$".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
                                 .child(text(cmd_line).font(type_::MONO_CAPTION).color(k.c.text_base).wrap()),
                         )
-                        .child(
-                            text(out)
+                        .child({
+                            let (clean, spans) = ansi_rich(&out, k.c.text_muted);
+                            rune::rich(clean, spans)
                                 .font(type_::MONO_CAPTION)
                                 .color(k.c.text_muted)
                                 .w(560.0)
-                                .wrap(),
-                        ),
+                                .wrap()
+                        }),
                 ),
         );
     }
     wrap
+}
+
+// Parse ANSI SGR color codes out of terminal output into rich-text spans,
+// matching the upstream terminal card which renders ANSI-colored output.
+fn ansi_rich(out: &str, base: rune::Color) -> (String, Vec<rune::Span>) {
+    fn sgr_color(code: u32, dark: bool) -> rune::Color {
+        // standard terminal palette, tuned to the app theme hues
+        let hex = match code {
+            30 | 40 => "#0d0d0d",
+            31 | 41 => "#e5534b",
+            32 | 42 => "#00a240",
+            33 | 43 => "#b57e08",
+            34 | 44 => "#317cff",
+            35 | 45 => "#c678dd",
+            36 | 46 => "#0891b2",
+            37 | 47 => if dark { "#d4d4d4" } else { "#555555" },
+            90 => "#6e6e6e",
+            91 => "#ff6b61",
+            92 => "#2ecc71",
+            93 => "#e5a50a",
+            94 => "#5c97ff",
+            95 => "#d98fe0",
+            96 => "#22b8cf",
+            _ => "#888888",
+        };
+        crate::theme::c(hex)
+    }
+    let mut clean = String::with_capacity(out.len());
+    let mut spans: Vec<rune::Span> = Vec::new();
+    let mut cur_color: Option<rune::Color> = None;
+    let mut seg_start = 0usize;
+    let bytes = out.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            // flush current segment
+            if clean.len() > seg_start {
+                if let Some(c) = cur_color {
+                    spans.push(rune::Span::new(seg_start, clean.len()).color(c));
+                }
+            }
+            seg_start = clean.len();
+            // scan to end of escape sequence (letter terminator)
+            let mut j = i + 2;
+            while j < bytes.len() && !(bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+            let final_byte = bytes[j];
+            let params = &out[i + 2..j];
+            if final_byte == b'm' {
+                for p in params.split(';') {
+                    let code: u32 = p.parse().unwrap_or(0);
+                    match code {
+                        0 => {
+                            cur_color = None;
+                        }
+                        1 => {}
+                        38 | 48 => {}
+                        _ => {
+                            cur_color = Some(sgr_color(code, true));
+                        }
+                    }
+                }
+            }
+            i = j + 1;
+        } else {
+            // copy one char (utf8 safe: find char boundary)
+            let ch_len = utf8_len(bytes[i]);
+            clean.push_str(&out[i..(i + ch_len).min(out.len())]);
+            i += ch_len;
+        }
+    }
+    if clean.len() > seg_start {
+        if let Some(c) = cur_color {
+            spans.push(rune::Span::new(seg_start, clean.len()).color(c));
+        }
+    }
+    let _ = base;
+    (clean, spans)
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else { 4 }
 }
 
 fn parse_iso(ts: &str) -> i64 {
@@ -11206,7 +11295,7 @@ fn main() {
             state::MessageRow { role: "assistant".into(), body: if std::env::var("SNAP_TOOLS_DEBUG").is_ok() { "Done.".to_string() } else { "## Parity pass complete\n\nWired the upstream motion tokens and upgraded the composer. The remaining gaps:\n\n- provider detection for **Pi** and *Antigravity*\n- transcript streaming states\n\n> Keep the chat column at 736px and never shrink it.\n\n```rust\nfn chat_margin() -> f32 {\n    0.65 * 16.0 // upstream .chat-markdown rhythm\n}\n```\n\n1. Tour popover anchored\n2. Composer auto-grow\n\nRoot of `apps/server` (`@synara/cli`):\n\n| Type | Entries |\n| --- | --- |\n| **Source** | `src/`, `scripts/`, `integration/`, `perf/` |\n| **Config** | `package.json`, `tsconfig.json`, `vitest.config.ts` |\n| **Build artifacts** | `dist/`, `node_modules/`, `.turbo/` |\n\nDone with `cargo check` clean.".to_string() }, created_at: "2026-12-07T21:56:00Z".into() },
         ];
         s_thread.tools = if std::env::var("SNAP_SHORT").is_ok() { vec![] } else { vec![
-            state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:15Z".into() },
+            state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "\u{1b}[35mdrwxr-xr-x\u{1b}[0m  \u{1b}[34m4096\u{1b}[0m Dec  7 21:55 \u{1b}[32msrc\u{1b}[0m/\n\u{1b}[35m-rw-r--r--\u{1b}[0m  \u{1b}[34m1240\u{1b}[0m Dec  7 21:50 Cargo.toml\n    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:15Z".into() },
             state::ToolRow { tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:18Z".into() },
             state::ToolRow { tool_call_id: "tc3".into(), tool_name: "shell".into(), label: String::new(), command: "git push origin Rune".into(), output: String::new(), status: "inProgress".into(), created_at: "2026-12-07T21:55:34Z".into() },
             state::ToolRow { tool_call_id: "tc4".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/main.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:36Z".into() },
@@ -11215,6 +11304,7 @@ fn main() {
         ] };
         s_thread.working = true;
         s_thread.expanded_tool = Some("tc1".into());
+        s_thread.expanded_group = Some("tg-0".into());
         s_thread.model_explicit = true;
         s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
         s_thread.model_name = "DeepSeek V4.1 Flash".into();
