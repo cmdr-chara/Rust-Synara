@@ -1975,7 +1975,7 @@ fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool) -> rune::Pixels {
         hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: h * 0.5 - 80.0, right: pane_w / 2.0 + 368.0, bottom: h * 0.5 + 80.0 },
         hero_scene::QuietZone { left: pane_w / 2.0 - 380.0, top: h - 210.0, right: pane_w / 2.0 + 380.0, bottom: h - 20.0 },
     ];
-    let accent = if dark { (0x01, 0x69, 0xcc) } else { (0x2e, 0x79, 0xd0) };
+    let accent = if dark { (0xf2, 0x61, 0x2d) } else { (0xc7, 0x46, 0x14) };
     let scene = hero_scene::build_hero_scene_themed(w, h, accent, &zones, dark);
     let pixels = match guard.as_ref() {
         Some(cache) => {
