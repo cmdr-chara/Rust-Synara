@@ -3715,8 +3715,15 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                                 ));
                                             }
                                             if s.recap_agent_ms > 0 {
-                                                let mins = s.recap_agent_ms / 60000;
-                                                let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
+                                                let secs = s.recap_agent_ms / 1000;
+                                                let mins = secs / 60;
+                                                let dur = if mins >= 60 {
+                                                    format!("{}h {}m", mins / 60, mins % 60)
+                                                } else if mins >= 1 {
+                                                    format!("{mins}m")
+                                                } else {
+                                                    format!("{secs}s")
+                                                };
                                                 let failed_bit = if s.recap_failed_turns == 0 { ".".to_string() } else { format!(", and **{}** failed.", plural(s.recap_failed_turns, "turn", "turns")) };
                                                 sentence.push_str(&format!(" Your agents ran for **{dur}**{failed_bit}"));
                                             }
@@ -3818,22 +3825,23 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                         .gap(12.0)
                                         .child(inbox_tile("inbox-tile-model", "Your best model was".to_string(), model_name, model_detail, k))
                                         .child({
-                                            let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
+                                            let fmt_tok = |n: i64| -> String { if n >= 1000 { let v = n as f64 / 1000.0; let r = (v * 10.0).round() / 10.0; if r == r.trunc() { format!("{}k", r as i64) } else { format!("{r:.1}k") } } else { format!("{n}") } };
                                             let pp = if s.recap_proj_prompts == 1 { "prompt" } else { "prompts" };
                                             let detail = if s.recap_proj_prompts == 0 { "No prompts yet".to_string() } else { format!("{} {pp}, {} tokens", s.recap_proj_prompts, fmt_tok(s.recap_proj_tokens)) };
                                             let title = if s.recap_proj_title.is_empty() { "—".to_string() } else { s.recap_proj_title.clone() };
                                             inbox_tile("inbox-tile-project", "You worked most on".to_string(), title, detail, k)
                                         })
                                         .child({
-                                            let fmt_tok = |n: i64| -> String { if n >= 1000 { format!("{}k", n / 1000) } else { format!("{n}") } };
+                                            let fmt_tok = |n: i64| -> String { if n >= 1000 { let v = n as f64 / 1000.0; let r = (v * 10.0).round() / 10.0; if r == r.trunc() { format!("{}k", r as i64) } else { format!("{r:.1}k") } } else { format!("{n}") } };
                                             let cache_detail = if s.recap_cache_tokens > 0 { format!("{} from cache", fmt_tok(s.recap_cache_tokens)) } else { "Cache reads included".to_string() };
-                                            let tok_total = if s.recap_total_tokens >= 1000 { format!("{}k", s.recap_total_tokens / 1000) } else { s.recap_total_tokens.to_string() };
+                                            let tok_total = fmt_tok(s.recap_total_tokens);
                                             inbox_tile("inbox-tile-tokens", "You used".to_string(), format!("{tok_total} tokens"), cache_detail, k)
                                         })
                                 })
                                 .child({
-                                    let mins = s.recap_agent_ms / 60000;
-                                    let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
+                                    let secs = s.recap_agent_ms / 1000;
+                                    let mins = secs / 60;
+                                    let dur = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else if mins >= 1 { format!("{mins}m") } else { format!("{secs}s") };
                                     // upstream detail: "Mostly {morning|afternoon|evening}{, N failed}" / "Nothing failed"
                                     let dominant_slot = {
                                         // hour buckets start at 4am: morning = idx 0..8 (4am-noon),
@@ -11337,6 +11345,26 @@ fn main() {
         for surf in ["inbox", "tasks", "codereview", "automations", "synbot", "design", "settings"] {
             let mut st = base(true);
             st.surface = surf.into();
+            if surf == "inbox" {
+                // populated recap matching the reference capture: 1 prompt / 1 chat /
+                // devin model / ~16s agents, 24.9k tokens today, 23.7k yesterday
+                st.recap_today_prompts = 1;
+                st.recap_today_tokens = 24900;
+                st.recap_chats = 1;
+                st.recap_top_model = "devin/swe-2.1".into();
+                st.recap_model_tokens = 24900;
+                st.recap_model_turns = 1;
+                st.recap_agent_ms = 16_000;
+                st.recap_total_tokens = 24900;
+                st.recap_cache_tokens = 4300;
+                st.recap_yesterday_prompts = 4;
+                st.recap_yesterday_tokens = 23700;
+                st.recap_hour_tokens = vec![0, 0, 0, 0, 0, 0, 0, 0, 24900, 0, 0, 0];
+                st.recap_hour_prompts = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+                st.quota_title = "Left on Devin, daily".into();
+                st.quota_value = "100%".into();
+                st.quota_detail = "Resets in 17h 19m".into();
+            }
             save(&format!("{surf}-dark"), st);
         }
         let mut s_menu = base(true);
