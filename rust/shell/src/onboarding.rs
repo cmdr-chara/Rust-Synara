@@ -569,6 +569,22 @@ fn stage(s: &ShellState, k: &Kit, step: &str) -> El {
     }
 }
 
+
+/// upstream scene-rise: 560ms cubic-bezier(0.2,0.8,0.2,1) entrance from
+/// opacity 0 + translateY(10px) + scale(0.94), held back by `delay_ms`.
+fn rise(el: El, delay_ms: u32) -> El {
+    el.transition(
+        rune::Transition::offset(0.0, 10.0)
+            .combined(rune::Transition::scale(0.94))
+            .combined(rune::Transition::opacity()),
+    )
+    .transition_motion(
+        rune::Curve::tween(0.56, rune::Easing::cubic(0.2, 0.8, 0.2, 1.0)),
+        rune::Curve::tween(0.2, rune::Easing::EASE_IN),
+    )
+    .enter_delay(delay_ms as f32 / 1000.0)
+}
+
 /// absolute-positioned child inside a fixed canvas container.
 fn positioned(key: &str, x: f32, y: f32, w: f32, child: El) -> El {
     el().key(key.to_string())
@@ -793,7 +809,7 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
                     .border(1.0, live_color().alpha(0.5)),
             );
         }
-        c = c.child(positioned(&format!("ob-tile-pos-{kind}"), x - TILE / 2.0, y - TILE / 2.0, TILE, tile.into()));
+        c = c.child(rise(positioned(&format!("ob-tile-pos-{kind}"), x - TILE / 2.0, y - TILE / 2.0, TILE, tile.into()), 200 + (index as u32) * 60));
         let _ = index;
     }
     // core: the Synara app icon itself, 168px
@@ -1006,7 +1022,7 @@ fn tasks_stage(k: &Kit) -> El {
                 .child(el().key("ob-browser-btn").size(160.0, 28.0).radius(6.0).fill(k.c.text_base).into()),
         );
     let browser_card = card("ob-browser", browser_inner.into());
-    c = c.child(positioned("ob-browser-pos", 575.0, 0.0, 420.0, browser_card));
+    c = c.child(rise(positioned("ob-browser-pos", 575.0, 0.0, 420.0, browser_card), 320));
     // floating check pill on the browser card
     c = c.child(
         el().key("ob-browser-pill")
@@ -1080,7 +1096,7 @@ fn tasks_stage(k: &Kit) -> El {
         );
     }
     let list_card = card("ob-tasks-list", rows.into());
-    c = c.child(positioned("ob-tasks-list-pos", 0.0, 45.0, 300.0, list_card));
+    c = c.child(rise(positioned("ob-tasks-list-pos", 0.0, 45.0, 300.0, list_card), 80));
 
     // --- diff of the finished task ---
     let diff_lines: [(&str, &str); 6] = [
@@ -1144,7 +1160,7 @@ fn tasks_stage(k: &Kit) -> El {
                 ),
         );
     let diff_card = card("ob-diff", diff_inner.into());
-    c = c.child(positioned("ob-diff-pos", 310.0, 78.0, 440.0, diff_card));
+    c = c.child(rise(positioned("ob-diff-pos", 310.0, 78.0, 440.0, diff_card), 200));
 
     col().key("ob-tasks-wrap").center().child(c).into()
 }
@@ -1221,7 +1237,7 @@ fn pocket_stage(k: &Kit) -> El {
         .border(1.0, k.c.border_base)
         .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
         .child(approval);
-    c = c.child(positioned("ob-pocket-card-pos", 20.0, 150.0, 460.0, card.into()));
+    c = c.child(rise(positioned("ob-pocket-card-pos", 20.0, 150.0, 460.0, card.into()), 80));
 
     // dashed live link (x480 y280, 140px) + packet at rest
     {
@@ -1252,7 +1268,7 @@ fn pocket_stage(k: &Kit) -> El {
 
     // "remote" pill
     c = c.child(
-        el().key("ob-pocket-remote")
+        rise(el().key("ob-pocket-remote")
             .pin(Some(492.0), Some(268.0), None, None)
             .h(24.0)
             .px(10.0)
@@ -1261,6 +1277,7 @@ fn pocket_stage(k: &Kit) -> El {
             .border(1.0, live_color().alpha(0.4))
             .center()
             .child(text("remote").font(type_::UI_XS.mono()).color(live_color())),
+            560),
     );
 
     // iPhone at scale 0.8 with the iOS inbox look: dark screen, notification banner on top.
@@ -1322,7 +1339,7 @@ fn pocket_stage(k: &Kit) -> El {
         .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35))
         .center()
         .child(screen);
-    c = c.child(phone);
+    c = c.child(rise(phone, 380));
 
     col().key("ob-pocket-wrap").center().child(c).into()
 }
@@ -1616,22 +1633,39 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                 .child(text("Settings › Connections › Connect a device").font(type_::UI_SM).color(k.c.text_muted)),
         )
         .child(
-            row().key("ob-pair-body")
-                .w_full()
-                .px(20.0).py(20.0)
-                .gap(20.0)
-                .child(
-                    el().key("ob-pair-qrbox")
-                        .size(200.0, 200.0)
-                        .center()
-                        .child(qr_box),
-                )
-                .child(ol),
+            if s.pair_status == "joined" {
+                col().key("ob-pair-body")
+                    .w_full()
+                    .px(24.0).py(48.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("✓").font(rune::TextStyle::new(32.0, 400.0)).color(theme::c("#00a240")))
+                    .child(
+                        text(format!("{} is connected", s.pair_joined_names))
+                            .font(rune::TextStyle::new(14.0, 400.0).lh(21.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(text("It can now control this Mac.").font(type_::BODY).color(k.c.text_muted))
+                    .into()
+            } else {
+                row().key("ob-pair-body")
+                    .w_full()
+                    .px(20.0).py(20.0)
+                    .gap(20.0)
+                    .child(
+                        el().key("ob-pair-qrbox")
+                            .size(200.0, 200.0)
+                            .center()
+                            .child(qr_box),
+                    )
+                    .child(ol)
+                    .into()
+            },
         )
         .child(
             row().key("ob-pair-foot")
                 .w_full()
-                .h(44.0)
+                .h(if s.pair_status == "joined" { 0.0 } else { 44.0 })
                 .pl(20.0)
                 .pr(12.0)
                 .items_center()
