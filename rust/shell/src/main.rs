@@ -11966,5 +11966,6 @@ fn main() {
         init_state()
     });
     rune::set_app_id("dev.synara.shell");
+    rune::fast_exit(crate::backend::shutdown_managed_backend);
     app.run();
 }

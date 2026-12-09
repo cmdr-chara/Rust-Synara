@@ -293,6 +293,18 @@ fn clear_managed_supervisor(supervisor: &BackendSupervisor) {
     }
 }
 
+/// Stop the shell-owned backend during Rune's fast process exit, when ordinary
+/// destructors do not run.
+pub(crate) fn shutdown_managed_backend() {
+    let supervisor = managed_supervisor_slot()
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(supervisor) = supervisor {
+        supervisor.shutdown();
+    }
+}
+
 #[derive(Clone)]
 pub struct BackendSupervisor {
     inner: Arc<SupervisorInner>,
