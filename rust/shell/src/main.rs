@@ -2323,11 +2323,24 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
         }
         groups.push(vec![ti]);
     }
+    // upstream: at most 4 rows render inline per work block; the rest fold behind
+    // a muted "more tool calls (N)" toggle that flips to "Show less".
+    let total_rows = batch.len();
+    let fold_key = format!("fold-{}", batch[0]);
+    let unfolded = s.expanded_tool.as_deref() == Some(fold_key.as_str());
+    let mut inline_budget = if unfolded { total_rows } else { 4usize.min(total_rows) };
+    let mut rows_emitted = 0usize;
+    let mut folded_rows: Vec<usize> = Vec::new();
     let mut gi = 0usize;
     for group in &groups {
         let gkey = format!("tg-{}-{}", batch[0], gi);
         gi += 1;
         if group.len() == 1 {
+            if rows_emitted >= inline_budget {
+                folded_rows.push(group[0]);
+                continue;
+            }
+            rows_emitted += 1;
             list = list.child(tool_row(&s.tools[group[0]], k, 1000 + group[0], s));
             continue;
         }
@@ -2356,14 +2369,53 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
         );
         if open {
             for &ti in group {
+                if rows_emitted >= inline_budget {
+                    folded_rows.push(ti);
+                    continue;
+                }
+                rows_emitted += 1;
                 list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
             }
+        } else {
+            rows_emitted += 1; // the collapsed group summary row itself takes one slot
         }
+    }
+    let hidden = total_rows.saturating_sub(rows_emitted);
+    if hidden > 0 || unfolded {
+        let flabel = if unfolded {
+            "Show less".to_string()
+        } else {
+            format!("more tool calls ({hidden})")
+        };
+        let fk = fold_key.clone();
+        list = list.child(
+            el().key(fold_key.clone())
+                .role("button")
+                .label(flabel.clone())
+                .on_press(move |s: &mut crate::state::ShellState| {
+                    if s.expanded_tool.as_deref() == Some(fk.as_str()) {
+                        s.expanded_tool = None;
+                    } else {
+                        s.expanded_tool = Some(fk.clone());
+                    }
+                })
+                .child(
+                    row().key(format!("{fold_key}-row"))
+                        .py(2.0)
+                        .items_center()
+                        .gap(6.0)
+                        .child(text(flabel).font(type_::LABEL).color(k.c.text_faint)),
+                ),
+        );
     }
     list
 }
 
 fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState) -> El {
+    tool_row_density(tl, k, i, s, true)
+}
+
+fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState, compact: bool) -> El {
     // upstream work rows: compact single line — small glyph + truncated sentence,
     // muted; in-progress rows read as the working state, failures tint destructive.
     let failed = tl.status == "failed";
@@ -2411,12 +2463,12 @@ fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::She
     }
     let label = label_text;
     let mut r = row().key(format!("tool-{i}"))
-        .gap(8.0)
+        .gap(if compact { 6.0 } else { 8.0 })
         .items_center()
-        .py(4.0)
+        .py(if compact { 2.0 } else { 4.0 })
         .child(
-            el().w(20.0).h(20.0).justify_center().items_center().child(
-                rune::icon(kind_icon, 16.0)
+            el().w(if compact { 16.0 } else { 20.0 }).h(if compact { 16.0 } else { 20.0 }).justify_center().items_center().child(
+                rune::icon(kind_icon, if compact { 14.0 } else { 16.0 })
                     .color(if failed { crate::theme::c("#e5534b") } else { k.c.text_muted }),
             ),
         )
