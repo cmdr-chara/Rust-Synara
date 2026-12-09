@@ -294,7 +294,7 @@ fn render_choices(block: &Value, key: &str, k: &Kit) -> El {
                     .border(1.0, k.c.border_base)
                     .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
                     .on_press(move |_s: &mut ShellState| {
-                        crate::commands::send(crate::commands::ShellCommand::SendMessage(message.clone()));
+                        crate::commands::send(crate::commands::ShellCommand::SendMessage(message.clone(), Vec::new()));
                     }),
             );
         }

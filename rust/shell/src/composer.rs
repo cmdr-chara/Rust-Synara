@@ -309,8 +309,10 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .on_press(|s: &mut ShellState| {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() {
+                let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         })
 }
@@ -358,8 +360,10 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() {
+                let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         });
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)

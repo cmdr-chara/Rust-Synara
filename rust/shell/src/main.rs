@@ -1324,10 +1324,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         rune::icon(&rune_theme_opencode::icons::PLUS, 11.0)
                             .color(k.c.text_faint),
                     )
-                    .on_press(|s: &mut ShellState| {
-                        s.surface = "chat".into();
-                        s.selected_thread = None;
-                        s.settings_section = "worktrees".into();
+                    .on_press(|_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::OpenProjectPicker);
                     }),
             ),
     );
@@ -3877,11 +3875,15 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                 .child(
                     row().key("inbox-signin-btn")
                         .role("button")
+                        .label("Sign in")
                         .px(10.0)
                         .py(4.0)
                         .radius(6.0)
                         .border(1.0, k.c.border_base)
-                        .child(text("Sign in").font(type_::LABEL).color(k.c.text_base)),
+                        .child(text("Sign in").font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|_s: &mut ShellState| {
+                            crate::commands::send(crate::commands::ShellCommand::SignInSso("google".to_string()));
+                        }),
                 ),
         )
         .into()
@@ -4941,6 +4943,10 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn open_automation_dialog(s: &mut ShellState) {
+    s.automation_dialog_open = true;
+}
+
 fn list_section_surface(
     key: &str,
     title: &str,
@@ -4951,6 +4957,7 @@ fn list_section_surface(
     main_title: &str,
     main_body: &str,
     main_button: Option<&str>,
+    new_action: Option<fn(&mut ShellState)>,
     with_sidebar: bool,
     dark: bool,
     k: &Kit,
@@ -4980,22 +4987,24 @@ fn list_section_surface(
             text(main_body.to_string()).font(type_::LABEL).color(k.c.text_muted).w(310.0).wrap().align(rune::Align::Center),
         );
     if let Some(btn) = main_button {
+        let mut button = el().key(format!("{key}-main-btn"))
+            .role("button")
+            .label(btn)
+            .px(12.0)
+            .py(5.0)
+            .radius(7.0)
+            .fill(crate::theme::c(dark_btn))
+            .child(
+                text(btn.to_string())
+                    .font(type_::LABEL)
+                    .color(crate::theme::c(light_btn_text)),
+            );
+        if let Some(action) = new_action {
+            button = button.on_press(action);
+        }
         main_col = main_col
             .child(el().key(format!("{key}-btn-gap")).h(6.0))
-            .child(
-                el().key(format!("{key}-main-btn"))
-                    .role("button")
-                    .label(btn)
-                    .px(12.0)
-                    .py(5.0)
-                    .radius(7.0)
-                    .fill(crate::theme::c(dark_btn))
-                    .child(
-                        text(btn.to_string())
-                            .font(type_::LABEL)
-                            .color(crate::theme::c(light_btn_text)),
-                    ),
-            );
+            .child(button);
     }
     row().key(key)
         .grow(1.0)
@@ -5020,14 +5029,19 @@ fn list_section_surface(
                             text(title.to_string()).font(rune::TextStyle::new(14.0, 600.0)).color(k.c.text_base),
                         ),
                 )
-                .child(
-                    row().key(format!("{key}-new"))
+                .child({
+                    let mut new_row = row().key(format!("{key}-new"))
                         .role("button")
+                        .label(new_label)
                         .gap(8.0)
                         .items_center()
                         .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted))
-                        .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_muted)),
-                )
+                        .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_muted));
+                    if let Some(action) = new_action {
+                        new_row = new_row.on_press(action);
+                    }
+                    new_row
+                })
                 .child(el().key(format!("{key}-gap")).h(6.0))
                 .child(if empty_sidebar.is_empty() {
                     el().key(format!("{key}-noempty")).h(0.0).into()
@@ -5515,6 +5529,7 @@ fn automations_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
             "Automations",
             "Pick an automation in the panel to see its runs, or schedule a new one.",
             Some("New automation"),
+            Some(open_automation_dialog),
             true,
             dark,
             k,
@@ -6086,6 +6101,7 @@ fn hubs_surface(dark: bool, k: &Kit) -> El {
         None,
         "No hubs yet",
         "Create one from the sidebar to coordinate work across repos.",
+        None,
         None,
         false,
         dark,

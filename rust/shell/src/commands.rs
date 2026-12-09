@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub enum ShellCommand {
     OpenThread(String),
-    SendMessage(String),
+    SendMessage(String, Vec<String>),
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -822,7 +822,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             s.transcript_visible_limit = 80;
                     });
                 }
-                ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
+                ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
@@ -1171,7 +1171,91 @@ fn model_selection(handle: &AppHandle<ShellState>) -> Value {
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
 }
 
-fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
+fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
+    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+    s.toasts.push(crate::state::ToastRow {
+        id,
+        title: title.into(),
+        body: body.into(),
+        provider_actions: false,
+    });
+}
+
+fn restore_failed_send(
+    handle: &AppHandle<ShellState>,
+    text: String,
+    attachments: Vec<String>,
+    status: String,
+    toast_body: String,
+) {
+    handle.update(move |s, _tx| {
+        if s.prompt.text.trim().is_empty() {
+            s.prompt = rune::TextEdit::new(text.clone());
+        }
+        for attachment in attachments {
+            if !s.attachments.contains(&attachment) {
+                s.attachments.push(attachment);
+            }
+        }
+        s.status = status;
+        push_error_toast(s, "Message not sent", &toast_body);
+    });
+}
+
+fn upload_pasted_images(thread_id: &str, names: &[String]) -> Result<Vec<Value>, String> {
+    let mut uploaded = Vec::new();
+    if names.is_empty() {
+        return Ok(uploaded);
+    }
+    let base = crate::ws_client::BACKEND_BASE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::var("SYNARA_HTTP").unwrap_or_else(|_| "http://127.0.0.1:8080".into()));
+    let base = base.trim_end_matches('/');
+    let agent = ureq::AgentBuilder::new().build();
+    for name in names {
+        if name.starts_with('@')
+            || name.trim().is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            continue;
+        }
+        let path = crate::desktop_identity::configured_home_dir()
+            .join("paste-cache")
+            .join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("could not read attachment {name}: {e}"))?;
+        let url = format!(
+            "{base}/api/attachments/upload?threadId={}&type=image&name={}&mimeType=image/png",
+            urlencoding::encode(thread_id),
+            urlencoding::encode(name),
+        );
+        let mut request = agent
+            .post(&url)
+            .set("Origin", base)
+            .set("Content-Type", "application/octet-stream");
+        if let Some(cookie) = crate::ws_client::SESSION_COOKIE.get() {
+            request = request.set("Cookie", cookie);
+        }
+        let response = request
+            .send_bytes(&bytes)
+            .map_err(|e| format!("could not upload attachment {name}: {e}"))?;
+        let value = response
+            .into_json::<Value>()
+            .map_err(|e| format!("could not read attachment upload reply: {e}"))?;
+        if value.get("id").and_then(Value::as_str).is_none() {
+            return Err(format!("attachment upload for {name} returned no id"));
+        }
+        uploaded.push(value);
+    }
+    Ok(uploaded)
+}
+
+fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String, attachments: Vec<String>) {
     let trimmed = text.trim();
     if let Some(rest) = trimmed.strip_prefix('/') {
         let mut parts = rest.splitn(2, char::is_whitespace);
@@ -1185,9 +1269,31 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
     let tid = match tid {
         Some(t) => t,
         None => match create_thread(client, handle, &text) {
-            Some(t) => t,
-            None => return,
+            Ok(t) => t,
+            Err(error) => {
+                restore_failed_send(
+                    handle,
+                    text,
+                    attachments,
+                    format!("send failed: {error}"),
+                    error,
+                );
+                return;
+            }
         },
+    };
+    let uploaded_attachments = match upload_pasted_images(&tid, &attachments) {
+        Ok(uploaded) => uploaded,
+        Err(error) => {
+            restore_failed_send(
+                handle,
+                text,
+                attachments,
+                format!("send failed: {error}"),
+                error,
+            );
+            return;
+        }
     };
     let cmd = json!({
         "type": "thread.turn.start",
@@ -1197,7 +1303,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             "messageId": uuid(),
             "role": "user",
             "text": text,
-            "attachments": [],
+            "attachments": uploaded_attachments,
         },
         "runtimeMode": runtime_mode(handle),
         "interactionMode": interaction_mode(handle),
@@ -1214,17 +1320,36 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
         });
     });
     let result = client.call_result("orchestration.dispatchCommand", cmd);
-    handle.update(move |s, _tx| match result {
+    match result {
         Ok(Some(_)) => {
-            s.status = "sent".into();
+            handle.update(|s, _tx| {
+                s.status = "sent".into();
+            });
         }
-        Ok(None) => {
-            s.status = "send failed: empty reply".into();
+        other => {
+            let error = match other {
+                Ok(None) => "empty reply".to_string(),
+                Err(e) => e,
+                _ => unreachable!(),
+            };
+            let optimistic = text.clone();
+            handle.update(move |s, _tx| {
+                if s.messages
+                    .last()
+                    .is_some_and(|message| message.role == "user" && message.body == optimistic)
+                {
+                    s.messages.pop();
+                }
+            });
+            restore_failed_send(
+                handle,
+                text,
+                attachments,
+                format!("send failed: {error}"),
+                format!("The backend rejected the message: {error}"),
+            );
         }
-        Err(e) => {
-            s.status = format!("send failed: {e}");
-        }
-    });
+    }
 }
 
 fn stop_turn(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
@@ -1257,16 +1382,13 @@ fn dump_detail_once(detail: &Value) {
 
 /// Upstream behavior: sending with no open thread auto-creates a thread in the
 /// first project, selects it, then starts the turn.
-fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Option<String> {
+fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
         let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
     });
     let Some(pid) = rx.recv().ok().flatten() else {
-        handle.update(|s, _tx| {
-            s.status = "send failed: no project".into();
-        });
-        return None;
+        return Err("Add a project before sending.".to_string());
     };
     let tid = uuid();
     let title: String = text.chars().take(40).collect();
@@ -1296,7 +1418,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
             });
             // pick up live streaming for the new thread
             crate::commands::send(ShellCommand::OpenThread(tid.clone()));
-            Some(tid)
+            Ok(tid)
         }
         other => {
             let err = match other {
@@ -1304,10 +1426,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
                 Err(e) => e,
                 _ => unreachable!(),
             };
-            handle.update(move |s, _tx| {
-                s.status = format!("thread create failed: {err}");
-            });
-            None
+            Err(format!("thread create failed: {err}"))
         }
     }
 }
@@ -1527,12 +1646,22 @@ fn open_project_picker(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         "title": title,
         "workspaceRoot": path,
         "kind": "project",
-        "createdAt": chrono::Utc::now().timestamp_millis(),
+        "createdAt": now_iso(),
         "isPinned": false,
     });
-    let _ = client.call("orchestration.dispatchCommand", payload);
-    handle.update(|s, _tx| {
-        s.status = "project added".into();
+    let result = client.call_result("orchestration.dispatchCommand", payload);
+    handle.update(|s, _tx| match result {
+        Ok(Some(_)) => {
+            s.status = "project added".into();
+        }
+        Ok(None) => {
+            s.status = "project add failed: empty reply".into();
+            push_error_toast(s, "Project not added", "The backend returned an empty reply.");
+        }
+        Err(error) => {
+            s.status = format!("project add failed: {error}");
+            push_error_toast(s, "Project not added", &error);
+        }
     });
 }
 

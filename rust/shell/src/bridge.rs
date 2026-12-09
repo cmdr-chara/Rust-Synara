@@ -127,7 +127,7 @@ pub fn start(handle: AppHandle<ShellState>) {
             if let Ok(test_msg) = std::env::var("SYNARA_TEST_SEND") {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
-                    crate::commands::send(crate::commands::ShellCommand::SendMessage(test_msg));
+                    crate::commands::send(crate::commands::ShellCommand::SendMessage(test_msg, Vec::new()));
                 });
             }
             let (tx, rx) = channel::<()>();
