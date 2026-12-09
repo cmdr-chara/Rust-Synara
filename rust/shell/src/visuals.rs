@@ -509,17 +509,25 @@ fn chat_md(src: String, k: &rune_kit::Kit, dark: bool) -> rune::El {
         .list(20.0, 4.0)
         .rule_margin(24.0, 24.0)
         .quote(t.border, 2.0, 12.8, t.muted_foreground)
-        .inline_code_font(0.95, 400.0)
+        .inline_code_font(0.923, 400.0)
+        .inline_code_bg(t.foreground.alpha(0.03))
         .code_block_font(rune::TextStyle { size: 12.0, line_height: 18.0, ..k.ty.mono })
         .code_block_radius(10.4)
         .code_block_padding(9.6, 8.0)
         .code_margin(10.4, 10.4)
         .paragraph_margin(0.0, 10.4)
+        // Live-measured upstream table: borderless rows separated by hairlines
+        // (fg 9%, header rule fg 20%), header text muted 65% at weight 500,
+        // cell padding 7.2 vertical with no horizontal inset.
         .table_outline(None)
-        // transcript surface: white in light, app background in dark
+        .table_rules(t.foreground.alpha(0.09))
+        .table_header_rule(t.foreground.alpha(0.2))
+        .table_column_rules(None)
+        .table_cell_padding(16.0, 7.2)
+        .table_flush_left(true)
         .table_header_fill(if dark { t.background } else { crate::theme::c("#ffffff") })
-        .table_header_text(t.muted_foreground)
-        .table_header_weight(400.0);
+        .table_header_text(t.foreground.alpha(0.65))
+        .table_header_weight(500.0);
     chat_markdown(src).style(style).build(k).w_full().max_w(704.0).min_w(0.0)
 }
 
