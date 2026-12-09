@@ -18,15 +18,25 @@ const RING_RADIUS: f32 = 190.0;
 const TILE: f32 = 72.0;
 const CORE: f32 = 168.0;
 
-const PROVIDERS: [(&str, &str); 7] = [
+const PROVIDERS: [(&str, &str); 10] = [
     ("codex", "Codex"),
-    ("claudeAgent", "Claude Code"),
+    ("claudeAgent", "Claude"),
     ("cursor", "Cursor"),
     ("antigravity", "Antigravity"),
     ("grok", "Grok"),
     ("droid", "Droid"),
     ("opencode", "OpenCode"),
+    ("pi", "Pi"),
+    ("devin", "Devin"),
+    ("omp", "Oh My Pi"),
 ];
+
+fn number_word(n: usize) -> &'static str {
+    match n {
+        1 => "one", 2 => "two", 3 => "three", 4 => "four", 5 => "five",
+        6 => "six", 7 => "seven", 8 => "eight", 9 => "nine", _ => "ten",
+    }
+}
 
 fn live_color() -> Color {
     theme::c(LIVE)
@@ -156,7 +166,10 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
     }
     let steps = steps_for(s);
     let idx = step_index(s);
-    let number = format!("{:02}", idx + 1);
+    let mut number = format!("{:02}", idx + 1);
+    if steps[idx] == "account" || steps[idx] == "pair" {
+        number.push_str(" · optional");
+    }
     let total = format!("{:02}", steps.len());
     let cur = steps[idx];
 
@@ -211,7 +224,13 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
                 .gap(10.0)
                 .items_center()
                 .border(1.0, k.c.border_base)
-                .child(rune::icon(&crate::logo::SYNARA_LOGO, 22.0).color(k.c.text_base))
+                .child({
+                    let ic = el().key("ob-header-icon").size(26.0, 26.0);
+                    match app_icon_pixels() {
+                        Some(px) => ic.pixels_fit(&px, rune::SurfaceFit::Fill),
+                        None => ic.child(rune::icon(&crate::logo::SYNARA_LOGO, 22.0).color(k.c.text_base)),
+                    }
+                })
                 .child(
                     text("Synara")
                         .font(rune::TextStyle::new(14.0, 500.0).lh(21.0).tracking(-0.14))
@@ -262,18 +281,19 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
         .px(32.0)
         .pt(28.0)
         .pb(32.0)
-        .gap(16.0)
         .border_sides([0.0, 1.0, 0.0, 1.0], k.c.border_base);
-    let hero = if show_number {
-        hero.child(
+
+    let inline_actions = step == "welcome" || step == "ready";
+
+    let mut content = col().key("ob-hero-content").gap(16.0).w(760.0_f32.min(col_w - 64.0));
+    if show_number {
+        content = content.child(
             text(number.to_string())
                 .font(rune::TextStyle::new(20.0, 400.0).lh(28.0).features("'tnum' 1"))
                 .color(tertiary),
-        )
-    } else {
-        hero
-    };
-    let hero = hero
+        );
+    }
+    content = content
         .child(
             col().key("ob-title").gap(0.0)
                 .child(
@@ -294,8 +314,23 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
                     .font(rune::TextStyle::new(14.0, 400.0).lh(22.75))
                     .color(k.c.text_muted),
             ),
+        );
+    if inline_actions {
+        content = content.child(actions_row(s, k, step));
+    }
+
+    let hero = if inline_actions {
+        hero.child(content)
+    } else {
+        hero.child(
+            row().key("ob-hero-split")
+                .w_full()
+                .justify_between()
+                .items_end()
+                .child(content)
+                .child(actions_row(s, k, step)),
         )
-        .child(actions_row(s, k, step));
+    };
 
     let stage_content = stage(s, k, step);
 
@@ -318,11 +353,34 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
         .into()
 }
 
+fn agents_statement(s: &ShellState) -> String {
+    let ready = PROVIDERS
+        .iter()
+        .filter(|(kind, _)| {
+            s.provider_rows
+                .iter()
+                .any(|r| (r.provider == *kind || r.provider.starts_with(kind)) && r.installed)
+        })
+        .count();
+    if ready == 1 {
+        "One is ready on this Mac".to_string()
+    } else if ready > 1 {
+        let w = number_word(ready);
+        let mut c = w.chars();
+        let cap = c.next().map(|f| f.to_uppercase().collect::<String>()).unwrap_or_default();
+        format!("{}{} are ready on this Mac", cap, c.as_str())
+    } else {
+        "Set up the ones you use".to_string()
+    }
+}
+
 fn copy_for(s: &ShellState, step: &str) -> (String, String, String) {
     let names: Vec<&str> = PROVIDERS.iter().take(3).map(|p| p.1).collect();
     let more = PROVIDERS.len() - 3;
-    let agent_list = format!("{}, {} and {} more", names[0], names[1], more + 1);
-    let _ = s;
+    let agent_list = format!(
+        "{}, {}, {} and {} more",
+        names[0], names[1], names[2], number_word(more)
+    );
     match step {
         "welcome" => (
             "Meet Synara,".to_string(),
@@ -331,7 +389,7 @@ fn copy_for(s: &ShellState, step: &str) -> (String, String, String) {
         ),
         "agents" => (
             "Bring your agents.".to_string(),
-            "Set up the ones you use".to_string(),
+            agents_statement(s),
             "Synara runs the agents installed here, each with its own login, models and limits. Sign in to any that need it, or set up the rest later from Settings.".to_string(),
         ),
         "tasks" => (
@@ -371,7 +429,7 @@ fn capsule_button(key: &str, label_text: &str, primary: bool, enter_hint: bool, 
     let mut btn = row().key(key.to_string())
         .role("button")
         .label(label_text)
-        .h(40.0)
+        .h(36.0)
         .px(16.0)
         .gap(8.0)
         .items_center()
@@ -382,7 +440,7 @@ fn capsule_button(key: &str, label_text: &str, primary: bool, enter_hint: bool, 
     }
     btn = btn.child(
         text(label_text.to_string())
-            .font(type_::LABEL_MEDIUM)
+            .font(type_::BODY)
             .color(fg),
     );
     if enter_hint {
@@ -714,6 +772,8 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
 /// connected/needs-sign-in/not-installed counts, then one full-width row per provider
 /// with the detection status chip.
 fn agents_stage(s: &ShellState, k: &Kit) -> El {
+    // upstream ProvidersStep: summary bar with Re-detect, then a 5-column grid of
+    // 176px cells — icon + enable switch on top, name / status / setup link below.
     let state_of = |kind: &str| -> &'static str {
         let row = s.provider_rows.iter().find(|p| p.provider == kind || p.provider.starts_with(kind));
         match row {
@@ -731,53 +791,107 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
     }
     let summary = format!("{connected} connected · 0 need sign-in · {not_installed} not installed");
 
-    let mut wrap = col().key("ob-agents").w_full().grow(1.0);
+    let mut wrap = col().key("ob-agents").w_full().grow(1.0).justify_start();
     wrap = wrap.child(
         row().key("ob-agents-summary")
             .w_full()
             .h(44.0)
             .px(32.0)
             .items_center()
+            .justify_between()
             .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
-            .child(text(summary).font(type_::BODY).color(k.c.text_muted)),
+            .child(text(summary).font(type_::BODY).color(k.c.text_muted))
+            .child(
+                row().key("ob-redetect").gap(6.0).items_center()
+                    .child(text("⟳").font(type_::BODY).color(k.c.text_muted))
+                    .child(text("Re-detect").font(type_::BODY).color(k.c.text_muted)),
+            ),
     );
-    for (kind, name) in PROVIDERS.iter() {
-        let st = state_of(kind);
-        let (state_label, dot) = if st == "connected" {
-            ("Connected", live_color())
-        } else {
-            ("Not installed", k.c.text_muted.alpha(0.4))
-        };
-        let icon = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
-        wrap = wrap.child(
-            row().key(format!("ob-agent-{kind}"))
-                .w_full()
-                .px(32.0)
-                .py(10.0)
-                .gap(14.0)
-                .items_center()
-                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+
+    // grid: 5 columns; rows chunk the provider list. cells are 176px tall with a 24px
+    // padding, separated by hairlines (upstream overlaps 1px borders).
+    let cols = 5usize;
+    let cell_w = 240.0_f32; // (1200 - 2 borders) / 5 — the stage column is capped at 1200
+    let mut rows_vec: Vec<El> = Vec::new();
+    for (row_idx, chunk) in PROVIDERS.chunks(cols).enumerate() {
+        let mut grid_row = row().key(format!("ob-ag-gridrow-{row_idx}")).w_full().h(176.0);
+        for (col_idx, (kind, name)) in chunk.iter().enumerate() {
+            let st = state_of(kind);
+            let installed = st == "connected";
+            let (state_label, dot) = if installed {
+                ("Connected", live_color())
+            } else {
+                ("Not installed", k.c.text_muted.alpha(0.4))
+            };
+            let icon = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
+            let cell_bg = if installed { k.c.layer_01 } else { k.c.bg_base };
+            let icon_opacity = if installed { 1.0 } else { 0.55 };
+            // upstream Switch: 36×20 pill, knob 16, accent track when enabled+installed.
+            let (track, knob_x) = if installed {
+                (theme::of(s.dark_theme).accent_orange, 18.0)
+            } else {
+                (k.c.text_muted.alpha(0.25), 2.0)
+            };
+            let switch = el().key(format!("ob-sw-{kind}"))
+                .size(36.0, 20.0)
+                .radius(9999.0)
+                .fill(track)
                 .child(
-                    el().key(format!("ob-agent-icbox-{kind}"))
-                        .size(32.0, 32.0)
-                        .radius(8.0)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_base)
-                        .center()
-                        .child(rune::icon(icon, 17.0).color(k.c.text_base)),
+                    el().key(format!("ob-sw-knob-{kind}"))
+                        .pin(Some(knob_x), Some(2.0), None, None)
+                        .size(16.0, 16.0)
+                        .radius(9999.0)
+                        .fill(theme::c("#ffffff")),
+                );
+            let mut bottom = col().key(format!("ob-cell-bottom-{kind}")).gap(4.0)
+                .child(
+                    text(name.to_string())
+                        .font(rune::TextStyle::new(14.0, 400.0).lh(21.0))
+                        .color(k.c.text_muted),
                 )
                 .child(
-                    col().key(format!("ob-agent-text-{kind}")).grow(1.0).gap(2.0)
-                        .child(text(name.to_string()).font(type_::LABEL_MEDIUM).color(k.c.text_base))
-                        .child(text("Sign in and limits live in the provider's own CLI").font(type_::UI_XS).color(k.c.text_faint)),
-                )
-                .child(
-                    row().key(format!("ob-agent-status-{kind}")).gap(6.0).items_center()
-                        .child(el().key(format!("ob-agent-dot-{kind}")).size(6.0, 6.0).radius(9999.0).fill(dot).into())
+                    row().key(format!("ob-cell-status-{kind}")).gap(6.0).items_center()
+                        .child(el().key(format!("ob-cell-dot-{kind}")).size(6.0, 6.0).radius(9999.0).fill(dot).into())
                         .child(text(state_label).font(type_::UI_SM).color(k.c.text_muted)),
-                ),
-        );
+                );
+            if !installed {
+                bottom = bottom.child(
+                    row().key(format!("ob-cell-setup-{kind}")).gap(2.0).items_center()
+                        .child(text("Set up").font(type_::UI_SM).color(k.c.text_base))
+                        .child(text("›").font(type_::UI_SM).color(k.c.text_base)),
+                );
+            }
+            grid_row = grid_row.child(
+                col().key(format!("ob-cell-{kind}"))
+                    .w(cell_w)
+                    .h(176.0)
+                    .px(24.0).py(24.0)
+                    .justify_between()
+                    .fill(cell_bg)
+                    .border_sides([0.0, if col_idx + 1 == chunk.len() && row_idx == 1 { 0.0 } else { 1.0 }, 1.0, 0.0], k.c.border_base)
+                    .child(
+                        row().key(format!("ob-cell-top-{kind}"))
+                            .w_full()
+                            .justify_between()
+                            .items_start()
+                            .child(
+                                el().key(format!("ob-cell-icon-{kind}"))
+                                    .size(28.0, 28.0)
+                                    .opacity(icon_opacity)
+                                    .child(rune::icon(icon, 28.0).color(k.c.text_base)),
+                            )
+                            .child(switch),
+                    )
+                    .child(bottom),
+            );
+        }
+        rows_vec.push(grid_row.into());
     }
+    let mut grid = col().key("ob-ag-grid").w_full().justify_start();
+    for r in rows_vec {
+        grid = grid.child(r);
+    }
+    wrap = wrap.child(grid);
     wrap.into()
 }
 
