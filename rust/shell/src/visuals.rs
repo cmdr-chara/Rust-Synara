@@ -484,7 +484,37 @@ fn chat_markdown(src: String) -> rune_kit::Markdown {
 /// kit-derived style the markdown builder already uses.
 fn chat_md(src: String, k: &rune_kit::Kit, dark: bool) -> rune::El {
     let t = crate::theme::of(dark);
+    // Upstream .chat-markdown tokens at the default 13px chat size (index.css):
+    // headings are em multiples of the base with weight 600 and 1.1em/0.35em
+    // margins, strong is only 500, list gutter is 1.25rem, code blocks use the
+    // 12px chat-code size in a 10.4px-radius card with 8/9.6 padding, rules
+    // breathe 1.5rem, and quote text is muted.
+    let chat_base = 13.0f32;
+    let h = |em: f32| rune::TextStyle {
+        size: chat_base * em,
+        weight: 600.0,
+        line_height: chat_base * em * 1.25,
+        ..k.ty.body
+    };
     let style = rune_kit::markdown::MarkdownStyle::from_kit(k)
+        .heading_font(1, h(1.75))
+        .heading_font(2, h(1.55))
+        .heading_font(3, h(1.35))
+        .heading_font(4, h(1.2))
+        .heading_margin(1, 25.0, 8.0)
+        .heading_margin(2, 22.2, 7.0)
+        .heading_margin(3, 19.3, 6.1)
+        .heading_margin(4, 17.2, 5.5)
+        .strong_weight(500.0)
+        .list(20.0, 4.0)
+        .rule_margin(24.0, 24.0)
+        .quote(t.border, 2.0, 12.8, t.muted_foreground)
+        .inline_code_font(0.95, 400.0)
+        .code_block_font(rune::TextStyle { size: 12.0, line_height: 18.0, ..k.ty.mono })
+        .code_block_radius(10.4)
+        .code_block_padding(9.6, 8.0)
+        .code_margin(10.4, 10.4)
+        .paragraph_margin(0.0, 10.4)
         .table_outline(None)
         // transcript surface: white in light, app background in dark
         .table_header_fill(if dark { t.background } else { crate::theme::c("#ffffff") })
