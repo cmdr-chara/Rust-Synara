@@ -2608,7 +2608,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
-                .max_w(588.0)
+                .max_w(448.0)
                 .min_w(0.0)
                 .fill(user_bubble_fill(s.dark_theme))
                 // upstream: radius scales with chat font — 21.56 single-line,
@@ -2622,11 +2622,11 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
                 let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
                 let t = if !expanded { t.max_lines(12) } else { t };
-                t.max_w(560.0).min_w(0.0)
+                t.max_w(420.0).min_w(0.0)
             })
             .child({
                 // rough line estimate: chars per line at 7px/char over the 560 cap
-                let est_lines = (m.body.chars().count() as f32 * 7.0 / 560.0).ceil() as usize + m.body.matches('\n').count();
+                let est_lines = (m.body.chars().count() as f32 * 7.0 / 420.0).ceil() as usize + m.body.matches('\n').count();
                 if est_lines > 12 {
                     let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
                     let key = m.created_at.clone();
@@ -10961,6 +10961,11 @@ fn main() {
             let mut s = ShellState::default();
             s.dark_theme = dark;
             s.tour_step = -1;
+            if std::env::var("OB_STEP").is_err() {
+                // offline harness: surfaces render without the wizard unless it is
+                // the step under test.
+                s.onboarding_step = -1;
+            }
             if let Ok(v) = std::env::var("OB_STEP") {
                 s.onboarding_step = v.parse().unwrap_or(0);
                 if s.onboarding_step == 7 {
@@ -11007,8 +11012,13 @@ fn main() {
         s_thread.selected_thread = Some("t1".into());
         s_thread.messages = vec![
             state::MessageRow { role: "user".into(), body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(), created_at: "2026-12-07T21:55:00Z".into() },
-            state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into() },
+            state::MessageRow { role: "assistant".into(), body: "## Parity pass complete\n\nWired the upstream motion tokens and upgraded the composer. The remaining gaps:\n\n- provider detection for **Pi** and *Antigravity*\n- transcript streaming states\n\n> Keep the chat column at 736px and never shrink it.\n\n```rust\nfn chat_margin() -> f32 {\n    0.65 * 16.0 // upstream .chat-markdown rhythm\n}\n```\n\n1. Tour popover anchored\n2. Composer auto-grow\n\nDone with `cargo check` clean.".into(), created_at: "2026-12-07T21:56:00Z".into() },
         ];
+        s_thread.tools = if std::env::var("SNAP_SHORT").is_ok() { vec![] } else { vec![
+            state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:30Z".into() },
+            state::ToolRow { tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:32Z".into() },
+            state::ToolRow { tool_call_id: "tc3".into(), tool_name: "shell".into(), label: String::new(), command: "git push origin Rune".into(), output: String::new(), status: "inProgress".into(), created_at: "2026-12-07T21:55:34Z".into() },
+        ] };
         s_thread.working = true;
         s_thread.model_explicit = true;
         s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
