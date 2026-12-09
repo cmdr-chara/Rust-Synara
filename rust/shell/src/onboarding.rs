@@ -674,7 +674,18 @@ fn bake_ring_guides(dark: bool) -> rune::Pixels {
             put(x, y + 1.0, 31, &mut rgba);
         }
     }
-    // dashed outer r250 at 16%: dash 2pt gap 7pt
+    rune::Pixels::from_rgba(img, img, rgba)
+}
+
+/// upstream scene-spin-slow: only the dashed outer ring turns (90s linear infinite);
+/// it is baked separately so it can rotate on its own element.
+fn bake_ring_outer(dark: bool) -> rune::Pixels {
+    let sz = 560u32;
+    let scale = 2u32;
+    let img = sz * scale;
+    let mut rgba = vec![0u8; (img * img * 4) as usize];
+    let ink = if dark { 255u8 } else { 0u8 };
+    let center = img as f32 / 2.0;
     let rp = 250.0 * scale as f32;
     let dash = 2.0 * scale as f32;
     let gap = 7.0 * scale as f32;
@@ -687,12 +698,29 @@ fn bake_ring_guides(dark: bool) -> rune::Pixels {
             let t = d / rp;
             let x = center + rp * t.cos();
             let y = center + rp * t.sin();
-            put(x, y, 41, &mut rgba);
-            put(x + 1.0, y, 41, &mut rgba);
+            let xi = x.round() as i32;
+            let yi = y.round() as i32;
+            for (ox, oy) in [(0i32, 0i32), (1, 0)] {
+                let xx = xi + ox;
+                let yy = yi + oy;
+                if xx >= 0 && yy >= 0 && (xx as u32) < img && (yy as u32) < img {
+                    let i = ((yy as u32 * img + xx as u32) * 4) as usize;
+                    if 41 > rgba[i + 3] {
+                        rgba[i] = ink; rgba[i + 1] = ink; rgba[i + 2] = ink; rgba[i + 3] = 41;
+                    }
+                }
+            }
         }
         acc += dash + gap;
     }
     rune::Pixels::from_rgba(img, img, rgba)
+}
+
+fn ring_outer_pixels(dark: bool) -> rune::Pixels {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<(rune::Pixels, rune::Pixels)> = OnceLock::new();
+    let pair = CACHE.get_or_init(|| (bake_ring_outer(true), bake_ring_outer(false)));
+    if dark { pair.0.clone() } else { pair.1.clone() }
 }
 
 /// app icon pixels for the ring core, cached.
@@ -707,6 +735,35 @@ fn app_icon_pixels() -> Option<rune::Pixels> {
         .clone()
 }
 
+
+/// upstream scene-packet keyframes, 2.8s loop: fade in by 15%, full travel at 70%,
+/// faded out by 82%, rest until 100%. per-index stagger matches upstream
+/// linksDelayMs+600+index*380 approximately (600ms base + 380ms steps).
+fn packet_loop(dx: f32, dy: f32, index: usize) -> rune::LoopSpec {
+    use rune::{Beat, Easing, Sequence};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(i32, i32, usize, rune::LoopSpec)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let key = ((dx * 100.0) as i32, (dy * 100.0) as i32, index);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, _, spec)) = guard.iter().find(|(x, y, i, _)| (*x, *y, *i) == key) {
+        return *spec;
+    }
+    let ease = Easing::cubic(0.45, 0.0, 0.25, 1.0);
+    let frames: &'static [Beat] = Box::leak(Box::new([
+        Beat { at: 0.0, opacity: 0.0, scale: 1.0, translate: [0.0, 0.0], rotate: 0.0, easing: ease },
+        Beat { at: 0.42, opacity: 1.0, scale: 1.0, translate: [dx * 0.1, dy * 0.1], rotate: 0.0, easing: ease },
+        Beat { at: 1.96, opacity: 1.0, scale: 1.0, translate: [dx, dy], rotate: 0.0, easing: Easing::LINEAR },
+        Beat { at: 2.296, opacity: 0.0, scale: 1.0, translate: [dx, dy], rotate: 0.0, easing: Easing::LINEAR },
+        Beat { at: 2.8, opacity: 0.0, scale: 1.0, translate: [dx, dy], rotate: 0.0, easing: Easing::LINEAR },
+    ]));
+    let mut seq = Sequence::new(frames);
+    seq = seq.delay(0.6 + index as f64 * 0.38);
+    let spec = rune::LoopSpec::sequence(seq);
+    guard.push((key.0, key.1, key.2, spec));
+    spec
+}
+
 fn provider_ring(s: &ShellState, k: &Kit) -> El {
     let center = CANVAS / 2.0;
     let count = PROVIDERS.len() as f32;
@@ -719,6 +776,15 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
             .pin(Some(0.0), Some(0.0), None, None)
             .size(CANVAS, CANVAS)
             .pixels_fit(&guides, rune::SurfaceFit::Fill),
+    );
+    // upstream scene-spin-slow: the dashed outer guide turns 90s linear infinite
+    let outer = ring_outer_pixels(dark);
+    c = c.child(
+        el().key("ob-ring-outer")
+            .pin(Some(0.0), Some(0.0), None, None)
+            .size(CANVAS, CANVAS)
+            .pixels_fit(&outer, rune::SurfaceFit::Fill)
+            .looping(rune::LoopSpec::rotation(90.0)),
     );
 
     let live_of = |kind: &str| -> bool {
@@ -778,6 +844,7 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
             c = c.child(holder);
         }
         // packet dot resting at the core edge (the settled frame of the upstream animation)
+        let travel = 70.0f32;
         let pr = if live_of(kind) { 3.5 } else { 2.5 };
         let pstart = CORE / 2.0 + 4.0;
         let px = center + pstart * cos;
@@ -788,12 +855,9 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
             .radius(9999.0)
             .fill(if live_of(kind) { live_color() } else { k.c.text_base.alpha(0.4) });
         // upstream scene-packet: live packets flow outward along the link, 2.8s loop
+        // with opacity 0→1 by 15%, full travel at 70%, faded by 82%
         let packet = if live_of(kind) {
-            let travel = 70.0f32;
-            packet.looping(
-                rune::LoopSpec::slide(2.8, [0.0, 0.0], [travel * cos, travel * sin])
-                    .easing(rune::Easing::cubic(0.45, 0.0, 0.25, 1.0)),
-            )
+            packet.looping(packet_loop(travel * cos, travel * sin, index))
         } else {
             packet
         };
@@ -1280,10 +1344,7 @@ fn pocket_stage(k: &Kit) -> El {
                 .size(6.0, 6.0)
                 .radius(9999.0)
                 .fill(live_color())
-                .looping(
-                    rune::LoopSpec::slide(2.8, [0.0, 0.0], [134.0, 0.0])
-                        .easing(rune::Easing::cubic(0.45, 0.0, 0.25, 1.0)),
-                ),
+                .looping(packet_loop(134.0, 0.0, 0)),
         );
     }
 
