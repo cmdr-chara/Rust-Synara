@@ -1074,7 +1074,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .px(8.0)
             .gap(8.0)
             .items_center()
-            .radius(6.0)
+            .radius(8.0)
             .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
             .child(
                 rune::icon(provider_glyph(&t.provider), 12.0)
