@@ -1079,7 +1079,16 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
             let icon = crate::provider_icons::named(kind).unwrap_or(crate::provider_icons::PI_CODEX);
             let disabled = s.disabled_providers.iter().any(|p| p == kind);
             let enabled = installed && !disabled;
-            let cell_bg = if installed && !disabled { k.c.layer_01 } else { k.c.bg_base };
+            let tint = |c: rune::Color| -> rune::Color {
+                let mix = if s.dark_theme { 1.0f32 } else { 0.0 };
+                rune::Color {
+                    r: c.r * 0.97 + mix * 0.03,
+                    g: c.g * 0.97 + mix * 0.03,
+                    b: c.b * 0.97 + mix * 0.03,
+                    a: 1.0,
+                }
+            };
+            let cell_bg = if installed && !disabled { k.c.layer_01 } else { tint(k.c.bg_base) };
             let icon_opacity = if enabled { 1.0 } else { 0.55 };
             // upstream Switch: 36×20 pill, knob 16, accent track when enabled+installed.
             // interactive: installed providers toggle the local disabled list
@@ -1117,7 +1126,7 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
                 .child(
                     text(name.to_string())
                         .font(rune::TextStyle::new(14.0, 400.0).lh(21.0))
-                        .color(k.c.text_muted),
+                        .color(if enabled { k.c.text_base } else { k.c.text_muted }),
                 )
                 .child(
                     row().key(format!("ob-cell-status-{kind}")).gap(6.0).items_center()
@@ -1127,8 +1136,8 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
             if !installed {
                 bottom = bottom.child(
                     row().key(format!("ob-cell-setup-{kind}")).gap(2.0).items_center()
-                        .child(text("Set up").font(type_::UI_SM).color(k.c.text_base))
-                        .child(text("›").font(type_::UI_SM).color(k.c.text_base)),
+                        .child(text("Set up").font(type_::UI_SM).color(theme::c("#317CFF")))
+                        .child(text("›").font(type_::UI_SM).color(theme::c("#317CFF"))),
                 );
             }
             grid_row = grid_row.child(
