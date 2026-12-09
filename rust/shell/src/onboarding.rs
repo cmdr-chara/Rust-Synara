@@ -944,7 +944,7 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
             .child(text(summary).font(type_::BODY).color(k.c.text_muted))
             .child(
                 row().key("ob-redetect").gap(6.0).items_center()
-                    .child(text("⟳").font(type_::BODY).color(k.c.text_muted))
+                    .child(rune::icon(&ICON_REFRESH, 12.0).color(k.c.text_muted))
                     .child(text("Re-detect").font(type_::BODY).color(k.c.text_muted)),
             ),
     );
@@ -1761,7 +1761,7 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
                         .size(28.0, 28.0)
                         .center()
                         .radius(8.0)
-                        .child(text("⟳").font(type_::BODY).color(k.c.text_muted))
+                        .child(rune::icon(&ICON_REFRESH, 12.0).color(k.c.text_muted))
                         .on_press(|_s: &mut ShellState| crate::commands::send(crate::commands::ShellCommand::PairNewCode)),
                 ),
         );
@@ -1860,6 +1860,25 @@ fn pair_stage(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+
+// tabler check/minus strokes (viewBox 24, stroke 2) used by the receipt rows,
+// matching upstream CheckIcon/MinusIcon at size-3.5.
+static ICON_CHECK: rune::Icon = rune::Icon {
+    name: "check",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 12l5 5l10 -10" />"##,
+};
+static ICON_REFRESH: rune::Icon = rune::Icon {
+    name: "refresh-cw",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4" /><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4" />"##,
+};
+static ICON_MINUS: rune::Icon = rune::Icon {
+    name: "minus",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14" />"##,
+};
+
 fn receipt_card(s: &ShellState, k: &Kit) -> El {
     // upstream Receipt: w320 divide-y rows of h10 px-4 — check/minus, label, value.
     let ready_agents = s.provider_rows.iter().filter(|p| p.installed).count();
@@ -1891,7 +1910,7 @@ fn receipt_card(s: &ShellState, k: &Kit) -> El {
         .border(1.0, k.c.border_base)
         .shadow(24.0, 48.0, theme::c("#000000").alpha(0.35));
     for (done, label, value) in rows_data {
-        let icon_color = if done { theme::c("#16a34a") } else { k.c.text_muted };
+        let icon_color = if done { theme::c("#00a240") } else { k.c.text_muted };
         list = list.child(
             row().key(format!("ob-receipt-{label}"))
                 .w_full()
@@ -1901,9 +1920,7 @@ fn receipt_card(s: &ShellState, k: &Kit) -> El {
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
                 .child(
-                    text(if done { "✓" } else { "–" })
-                        .font(type_::BODY)
-                        .color(icon_color),
+                    rune::icon(if done { &ICON_CHECK } else { &ICON_MINUS }, 14.0).color(icon_color),
                 )
                 .child(text(label.clone()).font(type_::BODY).color(k.c.text_base))
                 .child(el().key(format!("ob-receipt-sp-{label}")).grow(1.0))
