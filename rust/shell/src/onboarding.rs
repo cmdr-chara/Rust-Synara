@@ -955,7 +955,7 @@ fn tasks_stage(k: &Kit) -> El {
             .child(el().key(format!("{key}-3")).size(10.0, 10.0).radius(9999.0).fill(theme::c("#28c840")).into())
             .into()
     };
-    let success = theme::c("#16a34a");
+    let success = theme::c("#00a240");
     let warning = theme::c("#d97706");
     let destructive = theme::c("#dc2626");
 
@@ -1005,17 +1005,17 @@ fn tasks_stage(k: &Kit) -> El {
     // floating check pill on the browser card
     c = c.child(
         el().key("ob-browser-pill")
-            .pin(Some(575.0 + 420.0 - 128.0), Some(290.0 - 66.0), None, None)
-            .h(30.0)
-            .px(12.0)
+            .pin(Some(575.0 + 420.0 - 16.0 - 85.0), Some(290.0 - 64.0 - 24.0), None, None)
+            .h(24.0)
+            .px(10.0)
             .radius(9999.0)
             .fill(live_color())
             .shadow(6.0, 16.0, live_color().alpha(0.8))
             .center()
             .child(
                 row().key("ob-browser-pillrow").gap(5.0).items_center()
-                    .child(text("✓").font(type_::BODY).color(theme::c("#ffffff")))
-                    .child(text("Login works").font(type_::BODY).color(theme::c("#ffffff"))),
+                    .child(text("✓").font(type_::UI_XS).color(theme::c("#ffffff")))
+                    .child(text("Login works").font(type_::UI_XS).color(theme::c("#ffffff"))),
             ),
     );
 
