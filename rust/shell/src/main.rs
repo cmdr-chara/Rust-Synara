@@ -122,6 +122,11 @@ mod state {
         pub pair_error: String,
         pub pair_joined_names: String,
         pub pair_qr: Option<rune::Pixels>,
+        pub import_scan: String,
+        pub import_projects: Vec<(String, String, String, i64, bool)>,
+        pub import_sources: Vec<(String, String, String, i64, String)>,
+        pub import_running: bool,
+        pub import_done: bool,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -453,6 +458,11 @@ mod state {
                 pair_error: String::new(),
                 pair_joined_names: String::new(),
                 pair_qr: None,
+            import_scan: "idle".to_string(),
+            import_projects: Vec::new(),
+            import_sources: Vec::new(),
+            import_running: false,
+            import_done: false,
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),
@@ -10928,6 +10938,18 @@ fn main() {
             s.tour_step = -1;
             if let Ok(v) = std::env::var("OB_STEP") {
                 s.onboarding_step = v.parse().unwrap_or(0);
+                if s.onboarding_step == 7 {
+                    s.import_scan = "found".to_string();
+                    s.import_projects = vec![
+                        ("k1".into(), "synara-web".into(), "~/repos/synara".into(), 12, true),
+                        ("k2".into(), "rust-port".into(), "~/repos/Rust-Synara".into(), 4, true),
+                        ("k3".into(), "backup-script".into(), "~/bin".into(), 2, false),
+                    ];
+                    s.import_sources = vec![
+                        ("codex:default".into(), "codex".into(), "Codex".into(), 14, "~/.codex".into()),
+                        ("claude:default".into(), "claudeAgent".into(), "Claude Code".into(), 6, "~/.claude".into()),
+                    ];
+                }
                 if s.onboarding_step == 5 {
                     // offline harness: seed the pairing card as if a code were live so the
                     s.account_state = "signed-in".to_string();

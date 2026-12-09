@@ -49,6 +49,8 @@ pub enum ShellCommand {
     SignInSso(String),
     PairBegin,
     PairNewCode,
+    ImportScan,
+    ImportRun(Vec<String>),
 
     CanvasList,
     CanvasGet(String),
@@ -865,6 +867,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::SignInSso(provider) => sign_in_sso(&client, &handle, provider),
                 ShellCommand::PairBegin => pair_flow(&client, &handle, false),
                 ShellCommand::PairNewCode => pair_flow(&client, &handle, true),
+                ShellCommand::ImportScan => import_scan(&client, &handle),
+                ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -1440,6 +1444,81 @@ fn fetch_billing_status(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     }
 }
 
+
+/// upstream useOnboardingImportScan: scan codex/claude session dirs for importable
+/// projects. Runs off the UI thread; the result decides whether the import step
+/// appears between agents and tasks.
+fn import_scan(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    handle.update(|s, _tx| {
+        s.import_scan = "scanning".to_string();
+    });
+    let result = client.call_result(
+        "orchestration.listProjectImports",
+        json!({ "providers": ["codex", "claudeAgent"] }),
+    );
+    let parsed = result.ok().flatten();
+    handle.update(move |s, _tx| {
+        let Some(v) = parsed else {
+            s.import_scan = "failed".to_string();
+            return;
+        };
+        let mut projects: Vec<(String, String, String, i64, bool)> = Vec::new();
+        let cutoff = chrono::Utc::now().timestamp_millis() - 30 * 24 * 3600 * 1000;
+        for p in v.get("projects").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+            let key = p.get("key").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let title = p.get("title").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let root = p.get("workspaceRoot").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let threads = p.get("threads").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let count = threads.len() as i64;
+            // upstream recommended: active in the last 30 days and not fully imported
+            let newest = threads.iter()
+                .filter_map(|t| t.get("updatedAt").and_then(|x| x.as_str()).map(String::from))
+                .max()
+                .unwrap_or_default();
+            let newest_ms = crate::onboarding::parse_iso_ms(&newest);
+            let already_all = count > 0 && threads.iter().all(|t| t.get("alreadyImported").and_then(|x| x.as_bool()).unwrap_or(false));
+            let recommended = newest_ms >= cutoff && !already_all && count > 0;
+            if !key.is_empty() && count > 0 {
+                projects.push((key, title, root, count, recommended));
+            }
+        }
+        let mut sources: Vec<(String, String, String, i64, String)> = Vec::new();
+        for src in v.get("sources").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+            let id = src.get("providerInstanceId").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let provider = src.get("provider").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let label = src.get("accountLabel").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let count = src.get("sessionCount").and_then(|x| x.as_i64()).unwrap_or(0);
+            let home = src.get("sourceHome").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let error = src.get("error").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            if count > 0 || !error.is_empty() {
+                let shown = if !label.is_empty() { label.clone() } else if !error.is_empty() { error.clone() } else { home.clone() };
+                sources.push((id, provider, shown, count, home));
+            }
+        }
+        s.import_projects = projects;
+        s.import_sources = sources;
+        s.import_scan = if s.import_projects.is_empty() { "empty".to_string() } else { "found".to_string() };
+    });
+}
+
+/// upstream importRecent: import the recommended projects thread by thread,
+/// then continue. The backend copies one conversation per importProject call;
+/// threads whose provider cannot be copied natively fail and are counted.
+fn import_run(client: &Arc<Client>, handle: &AppHandle<ShellState>, keys: Vec<String>) {
+    handle.update(|s, _tx| {
+        s.import_running = true;
+    });
+    for key in keys {
+        let _ = client.call_result(
+            "orchestration.importProject",
+            json!({ "projectKey": key }),
+        );
+    }
+    handle.update(|s, _tx| {
+        s.import_running = false;
+        s.import_done = true;
+    });
+}
 
 /// Full upstream SSO sign-in flow (components/account/SignInDialog.tsx handleSso):
 /// begin the attempt, open the provider page in the browser, block on completion,

@@ -44,12 +44,25 @@ fn live_color() -> Color {
 
 /// Step order upstream; import is omitted (no connected codex/claude scan on the rust
 /// backend yet) — the reference drops it in exactly that case too.
+
+/// millis since epoch for an ISO timestamp; 0 when unparseable.
+pub fn parse_iso_ms(ts: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(0)
+}
+
 fn steps_for(s: &ShellState) -> Vec<&'static str> {
     // upstream resolveOnboardingSteps: the account step is latched from when the tour
     // opened (signing in on it must not remove it), while pairing follows the live
     // sign-in state — a user who signs in on the account step gets both.
     let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
-    let mut steps = vec!["welcome", "agents", "tasks", "pocket"];
+    let offer_import = s.import_scan == "found" && !s.import_projects.is_empty();
+    let mut steps: Vec<&'static str> = vec!["welcome", "agents"];
+    if offer_import {
+        steps.push("import");
+    }
+    steps.extend(["tasks", "pocket"]);
     if s.ob_offer_account {
         steps.push("account");
     }
@@ -69,6 +82,7 @@ fn step_index(s: &ShellState) -> usize {
         3 => "pocket",
         4 => "account",
         5 => "pair",
+        7 => "import",
         _ => "ready",
     };
     steps.iter().position(|x| *x == cur).unwrap_or(0)
@@ -100,6 +114,7 @@ fn step_id(name: &str) -> i32 {
         "pocket" => 3,
         "account" => 4,
         "pair" => 5,
+        "import" => 7,
         _ => 6,
     }
 }
@@ -359,7 +374,7 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
         .child(hero)
         .child(el().key("ob-hairline").w_full().h(1.0).fill(k.c.text_base.alpha(0.08)))
         .child({
-            let illustration = step == "tasks" || step == "pocket";
+            let illustration = step == "tasks" || step == "pocket" || step == "import";
             let mut st = col().key("ob-stage")
                 .grow(1.0)
                 .w(col_w)
@@ -414,6 +429,25 @@ fn copy_for(s: &ShellState, step: &str) -> (String, String, String) {
             agents_statement(s),
             "Synara runs the agents installed here, each with its own login, models and limits. Sign in to any that need it, or set up the rest later from Settings.".to_string(),
         ),
+        "import" => {
+            let count = s.import_projects.len();
+            let searching = s.import_scan == "idle" || s.import_scan == "scanning";
+            (
+                "Bring your work.".to_string(),
+                if searching {
+                    "Looking for projects on this Mac…".to_string()
+                } else if count == 1 {
+                    "One project is already on this Mac.".to_string()
+                } else {
+                    format!("{} projects are already on this Mac.", {
+                        let w = number_word(count);
+                        let mut c = w.chars();
+                        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+                    })
+                },
+                "Synara found them in Claude Code and Codex. Folders stay where they are, and each conversation continues as an independent copy in the account it was found in.".to_string(),
+            )
+        }
         "tasks" => (
             "Run them all at once.".to_string(),
             "Every task gets its own worktree".to_string(),
@@ -497,6 +531,33 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
         r = r.child(back.on_press(|s: &mut ShellState| go_back(s)));
     }
     let pair_joined = step == "pair" && s.pair_status == "joined";
+    if step == "import" {
+        let rec_count = s.import_projects.iter().filter(|p| p.4).count();
+        let searching = s.import_scan == "idle" || s.import_scan == "scanning";
+        let importable = rec_count > 0 && !searching && !s.import_done;
+        let label = if importable {
+            if rec_count == 1 { "Import 1 recent project".to_string() } else { format!("Import {rec_count} recent projects") }
+        } else {
+            "Continue".to_string()
+        };
+        r = r.child(
+            capsule_button("ob-primary", &label, true, true, k)
+                .on_press(move |s: &mut ShellState| {
+                    if importable {
+                        let keys: Vec<String> = s.import_projects.iter().filter(|p| p.4).map(|p| p.0.clone()).collect();
+                        crate::commands::send(crate::commands::ShellCommand::ImportRun(keys));
+                    }
+                    go_next(s);
+                }),
+        );
+        if !s.import_done {
+            r = r.child(
+                capsule_button("ob-import-notnow", "Not now", false, false, k)
+                    .on_press(|s: &mut ShellState| go_next(s)),
+            );
+        }
+        return r.into();
+    }
     let (label, primary_action): (&str, fn(&mut ShellState)) = match step {
         "welcome" => ("Get started", |s| go_next(s)),
         "ready" => ("Open a project", |s| finish(s)),
@@ -566,11 +627,15 @@ fn stage(s: &ShellState, k: &Kit, step: &str) -> El {
     if step == "pair" && s.pair_status == "idle" {
         crate::commands::send(crate::commands::ShellCommand::PairBegin);
     }
+    if s.import_scan == "idle" {
+        crate::commands::send(crate::commands::ShellCommand::ImportScan);
+    }
     match step {
         "welcome" => provider_ring(s, k),
         "agents" => agents_stage(s, k),
         "tasks" => tasks_stage(k),
         "pocket" => pocket_stage(k),
+        "import" => import_stage(s, k),
         "account" => account_stage(s, k),
         "pair" => pair_stage(s, k),
         _ => ready_stage(s, k),
@@ -1424,6 +1489,136 @@ fn pocket_stage(k: &Kit) -> El {
     c = c.child(rise(phone, 380));
 
     col().key("ob-pocket-wrap").center().child(c).into()
+}
+
+
+/// upstream ImportStep stage: source tiles grid + recommended projects card +
+/// the "you can also do this later" footnote, in a max-w-880 column.
+fn import_stage(s: &ShellState, k: &Kit) -> El {
+    let searching = s.import_scan == "idle" || s.import_scan == "scanning";
+    let mut wrap = col().key("ob-import")
+        .w(880.0)
+        .gap(16.0)
+        .px(32.0)
+        .pt(40.0)
+        .pb(40.0);
+    if searching {
+        // three skeleton tiles h104 rounded-14
+        let mut tiles = row().key("ob-import-skel").w_full().gap(12.0);
+        for i in 0..3 {
+            tiles = tiles.child(
+                el().key(format!("ob-import-skel-{i}"))
+                    .grow(1.0)
+                    .h(104.0)
+                    .radius(14.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base),
+            );
+        }
+        return wrap.child(tiles).into();
+    }
+
+    // source tiles: auto-fit min 200px — the shell shows them in one row
+    if !s.import_sources.is_empty() {
+        let mut tiles = row().key("ob-import-sources").w_full().gap(12.0);
+        for (i, (_id, provider, label, count, home)) in s.import_sources.iter().enumerate() {
+            let conv = if *count == 1 { "1 conversation".to_string() } else { format!("{count} conversations") };
+            let _ = home;
+            tiles = tiles.child(
+                col().key(format!("ob-import-src-{i}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .px(16.0)
+                    .py(16.0)
+                    .radius(14.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        row().key(format!("ob-import-src-h-{i}"))
+                            .gap(8.0)
+                            .items_center()
+                            .child(crate::provider_icons::named(provider).map(|ic| rune::icon(ic, 14.0).color(k.c.text_muted)).unwrap_or_else(|| el().key("x").into()))
+                            .child(text(label.clone()).font(type_::UI_SM).color(k.c.text_muted).truncate()),
+                    )
+                    .child(text(conv).font(type_::LABEL_MEDIUM).color(k.c.text_base))
+                    .child(text(home.clone()).font(type_::UI_SM).color(k.c.text_muted).truncate()),
+            );
+        }
+        wrap = wrap.child(tiles);
+    }
+
+    // recommended projects card: checkbox glyph + title w176 + root + count
+    let recommended: Vec<&(String, String, String, i64, bool)> = s.import_projects.iter().filter(|p| p.4).collect();
+    let older = s.import_projects.iter().filter(|p| !p.4).count();
+    if !recommended.is_empty() {
+        let mut card = col().key("ob-import-recent")
+            .w_full()
+            .px(8.0)
+            .py(8.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base);
+        for (i, (_key, title, root, count, _rec)) in recommended.iter().take(4).enumerate() {
+            card = card.child(
+                row().key(format!("ob-import-p-{i}"))
+                    .w_full()
+                    .gap(12.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("ob-import-cb-{i}"))
+                            .size(16.0, 16.0)
+                            .radius(4.0)
+                            .fill(k.c.text_base)
+                            .center()
+                            .child(rune::icon(&ICON_CHECK, 10.0).color(k.c.bg_base)),
+                    )
+                    .child(el().key(format!("ob-import-pt-{i}")).w(176.0).child(
+                        text(title.clone()).font(type_::LABEL_MEDIUM).color(k.c.text_base).truncate(),
+                    ))
+                    .child(el().key(format!("ob-import-pr-{i}")).grow(1.0).min_w(0.0).child(
+                        text(root.clone()).font(type_::UI_SM).color(k.c.text_muted).truncate(),
+                    ))
+                    .child(text(format!("{count}")).font(type_::UI_SM).color(k.c.text_muted)),
+            );
+        }
+        // preview note: "N more active in the last 30 days · M older, not selected"
+        let remaining = recommended.len().saturating_sub(4);
+        let mut parts: Vec<String> = Vec::new();
+        if remaining > 0 {
+            parts.push(format!("{remaining} more active in the last 30 days"));
+        }
+        if older > 0 {
+            parts.push(format!("{older} older, not selected"));
+        }
+        if !parts.is_empty() {
+            card = card.child(
+                el().key("ob-import-note").pl(40.0).pr(12.0).pt(4.0).pb(8.0).child(
+                    text(parts.join(" · ")).font(type_::UI_SM).color(k.c.text_muted),
+                ),
+            );
+        }
+        wrap = wrap.child(card);
+    } else {
+        wrap = wrap.child(
+            text(if s.import_projects.len() == 1 {
+                "No project was active in the last 30 days. Choose whether to bring in the older one.".to_string()
+            } else {
+                format!("No project was active in the last 30 days. Choose which of the {} older ones to bring in.", s.import_projects.len())
+            })
+                .font(type_::BODY)
+                .color(k.c.text_muted),
+        );
+    }
+
+    wrap = wrap.child(
+        text("You can also do this later: open the command palette and choose Import projects.")
+            .font(type_::UI_SM)
+            .color(k.c.text_muted),
+    );
+    wrap.into()
 }
 
 fn account_stage(s: &ShellState, k: &Kit) -> El {
