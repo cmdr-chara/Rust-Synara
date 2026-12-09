@@ -1174,7 +1174,11 @@ fn pocket_stage(k: &Kit) -> El {
                         .child(el().key("ob-pocket-d3").size(10.0, 10.0).radius(9999.0).fill(theme::c("#28c840")).into()),
                 )
                 .child(text("Seed staging data").font(type_::BODY).color(k.c.text_base))
-                .child(text("OpenCode").font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                .child(
+                    row().key("ob-pocket-prov").gap(4.0).items_center()
+                        .child(rune::icon(crate::provider_icons::PI_OPENCODE, 12.0).color(k.c.text_muted))
+                        .child(text("OpenCode").font(type_::UI_XS.mono()).color(k.c.text_muted)),
+                ),
         )
         .child(
             col().key("ob-pocket-body")
@@ -1239,7 +1243,7 @@ fn pocket_stage(k: &Kit) -> El {
         c = c.child(holder);
         c = c.child(
             el().key("ob-pocket-packet")
-                .pin(Some(480.0), Some(278.0 - 1.5), None, None)
+                .pin(Some(480.0), Some(278.0), None, None)
                 .size(6.0, 6.0)
                 .radius(9999.0)
                 .fill(live_color()),
@@ -1249,7 +1253,7 @@ fn pocket_stage(k: &Kit) -> El {
     // "remote" pill
     c = c.child(
         el().key("ob-pocket-remote")
-            .pin(Some(492.0), Some(268.0 - 28.0), None, None)
+            .pin(Some(492.0), Some(268.0), None, None)
             .h(24.0)
             .px(10.0)
             .radius(9999.0)
