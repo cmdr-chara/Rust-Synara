@@ -209,7 +209,10 @@ fn dot_coverage_lut(dot_r: f64) -> [f32; 16] {
             let dxp = ox as f64 + 0.5 - 2.0;
             let dyp = oy as f64 + 0.5 - 2.0;
             let dist = (dxp * dxp + dyp * dyp).sqrt();
-            lut[oy * 4 + ox] = (dot_r + 0.5 - dist).clamp(0.0, 1.0) as f32;
+            // upstream paints dots with a hard edge: radial-gradient(circle, #000 dotR,
+            // transparent dotR + 0.4px) — nearly binary coverage, antialiasing confined
+            // to a 0.4px ring rather than spread across the radius.
+            lut[oy * 4 + ox] = (dot_r + 0.2 - dist).clamp(0.0, 1.0) as f32;
         }
     }
     lut
