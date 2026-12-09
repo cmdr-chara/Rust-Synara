@@ -96,13 +96,13 @@ fn quiet_factor(x: f64, y: f64, zones: &[QuietZone]) -> f64 {
     QUIET_FLOOR + (1.0 - QUIET_FLOOR) * factor
 }
 
-/// Pre-decoded luminance plane of the embedded temple JPEG (0.0..=1.0).
+/// Pre-decoded 8-bit luminance plane of the embedded temple JPEG (0..=255).
 /// By linearity of bilinear interpolation and Gaussian convolution, computing
 /// Rec.709 luminance once on the source image is algebraically identical to
 /// blurring RGB and projecting to luminance afterward, while cutting memory
-/// and arithmetic by 3x and avoiding repeated JPEG decodes.
-fn scene_luminance() -> &'static (usize, usize, Vec<f32>) {
-    static CACHE: OnceLock<(usize, usize, Vec<f32>)> = OnceLock::new();
+/// by 4x vs f32 (360 KB instead of 1.44 MB) and avoiding repeated JPEG decodes.
+fn scene_luminance() -> &'static (usize, usize, Vec<u8>) {
+    static CACHE: OnceLock<(usize, usize, Vec<u8>)> = OnceLock::new();
     CACHE.get_or_init(|| {
         let scene_bytes = include_bytes!("../assets/empty-chat-scene.jpg");
         let scene_img = image::load_from_memory_with_format(scene_bytes, image::ImageFormat::Jpeg)
@@ -111,10 +111,10 @@ fn scene_luminance() -> &'static (usize, usize, Vec<f32>) {
         let (sw, sh) = (scene_img.width() as usize, scene_img.height() as usize);
         let spx = scene_img.as_raw();
         let mut lum = Vec::with_capacity(sw * sh);
-        const INV255: f32 = 1.0 / 255.0;
         for rgb in spx.chunks_exact(3) {
             let l = (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32)
-                * INV255;
+                .round()
+                .clamp(0.0, 255.0) as u8;
             lum.push(l);
         }
         (sw, sh, lum)
@@ -319,6 +319,7 @@ pub fn build_hero_scene_themed(
     }
 
     // sample the scene directly into a cols x rows f32 luminance plane (bilinear)
+    const INV255: f32 = 1.0 / 255.0;
     let mut luma = vec![0f32; cols * rows];
     for r in 0..rows {
         let fy = (r as f64 + 0.5 - dy) * inv_dh_sh - 0.5;
@@ -336,9 +337,9 @@ pub fn build_hero_scene_themed(
                 continue;
             }
             let wx0 = 1.0 - tx;
-            let top_v = slum[r0 + c0] * wx0 + slum[r0 + c1] * tx;
-            let bot_v = slum[r1 + c0] * wx0 + slum[r1 + c1] * tx;
-            out_row[c] = top_v * wy0 + bot_v * ty;
+            let top_v = slum[r0 + c0] as f32 * wx0 + slum[r0 + c1] as f32 * tx;
+            let bot_v = slum[r1 + c0] as f32 * wx0 + slum[r1 + c1] as f32 * tx;
+            out_row[c] = (top_v * wy0 + bot_v * ty) * INV255;
         }
     }
 
@@ -349,16 +350,16 @@ pub fn build_hero_scene_themed(
         Vec::new()
     };
 
-    // precompute column-dependent horizontal terms
+    // precompute column-dependent horizontal terms (separable Gaussian exp(-(gx^2 + gy^2)) = exp(-gx^2) * exp(-gy^2))
     let mut col_right_step = Vec::with_capacity(cols);
-    let mut col_gx_sq = Vec::with_capacity(cols);
+    let mut col_exp_gx = Vec::with_capacity(cols);
     let inv_ground_rx = 1.0 / (width * GROUND_RX);
     let ground_cx = width * GROUND_X;
     for col in 0..cols {
         let x = col as f64 * CELL_PX;
         col_right_step.push(smoothstep(width * 0.35, width * 0.85, x));
         let gx = (x - ground_cx) * inv_ground_rx;
-        col_gx_sq.push(gx * gx);
+        col_exp_gx.push((-gx * gx).exp());
     }
 
     // density field + ordered dither in one pass
@@ -386,7 +387,7 @@ pub fn build_hero_scene_themed(
             continue;
         }
         let gy = (y - ground_cy) * inv_ground_ry;
-        let gy_sq = gy * gy;
+        let row_exp_gy = (-gy * gy).exp();
         let right_scale = thin_right_amt * row_bottom;
         // upstream: density = 255 * levels.max * tone * fade * quiet * right * ground
         // — no per-theme intensity multiplier.
@@ -407,7 +408,7 @@ pub fn build_hero_scene_themed(
                 continue;
             }
             let right = 1.0 - right_scale * col_right_step[col];
-            let ground = 1.0 - GROUND_AMOUNT * (-(col_gx_sq[col] + gy_sq)).exp();
+            let ground = 1.0 - GROUND_AMOUNT * (col_exp_gx[col] * row_exp_gy);
             let quiet = if zones.is_empty() {
                 1.0
             } else {
@@ -422,30 +423,35 @@ pub fn build_hero_scene_themed(
         }
     }
 
-    // stray-dot cleanup (drop isolated dots with no neighbor within STRAY_RADIUS_CELLS)
-    let mut clean = dots.clone();
+    // stray-dot cleanup in O(1) per cell via 2D summed-area table
+    let sat_w = cols + 1;
+    let mut sat = vec![0u32; (rows + 1) * sat_w];
+    for r in 0..rows {
+        let mut row_acc = 0u32;
+        let src_row = &dots[r * cols..(r + 1) * cols];
+        let prev_sat = r * sat_w;
+        let cur_sat = (r + 1) * sat_w;
+        for c in 0..cols {
+            row_acc += src_row[c] as u32;
+            sat[cur_sat + c + 1] = sat[prev_sat + c + 1] + row_acc;
+        }
+    }
+    let mut clean = dots;
     for row in 0..rows {
         let y0 = row.saturating_sub(STRAY_RADIUS_CELLS);
-        let y1 = (row + STRAY_RADIUS_CELLS).min(rows - 1);
+        let y1 = (row + STRAY_RADIUS_CELLS).min(rows - 1) + 1;
+        let r0 = y0 * sat_w;
+        let r1 = y1 * sat_w;
+        let clean_row = &mut clean[row * cols..(row + 1) * cols];
         for col in 0..cols {
-            let i = row * cols + col;
-            if dots[i] == 0 {
+            if clean_row[col] == 0 {
                 continue;
             }
             let x0 = col.saturating_sub(STRAY_RADIUS_CELLS);
-            let x1 = (col + STRAY_RADIUS_CELLS).min(cols - 1);
-            let mut lonely = true;
-            'outer: for yy in y0..=y1 {
-                let rbase = yy * cols;
-                for xx in x0..=x1 {
-                    if (xx != col || yy != row) && dots[rbase + xx] == 1 {
-                        lonely = false;
-                        break 'outer;
-                    }
-                }
-            }
-            if lonely {
-                clean[i] = 0;
+            let x1 = (col + STRAY_RADIUS_CELLS).min(cols - 1) + 1;
+            let count = sat[r1 + x1] + sat[r0 + x0] - sat[r0 + x1] - sat[r1 + x0];
+            if count <= 1 {
+                clean_row[col] = 0;
             }
         }
     }
@@ -468,14 +474,89 @@ pub fn build_hero_scene_themed(
     let out_w = cols * scale;
     let out_h = rows * scale;
     let mut rgba = vec![0u8; out_w * out_h * 4];
+    let cov_lut = dot_coverage_lut(dot_r * scale as f64 / 4.0, scale);
+    let ink_r = ink.0 as f32;
+    let ink_g = ink.1 as f32;
+    let ink_b = ink.2 as f32;
 
     if dark {
-        // Electron dark inner canvas: #111111
-        for px in rgba.chunks_exact_mut(4) {
+        // Electron dark inner canvas: #111111 + pre-blended dot RGBA LUT (zero float per dot!)
+        let mut dot_lut = vec![0u8; scale * scale * 4];
+        for idx in 0..scale * scale {
+            let a = cov_lut[idx];
+            let inv = 1.0 - a;
+            let o = idx * 4;
+            dot_lut[o] = (ink_r * a + 17.0 * inv).round() as u8;
+            dot_lut[o + 1] = (ink_g * a + 17.0 * inv).round() as u8;
+            dot_lut[o + 2] = (ink_b * a + 17.0 * inv).round() as u8;
+            dot_lut[o + 3] = 255;
+        }
+        // Fill background using a single template row + fast memcpy per scanline
+        let mut bg_row = vec![0u8; out_w * 4];
+        for px in bg_row.chunks_exact_mut(4) {
             px.copy_from_slice(&[17, 17, 17, 255]);
         }
+        let row_stride = out_w * 4;
+        let dot_row_bytes = scale * 4;
+        let band_bytes = scale * row_stride;
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1);
+        if n_threads > 1 && rows >= 32 {
+            let chunk_rows = rows.div_ceil(n_threads);
+            let chunk_bytes = chunk_rows * band_bytes;
+            let bg_row_ref = &bg_row;
+            let dot_lut_ref = &dot_lut;
+            let clean_ref = &clean;
+            std::thread::scope(|s| {
+                for (t_idx, chunk) in rgba.chunks_mut(chunk_bytes).enumerate() {
+                    let row_start = t_idx * chunk_rows;
+                    s.spawn(move || {
+                        for (local_r, band) in chunk.chunks_exact_mut(band_bytes).enumerate() {
+                            let row = row_start + local_r;
+                            for oy in 0..scale {
+                                band[oy * row_stride..(oy + 1) * row_stride]
+                                    .copy_from_slice(bg_row_ref);
+                            }
+                            let clean_row = &clean_ref[row * cols..(row + 1) * cols];
+                            for (col, &has_dot) in clean_row.iter().enumerate() {
+                                if has_dot == 0 {
+                                    continue;
+                                }
+                                let x_off = col * dot_row_bytes;
+                                for oy in 0..scale {
+                                    let dst = oy * row_stride + x_off;
+                                    let src = oy * dot_row_bytes;
+                                    band[dst..dst + dot_row_bytes]
+                                        .copy_from_slice(&dot_lut_ref[src..src + dot_row_bytes]);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for (row, band) in rgba.chunks_exact_mut(band_bytes).enumerate() {
+                for oy in 0..scale {
+                    band[oy * row_stride..(oy + 1) * row_stride].copy_from_slice(&bg_row);
+                }
+                let clean_row = &clean[row * cols..(row + 1) * cols];
+                for (col, &has_dot) in clean_row.iter().enumerate() {
+                    if has_dot == 0 {
+                        continue;
+                    }
+                    let x_off = col * dot_row_bytes;
+                    for oy in 0..scale {
+                        let dst = oy * row_stride + x_off;
+                        let src = oy * dot_row_bytes;
+                        band[dst..dst + dot_row_bytes]
+                            .copy_from_slice(&dot_lut[src..src + dot_row_bytes]);
+                    }
+                }
+            }
+        }
     } else {
-        // paper wash: vertical gradient accent 3% -> 9% at 55% of height.
+        // paper wash: vertical gradient accent 3% -> 9% at 55% of height, fused with dot stamping
         fn srgb_to_linear(c: f64) -> f64 {
             if c <= 0.04045 {
                 c / 12.92
@@ -517,64 +598,85 @@ pub fn build_hero_scene_themed(
             };
             [comp(rr), comp(gg), comp(bb2), 255]
         };
+        let mut row_bg: Vec<[u8; 4]> = Vec::with_capacity(out_h);
         let mut prev_frac = -1.0f64;
         let mut prev_px = [255u8; 4];
-        for y in 0..out_h {
-            let frac = (y as f64 / out_h as f64 / 0.55).min(1.0);
+        for py in 0..out_h {
+            let frac = (py as f64 / out_h as f64 / 0.55).min(1.0);
             if frac != prev_frac {
                 let pct = (LIGHT_PAPER_PERCENT / 3.0)
                     + (LIGHT_PAPER_PERCENT - LIGHT_PAPER_PERCENT / 3.0) * frac;
                 prev_px = wash_rgb(pct);
                 prev_frac = frac;
             }
-            let row_slice = &mut rgba[y * out_w * 4..(y + 1) * out_w * 4];
-            for px in row_slice.chunks_exact_mut(4) {
-                px.copy_from_slice(&prev_px);
-            }
+            row_bg.push(prev_px);
         }
-    }
-
-    // dots: precomputed 4x4 antialiased circle coverage + per-row sky mask (light only)
-    let cov_lut = dot_coverage_lut(dot_r * scale as f64 / 4.0, scale);
-    let sky_lut: Vec<f32> = if dark {
-        vec![1.0f32; out_h]
-    } else {
-        (0..out_h)
-            .map(|py| ((py as f64 / out_h as f64) / 0.42).min(1.0) as f32)
-            .collect()
-    };
-    let ink_r = ink.0 as f32;
-    let ink_g = ink.1 as f32;
-    let ink_b = ink.2 as f32;
-    for row in 0..rows {
-        let clean_row = &clean[row * cols..(row + 1) * cols];
-        let py_base = row * scale;
-        for col in 0..cols {
-            if clean_row[col] == 0 {
-                continue;
-            }
-            let px_base = col * scale;
-            for oy in 0..scale {
-                let py = py_base + oy;
-                let sky = sky_lut[py];
+        let row_stride = out_w * 4;
+        let dot_row_bytes = scale * 4;
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1);
+        let render_light_band = |py_start: usize, chunk: &mut [u8], cov_lut: &[f32], clean: &[u8], row_bg: &[[u8; 4]]| {
+            let mut flat_row = vec![0u8; row_stride];
+            let mut last_px = [0u8; 4];
+            let mut has_flat = false;
+            let mut dot_scan = vec![0u8; dot_row_bytes];
+            for (local_py, dst_row) in chunk.chunks_exact_mut(row_stride).enumerate() {
+                let py = py_start + local_py;
+                let bg_px = row_bg[py];
+                if !has_flat || bg_px != last_px {
+                    last_px = bg_px;
+                    has_flat = true;
+                    for slot in flat_row.chunks_exact_mut(4) {
+                        slot.copy_from_slice(&bg_px);
+                    }
+                }
+                dst_row.copy_from_slice(&flat_row);
+                let sky = ((py as f64 / out_h as f64) / 0.42).min(1.0) as f32;
                 if sky <= 0.0 {
                     continue;
                 }
+                let row = py / scale;
+                let oy = py - row * scale;
                 let lut_row = oy * scale;
-                let dst_off = (py * out_w + px_base) * 4;
+                let bg_r = bg_px[0] as f32;
+                let bg_g = bg_px[1] as f32;
+                let bg_b = bg_px[2] as f32;
                 for ox in 0..scale {
-                    let cov = cov_lut[lut_row + ox];
-                    if cov <= 0.0 {
+                    let a = cov_lut[lut_row + ox] * sky;
+                    let inv = 1.0 - a;
+                    let o = ox * 4;
+                    dot_scan[o] = (ink_r * a + bg_r * inv).round() as u8;
+                    dot_scan[o + 1] = (ink_g * a + bg_g * inv).round() as u8;
+                    dot_scan[o + 2] = (ink_b * a + bg_b * inv).round() as u8;
+                    dot_scan[o + 3] = 255;
+                }
+                let clean_row = &clean[row * cols..(row + 1) * cols];
+                for (col, &has_dot) in clean_row.iter().enumerate() {
+                    if has_dot == 0 {
                         continue;
                     }
-                    let a = cov * sky;
-                    let inv = 1.0 - a;
-                    let i = dst_off + ox * 4;
-                    rgba[i] = (ink_r * a + rgba[i] as f32 * inv).round() as u8;
-                    rgba[i + 1] = (ink_g * a + rgba[i + 1] as f32 * inv).round() as u8;
-                    rgba[i + 2] = (ink_b * a + rgba[i + 2] as f32 * inv).round() as u8;
+                    let x_off = col * dot_row_bytes;
+                    dst_row[x_off..x_off + dot_row_bytes].copy_from_slice(&dot_scan);
                 }
             }
+        };
+        if n_threads > 1 && out_h >= 128 {
+            let chunk_py = out_h.div_ceil(n_threads);
+            let chunk_bytes = chunk_py * row_stride;
+            let cov_ref = &cov_lut;
+            let clean_ref = &clean;
+            let bg_ref = &row_bg;
+            std::thread::scope(|s| {
+                for (t_idx, chunk) in rgba.chunks_mut(chunk_bytes).enumerate() {
+                    let py_start = t_idx * chunk_py;
+                    s.spawn(move || {
+                        render_light_band(py_start, chunk, cov_ref, clean_ref, bg_ref);
+                    });
+                }
+            });
+        } else {
+            render_light_band(0, &mut rgba, &cov_lut, &clean, &row_bg);
         }
     }
 

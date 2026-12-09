@@ -16,7 +16,6 @@ pub fn display_name(name_or_slug: &str) -> String {
     let short = name_or_slug.rsplit('/').next().unwrap_or(name_or_slug);
     short.to_string()
 }
-const COMPOSER_RADIUS: f32 = 19.2;
 const CAPSULE_H: f32 = 28.0;
 
 pub const EFFORTS: [&str; 5] = ["Minimal", "Low", "Medium", "High", "Max"];

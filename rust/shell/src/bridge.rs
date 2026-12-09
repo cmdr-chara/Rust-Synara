@@ -26,15 +26,20 @@ pub(crate) fn trim_terminal_scrollback(buf: &mut String, max_bytes: usize) {
 
 pub fn start(handle: AppHandle<ShellState>) {
     std::thread::spawn(move || {
+        let mut reported_unreachable = false;
         loop {
             let _launch = crate::backend::ensure_backend();
             let Some(client) = Client::connect() else {
-                handle.update(|s, _tx| {
-                    s.status = "backend unreachable — retrying…".into();
-                });
+                if !reported_unreachable {
+                    reported_unreachable = true;
+                    handle.update(|s, _tx| {
+                        s.status = "backend unreachable — retrying…".into();
+                    });
+                }
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             };
+            reported_unreachable = false;
             if let Ok(mut guard) = crate::commands::client_cell().lock() {
                 *guard = Some(client.clone());
             }

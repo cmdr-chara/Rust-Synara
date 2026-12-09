@@ -21,9 +21,6 @@ pub struct Client {
     writer: Arc<Mutex<WebSocket<TcpStream>>>,
     pending: Arc<Mutex<HashMap<String, Sender<Value>>>>,
     next_id: AtomicU64,
-    alive: Arc<AtomicBool>,
-    base: String,
-    cookie: Option<String>,
 }
 
 fn default_ws_url(base: &str, token: &str, revision: u64, server_instance: &str) -> String {
@@ -284,62 +281,15 @@ impl Client {
                 break;
             }
         });
+        let _ = (base, cookie);
         Some(Arc::new(Self {
             writer,
             pending,
             next_id: AtomicU64::new(0),
-            alive,
-            base,
-            cookie,
         }))
     }
 
-    /// POST a composer attachment to the HTTP upload route (relayed upstream
-    /// by the front door). Returns the attachment object the turn payload
-    /// expects (type/id/mimeType/sizeBytes), or None on failure.
-    pub fn upload_attachment(
-        &self,
-        thread_id: &str,
-        kind: &str,
-        name: &str,
-        mime: &str,
-        bytes: &[u8],
-    ) -> Option<Value> {
-        let url = format!(
-            "{}/api/attachments/upload?threadId={}&type={}&name={}&mimeType={}",
-            self.base,
-            urlencoding::encode(thread_id),
-            kind,
-            urlencoding::encode(name),
-            urlencoding::encode(mime)
-        );
-        let agent = ureq::AgentBuilder::new().build();
-        let mut req = agent
-            .post(&url)
-            .set("Origin", &self.base)
-            .set("Content-Type", mime);
-        if let Some(cookie) = &self.cookie {
-            req = req.set("Cookie", cookie);
-        }
-        match req.send_bytes(bytes) {
-            Ok(r) => r
-                .into_json::<Value>()
-                .ok()
-                .filter(|v| v.get("id").is_some()),
-            Err(e) => {
-                eprintln!("ws_client: attachment upload failed: {e}");
-                None
-            }
-        }
-    }
-
-    pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
-    }
-
     /// Issue a Request frame; returns (request_id, receiver for its frames).
-    /// Caller drains the receiver (or drops it) and later calls
-    /// [`Self::finish_request`] to unregister.
     pub fn request(&self, tag: &str, payload: Value) -> Option<(String, Receiver<Value>)> {
         // RequestId is a bigint on the wire: ids must be numeric strings.
         let id = format!(
@@ -364,11 +314,6 @@ impl Client {
             }
         }
         Some((id, rx))
-    }
-
-    /// Drop the per-request routing entry once its frames are done.
-    pub fn finish_request(&self, request_id: &str) {
-        let _ = self.pending.lock().map(|mut m| m.remove(request_id));
     }
 
     /// One request -> one Success value, preserving the server's failure text.
@@ -421,46 +366,6 @@ impl Client {
     /// One request -> one Success value (or None on failure/timeout).
     pub fn call(&self, tag: &str, payload: Value) -> Option<Value> {
         self.call_result(tag, payload).ok().flatten()
-    }
-
-    /// First Chunk of a stream request, then Interrupt. For subscribe-style
-    /// tags where the initial snapshot is the data (e.g.
-    /// server.subscribeProviderStatuses).
-    pub fn call_first_chunk(&self, tag: &str, payload: Value) -> Option<Value> {
-        let (id, rx) = self.request(tag, payload)?;
-        let mut out = None;
-        for _ in 0..600 {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(msg) => match msg.get("_tag").and_then(Value::as_str) {
-                    Some("Chunk") => {
-                        out = msg
-                            .get("values")
-                            .and_then(Value::as_array)
-                            .and_then(|v| v.first().cloned());
-                        break;
-                    }
-                    Some("Exit") => break,
-                    _ => continue,
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => break,
-            }
-        }
-        let _ = self.pending.lock().map(|mut m| m.remove(&id));
-        let frame = json!({"_tag": "Interrupt", "requestId": id});
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.send(Message::Text(frame.to_string().into()));
-        }
-        out
-    }
-
-    /// Ask the server to stop an in-flight request or stream.
-    pub fn interrupt(&self, request_id: &str) {
-        let _ = self.pending.lock().map(|mut m| m.remove(request_id));
-        let frame = json!({"_tag": "Interrupt", "requestId": request_id});
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.send(Message::Text(frame.to_string().into()));
-        }
     }
 
     /// One request -> Chunk values streamed to `on_chunk` until Exit.

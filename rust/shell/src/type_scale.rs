@@ -33,18 +33,6 @@ pub mod type_ {
     pub const UI_SM: TextStyle = TextStyle::new(12.0, 400.0).lh(18.0);
     /// text-ui-xs (11px w400): captions.
     pub const UI_XS: TextStyle = TextStyle::new(11.0, 400.0).lh(16.5);
-    /// text-ui-2xs (10px): smallest UI text.
-    pub const UI_2XS: TextStyle = TextStyle::new(10.0, 400.0).lh(15.0);
-    /// text-ui-meta (11px): metadata lines.
-    pub const UI_META: TextStyle = TextStyle::new(11.0, 400.0).lh(16.5);
     /// text-ui-timestamp (9px): timestamps.
     pub const UI_TIMESTAMP: TextStyle = TextStyle::new(9.0, 400.0).lh(13.5);
-    /// text-chat (13px): transcript body.
-    pub const CHAT: TextStyle = TextStyle::new(13.0, 400.0).lh(19.5);
-    /// text-chat-code (12px): transcript code.
-    pub const CHAT_CODE: TextStyle = TextStyle::new(12.0, 400.0).lh(18.0);
-    /// text-chat-meta (9px): transcript metadata.
-    pub const CHAT_META: TextStyle = TextStyle::new(9.0, 400.0).lh(13.5);
-    /// text-chat-tiny (9px): smallest transcript text.
-    pub const CHAT_TINY: TextStyle = TextStyle::new(9.0, 400.0).lh(13.5);
 }

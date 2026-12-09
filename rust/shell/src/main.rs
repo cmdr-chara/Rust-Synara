@@ -1,7 +1,6 @@
 //! Synara desktop shell, rune port. Talks to the rust/app backend over the
 //! native WS-RPC protocol; renders the workspace natively.
 
-mod appsnap;
 mod central_icons;
 mod brand_icons;
 mod provider_icons;
@@ -23,7 +22,6 @@ mod commands;
 mod backend;
 mod bridge;
 mod desktop_identity;
-mod reliability;
 mod ws_client;
 #[cfg(test)]
 mod property_tests;
@@ -1950,25 +1948,30 @@ fn display_font(size: f32) -> rune::TextStyle {
 // viewers wake) — a fixed-size canvas left the window bottom undithered on tall
 // windows. quiet zones sit behind the hero text, the sponsor banner and the
 // composer, approximating the upstream DOM-measured rects.
-fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pixels {
-    use std::sync::Mutex;
-    struct HeroCache {
-        dims: (u32, u32),
-        scale: usize,
-        pixels: rune::Pixels,
+struct HeroCache {
+    dark: bool,
+    dims: (u32, u32),
+    scale: usize,
+    pixels: rune::Pixels,
+}
+static HERO_CACHE: std::sync::Mutex<Option<HeroCache>> = std::sync::Mutex::new(None);
+
+fn release_hero_cache() {
+    if let Ok(mut guard) = HERO_CACHE.try_lock() {
+        *guard = None;
     }
-    static DARK: Mutex<Option<HeroCache>> = Mutex::new(None);
-    static LIGHT: Mutex<Option<HeroCache>> = Mutex::new(None);
+}
+
+fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pixels {
     // exact pane size: quantizing up and letting SurfaceFit::Fill resample the
     // binary dither destroys dot contrast (muddy look). recomposition only
     // happens on resize and is cached per exact dimension.
     let quant = |v: f64| -> u32 { v.max(2.0) as u32 };
     let dims = (quant(pane_w), quant(pane_h));
-    let cell = if dark { &DARK } else { &LIGHT };
-    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = HERO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let px_per_cell = (env_scale as f64 * 2.0).round().max(2.0) as usize;
     if let Some(cache) = guard.as_ref() {
-        if cache.dims == dims && cache.scale == px_per_cell {
+        if cache.dark == dark && cache.dims == dims && cache.scale == px_per_cell {
             return cache.pixels.clone();
         }
     }
@@ -1991,7 +1994,7 @@ fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pi
         }
         None => rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba),
     };
-    *guard = Some(HeroCache { dims, scale: px_per_cell, pixels: pixels.clone() });
+    *guard = Some(HeroCache { dark, dims, scale: px_per_cell, pixels: pixels.clone() });
     pixels
 }
 
@@ -2304,16 +2307,6 @@ fn tool_kind_group(tool_name: &str) -> String {
         "write".to_string()
     } else {
         t
-    }
-}
-
-fn tool_group_verb(kind: &str, n: usize) -> String {
-    let pl = if n == 1 { "" } else { "s" };
-    match kind {
-        "shell" | "bash" | "terminal" | "command" => format!("Ran {} command{}", n, pl),
-        "read" | "file_read" | "read_file" => format!("Read {} file{}", n, pl),
-        "write" | "edit" | "file_write" | "write_file" => format!("Edited {} file{}", n, pl),
-        _ => format!("{} tool call{}", n, pl),
     }
 }
 
@@ -10136,34 +10129,96 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.dark_theme {
         // Align kit tokens to exact Electron Emanuele-web04/synara dark RGBs
         // (#111111 inner canvas, #141414 elevated card, #1d1d1d chrome/pill, #ffffff12 border).
-        k.c.bg_base = crate::theme::c("#111111");
-        k.c.layer_01 = crate::theme::c("#141414");
-        k.c.layer_02 = crate::theme::c("#1d1d1d");
-        k.c.border_base = crate::theme::c("#ffffff12");
-        k.c.text_muted = crate::theme::c("#8a8a8a");
-        k.c.text_faint = crate::theme::c("#5e5e5e");
+        static DARK_KIT: std::sync::OnceLock<[Color; 6]> = std::sync::OnceLock::new();
+        let [bg, l1, l2, border, muted, faint] = *DARK_KIT.get_or_init(|| [
+            crate::theme::c("#111111"),
+            crate::theme::c("#141414"),
+            crate::theme::c("#1d1d1d"),
+            crate::theme::c("#ffffff12"),
+            crate::theme::c("#8a8a8a"),
+            crate::theme::c("#5e5e5e"),
+        ]);
+        k.c.bg_base = bg;
+        k.c.layer_01 = l1;
+        k.c.layer_02 = l2;
+        k.c.border_base = border;
+        k.c.text_muted = muted;
+        k.c.text_faint = faint;
     }
-    let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
-    let slash = composer::slash_overlay(s, &crate::theme::of(s.dark_theme), &k);
-    let toasts = toast_overlay(s, &k);
-    let more = more_menu_overlay(s, &k);
-    let surface_menu = sidebar_surface_menu_overlay(s, &k);
-    let runtime = runtime_menu_overlay(s, &k);
-    let extras = extras_menu_overlay(s, &k);
-    let account = account_popover(s, &k);
-    let tour = tour::tour_overlay(s, &k, cx.window_size().0, win_h);
-    let env = env_overlay(s, &k);
-    let automation_dialog = automation_dialog_overlay(s, &k);
-    let automation_delete = automation_delete_overlay(s, &k);
-    let cr_sort = cr_sort_menu_overlay(s, &k);
-    let cr_filter = cr_filter_menu_overlay(s, &k);
-    let cr_merge = cr_merge_menu_overlay(s, &k);
-    let cr_detail = cr_detail_menu_overlay(s, &k);
-    let cr_more = cr_more_menu_overlay(s, &k);
-    let thread_menu = thread_menu_overlay(s, &k);
-    let rename = rename_overlay(s, &k);
-    let onboarding = onboarding::onboarding_overlay(s, &k, win_w, win_h);
-    return rune_kit::root(app_shell(s, &k, win_w, win_h, cx.env().scale), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename, onboarding]);
+    if s.onboarding_step >= 0 {
+        release_hero_cache();
+        let onboarding = onboarding::onboarding_overlay(s, &k, win_w, win_h, cx.env().scale);
+        return rune_kit::root(
+            el().key("onboarding-underlay").fill(k.c.bg_base).grow(1.0),
+            [onboarding],
+        );
+    }
+    onboarding::release_caches();
+    if !(s.surface == "chat" && s.selected_thread.is_none()) {
+        release_hero_cache();
+    }
+    // Only build overlays that are actually open instead of allocating 19 empty overlay trees per frame.
+    let mut overlays: Vec<El> = Vec::new();
+    let th = crate::theme::of(s.dark_theme);
+    if s.picker_open {
+        overlays.push(picker::picker_overlay(s, &th, &k));
+    }
+    let trimmed_prompt = s.prompt.text.trim_start();
+    if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
+        overlays.push(composer::slash_overlay(s, &th, &k));
+    }
+    if !s.toasts.is_empty() {
+        overlays.push(toast_overlay(s, &k));
+    }
+    if s.more_menu_open {
+        overlays.push(more_menu_overlay(s, &k));
+    }
+    if s.sidebar_surface_menu_open {
+        overlays.push(sidebar_surface_menu_overlay(s, &k));
+    }
+    if s.runtime_menu_open {
+        overlays.push(runtime_menu_overlay(s, &k));
+    }
+    if s.extras_menu_open {
+        overlays.push(extras_menu_overlay(s, &k));
+    }
+    if s.account_popover_open {
+        overlays.push(account_popover(s, &k));
+    }
+    if s.tour_step >= 0 {
+        overlays.push(tour::tour_overlay(s, &k, win_w, win_h));
+    }
+    if s.env_panel_open {
+        overlays.push(env_overlay(s, &k));
+    }
+    if s.automation_dialog_open {
+        overlays.push(automation_dialog_overlay(s, &k));
+    }
+    if s.automation_delete_confirm.is_some() {
+        overlays.push(automation_delete_overlay(s, &k));
+    }
+    if s.cr_sort_menu_open {
+        overlays.push(cr_sort_menu_overlay(s, &k));
+    }
+    if s.cr_filter_menu_open {
+        overlays.push(cr_filter_menu_overlay(s, &k));
+    }
+    if s.cr_more_menu_open {
+        overlays.push(cr_more_menu_overlay(s, &k));
+    }
+    if s.cr_merge_menu_open {
+        overlays.push(cr_merge_menu_overlay(s, &k));
+    }
+    if s.cr_detail_menu_open {
+        overlays.push(cr_detail_menu_overlay(s, &k));
+    }
+    if s.thread_menu.is_some() {
+        overlays.push(thread_menu_overlay(s, &k));
+    }
+    if s.rename_thread.is_some() {
+        overlays.push(rename_overlay(s, &k));
+    }
+    return rune_kit::root(app_shell(s, &k, win_w, win_h, cx.env().scale), overlays);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -10291,14 +10346,257 @@ fn ansi_idx_color(i: u8) -> [u8; 3] {
     }
 }
 
-fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
-    const DEFAULT_COLOR: [u8; 3] = [229, 229, 229];
-    let mut grid: Vec<Vec<(char, [u8; 3], bool)>> = vec![Vec::new()];
-    let mut colpos = 0usize;
+fn apply_sgr_codes(codes: &[u32], fg: &mut Option<[u8; 3]>, bold: &mut bool) {
+    if codes.is_empty() {
+        *fg = None;
+        *bold = false;
+        return;
+    }
+    let mut k = 0usize;
+    while k < codes.len() {
+        match codes[k] {
+            0 => {
+                *fg = None;
+                *bold = false;
+            }
+            1 => *bold = true,
+            22 => *bold = false,
+            30..=37 => *fg = Some(ansi_idx_color((codes[k] - 30) as u8)),
+            90..=97 => *fg = Some(ansi_idx_color((codes[k] - 90 + 8) as u8)),
+            39 => *fg = None,
+            38 if k + 2 < codes.len() && codes[k + 1] == 5 => {
+                *fg = Some(ansi_idx_color(codes[k + 2].min(255) as u8));
+                k += 2;
+            }
+            38 if k + 4 < codes.len() && codes[k + 1] == 2 => {
+                *fg = Some([
+                    codes[k + 2].min(255) as u8,
+                    codes[k + 3].min(255) as u8,
+                    codes[k + 4].min(255) as u8,
+                ]);
+                k += 4;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+/// Scan only `ESC[...m` sequences in `prefix` to recover inherited `(fg, bold)` state
+/// when `ansi_segments_cached` skips prefix lines before the 200-line tail window.
+fn scan_sgr_state(prefix: &[u8]) -> (Option<[u8; 3]>, bool) {
     let mut fg: Option<[u8; 3]> = None;
     let mut bold = false;
+    let len = prefix.len();
+    let mut i = 0usize;
+    let mut codes = [0u32; 16];
+    while i + 2 < len {
+        if prefix[i] != 0x1b || prefix[i + 1] != b'[' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 2;
+        let mut ncodes = 0usize;
+        let mut cur = 0u32;
+        let mut has_digit = false;
+        while j < len {
+            let fb = prefix[j];
+            if fb.is_ascii_alphabetic() || fb == b'@' || fb == b'`' {
+                break;
+            }
+            if fb.is_ascii_digit() {
+                cur = cur.saturating_mul(10).saturating_add((fb - b'0') as u32);
+                has_digit = true;
+            } else if fb == b';' {
+                if has_digit && ncodes < codes.len() {
+                    codes[ncodes] = cur;
+                    ncodes += 1;
+                }
+                cur = 0;
+                has_digit = false;
+            }
+            j += 1;
+        }
+        if has_digit && ncodes < codes.len() {
+            codes[ncodes] = cur;
+            ncodes += 1;
+        }
+        if j < len && prefix[j] == b'm' {
+            apply_sgr_codes(&codes[..ncodes], &mut fg, &mut bold);
+        }
+        i = (j + 1).min(len);
+    }
+    (fg, bold)
+}
+
+fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
+    ansi_segments_with_init(input, None, false)
+}
+
+fn ansi_segments_with_init(
+    input: &str,
+    init_fg: Option<[u8; 3]>,
+    init_bold: bool,
+) -> Vec<Vec<(String, [u8; 3], bool)>> {
+    const DEFAULT_COLOR: [u8; 3] = [229, 229, 229];
+    // Fast path: when input has no cursor-editing controls (\r, \x08, CSI K, CSI C),
+    // stream slices directly into line segments with zero intermediate cell grid.
     let bytes = input.as_bytes();
     let len = bytes.len();
+    let has_cursor_edit = bytes.iter().any(|&b| b == b'\r' || b == 0x08)
+        || (bytes.windows(2).any(|w| w[0] == 0x1b && w[1] == b'[')
+            && bytes.iter().any(|&b| b == b'K' || b == b'C'));
+
+    if !has_cursor_edit {
+        let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = vec![Vec::new()];
+        let mut line_cols = 0usize;
+        let mut fg: Option<[u8; 3]> = init_fg;
+        let mut bold = init_bold;
+        let mut i = 0usize;
+        let mut codes = [0u32; 16];
+        while i < len {
+            // Bulk-scan printable ASCII + valid UTF-8 runs until next control byte (< 0x20)
+            let start = i;
+            while i < len && bytes[i] >= 0x20 {
+                i += 1;
+            }
+            if i > start {
+                let mut slice = &input[start..i];
+                let remaining = MAX_TERM_COLS.saturating_sub(line_cols);
+                if remaining > 0 {
+                    // Fast path when byte count <= remaining (implies char count <= remaining)
+                    if slice.len() > remaining {
+                        let mut chars = 0usize;
+                        let mut cut = slice.len();
+                        for (byte_idx, _) in slice.char_indices() {
+                            if chars == remaining {
+                                cut = byte_idx;
+                                break;
+                            }
+                            chars += 1;
+                        }
+                        slice = &slice[..cut];
+                        line_cols = MAX_TERM_COLS;
+                    } else if slice.is_ascii() {
+                        line_cols += slice.len();
+                    } else {
+                        line_cols += slice.chars().count();
+                    }
+                    if !slice.is_empty() {
+                        let color = fg.unwrap_or(DEFAULT_COLOR);
+                        let segs = lines.last_mut().unwrap();
+                        if let Some(last) = segs.last_mut() {
+                            if last.1 == color && last.2 == bold {
+                                last.0.push_str(slice);
+                            } else {
+                                segs.push((slice.to_owned(), color, bold));
+                            }
+                        } else {
+                            segs.push((slice.to_owned(), color, bold));
+                        }
+                    }
+                }
+                if i >= len {
+                    break;
+                }
+            }
+            let b = bytes[i];
+            if b == b'\n' {
+                lines.push(Vec::new());
+                line_cols = 0;
+                i += 1;
+                continue;
+            }
+            if b == 0x1b {
+                if i + 1 < len && bytes[i + 1] == b'[' {
+                    let mut j = i + 2;
+                    let mut ncodes = 0usize;
+                    let mut cur: u32 = 0;
+                    let mut has_digit = false;
+                    while j < len {
+                        let fb = bytes[j];
+                        if fb.is_ascii_alphabetic() || fb == b'@' || fb == b'`' {
+                            break;
+                        }
+                        if fb.is_ascii_digit() {
+                            cur = cur.saturating_mul(10).saturating_add((fb - b'0') as u32);
+                            has_digit = true;
+                        } else if fb == b';' {
+                            if has_digit && ncodes < codes.len() {
+                                codes[ncodes] = cur;
+                                ncodes += 1;
+                            }
+                            cur = 0;
+                            has_digit = false;
+                        }
+                        j += 1;
+                    }
+                    if has_digit && ncodes < codes.len() {
+                        codes[ncodes] = cur;
+                        ncodes += 1;
+                    }
+                    if bytes.get(j).copied() == Some(b'm') {
+                        if ncodes == 0 {
+                            fg = None;
+                            bold = false;
+                        }
+                        let mut k = 0usize;
+                        while k < ncodes {
+                            match codes[k] {
+                                0 => { fg = None; bold = false; }
+                                1 => bold = true,
+                                22 => bold = false,
+                                30..=37 => fg = Some(ansi_idx_color((codes[k] - 30) as u8)),
+                                90..=97 => fg = Some(ansi_idx_color((codes[k] - 90 + 8) as u8)),
+                                39 => fg = None,
+                                38 => {
+                                    if k + 2 < ncodes && codes[k + 1] == 5 {
+                                        fg = Some(ansi_idx_color(codes[k + 2] as u8));
+                                        k += 2;
+                                    } else if k + 4 < ncodes && codes[k + 1] == 2 {
+                                        fg = Some([codes[k + 2] as u8, codes[k + 3] as u8, codes[k + 4] as u8]);
+                                        k += 4;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                    }
+                    i = (j + 1).min(len);
+                    continue;
+                }
+                if i + 1 < len && bytes[i + 1] == b']' {
+                    let mut j = i + 2;
+                    while j < len {
+                        if bytes[j] == 0x07 {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i = (i + 2).min(len);
+                while i < len && !input.is_char_boundary(i) {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        return lines;
+    }
+
+    let mut grid: Vec<Vec<(char, [u8; 3], bool)>> = vec![Vec::new()];
+    let mut colpos = 0usize;
+    let mut fg: Option<[u8; 3]> = init_fg;
+    let mut bold = init_bold;
     let mut i = 0usize;
     let mut codes = [0u32; 16];
     while i < len {
@@ -10453,16 +10751,62 @@ fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
 
 type CachedTermLines = std::sync::Arc<Vec<Vec<(String, [u8; 3], bool)>>>;
 
-fn ansi_segments_cached(rev: u64, input: &str) -> CachedTermLines {
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(u64, usize, CachedTermLines)>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new((0, 0, Arc::new(Vec::new()))));
-    if let Ok(guard) = cell.lock() {
-        if guard.0 == rev && guard.1 == input.len() {
-            return Arc::clone(&guard.2);
+#[inline]
+fn fast_content_fingerprint(bytes: &[u8]) -> u64 {
+    // O(1) 3-word sampled fingerprint (head + mid + tail + len): ~10ns, prevents
+    // stale-cache hits when two inputs share the same (rev, len).
+    let n = bytes.len();
+    let read8 = |off: usize| -> u64 {
+        u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap())
+    };
+    let mut h = (n as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    if n >= 24 {
+        h ^= read8(0).rotate_left(7);
+        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+        h ^= read8((n / 2) - 4).rotate_left(13);
+        h = h.wrapping_mul(0x94d049bb133111eb);
+        h ^= read8(n - 8);
+    } else {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
         }
     }
-    let parsed = ansi_segments(input);
+    h ^ (h >> 31)
+}
+
+fn ansi_segments_cached(rev: u64, input: &str) -> CachedTermLines {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<(u64, usize, u64, CachedTermLines)>> = OnceLock::new();
+    let bytes = input.as_bytes();
+    let fp = fast_content_fingerprint(bytes);
+    let cell = CACHE.get_or_init(|| Mutex::new((0, 0, 0, Arc::new(Vec::new()))));
+    if let Ok(guard) = cell.lock() {
+        if guard.0 == rev && guard.1 == bytes.len() && guard.2 == fp {
+            return Arc::clone(&guard.3);
+        }
+    }
+    // Only the last 200 lines are ever returned: scan backwards for the 200th '\n'
+    // so multi-hundred-KB scrollbacks skip parsing discarded prefix lines completely.
+    let mut tail_start = 0usize;
+    let mut nl_seen = 0usize;
+    let mut pos = bytes.len();
+    while pos > 0 {
+        pos -= 1;
+        if bytes[pos] == b'\n' {
+            nl_seen += 1;
+            if nl_seen == 200 {
+                tail_start = pos + 1;
+                break;
+            }
+        }
+    }
+    let (init_fg, init_bold) = if tail_start > 0 {
+        scan_sgr_state(&bytes[..tail_start])
+    } else {
+        (None, false)
+    };
+    let parsed = ansi_segments_with_init(&input[tail_start..], init_fg, init_bold);
     let tail = if parsed.len() > 200 {
         parsed[parsed.len() - 200..].to_vec()
     } else {
@@ -10470,25 +10814,19 @@ fn ansi_segments_cached(rev: u64, input: &str) -> CachedTermLines {
     };
     let arc = Arc::new(tail);
     if let Ok(mut guard) = cell.lock() {
-        *guard = (rev, input.len(), Arc::clone(&arc));
+        *guard = (rev, bytes.len(), fp, Arc::clone(&arc));
     }
     arc
 }
 
 #[inline]
 fn rgb_to_color(rgb: [u8; 3]) -> Color {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let buf = [
-        b'#',
-        HEX[(rgb[0] >> 4) as usize],
-        HEX[(rgb[0] & 0xf) as usize],
-        HEX[(rgb[1] >> 4) as usize],
-        HEX[(rgb[1] & 0xf) as usize],
-        HEX[(rgb[2] >> 4) as usize],
-        HEX[(rgb[2] & 0xf) as usize],
-    ];
-    let s = std::str::from_utf8(&buf).unwrap_or("#e5e5e5");
-    crate::theme::c(s)
+    #[inline]
+    fn lin(v: u8) -> f32 {
+        let s = v as f32 * (1.0 / 255.0);
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    }
+    Color { r: lin(rgb[0]), g: lin(rgb[1]), b: lin(rgb[2]), a: 1.0 }
 }
 
 fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
@@ -11222,6 +11560,21 @@ pub fn system_dark_mode() -> bool {
         .unwrap_or(true)
 }
 
+pub(crate) fn bundled_fonts() -> &'static [&'static [u8]] {
+    static CAL_SANS: &[u8] = include_bytes!("../assets/cal-sans.ttf");
+    #[cfg(not(target_os = "macos"))]
+    static INTER_R: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+    #[cfg(not(target_os = "macos"))]
+    static INTER_M: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
+    #[cfg(not(target_os = "macos"))]
+    static INTER_SB: &[u8] = include_bytes!("../assets/Inter-SemiBold.ttf");
+    #[cfg(target_os = "macos")]
+    static FONTS: &[&[u8]] = &[CAL_SANS];
+    #[cfg(not(target_os = "macos"))]
+    static FONTS: &[&[u8]] = &[CAL_SANS, INTER_R, INTER_M, INTER_SB];
+    FONTS
+}
+
 fn main() {
     if let Some(pos) = std::env::args().position(|a| a == "--snap") {
         let out_dir = std::env::args().nth(pos + 1).unwrap_or_else(|| "/tmp/synara-snap".to_string());
@@ -11229,10 +11582,9 @@ fn main() {
         let save = |name: &str, s: ShellState| {
             let dark = s.dark_theme;
             let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(dark, 2.0));
-            rt.add_font(include_bytes!("../assets/cal-sans.ttf").as_slice());
-            rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
-            rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
-            rt.add_font(include_bytes!("../assets/Inter-SemiBold.ttf").as_slice());
+            for font in bundled_fonts() {
+                rt.add_font(*font);
+            }
             rt.set_font_families(".AppleSystemUIFont", "ui-monospace");
             rt.frame(0.0);
             rt.frame(0.35);
@@ -11392,11 +11744,7 @@ fn main() {
         return;
     }
 
-    static CAL_SANS: &[u8] = include_bytes!("../assets/cal-sans.ttf");
-    static INTER_R: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
-    static INTER_M: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
-    static INTER_SB: &[u8] = include_bytes!("../assets/Inter-SemiBold.ttf");
-    static FONTS: &[&[u8]] = &[CAL_SANS, INTER_R, INTER_M, INTER_SB];
+    let fonts = bundled_fonts();
     let init_state = || {
         let mut s = ShellState::default();
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() == Ok("1") {
@@ -11517,7 +11865,7 @@ fn main() {
         scenes: &[("default", |_| {})],
         // upstream fonts: the UI renders in the platform system face (SF on macOS);
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
-        fonts: FONTS,
+        fonts,
         families: (".AppleSystemUIFont", "ui-monospace"),
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
@@ -11622,7 +11970,7 @@ fn main() {
         } else {
             rune::ColorScheme::Light
         })
-        .prewarm_effects(true)
+        .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_key_capture(app_keys);
     let handle = app.handle();
     let app = app.init(move || {

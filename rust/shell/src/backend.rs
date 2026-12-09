@@ -5,7 +5,6 @@
 //! readiness, restart it after unexpected exits, and stop it when the shell
 //! shuts down.
 
-use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -294,47 +293,24 @@ fn clear_managed_supervisor(supervisor: &BackendSupervisor) {
     }
 }
 
-/// Stop the backend owned by this shell. Update installation exits with
-/// `process::exit`, whose destructors do not run, so the updater explicitly
-/// uses this hook instead of leaking the sidecar across the bundle swap.
-pub fn shutdown_managed_backend() {
-    let supervisor = managed_supervisor_slot()
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(supervisor) = supervisor {
-        supervisor.shutdown();
-    }
-}
-
 #[derive(Clone)]
 pub struct BackendSupervisor {
     inner: Arc<SupervisorInner>,
 }
 
+#[allow(dead_code)]
 pub enum BackendLaunch {
     External,
     Managed(BackendSupervisor),
     Unavailable(String),
 }
 
-impl BackendLaunch {
-    pub fn supervisor(&self) -> Option<BackendSupervisor> {
-        match self {
-            Self::Managed(supervisor) => Some(supervisor.clone()),
-            _ => None,
-        }
-    }
-}
-
 impl BackendSupervisor {
     fn start(config: BackendConfig) -> Result<Self, String> {
         let port = config.port;
         let binary = config.binary.display().to_string();
-        let (child, output_tail) = spawn_backend(&config).map_err(|e| {
-            crate::reliability::track("backend.spawn_failed");
-            format!("avvio backend {binary} fallito: {e}")
-        })?;
+        let (child, output_tail) = spawn_backend(&config)
+            .map_err(|e| format!("avvio backend {binary} fallito: {e}"))?;
 
         let inner = Arc::new(SupervisorInner {
             state: Mutex::new(SharedState {
@@ -353,7 +329,6 @@ impl BackendSupervisor {
         register_managed_supervisor(&supervisor);
 
         if let Err(error) = wait_until_ready_shared(&supervisor.inner, port) {
-            crate::reliability::track("backend.exit_before_ready");
             let child = {
                 let mut state = supervisor.inner.state.lock().expect("supervisor state");
                 state.child.take()
@@ -438,13 +413,7 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
                         .unwrap_or(0);
                     match last_stall_count {
                         None => last_stall_count = Some(count),
-                        Some(previous) if count > previous => {
-                            for _ in previous..count {
-                                crate::reliability::track("backend.event_loop_stall");
-                            }
-                            last_stall_count = Some(count);
-                        }
-                        Some(previous) if count < previous => last_stall_count = Some(count),
+                        Some(previous) if count != previous => last_stall_count = Some(count),
                         _ => {}
                     }
                 }
@@ -483,7 +452,6 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
             return;
         }
 
-        crate::reliability::track("backend.exit_after_ready");
         let (restart_index, config) = {
             let mut state = inner.state.lock().expect("supervisor state");
             if state.start_failures >= MAX_RESTARTS - 1 {
@@ -507,15 +475,11 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
         }
 
         let restart = spawn_backend(&config)
-            .map_err(|e| {
-                crate::reliability::track("backend.spawn_failed");
-                e.to_string()
-            })
+            .map_err(|e| e.to_string())
             .and_then(
                 |(mut child, output_tail)| match wait_until_ready(&mut child, config.port) {
                     Ok(()) => Ok((child, output_tail)),
                     Err(error) => {
-                        crate::reliability::track("backend.exit_before_ready");
                         let _ = terminate_child(&mut child);
                         Err(error)
                     }
@@ -839,37 +803,6 @@ fn dev_backend_binary_from_exe(exe: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-pub fn install_signal_shutdown(supervisor: BackendSupervisor) {
-    // signal-hook's iterator API is unix-only; on Windows the OS console
-    // control handler is a dedicated slice and the supervisor still shuts
-    // down through the normal drop paths.
-    #[cfg(unix)]
-    thread::spawn(move || {
-        let signal_list = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
-        let mut signals = match signal_hook::iterator::Signals::new(signal_list) {
-            Ok(signals) => signals,
-            Err(e) => {
-                eprintln!("backend supervision: signal handler non installato: {e}");
-                return;
-            }
-        };
-        if signals.forever().next().is_some() {
-            supervisor.shutdown();
-            std::process::exit(130);
-        }
-    });
-    #[cfg(not(unix))]
-    let _ = supervisor;
-}
-
-pub fn launch_summary(launch: &BackendLaunch) -> serde_json::Value {
-    match launch {
-        BackendLaunch::External => json!({"mode": "external"}),
-        BackendLaunch::Managed(_) => json!({"mode": "managed"}),
-        BackendLaunch::Unavailable(error) => json!({"mode": "unavailable", "error": error}),
-    }
 }
 
 fn summarize_backend_failure_output(output: &str) -> String {

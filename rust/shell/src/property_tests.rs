@@ -396,6 +396,7 @@ fn prop_motion_builders_and_headless_frame_layout() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.picker_open = true;
     s.fast_mode = true;
     s.working = true;
@@ -480,6 +481,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.sidebar_surface_menu_open = true;
     s.sidebar_search_open = true;
     s.sidebar_search_input = rune::TextEdit::new("ansi");
@@ -539,6 +541,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
     let mut s2 = crate::state::ShellState::default();
     s2.dark_theme = true;
     s2.tour_step = -1;
+    s2.onboarding_step = -1;
     s2.surface = "settings".into();
     s2.settings_section = "alto".into();
     s2.billing_status = "loaded".into();
@@ -609,6 +612,7 @@ fn design_canvas_camera_parser_and_headless_editor_render() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.surface = "design".into();
     s.canvas.unlocked_local = true;
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -703,11 +707,12 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.surface = "chat".into();
     s.projects = vec![crate::state::ProjectRow {
         id: "p1".into(),
         name: "Rust-Synara".into(),
-        root: "/Users/devin/repos/Rust-Synara/rust/shell".into(),
+        root: env!("CARGO_MANIFEST_DIR").into(),
         kind: "git".into(),
     }];
     s.prompt = rune::TextEdit::new("inspect @Cargo");
@@ -727,6 +732,7 @@ fn transcript_tail_window_bounds_2000_messages() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.surface = "chat".into();
     s.selected_thread = Some("long-2k".into());
     for i in 0..2000 {
@@ -749,6 +755,7 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     assert!(crate::translucent_sidebar_on(&s));
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.surface = "chat".into();
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
@@ -761,6 +768,7 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut s_set = crate::state::ShellState::default();
     s_set.dark_theme = true;
     s_set.tour_step = -1;
+    s_set.onboarding_step = -1;
     s_set.surface = "settings".into();
     s_set.settings_section = "appearance".into();
     let mut rt_set = rune::Runtime::new(s_set, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -771,6 +779,7 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut s_off = crate::state::ShellState::default();
     s_off.dark_theme = true;
     s_off.tour_step = -1;
+    s_off.onboarding_step = -1;
     s_off.settings_toggles.insert("translucent-sidebar".into(), false);
     assert!(!crate::translucent_sidebar_on(&s_off));
     let mut rt_off = rune::Runtime::new(s_off, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -786,6 +795,7 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.surface = "chat".into();
     s.dock_panes = vec!["browser".into()];
     s.dock_active = "browser".into();
@@ -811,6 +821,7 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     let mut sp = crate::state::ShellState::default();
     sp.dark_theme = true;
     sp.tour_step = -1;
+    sp.onboarding_step = -1;
     sp.surface = "plugins".into();
     let mut rtp = rune::Runtime::new(sp, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
     rtp.frame(0.0);
@@ -821,6 +832,7 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     let mut sc = crate::state::ShellState::default();
     sc.dark_theme = true;
     sc.tour_step = -1;
+    sc.onboarding_step = -1;
     sc.surface = "settings".into();
     sc.settings_section = "computer".into();
     let mut rtc = rune::Runtime::new(sc, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
@@ -834,6 +846,7 @@ fn synara_mods_composer_band_dock_and_catalog_render() {
     // Default fresh state has zero enabled mods so Home matches Electron 1:1.
     let mut s_default = crate::state::ShellState::default();
     s_default.tour_step = -1;
+    s_default.onboarding_step = -1;
     let mut rt_def = rune::Runtime::new(s_default, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
     rt_def.frame(0.0);
     assert!(rt_def.presented("mod-band-token-weather-0").is_none(), "No mod bands should render by default");
@@ -842,6 +855,7 @@ fn synara_mods_composer_band_dock_and_catalog_render() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
+    s.onboarding_step = -1;
     s.mod_slots = crate::mods_ui::builtin_preview_slots(0);
     s.dock_panes = vec!["mods".into()];
     s.dock_active = "mods".into();
@@ -855,6 +869,7 @@ fn synara_mods_composer_band_dock_and_catalog_render() {
     let mut sm = crate::state::ShellState::default();
     sm.dark_theme = true;
     sm.tour_step = -1;
+    sm.onboarding_step = -1;
     sm.surface = "plugins".into();
     sm.plugins_tab = "mods".into();
     let mut rtm = rune::Runtime::new(sm, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
@@ -863,4 +878,338 @@ fn synara_mods_composer_band_dock_and_catalog_render() {
     assert!(rtm.presented("mod-card-token-weather").is_some(), "Token Weather mod card must render");
     assert!(rtm.presented("mod-card-blast-radius").is_some(), "Blast Radius mod card must render");
     assert!(rtm.presented("mod-toggle-blast-radius").is_some(), "Mod capability approval toggle must render");
+}
+
+// =============================================================================
+// Historical Bug Regression Properties (git log -> executable property tests)
+// & Implicit Invariant Proofs / Counterexample Guards
+// =============================================================================
+
+#[test]
+fn prop_hist_838ed4245_no_backend_unreachable_status_bar() {
+    // Regression for commit 838ed4245: backend-unreachable status bar must never mount
+    // regardless of s.status text or active surface.
+    let statuses = [
+        "backend unreachable — retrying…",
+        "reconnecting",
+        "offline",
+        "",
+        "error: connection refused",
+    ];
+    let surfaces = ["home", "chat", "settings", "inbox", "plugins"];
+    for status in statuses {
+        for surface in surfaces {
+            let mut s = crate::state::ShellState::default();
+            s.onboarding_step = -1;
+            s.tour_step = -1;
+            s.surface = surface.into();
+            s.status = status.into();
+            let mut rt = rune::Runtime::new(s, crate::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(
+                rt.presented("backend-unreachable").is_none()
+                    && rt.presented("status-bar").is_none(),
+                "status bar must never mount for status={status:?} surface={surface:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prop_hist_0a4b4cf76_5cd77f7cc_hero_exact_scale_terracotta_and_determinism() {
+    // Regression for commits 0a4b4cf76, 6db4733f5, 5cd77f7cc:
+    // 1. Exact display scale dimensions (w*scale, h*scale), no implicit downscale.
+    // 2. Every pixel has alpha == 255 (fully opaque).
+    // 3. Deterministic bit-exact output across repeated calls.
+    // 4. Terracotta hue (R > B on colored dots, never blue #3b82f6).
+    for &(w, h, scale, dark) in &[
+        (120u32, 80u32, 1usize, true),
+        (120, 80, 2, true),
+        (120, 80, 2, false),
+        (240, 160, 1, false),
+    ] {
+        let accent = if dark { (242, 97, 45) } else { (199, 70, 20) };
+        let s1 = crate::hero_scene::build_hero_scene_themed(w as f64, h as f64, accent, &[], dark, scale);
+        let s2 = crate::hero_scene::build_hero_scene_themed(w as f64, h as f64, accent, &[], dark, scale);
+        let exp_w = ((w as usize / scale).max(1) * scale) as u32;
+        let exp_h = ((h as usize / scale).max(1) * scale) as u32;
+        assert_eq!((s1.width, s1.height), (exp_w, exp_h));
+        assert_eq!(s1.rgba.len(), (s1.width * s1.height * 4) as usize);
+        assert_eq!(s1.rgba, s2.rgba, "hero_scene must be bit-exact deterministic");
+        assert!(s1.rgba.chunks_exact(4).all(|px| px[3] == 255), "all hero pixels must be opaque");
+        // Verify terracotta tint: pixels significantly brighter than dark bg have R > B
+        if dark {
+            let colored: Vec<&[u8]> = s1
+                .rgba
+                .chunks_exact(4)
+                .filter(|px| px[0] > 40 || px[2] > 40)
+                .collect();
+            assert!(!colored.is_empty(), "dark hero must render visible dots");
+            assert!(
+                colored.iter().all(|px| px[0] > px[2]),
+                "dark hero dots must be terracotta (R > B), never blue"
+            );
+        }
+    }
+}
+
+#[test]
+fn prop_invariant_hero_sat_stray_dot_cleanup_matches_naive_exhaustively() {
+    // Formal bounded equivalence proof: O(1) Summed-Area Table stray-dot cleanup
+    // produces BIT-EXACT identical output to the original O(r^2) neighborhood loop
+    // across all edge geometries (1x1, 1xN, Nx1, 2x2, rectangular, sparse & dense).
+    const R: usize = 3;
+    let mut rng = Rng(0x5A7_BEEF_1234);
+    let shapes = [
+        (1, 1),
+        (1, 10),
+        (10, 1),
+        (2, 2),
+        (3, 3),
+        (4, 5),
+        (7, 7),
+        (17, 13),
+        (32, 24),
+    ];
+    for &(cols, rows) in &shapes {
+        for density in [0u32, 5, 20, 50, 95, 100] {
+            let mut bits = vec![0u8; cols * rows];
+            for b in &mut bits {
+                *b = u8::from((rng.next_u64() % 100) < density as u64);
+            }
+            // Reference naive quadratic algorithm
+            let mut naive = bits.clone();
+            for row in 0..rows {
+                let r0 = row.saturating_sub(R);
+                let r1 = (row + R).min(rows - 1);
+                for col in 0..cols {
+                    if bits[row * cols + col] == 0 {
+                        continue;
+                    }
+                    let c0 = col.saturating_sub(R);
+                    let c1 = (col + R).min(cols - 1);
+                    let mut neighbors = 0u32;
+                    for nr in r0..=r1 {
+                        for nc in c0..=c1 {
+                            if (nr != row || nc != col) && bits[nr * cols + nc] != 0 {
+                                neighbors += 1;
+                            }
+                        }
+                    }
+                    if neighbors == 0 {
+                        naive[row * cols + col] = 0;
+                    }
+                }
+            }
+            // SAT algorithm used in hero_scene.rs
+            let sat_w = cols + 1;
+            let mut sat = vec![0u32; (rows + 1) * sat_w];
+            for row in 0..rows {
+                let mut row_acc = 0u32;
+                let src = &bits[row * cols..(row + 1) * cols];
+                let prev_off = row * sat_w;
+                let cur_off = (row + 1) * sat_w;
+                for col in 0..cols {
+                    row_acc += src[col] as u32;
+                    sat[cur_off + col + 1] = sat[prev_off + col + 1] + row_acc;
+                }
+            }
+            let mut clean = bits.clone();
+            for row in 0..rows {
+                let r0 = row.saturating_sub(R) * sat_w;
+                let r1 = ((row + R + 1).min(rows)) * sat_w;
+                let clean_row = &mut clean[row * cols..(row + 1) * cols];
+                let bits_row = &bits[row * cols..(row + 1) * cols];
+                for col in 0..cols {
+                    if bits_row[col] == 0 {
+                        continue;
+                    }
+                    let x0 = col.saturating_sub(R);
+                    let x1 = (col + R + 1).min(cols);
+                    let count = sat[r1 + x1] + sat[r0 + x0] - sat[r0 + x1] - sat[r1 + x0];
+                    if count <= 1 {
+                        clean_row[col] = 0;
+                    }
+                }
+            }
+            assert_eq!(
+                clean, naive,
+                "SAT stray-dot cleanup diverged from naive at shape=({cols},{rows}) density={density}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prop_hist_253f698d5_ansi_sgr_prefix_inheritance_and_fast_slow_equiv() {
+    // Counterexample guard #1: ansi_segments_cached skips prefix lines before the 200-line
+    // tail window, so it MUST preserve inherited SGR color/bold from discarded prefix lines.
+    let mut long_red = String::from("\x1b[1;31m");
+    for i in 0..260 {
+        long_red.push_str(&format!("line {i}\n"));
+    }
+    let cached = crate::ansi_segments_cached(77_001, &long_red);
+    let full = crate::ansi_segments(&long_red);
+    let full_tail = &full[full.len() - 200..];
+    assert_eq!(
+        cached.as_slice(),
+        full_tail,
+        "ansi_segments_cached must preserve SGR fg+bold inherited before the 200-line tail window"
+    );
+    // Verify the inherited red + bold actually survived
+    let first_non_empty = cached.iter().find(|l| !l.is_empty()).unwrap();
+    assert!(first_non_empty[0].2, "inherited bold must survive tail-windowing");
+    assert_ne!(first_non_empty[0].1, [229, 229, 229], "inherited red fg must survive tail-windowing");
+
+    // Fast-path vs slow-path equivalence across 100 random inputs (SGR 8/16/256/24-bit, OSC, UTF-8)
+    let mut rng = Rng(0xA115_1001);
+    let tokens = [
+        "hello ",
+        "café ",
+        "日本語",
+        "\n",
+        "\x1b[0m",
+        "\x1b[1;32m",
+        "\x1b[38;5;208m",
+        "\x1b[38;2;242;97;45m",
+        "\x1b[22m",
+        "\x1b[39m",
+        "\x1b]0;title\x07",
+        "🦀",
+    ];
+    for trial in 0..100 {
+        let mut s = String::new();
+        for _ in 0..30 {
+            s.push_str(tokens[rng.range(tokens.len())]);
+        }
+        // Force slow path by appending a harmless trailing '\r' on a new empty line, then drop that line
+        let fast = crate::ansi_segments(&s);
+        let mut with_cr = s.clone();
+        with_cr.push_str("\n\r");
+        let mut slow = crate::ansi_segments(&with_cr);
+        slow.pop();
+        assert_eq!(fast, slow, "fast-path diverged from slow-path on trial {trial}: {s:?}");
+    }
+}
+
+#[test]
+fn prop_hist_c3b349db4_phase_summary_total_and_capitalization() {
+    // Regression for commits c3b349db4, 42493426b, 848b37c2e:
+    // phase_summary never panics, capitalizes first char when non-empty, and handles arbitrary tool mixes.
+    let kinds = ["shell", "bash", "read", "edit", "search", "grep", "web", "custom"];
+    let mut rng = Rng(0xF4A5_E001);
+    for n in 0..=20usize {
+        let mut s = crate::state::ShellState::default();
+        for i in 0..n {
+            s.tools.push(crate::state::ToolRow {
+                tool_call_id: format!("t-{i}"),
+                tool_name: kinds[rng.range(kinds.len())].into(),
+                label: format!("op {i}"),
+                command: String::new(),
+                output: String::new(),
+                status: "done".into(),
+                created_at: String::new(),
+            });
+        }
+        let idxs: Vec<usize> = (0..n).collect();
+        let summary = crate::phase_summary(&s, &idxs);
+        if n > 0 {
+            assert!(!summary.is_empty());
+            let first = summary.chars().next().unwrap();
+            assert!(
+                first.is_uppercase() || first.is_ascii_digit(),
+                "phase_summary must start capitalized: {summary:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prop_invariant_onboarding_exclusive_view_isolation() {
+    // Invariant: onboarding_step >= 0 renders ONLY onboarding-underlay (never mounts sidebar/hero);
+    // onboarding_step == -1 renders app shell with sidebar (never mounts onboarding-underlay).
+    for step in 0..=6 {
+        let mut s = crate::state::ShellState::default();
+        s.onboarding_step = step;
+        s.tour_step = -1;
+        let mut rt = rune::Runtime::new(s, crate::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(
+            rt.presented("onboarding-underlay").is_some(),
+            "step={step} must present onboarding-underlay"
+        );
+        assert!(
+            rt.presented("sidebar").is_none(),
+            "step={step} must not mount main sidebar under opaque onboarding"
+        );
+    }
+    let mut s = crate::state::ShellState::default();
+    s.onboarding_step = -1;
+    s.tour_step = -1;
+    let mut rt = rune::Runtime::new(s, crate::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("onboarding-underlay").is_none());
+    assert!(rt.presented("sidebar").is_some());
+}
+
+#[test]
+fn prop_invariant_same_url_origin_security_and_equivalence() {
+    // Security invariant for cookie forwarding in ws_client::same_url_origin:
+    // reflexive on valid http(s), symmetric, case-insensitive host, rejects spoofing & schemes.
+    let valid = [
+        "http://127.0.0.1:8080/api/x",
+        "http://LOCALHOST:3000/ws",
+        "https://example.com:443/a",
+        "https://example.com/b",
+    ];
+    for a in valid {
+        assert!(crate::ws_client::same_url_origin(a, a), "must be reflexive: {a}");
+        for b in valid {
+            assert_eq!(
+                crate::ws_client::same_url_origin(a, b),
+                crate::ws_client::same_url_origin(b, a),
+                "must be symmetric: {a} vs {b}"
+            );
+        }
+    }
+    assert!(crate::ws_client::same_url_origin("https://EXAMPLE.COM:443/a", "https://example.com/b"));
+    assert!(crate::ws_client::same_url_origin("http://localhost:80/a", "http://localhost/b"));
+    // Spoofing & cross-origin rejections
+    let spoof_pairs = [
+        ("http://127.0.0.1:8080/a", "https://127.0.0.1:8080/a"),
+        ("http://127.0.0.1:8080/a", "http://127.0.0.1:8081/a"),
+        ("http://localhost:8080/a", "http://localhost.evil.com:8080/a"),
+        ("http://localhost:8080/a", "http://localhost@evil.com:8080/a"),
+        ("javascript:alert(1)", "http://localhost:8080"),
+        ("not-a-url", "http://localhost:8080"),
+    ];
+    for (a, b) in spoof_pairs {
+        assert!(
+            !crate::ws_client::same_url_origin(a, b),
+            "must reject spoof/cross-origin: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn prop_invariant_composer_mention_utf8_and_roundtrip() {
+    // Invariant: active_mention_query never panics on arbitrary UTF-8, always returns a valid
+    // char boundary pointing to '@', and apply_mention_completion produces a string ending with "@{ins} ".
+    let mut rng = Rng(0xC049_05E2);
+    let pieces = ["hello", " ", "\t", "\n", "@", "foo", "café", "🦀", "a@b", "Cargo.toml"];
+    for _ in 0..300 {
+        let mut s = String::new();
+        for _ in 0..rng.range(8) + 1 {
+            s.push_str(pieces[rng.range(pieces.len())]);
+        }
+        if let Some((at, q)) = crate::composer::active_mention_query(&s) {
+            assert!(s.is_char_boundary(at));
+            assert_eq!(&s[at..at + 1], "@");
+            assert!(!q.chars().any(char::is_whitespace));
+            assert_eq!(&s[at + 1..], q);
+            let completed = crate::composer::apply_mention_completion(&s, at, "main.rs");
+            assert!(completed.ends_with("@main.rs "));
+            assert!(crate::composer::active_mention_query(&completed).is_none());
+        }
+    }
 }

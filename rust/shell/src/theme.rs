@@ -7,6 +7,7 @@ pub fn c(hex: &str) -> Color {
     rune::color::hex(hex).unwrap_or(Color::TRANSPARENT)
 }
 
+#[derive(Clone, Copy)]
 pub struct Synara {
     pub background: Color,
     pub foreground: Color,
@@ -21,7 +22,8 @@ pub struct Synara {
 }
 
 pub fn dark() -> Synara {
-    Synara {
+    static DARK: std::sync::OnceLock<Synara> = std::sync::OnceLock::new();
+    *DARK.get_or_init(|| Synara {
         // Electron measured inner canvas: #111111
         background: c("#111111"),
         // neutral-100
@@ -39,11 +41,12 @@ pub fn dark() -> Synara {
         accent_orange: c("#f2612d"),
         button_secondary_hover: c("#ffffff10"),
         chip_fill: c("#ffffff0a"),
-    }
+    })
 }
 
 pub fn light() -> Synara {
-    Synara {
+    static LIGHT: std::sync::OnceLock<Synara> = std::sync::OnceLock::new();
+    *LIGHT.get_or_init(|| Synara {
         // upstream light: near-white background, dark ink text
         background: c("#fafafa"),
         foreground: c("#171717"),
@@ -55,7 +58,7 @@ pub fn light() -> Synara {
         accent_orange: c("#c74614"),
         button_secondary_hover: c("#0000000a"),
         chip_fill: c("#00000008"),
-    }
+    })
 }
 
 pub fn of(dark_theme: bool) -> Synara {
@@ -69,6 +72,8 @@ pub fn of(dark_theme: bool) -> Synara {
 impl Synara {
     /// upstream composer outer container: a near-white gray inset behind the input pill.
     pub fn composer_outer_fill(&self, dark: bool) -> Color {
-        c(if dark { "#232323" } else { "#f5f5f5" })
+        static FILLS: std::sync::OnceLock<(Color, Color)> = std::sync::OnceLock::new();
+        let (d, l) = *FILLS.get_or_init(|| (c("#232323"), c("#f5f5f5")));
+        if dark { d } else { l }
     }
 }

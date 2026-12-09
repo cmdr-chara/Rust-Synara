@@ -816,10 +816,9 @@ pub fn export_page_png(
         (logical_w, logical_h),
         rune::Env::new(dark, 2.0),
     );
-    rt.add_font(include_bytes!("../assets/cal-sans.ttf").as_slice());
-    rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
-    rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
-    rt.add_font(include_bytes!("../assets/Inter-SemiBold.ttf").as_slice());
+    for font in crate::bundled_fonts() {
+        rt.add_font(*font);
+    }
     rt.set_font_families(".AppleSystemUIFont", "ui-monospace");
     rt.frame(0.0);
     let px = rt.capture_subtree_pixels("dc-export-root").map_err(|e| e.to_string())?;

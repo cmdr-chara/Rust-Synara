@@ -28,7 +28,6 @@ urlencoding = "2"
 qrcode = { version = "0.14", default-features = false }
 url = "2"
 libc = "0.2"
-signal-hook = "0.3"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "89db607c546fa97bca58709485d3d034f324fce2" }

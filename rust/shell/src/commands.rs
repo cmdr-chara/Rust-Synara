@@ -2246,8 +2246,7 @@ fn pair_flow(client: &Arc<Client>, handle: &AppHandle<ShellState>, cancel_first:
 
         // Poll the host state until the phone joins or the code is spent.
         // the thread created this code itself, so it already knows the invite id.
-        let mut invite_watch = String::new();
-        {
+        let invite_watch = {
             let cell = Arc::new(Mutex::new(String::new()));
             let writer = Arc::clone(&cell);
             handle.update(move |s, _tx| {
@@ -2256,8 +2255,8 @@ fn pair_flow(client: &Arc<Client>, handle: &AppHandle<ShellState>, cancel_first:
                 }
             });
             std::thread::sleep(std::time::Duration::from_millis(80));
-            invite_watch = cell.lock().map(|c| c.clone()).unwrap_or_default();
-        }
+            cell.lock().map(|c| c.clone()).unwrap_or_default()
+        };
         for _ in 0..300 {
             std::thread::sleep(std::time::Duration::from_millis(2500));
             let watch_cell = Arc::new(Mutex::new(false));

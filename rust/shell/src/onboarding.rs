@@ -143,40 +143,47 @@ fn finish(s: &mut ShellState) {
 
 // ---------------------------------------------------------------------------
 // ascii backdrop: the four layered SVGs per theme composited over each other,
-// rasterized once per theme at 2x for crispness.
+// pre-composited offline into one transparent PNG per theme.
 // ---------------------------------------------------------------------------
 
-fn composite_layers(dark: bool) -> Option<rune::Pixels> {
-    // the four upstream ascii-art SVG layers per theme are text-in-SVG, which resvg/usvg
-    // cannot rasterize (no monospace font resolution); they are pre-composited offline
-    // into one transparent PNG per theme.
-    let bytes: &[u8] = if dark {
-        include_bytes!("../assets/onboarding/hero-ascii-dark-composite.png")
-    } else {
-        include_bytes!("../assets/onboarding/hero-ascii-light-composite.png")
-    };
-    let (w, h, rgba) = rune_image::png_rgba_bytes(bytes)?;
-    Some(rune::Pixels::from_rgba(w, h, rgba))
+static ASCII_FRAME_CACHE: std::sync::Mutex<Option<(bool, i32, i32, rune::Pixels)>> =
+    std::sync::Mutex::new(None);
+static RING_OUTER_CACHE: std::sync::Mutex<Option<(bool, rune::Pixels)>> =
+    std::sync::Mutex::new(None);
+
+/// Drop onboarding-only full-window and ring pixel caches once the wizard closes
+/// so they don't remain resident in RAM/VRAM for the rest of the session.
+pub fn release_caches() {
+    if let Ok(mut g) = ASCII_FRAME_CACHE.try_lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = RING_OUTER_CACHE.try_lock() {
+        *g = None;
+    }
 }
 
 /// Composite the aspect-video artwork into a full-window transparent bitmap:
 /// width max(100%, 1600px), bottom-anchored, horizontally centered — the upstream
 /// layout math done pixel-exactly, immune to any pinning quirks in the layout tree.
 fn ascii_frame_pixels(dark: bool, win_w: f32, win_h: f32) -> Option<rune::Pixels> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Vec<(bool, i32, i32, rune::Pixels)>>> = OnceLock::new();
     let key = (dark, win_w as i32, win_h as i32);
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, _, px)) = guard.iter().find(|(d, w, h, _)| (*d, *w, *h) == key) {
-            return Some(px.clone());
+        let guard = ASCII_FRAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((d, w, h, px)) = guard.as_ref() {
+            if (*d, *w, *h) == key {
+                return Some(px.clone());
+            }
         }
     }
-    let src = ascii_backdrop_pixels(dark)?;
-    let (sw, sh) = src.size();
+    // Decode the source PNG directly without keeping a 5.76 MB copy resident in a
+    // second static cache alongside the composited window frame.
+    let bytes: &[u8] = if dark {
+        include_bytes!("../assets/onboarding/hero-ascii-dark-composite.png")
+    } else {
+        include_bytes!("../assets/onboarding/hero-ascii-light-composite.png")
+    };
+    let (sw, sh, src_px) = rune_image::png_rgba_bytes(bytes)?;
     let (sw, sh) = (sw as usize, sh as usize);
-    let src_px = src.rgba();
     let (fw, fh) = (win_w.max(1.0) as usize, win_h.max(1.0) as usize);
     // upstream: the artwork box is max(100%, 1600px) wide at 16:9
     let art_w = fw.max(1600);
@@ -201,29 +208,23 @@ fn ascii_frame_pixels(dark: bool, win_w: f32, win_h: f32) -> Option<rune::Pixels
             out[di..di + 4].copy_from_slice(&src_px[si..si + 4]);
         }
     }
-    let px = rune::Pixels::from_rgba(fw as u32, fh as u32, out);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.push((key.0, key.1, key.2, px.clone()));
+    let mut guard = ASCII_FRAME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let px = match guard.as_ref() {
+        Some((_, _, _, existing)) => {
+            existing.replace(fw as u32, fh as u32, out);
+            existing.clone()
+        }
+        None => rune::Pixels::from_rgba(fw as u32, fh as u32, out),
+    };
+    *guard = Some((key.0, key.1, key.2, px.clone()));
     Some(px)
-}
-
-fn ascii_backdrop_pixels(dark: bool) -> Option<rune::Pixels> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(Option<rune::Pixels>, Option<rune::Pixels>)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = if dark { &mut guard.0 } else { &mut guard.1 };
-    if slot.is_none() {
-        *slot = composite_layers(dark);
-    }
-    slot.clone()
 }
 
 // ---------------------------------------------------------------------------
 // frame
 // ---------------------------------------------------------------------------
 
-pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_scale: f32) -> El {
     if s.onboarding_step < 0 {
         return el().key("onboarding-none");
     }
@@ -734,73 +735,18 @@ fn line_el(key: &str, x1: f32, y1: f32, x2: f32, y2: f32, thick: f32, color: Col
         .into()
 }
 
-fn ring_circle(key: &str, radius: f32, center: f32, color: Color, thick: f32) -> El {
-    el().key(key.to_string())
-        .pin(Some(center - radius), Some(center - radius), None, None)
-        .size(radius * 2.0, radius * 2.0)
-        .radius(radius)
-        .border(thick, color)
-        .into()
-}
-
-/// the dashed outer guide ring baked once per theme: strokeDasharray 2 7 at r250 plus the
+/// the dashed outer guide ring baked lazily for the active theme: strokeDasharray 2 7 at r250 plus the
 /// solid r118/r190 guides — 175 tiny dashes are cheaper as pixels than elements.
-fn ring_guides_pixels(dark: bool) -> rune::Pixels {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<(rune::Pixels, rune::Pixels)> = OnceLock::new();
-    let pair = CACHE.get_or_init(|| (bake_ring_guides(true), bake_ring_guides(false)));
-    let _ = dark;
-    if dark { pair.0.clone() } else { pair.1.clone() }
-}
-
-fn bake_ring_guides(dark: bool) -> rune::Pixels {
-    let sz = 560u32;
-    let scale = 2u32;
-    let img = sz * scale;
-    let mut rgba = vec![0u8; (img * img * 4) as usize];
-    let ink = if dark { 255u8 } else { 0u8 };
-    let center = img as f32 / 2.0;
-    let mut put = |x: f32, y: f32, a: u8, rgba: &mut Vec<u8>| {
-        let xi = x.round() as i32;
-        let yi = y.round() as i32;
-        if xi >= 0 && yi >= 0 && (xi as u32) < img && (yi as u32) < img {
-            let i = ((yi as u32 * img + xi as u32) * 4) as usize;
-            if a > rgba[i + 3] {
-                rgba[i] = ink;
-                rgba[i + 1] = ink;
-                rgba[i + 2] = ink;
-                rgba[i + 3] = a;
-            }
-        }
-    };
-    // solid guides r118/r190 at 12% — draw as thin circumference strokes
-    for r in [118.0f32, 190.0] {
-        let rp = r * scale as f32;
-        let steps = (rp * 6.5) as u32;
-        for i in 0..steps {
-            let t = (i as f32 / steps as f32) * std::f32::consts::TAU;
-            let x = center + rp * t.cos();
-            let y = center + rp * t.sin();
-            put(x, y, 31, &mut rgba);
-            put(x + 1.0, y, 31, &mut rgba);
-            put(x, y + 1.0, 31, &mut rgba);
-        }
-    }
-    rune::Pixels::from_rgba(img, img, rgba)
-}
-
 /// upstream scene-spin-slow: only the dashed outer ring turns (90s linear infinite);
-/// it is baked separately so it can rotate on its own element.
+/// baked at 1x (560x560 = 1.25 MB instead of 5 MB at 2x) because bilinear rotation is identical.
 fn bake_ring_outer(dark: bool) -> rune::Pixels {
-    let sz = 560u32;
-    let scale = 2u32;
-    let img = sz * scale;
+    let img = 560u32;
     let mut rgba = vec![0u8; (img * img * 4) as usize];
     let ink = if dark { 255u8 } else { 0u8 };
     let center = img as f32 / 2.0;
-    let rp = 250.0 * scale as f32;
-    let dash = 2.0 * scale as f32;
-    let gap = 7.0 * scale as f32;
+    let rp = 250.0f32;
+    let dash = 2.0f32;
+    let gap = 7.0f32;
     let mut acc = 0.0f32;
     let circ = std::f32::consts::TAU * rp;
     while acc < circ {
@@ -812,14 +758,10 @@ fn bake_ring_outer(dark: bool) -> rune::Pixels {
             let y = center + rp * t.sin();
             let xi = x.round() as i32;
             let yi = y.round() as i32;
-            for (ox, oy) in [(0i32, 0i32), (1, 0)] {
-                let xx = xi + ox;
-                let yy = yi + oy;
-                if xx >= 0 && yy >= 0 && (xx as u32) < img && (yy as u32) < img {
-                    let i = ((yy as u32 * img + xx as u32) * 4) as usize;
-                    if 41 > rgba[i + 3] {
-                        rgba[i] = ink; rgba[i + 1] = ink; rgba[i + 2] = ink; rgba[i + 3] = 41;
-                    }
+            if xi >= 0 && yi >= 0 && (xi as u32) < img && (yi as u32) < img {
+                let i = ((yi as u32 * img + xi as u32) * 4) as usize;
+                if 41 > rgba[i + 3] {
+                    rgba[i] = ink; rgba[i + 1] = ink; rgba[i + 2] = ink; rgba[i + 3] = 41;
                 }
             }
         }
@@ -829,10 +771,15 @@ fn bake_ring_outer(dark: bool) -> rune::Pixels {
 }
 
 fn ring_outer_pixels(dark: bool) -> rune::Pixels {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<(rune::Pixels, rune::Pixels)> = OnceLock::new();
-    let pair = CACHE.get_or_init(|| (bake_ring_outer(true), bake_ring_outer(false)));
-    if dark { pair.0.clone() } else { pair.1.clone() }
+    let mut guard = RING_OUTER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((d, px)) = guard.as_ref() {
+        if *d == dark {
+            return px.clone();
+        }
+    }
+    let px = bake_ring_outer(dark);
+    *guard = Some((dark, px.clone()));
+    px
 }
 
 /// app icon pixels for the ring core, cached.
@@ -871,7 +818,7 @@ fn packet_loop(dx: f32, dy: f32, index: usize) -> rune::LoopSpec {
     ]));
     let mut seq = Sequence::new(frames);
     seq = seq.delay(0.6 + index as f64 * 0.38);
-    let spec = rune::LoopSpec::sequence(seq);
+    let spec = rune::LoopSpec::sequence(seq).fps(16.0);
     guard.push((key.0, key.1, key.2, spec));
     spec
 }
@@ -881,22 +828,25 @@ fn provider_ring(s: &ShellState, k: &Kit) -> El {
     let count = PROVIDERS.len() as f32;
     let dark = s.dark_theme;
     let mut c = canvas("ob-ring", CANVAS, CANVAS);
-    // guide rings baked once per theme (solid r118/r190 + dashed turning r250)
-    let guides = ring_guides_pixels(dark);
-    c = c.child(
-        el().key("ob-ring-guides")
-            .pin(Some(0.0), Some(0.0), None, None)
-            .size(CANVAS, CANVAS)
-            .pixels_fit(&guides, rune::SurfaceFit::Fill),
-    );
-    // upstream scene-spin-slow: the dashed outer guide turns 90s linear infinite
+    // solid guide rings r118/r190 drawn natively as vector borders (0 bytes bitmap/texture)
+    let guide_color = crate::theme::c(if dark { "#ffffff1f" } else { "#0000001f" });
+    for (idx, r) in [118.0f32, 190.0].into_iter().enumerate() {
+        c = c.child(
+            el().key(format!("ob-ring-guide-{idx}"))
+                .pin(Some(center - r), Some(center - r), None, None)
+                .size(r * 2.0, r * 2.0)
+                .radius(r)
+                .border(1.0, guide_color),
+        );
+    }
+    // upstream scene-spin-slow: the dashed outer guide turns 90s linear infinite (4 deg/s -> 12 fps is 0.33 deg/frame)
     let outer = ring_outer_pixels(dark);
     c = c.child(
         el().key("ob-ring-outer")
             .pin(Some(0.0), Some(0.0), None, None)
             .size(CANVAS, CANVAS)
             .pixels_fit(&outer, rune::SurfaceFit::Fill)
-            .looping(rune::LoopSpec::rotation(90.0)),
+            .looping(rune::LoopSpec::rotation(90.0).fps(12.0)),
     );
 
     let live_of = |kind: &str| -> bool {
