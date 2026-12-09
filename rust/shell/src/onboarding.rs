@@ -185,12 +185,20 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El
                     // bottom-anchored, horizontally centered.
                     let w = win_w.max(1600.0);
                     let h = w * 9.0 / 16.0;
-                    let x = (win_w - w) / 2.0;
-                    el().key("ob-ascii")
-                        .pin(Some(x), None, None, Some(0.0))
-                        .size(w, h)
-                        .pixels_fit(&px, rune::SurfaceFit::Fill)
-                        .opacity(if s.dark_theme { 0.85 } else { 1.0 })
+                    // full-bleed wrap + flex bottom-align: partial pin bottoms do not
+                    // anchor to the frame in rune flow layout, so bottom-justify instead.
+                    col().key("ob-ascii-wrap")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .w_full()
+                        .h_full()
+                        .justify_end()
+                        .items_center()
+                        .child(
+                            el().key("ob-ascii")
+                                .size(w, h)
+                                .pixels_fit(&px, rune::SurfaceFit::Fill)
+                                .opacity(if s.dark_theme { 0.85 } else { 1.0 }),
+                        )
                         .into()
                 }
                 None => {
