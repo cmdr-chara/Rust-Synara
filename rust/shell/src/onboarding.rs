@@ -350,15 +350,20 @@ fn screen(s: &ShellState, k: &Kit, step: &str, number: &str, win_w: f32) -> El {
         .items_center()
         .child(hero)
         .child(el().key("ob-hairline").w_full().h(1.0).fill(k.c.text_base.alpha(0.08)))
-        .child(
-            col().key("ob-stage")
+        .child({
+            let illustration = step == "tasks" || step == "pocket";
+            let mut st = col().key("ob-stage")
                 .grow(1.0)
                 .w(col_w)
                 .min_h(0.0)
                 .border_sides([0.0, 1.0, 0.0, 1.0], k.c.border_base)
                 .center()
-                .child(stage_content),
-        )
+                .child(stage_content);
+            if illustration {
+                st = st.fill(k.c.bg_base.alpha(0.85));
+            }
+            st
+        })
         .into()
 }
 
