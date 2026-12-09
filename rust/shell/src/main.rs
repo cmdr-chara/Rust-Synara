@@ -11129,23 +11129,10 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32) ->
             } else {
                 hero(s, &k, win_w, win_h, env_scale)
             })
-                        .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
-                            el().key("statusbar-empty").h(0.0)
-                        } else {
-                            row().key("statusbar")
-                                .px(20.0)
-                                .pb(4.0)
-                                .gap(6.0)
-                                .items_center()
-                                .child(
-                                    el().key("status-dot")
-                                        .size(6.0, 6.0)
-                                        .radius(3.0)
-                                        .fill(crate::theme::c("#f59e0b")),
-                                )
-                                .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
-                                .into()
-                        })
+                        // upstream has no backend-connection status bar: the Electron
+                        // server is embedded, so "backend unreachable" is not a state
+                        // the reference UI can ever show.
+                        .child(el().key("statusbar-empty").h(0.0))
                         .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
                             composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
                         } else {
