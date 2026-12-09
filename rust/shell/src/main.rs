@@ -2723,10 +2723,13 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     .h(28.5)
                     .items_center()
                     .child(text(label_text).font(type_::LABEL).color(k.c.text_muted));
+                // the whole work block — trigger plus rows — is one tight container
+                // child; upstream packs these rows without the transcript's 28px gap.
+                let mut block = col().key(format!("{tkey}-block")).w_full();
                 if is_live {
-                    list = list.child(el().key(tkey.clone()).child(row_el));
+                    block = block.child(el().key(tkey.clone()).child(row_el));
                 } else {
-                    list = list.child(
+                    block = block.child(
                         el().key(tkey.clone())
                             .role("button")
                             .label(label.clone())
@@ -2741,8 +2744,9 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     );
                 }
                 if expanded {
-                    list = emit_tool_batch(list, s, k, &batch);
+                    block = emit_tool_batch(block, s, k, &batch);
                 }
+                list = list.child(block);
             }
         }
         if m.role == "user" {
@@ -2924,7 +2928,8 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     }
     if tool_idx < s.tools.len() {
         let batch: Vec<usize> = (tool_idx..s.tools.len()).collect();
-        list = emit_tool_batch(list, s, k, &batch);
+        let block = col().key("trailing-tools-block").w_full();
+        list = list.child(emit_tool_batch(block, s, k, &batch));
     }
     if s.working {
         // upstream: plain shimmering text, text-ui-lg font-medium muted — no icon prefix
