@@ -2675,32 +2675,45 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 ),
         );
     }
+    let mut work_block: Option<El> = None;
     for (i, m) in s.messages.iter().enumerate().skip(start_idx) {
         if m.role == "assistant" {
-            // turn-anchored ordering: the assistant message is created when its
-            // turn STARTS streaming, so plain timestamp ordering would drop the
-            // turn's tool rows after the final text. Instead emit before each
-            // assistant message every tool that completed before the NEXT user
-            // message — tools of a turn always precede the next human input.
+            // upstream interleaving: inside one turn each intermediate assistant
+            // text renders italic muted inside the work block, followed by the
+            // tool phase it narrated; the final text renders as full markdown.
+            let next_boundary = s.messages[i + 1..]
+                .iter()
+                .find(|n| n.role == "user" || n.role == "assistant")
+                .map(|n| n.created_at.as_str())
+                .unwrap_or("\u{10ffff}");
             let next_user = s.messages[i + 1..]
                 .iter()
                 .find(|n| n.role == "user")
                 .map(|n| n.created_at.as_str())
                 .unwrap_or("\u{10ffff}");
+            let is_intermediate = s.messages[i + 1..]
+                .iter()
+                .take_while(|n| n.role != "user")
+                .any(|n| n.role == "assistant");
             let batch_start = tool_idx;
-            while tool_idx < s.tools.len() && s.tools[tool_idx].created_at.as_str() < next_user {
+            while tool_idx < s.tools.len() && s.tools[tool_idx].created_at.as_str() < next_boundary {
                 tool_idx += 1;
             }
-            if tool_idx > batch_start {
-                let batch: Vec<usize> = (batch_start..tool_idx).collect();
-                // upstream: the whole turn's work collapses into one row —
-                // "Working for Ns" live, "Worked for Ns v" once settled.
-                let is_live = s.working && i + 1 == s.messages.len();
+            let batch: Vec<usize> = (batch_start..tool_idx).collect();
+            // the turn is live while working and no further user input has arrived
+            let is_live = s.working && !s.messages[i + 1..].iter().any(|n| n.role == "user");
+            if (!batch.is_empty() || is_intermediate) && work_block.is_none() {
+                // trigger row — duration spans the whole turn's tools
                 let start_ts = parse_iso(&m.created_at);
                 let end_ts = if is_live {
                     chrono::Utc::now().timestamp()
                 } else {
-                    batch.iter().map(|&ti| parse_iso(&s.tools[ti].created_at)).max().unwrap_or(start_ts)
+                    s.tools
+                        .iter()
+                        .filter(|t| t.created_at.as_str() < next_user)
+                        .map(|t| parse_iso(&t.created_at))
+                        .max()
+                        .unwrap_or(start_ts)
                 };
                 let secs = (end_ts - start_ts).max(0);
                 let dur = if secs >= 60 {
@@ -2715,7 +2728,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 } else {
                     format!("Worked for {}", dur)
                 };
-                let chev = if expanded && !is_live { "⌄" } else { "›" };
+                let chev = if expanded && !is_live { "\u{2304}" } else { "\u{203a}" };
                 let label_text = if is_live { label.clone() } else { format!("{} {}", label, chev) };
                 let tk = tkey.clone();
                 let row_el = row().key(format!("{tkey}-row"))
@@ -2725,11 +2738,11 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                     .child(text(label_text).font(type_::LABEL).color(k.c.text_muted));
                 // the whole work block — trigger plus rows — is one tight container
                 // child; upstream packs these rows without the transcript's 28px gap.
-                let mut block = col().key(format!("{tkey}-block")).w_full();
+                let mut blk = col().key(format!("{tkey}-block")).w_full();
                 if is_live {
-                    block = block.child(el().key(tkey.clone()).child(row_el));
+                    blk = blk.child(el().key(tkey.clone()).child(row_el));
                 } else {
-                    block = block.child(
+                    blk = blk.child(
                         el().key(tkey.clone())
                             .role("button")
                             .label(label.clone())
@@ -2743,13 +2756,35 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                             .child(row_el),
                     );
                 }
-                if expanded {
-                    block = emit_tool_batch(block, s, k, &batch);
+                work_block = Some(blk);
+            }
+            if let Some(mut blk) = work_block.take() {
+                if is_intermediate && !m.body.trim().is_empty() {
+                    // intermediate narration: italic muted, inside the block
+                    let mut ifont = type_::BODY;
+                    ifont.italic = true;
+                    blk = blk.child(
+                        el().key(format!("msg-{i}-inter"))
+                            .py(2.0)
+                            .child(
+                                text(m.body.clone())
+                                    .font(ifont)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .max_w(560.0)
+                                    .min_w(0.0),
+                            ),
+                    );
                 }
-                list = list.child(block);
+                let tkey2 = format!("turn-{}", m.created_at);
+                if !batch.is_empty() && (is_live || s.expanded_turns.contains(&tkey2)) {
+                    blk = emit_tool_batch(blk, s, k, &batch);
+                }
+                work_block = Some(blk);
             }
         }
         if m.role == "user" {
+            if let Some(blk) = work_block.take() { list = list.child(blk); }
             let bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
@@ -2917,15 +2952,23 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .child(
                     text(time_label).font(type_::LABEL).color(k.c.text_faint),
                 );
-            list = list.child(
-                col().key(format!("msg-{i}"))
-                    .w_full()
-                    .gap(2.0)
-                    .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("msg-{i}"), s, k))
-                    .child(actions),
-            );
+            let is_intermediate = m.role == "assistant" && s.messages[i + 1..]
+                .iter()
+                .take_while(|n| n.role != "user")
+                .any(|n| n.role == "assistant");
+            if !is_intermediate {
+                if let Some(blk) = work_block.take() { list = list.child(blk); }
+                list = list.child(
+                    col().key(format!("msg-{i}"))
+                        .w_full()
+                        .gap(2.0)
+                        .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("msg-{i}"), s, k))
+                        .child(actions),
+                );
+            }
         }
     }
+    if let Some(blk) = work_block.take() { list = list.child(blk); }
     if tool_idx < s.tools.len() {
         let batch: Vec<usize> = (tool_idx..s.tools.len()).collect();
         let block = col().key("trailing-tools-block").w_full();
@@ -11158,11 +11201,13 @@ fn main() {
         s_thread.selected_thread = Some("t1".into());
         s_thread.messages = vec![
             state::MessageRow { role: "user".into(), body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(), created_at: "2026-12-07T21:55:00Z".into() },
+            state::MessageRow { role: "assistant".into(), body: "First I'll look at the project structure to see what we're working with.".into(), created_at: "2026-12-07T21:55:10Z".into() },
+            state::MessageRow { role: "assistant".into(), body: "Now I'll apply the visual fixes and push.".into(), created_at: "2026-12-07T21:55:25Z".into() },
             state::MessageRow { role: "assistant".into(), body: if std::env::var("SNAP_TOOLS_DEBUG").is_ok() { "Done.".to_string() } else { "## Parity pass complete\n\nWired the upstream motion tokens and upgraded the composer. The remaining gaps:\n\n- provider detection for **Pi** and *Antigravity*\n- transcript streaming states\n\n> Keep the chat column at 736px and never shrink it.\n\n```rust\nfn chat_margin() -> f32 {\n    0.65 * 16.0 // upstream .chat-markdown rhythm\n}\n```\n\n1. Tour popover anchored\n2. Composer auto-grow\n\nRoot of `apps/server` (`@synara/cli`):\n\n| Type | Entries |\n| --- | --- |\n| **Source** | `src/`, `scripts/`, `integration/`, `perf/` |\n| **Config** | `package.json`, `tsconfig.json`, `vitest.config.ts` |\n| **Build artifacts** | `dist/`, `node_modules/`, `.turbo/` |\n\nDone with `cargo check` clean.".to_string() }, created_at: "2026-12-07T21:56:00Z".into() },
         ];
         s_thread.tools = if std::env::var("SNAP_SHORT").is_ok() { vec![] } else { vec![
-            state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:30Z".into() },
-            state::ToolRow { tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:32Z".into() },
+            state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:15Z".into() },
+            state::ToolRow { tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:18Z".into() },
             state::ToolRow { tool_call_id: "tc3".into(), tool_name: "shell".into(), label: String::new(), command: "git push origin Rune".into(), output: String::new(), status: "inProgress".into(), created_at: "2026-12-07T21:55:34Z".into() },
             state::ToolRow { tool_call_id: "tc4".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/main.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:36Z".into() },
             state::ToolRow { tool_call_id: "tc5".into(), tool_name: "edit".into(), label: "src/visuals.rs".into(), command: String::new(), output: "+42 -7".into(), status: "completed".into(), created_at: "2026-12-07T21:55:38Z".into() },
