@@ -51,6 +51,7 @@ pub enum ShellCommand {
     PairNewCode,
     ImportScan,
     ImportRun(Vec<String>),
+    OpenProjectPicker,
 
     CanvasList,
     CanvasGet(String),
@@ -869,6 +870,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::PairNewCode => pair_flow(&client, &handle, true),
                 ShellCommand::ImportScan => import_scan(&client, &handle),
                 ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
+                ShellCommand::OpenProjectPicker => open_project_picker(&client, &handle),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -1504,6 +1506,42 @@ fn import_scan(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 /// upstream importRecent: import the recommended projects thread by thread,
 /// then continue. The backend copies one conversation per importProject call;
 /// threads whose provider cannot be copied natively fail and are counted.
+/// upstream ready step "Open a project": native folder picker (osascript) then
+/// project.create through the orchestration engine, same command bots use.
+fn open_project_picker(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let script = "try\nPOSIX path of (choose folder with prompt \"Open a project in Synara\")\non error\nreturn \"\"\nend try";
+    let out = std::process::Command::new("osascript").arg("-e").arg(script).output();
+    let path = out.ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty());
+    let Some(path) = path else { return };
+    let title = std::path::Path::new(&path)
+        .file_name().and_then(|v| v.to_str()).filter(|v| !v.is_empty())
+        .unwrap_or(path.as_str()).to_string();
+    let project_id = format!("proj-{}", uuid_simple());
+    let payload = json!({
+        "type": "project.create",
+        "commandId": format!("shell-open-project:{project_id}"),
+        "projectId": project_id,
+        "title": title,
+        "workspaceRoot": path,
+        "kind": "project",
+        "createdAt": chrono::Utc::now().timestamp_millis(),
+        "isPinned": false,
+    });
+    let _ = client.call("orchestration.dispatchCommand", payload);
+    handle.update(|s, _tx| {
+        s.status = "project added".into();
+    });
+}
+
+fn uuid_simple() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{:x}", nanos)
+}
+
 fn import_run(client: &Arc<Client>, handle: &AppHandle<ShellState>, keys: Vec<String>) {
     handle.update(|s, _tx| {
         s.import_running = true;

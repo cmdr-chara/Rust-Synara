@@ -560,7 +560,10 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
     }
     let (label, primary_action): (&str, fn(&mut ShellState)) = match step {
         "welcome" => ("Get started", |s| go_next(s)),
-        "ready" => ("Open a project", |s| finish(s)),
+        "ready" => ("Open a project", |s| {
+            crate::commands::send(crate::commands::ShellCommand::OpenProjectPicker);
+            finish(s);
+        }),
         "pair" if !pair_joined => ("Later", |s| go_next(s)),
         _ => ("Continue", |s| go_next(s)),
     };
