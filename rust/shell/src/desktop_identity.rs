@@ -205,6 +205,7 @@ mod tests {
         assert_eq!(default_home_directory_name("production"), ".synara");
         assert_eq!(default_home_directory_name("beta"), ".synara-beta");
         assert_eq!(default_home_directory_name("remote"), ".synara-remote");
+        assert_eq!(default_home_directory_name("rune"), ".synara-rune");
         assert_eq!(default_home_directory_name("canary"), ".synara-canary");
         assert_eq!(default_home_directory_name("cua"), ".synara-cua");
     }

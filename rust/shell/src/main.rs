@@ -39,12 +39,7 @@ fn text(body: impl Into<String>) -> El {
 use rune_kit::Kit;
 
 fn tour_marker_path() -> std::path::PathBuf {
-    let home = std::env::var("SYNARA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".synara")
-        });
-    home.join("tour-seen")
+    crate::desktop_identity::configured_home_dir().join("tour-seen")
 }
 
 fn tour_seen() -> bool {
@@ -60,12 +55,7 @@ pub(crate) fn mark_tour_seen() {
 }
 
 fn onboarding_marker_path() -> std::path::PathBuf {
-    let home = std::env::var("SYNARA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".synara")
-        });
-    home.join("onboarding-seen")
+    crate::desktop_identity::configured_home_dir().join("onboarding-seen")
 }
 
 fn onboarding_seen() -> bool {
@@ -73,12 +63,7 @@ fn onboarding_seen() -> bool {
 }
 
 pub(crate) fn disabled_providers_path() -> std::path::PathBuf {
-    let home = std::env::var("SYNARA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".synara")
-        });
-    home.join("disabled-providers.json")
+    crate::desktop_identity::configured_home_dir().join("disabled-providers.json")
 }
 
 pub(crate) fn load_disabled_providers() -> Vec<String> {

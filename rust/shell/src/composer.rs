@@ -100,11 +100,10 @@ pub fn mention_candidates(s: &ShellState, query: &str) -> Vec<(String, String)> 
     out
 }
 
-/// Capture an image from the macOS pasteboard (PNG/TIFF) into `~/.synara/paste-cache/`
-/// and return the saved file path if the clipboard contains an image.
+/// Capture an image from the macOS pasteboard (PNG/TIFF) into the flavor-owned
+/// `paste-cache/` directory and return the saved file path if the clipboard contains an image.
 pub fn paste_clipboard_image() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = std::path::PathBuf::from(home).join(".synara").join("paste-cache");
+    let dir = crate::desktop_identity::configured_home_dir().join("paste-cache");
     let _ = std::fs::create_dir_all(&dir);
     let ts = chrono::Utc::now().timestamp_millis();
     let out = dir.join(format!("paste-{ts}.png"));
