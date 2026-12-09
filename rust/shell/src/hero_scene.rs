@@ -202,17 +202,33 @@ pub(crate) fn blur_luma(data: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32
 
 /// Precomputed 4x4 antialiased circle coverage for a dot of radius `dot_r` device px
 /// centered in a 4x4 cell.
-fn dot_coverage_lut(dot_r: f64) -> [f32; 16] {
-    let mut lut = [0f32; 16];
-    for oy in 0..4usize {
-        for ox in 0..4usize {
-            let dxp = ox as f64 + 0.5 - 2.0;
-            let dyp = oy as f64 + 0.5 - 2.0;
-            let dist = (dxp * dxp + dyp * dyp).sqrt();
-            // upstream paints dots with a hard edge: radial-gradient(circle, #000 dotR,
-            // transparent dotR + 0.4px) — nearly binary coverage, antialiasing confined
-            // to a 0.4px ring rather than spread across the radius.
-            lut[oy * 4 + ox] = (dot_r + 0.2 - dist).clamp(0.0, 1.0) as f32;
+fn dot_coverage_lut(dot_r: f64, scale: usize) -> Vec<f32> {
+    // upstream paints dots as a vector radial-gradient mask — the browser rasterizes
+    // true area coverage. reproduce with 8x8 supersampling per output pixel (the hard
+    // edge is dotR with a 0.4px antialias ring, nearly binary).
+    let mut lut = vec![0f32; scale * scale];
+    let half = scale as f64 / 2.0;
+    const SUB: usize = 8;
+    let r_hard = dot_r;
+    let r_soft = dot_r + 0.4;
+    for oy in 0..scale {
+        for ox in 0..scale {
+            let mut acc = 0f64;
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let px = ox as f64 + (sx as f64 + 0.5) / SUB as f64 - half;
+                    let py = oy as f64 + (sy as f64 + 0.5) / SUB as f64 - half;
+                    let dist = (px * px + py * py).sqrt();
+                    acc += if dist <= r_hard {
+                        1.0
+                    } else if dist >= r_soft {
+                        0.0
+                    } else {
+                        (r_soft - dist) / 0.4
+                    };
+                }
+            }
+            lut[oy * scale + ox] = (acc / (SUB * SUB) as f64) as f32;
         }
     }
     lut
@@ -232,7 +248,7 @@ pub fn build_hero_scene(
     accent: (u8, u8, u8),
     zones: &[QuietZone],
 ) -> HeroScene {
-    build_hero_scene_themed(pane_w, pane_h, accent, zones, false)
+    build_hero_scene_themed(pane_w, pane_h, accent, zones, false, 4)
 }
 
 /// Build the hero backdrop bitmap at 2x logical resolution for either dark or light mode,
@@ -243,6 +259,7 @@ pub fn build_hero_scene_themed(
     accent: (u8, u8, u8),
     zones: &[QuietZone],
     dark: bool,
+    px_per_cell: usize,
 ) -> HeroScene {
     let (low, high, max_cov, thin_from, thin_to, blur_sigma, sharpen_amt, thin_right_amt, invert, dot_r) =
         if dark {
@@ -371,9 +388,9 @@ pub fn build_hero_scene_themed(
         let gy = (y - ground_cy) * inv_ground_ry;
         let gy_sq = gy * gy;
         let right_scale = thin_right_amt * row_bottom;
-        // upstream: dark uses intensity = 1.0 (or default 100%), light uses 1.5
-        let intensity_mult = if dark { 1.0 } else { 1.5 };
-        let base_scale = 255.0 * max_cov * intensity_mult * fade;
+        // upstream: density = 255 * levels.max * tone * fade * quiet * right * ground
+        // — no per-theme intensity multiplier.
+        let base_scale = 255.0 * max_cov * fade;
         let row_off = row * cols;
         let bayer_row = (row & 7) << 3;
         for col in 0..cols {
@@ -444,8 +461,10 @@ pub fn build_hero_scene_themed(
         )
     };
 
-    // render at 2x logical resolution: each cell is 4x4 device px
-    let scale = 4usize;
+    // output resolution matches the display scale exactly: the bitmap must map
+    // 1:1 onto device pixels. any resampling (down OR up) of the binary dither
+    // destroys dot contrast — downscale muddies, upscale smears the solid cores.
+    let scale = px_per_cell.max(2);
     let out_w = cols * scale;
     let out_h = rows * scale;
     let mut rgba = vec![0u8; out_w * out_h * 4];
@@ -516,7 +535,7 @@ pub fn build_hero_scene_themed(
     }
 
     // dots: precomputed 4x4 antialiased circle coverage + per-row sky mask (light only)
-    let cov_lut = dot_coverage_lut(dot_r);
+    let cov_lut = dot_coverage_lut(dot_r * scale as f64 / 4.0, scale);
     let sky_lut: Vec<f32> = if dark {
         vec![1.0f32; out_h]
     } else {
@@ -541,7 +560,7 @@ pub fn build_hero_scene_themed(
                 if sky <= 0.0 {
                     continue;
                 }
-                let lut_row = oy * 4;
+                let lut_row = oy * scale;
                 let dst_off = (py * out_w + px_base) * 4;
                 for ox in 0..scale {
                     let cov = cov_lut[lut_row + ox];
@@ -588,14 +607,14 @@ mod tests {
         let dt_warm = t_warm.elapsed();
         let sum: u64 = scene.rgba.iter().map(|&b| b as u64).sum();
         eprintln!(
-            "OPTIMIZED hero_scene: {}x{} cold={:?}, warm={:?}, byte_sum={} (baseline=2355035064)",
+            "OPTIMIZED hero_scene: {}x{} cold={:?}, warm={:?}, byte_sum={} (baseline=2409227982)",
             scene.width, scene.height, dt_cold, dt_warm, sum
         );
         assert_eq!(scene.width, 1780);
         assert_eq!(scene.height, 1512);
         assert_eq!(scene.rgba, scene2.rgba);
         // visual equivalence: byte_sum within 0.05% of original RGB-blurred baseline
-        let diff_pct = ((sum as i64 - 2355035064i64).abs() as f64) / 2355035064.0 * 100.0;
+        let diff_pct = ((sum as i64 - 2409227982i64).abs() as f64) / 2409227982.0 * 100.0;
         assert!(diff_pct < 0.05, "byte_sum drifted by {diff_pct:.4}%");
     }
 
