@@ -42,10 +42,6 @@ fn tour_marker_path() -> std::path::PathBuf {
     crate::desktop_identity::configured_home_dir().join("tour-seen")
 }
 
-fn tour_seen() -> bool {
-    tour_marker_path().exists()
-}
-
 pub(crate) fn mark_tour_seen() {
     let p = tour_marker_path();
     if let Some(parent) = p.parent() {
@@ -81,6 +77,22 @@ pub(crate) fn save_disabled_providers(list: &[String]) {
 
 pub(crate) fn mark_onboarding_seen() {
     let p = onboarding_marker_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(p, b"1");
+}
+
+fn mates_intro_marker_path() -> std::path::PathBuf {
+    crate::desktop_identity::configured_home_dir().join("mates-intro-seen")
+}
+
+pub(crate) fn mates_intro_seen() -> bool {
+    mates_intro_marker_path().exists()
+}
+
+fn mark_mates_intro_seen() {
+    let p = mates_intro_marker_path();
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -250,6 +262,7 @@ mod state {
         pub recap_hour_tokens: Vec<i64>,
         pub recap_hour_prompts: Vec<i64>,
         pub account_state: String,
+        pub mates_intro_open: bool,
         pub recap_today_prompts: i64,
         pub recap_today_tokens: i64,
         pub recap_yesterday_prompts: i64,
@@ -593,6 +606,7 @@ mod state {
             recap_hour_tokens: Vec::new(),
             recap_hour_prompts: Vec::new(),
             account_state: String::new(),
+            mates_intro_open: false,
             recap_today_prompts: 0,
             recap_today_tokens: 0,
             recap_yesterday_prompts: 0,
@@ -640,7 +654,7 @@ mod state {
                 provider_rows: Vec::new(),
                 dark_theme: crate::system_dark_mode(),
                 theme_mode: "system".to_string(),
-                tour_step: if crate::tour_seen() { -1 } else { 0 },
+                tour_step: -1,
                 onboarding_step: if crate::onboarding_seen() { -1 } else { 0 },
                 transcript_visible_limit: 80,
             }
@@ -1733,10 +1747,11 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     if !translucent_sidebar_on(s) {
         strip = strip.fill(chrome_bg);
     }
-    // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
+    // upstream rail: home, mates, inbox, design, spaces, tasks, code review, automations, hubs, more;
     // bottom cluster: help, account.
-    let top: [&'static rune::Icon; 9] = [
+    let top: [&'static rune::Icon; 10] = [
         &rail_icons::RAIL_HOME,
+        &rail_icons::RAIL_MATES,
         &rail_icons::RAIL_INBOX,
         &rail_icons::RAIL_CANVAS,
         &rail_icons::RAIL_SPACES,
@@ -1746,7 +1761,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         &rail_icons::RAIL_HUBS,
         &rail_icons::RAIL_MORE,
     ];
-    let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
+    let surfaces = ["chat", "synbot", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
     let any_auto_running = s.automations.iter().any(|a| a.status == "running");
     for (i, ic) in top.iter().enumerate() {
         let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
@@ -1754,7 +1769,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         strip = strip.child(
             el().key(format!("rail-{i}"))
                 .role("button")
-                .label(surface.clone())
+                .label(if surface == "synbot" { "Mates".to_string() } else { surface.clone() })
                 .size(36.0, 36.0)
                 .center()
                 .radius(10.0)
@@ -1791,6 +1806,9 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         s.surface = surface.clone();
                         if surface == "inbox" || surface == "synbot" {
                             crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+                        }
+                        if surface == "synbot" && !crate::mates_intro_seen() && !s.account_state.is_empty() && s.account_state != "signed-out" {
+                            s.mates_intro_open = true;
                         }
                         if surface == "tasks" || surface == "inbox" {
                             crate::commands::send(crate::commands::ShellCommand::FetchTodos);
@@ -1899,6 +1917,26 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                             }),
                     ),
             )
+            .child(if s.account_state != "signed-out" && s.billing_status == "loaded" && s.billing_available {
+                let offer_alto = s.billing_access != "granted";
+                motion::interactive_row(
+                    row().key(if offer_alto { "account-upgrade-row" } else { "account-usage-row" })
+                        .role("button")
+                        .label(if offer_alto { "Upgrade to Alto" } else { "Usage" })
+                        .w_full().px(14.0).py(9.0).gap(8.0).items_center()
+                        .child(rune::icon(if offer_alto { &crate::central_icons::CI_ARROW_UP_CIRCLE } else { &crate::central_icons::CI_GAUGE }, 13.0).color(k.c.text_muted))
+                        .child(text(if offer_alto { "Upgrade to Alto" } else { "Usage" }.to_string()).font(type_::LABEL).color(k.c.text_base)),
+                    k.c.layer_02,
+                )
+                .on_press(|s: &mut ShellState| {
+                    s.account_popover_open = false;
+                    s.surface = "settings".into();
+                    s.settings_section = "usage".into();
+                })
+                .into()
+            } else {
+                el().key("account-usage-none").w(0.0).h(0.0).into()
+            })
             .child(el().key("account-popover-sep").w_full().h(1.0).fill(k.c.border_base))
             .child(
                 motion::interactive_row(
@@ -2117,7 +2155,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                 .border(1.0, k.c.border_base)
                 .fill(k.c.layer_01)
                 .child(rune::icon(&crate::central_icons::CI_ROBOT, 12.0).color(k.c.text_muted))
-                .child(text("SynBot".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                .child(text("SynMate".to_string()).font(type_::LABEL).color(k.c.text_base)),
         );
     }
     if s.surface == "chat" { if let Some(sel) = s.selected_thread.as_deref() {
@@ -3170,7 +3208,7 @@ fn env_panel(k: &Kit) -> El {
                                 .py(4.0)
                                 .radius(6.0)
                                 .fill(k.c.layer_02)
-                                .child(text("SynBot events".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                                .child(text("Mates events".to_string()).font(type_::LABEL).color(k.c.text_base)),
                         )
                         .child(
                             el().key("env-auto-project")
@@ -6109,14 +6147,108 @@ fn hubs_surface(dark: bool, k: &Kit) -> El {
     )
 }
 
-fn synbot_avatar_pixels() -> &'static rune::Pixels {
+fn synmate_pixels(dark: bool) -> &'static rune::Pixels {
     use std::sync::OnceLock;
-    static P: OnceLock<rune::Pixels> = OnceLock::new();
-    P.get_or_init(|| {
-        let raw = include_bytes!("../assets/synbot-avatar.png").as_slice();
-        let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("synbot avatar png");
+    static INK: OnceLock<rune::Pixels> = OnceLock::new();
+    static PAPER: OnceLock<rune::Pixels> = OnceLock::new();
+    let slot = if dark { &PAPER } else { &INK };
+    slot.get_or_init(|| {
+        let raw = if dark {
+            include_bytes!("../assets/synmate-paper-96.png").as_slice()
+        } else {
+            include_bytes!("../assets/synmate-ink-96.png").as_slice()
+        };
+        let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("synmate mascot png");
         rune::Pixels::from_rgba(w, h, rgba)
     })
+}
+
+fn synmate_mascot(key: &str, size: f32, dark: bool) -> El {
+    // upstream SynMate mascot: baked soft-3D body plus live eyes. Positions/radii
+    // are mascotFaces.generated `synara`, transformed by fit .8683 and figure .95.
+    let scale = size / 100.0;
+    let eye = if dark { crate::theme::c("#17151d") } else { crate::theme::c("#f6f3ee") };
+    let eye_el = |name: &str, cx: f32, cy: f32, rx: f32, ry: f32, turn_deg: f32| {
+        let w = rx * 2.0 * scale;
+        let h = ry * 2.0 * scale;
+        el().key(format!("{key}-{name}"))
+            .pin(Some((cx - rx) * scale), Some((cy - ry) * scale), None, None)
+            .size(w, h)
+            .radius(w * 0.5)
+            .fill(eye)
+            .rotate(turn_deg.to_radians())
+    };
+    el().key(key.to_string())
+        .size(size, size)
+        .child(
+            el().key(format!("{key}-body"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(synmate_pixels(dark), rune::SurfaceFit::Fill),
+        )
+        .child(eye_el("eye-left", 55.19, 42.64, 5.80, 11.34, -29.62))
+        .child(eye_el("eye-right", 71.48, 35.50, 3.94, 11.40, -29.52))
+}
+
+fn intro_mate_pixels(shape: &str) -> &'static rune::Pixels {
+    use std::sync::OnceLock;
+    static PIXELS: OnceLock<std::collections::HashMap<&'static str, rune::Pixels>> = OnceLock::new();
+    let map = PIXELS.get_or_init(|| {
+        let assets: [(&'static str, &'static [u8]); 6] = [
+            ("circle", include_bytes!("../assets/mate-circle-blue-96.png").as_slice()),
+            ("star", include_bytes!("../assets/mate-star-purple-96.png").as_slice()),
+            ("drop", include_bytes!("../assets/mate-drop-orange-96.png").as_slice()),
+            ("hexagon", include_bytes!("../assets/mate-hexagon-teal-96.png").as_slice()),
+            ("pill", include_bytes!("../assets/mate-pill-yellow-96.png").as_slice()),
+            ("clover", include_bytes!("../assets/mate-clover-green-96.png").as_slice()),
+        ];
+        let mut map = std::collections::HashMap::new();
+        for (shape, raw) in assets {
+            let (w, h, rgba) = rune_image::png_rgba_bytes(raw).expect("mate mascot png");
+            map.insert(shape, rune::Pixels::from_rgba(w, h, rgba));
+        }
+        map
+    });
+    map.get(shape).expect("intro mate shape")
+}
+
+fn intro_mate_mascot(key: &str, shape: &str, size: f32) -> El {
+    // fit/x/y/turn/rx/ry from upstream mascotFaces.generated for each shape.
+    let (fit, left, right) = match shape {
+        "circle" => (1.0, (53.40, 41.96, -26.59, 5.52, 10.66), (69.87, 35.08, -26.59, 4.34, 10.69)),
+        "star" => (0.8469, (52.86, 48.08, -26.03, 4.74, 9.17), (67.12, 42.18, -30.08, 3.93, 9.05)),
+        "drop" => (0.8478, (50.05, 46.92, -27.34, 5.25, 10.00), (65.32, 40.36, -26.27, 3.85, 10.22)),
+        "hexagon" => (0.9630, (53.59, 42.01, -26.53, 5.43, 10.50), (69.87, 35.23, -26.85, 4.33, 10.49)),
+        "pill" => (0.8902, (51.55, 37.03, -27.44, 5.04, 9.68), (66.51, 30.65, -25.13, 3.97, 9.80)),
+        "clover" => (0.9272, (53.93, 42.34, -26.38, 5.10, 9.90), (69.41, 35.95, -27.22, 4.22, 9.80)),
+        _ => unreachable!("unknown intro mate shape"),
+    };
+    let figure = 0.95 * fit;
+    let scale = size / 100.0;
+    let eye = crate::theme::c("#f6f3ee");
+    let eye_el = |name: &str, data: (f32, f32, f32, f32, f32)| {
+        let (x, y, turn, rx, ry) = data;
+        let cx = 50.0 + figure * (x - 50.0);
+        let cy = 52.0 + figure * (y - 50.0);
+        let rx = rx * figure;
+        let ry = ry * figure;
+        let w = rx * 2.0 * scale;
+        let h = ry * 2.0 * scale;
+        el().key(format!("{key}-{name}"))
+            .pin(Some((cx - rx) * scale), Some((cy - ry) * scale), None, None)
+            .size(w, h)
+            .radius(w * 0.5)
+            .fill(eye)
+            .rotate(turn.to_radians())
+    };
+    el().key(key.to_string())
+        .size(size, size)
+        .child(
+            el().key(format!("{key}-body"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(intro_mate_pixels(shape), rune::SurfaceFit::Fill),
+        )
+        .child(eye_el("eye-left", left))
+        .child(eye_el("eye-right", right))
 }
 
 fn synbot_surface(s: &ShellState, k: &Kit) -> El {
@@ -6124,7 +6256,7 @@ fn synbot_surface(s: &ShellState, k: &Kit) -> El {
     // mascot, title with Beta badge, description, Sign in / View Alto plans.
     let gated = s.account_state == "signed-out";
     // upstream synbot: left sidebar (title + Beta badge, avatar tile, My bots section,
-    // create row, "+ New bot" footer) + main conversation column with the intro bubble.
+    // create row, title action) + main conversation column with the intro bubble.
     let sidebar = if gated {
         col().key("synbot-sidebar")
         .w(256.0)
@@ -6138,8 +6270,8 @@ fn synbot_surface(s: &ShellState, k: &Kit) -> El {
                 .w_full()
                 .items_center()
                 .child(
-                    el().key("synbot-sb-title").grow(1.0).child(
-                        text("SynBot".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base),
+                    el().key("synbot-sb-title").child(
+                        text("Mates".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base),
                     ),
                 )
                 .child(
@@ -6170,8 +6302,8 @@ col().key("synbot-sidebar")
                 .w_full()
                 .items_center()
                 .child(
-                    el().key("synbot-sb-title").grow(1.0).child(
-                        text("SynBot".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base),
+                    el().key("synbot-sb-title").child(
+                        text("Mates".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base),
                     ),
                 )
                 .child(
@@ -6181,6 +6313,16 @@ col().key("synbot-sidebar")
                         .radius(5.0)
                         .fill(k.c.layer_02)
                         .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                )
+                .child(el().key("synbot-sb-title-spacer").grow(1.0))
+                .child(
+                    el().key("synbot-new-mate-title")
+                        .role("button")
+                        .label("New mate")
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_muted)),
                 ),
         )
         .child(
@@ -6190,17 +6332,14 @@ col().key("synbot-sidebar")
                 .py(8.0)
                 .gap(6.0)
                 .child(
-                    el().key("synbot-avatar-img")
-                        .size(56.0, 56.0)
-                        .radius(14.0)
-                        .pixels_fit(synbot_avatar_pixels(), rune::SurfaceFit::Fill),
+                    synmate_mascot("synbot-avatar-img", 56.0, s.dark_theme),
                 )
-                .child(text("SynBot".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                .child(text("SynMate".to_string()).font(type_::LABEL).color(k.c.text_base)),
         )
         .child(el().key("synbot-sb-gap1").h(6.0))
-        .child(text("My bots".to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(text("My mates".to_string()).font(type_::LABEL).color(k.c.text_muted))
         .child(
-            text("No bots yet. Create one, or start with a ready-made team of bots.".to_string())
+            text("No mates yet. Create one, or start with a ready-made team of mates.".to_string())
                 .font(type_::LABEL)
                 .color(k.c.text_faint)
                 .w(220.0)
@@ -6209,29 +6348,15 @@ col().key("synbot-sidebar")
         .child(
             el().key("synbot-create-team")
                 .role("button")
-                .label("Create a team of bots".to_string())
+                .label("Create a team of mates".to_string())
                 .w_fit()
                 .px(10.0)
                 .py(5.0)
                 .radius(7.0)
                 .fill(k.c.layer_02)
-                .child(text("Create a team of bots".to_string()).font(type_::LABEL).color(k.c.text_base)),
+                .child(text("Create a team of mates".to_string()).font(type_::LABEL).color(k.c.text_base)),
         )
         .child(el().key("synbot-sb-flex").grow(1.0))
-        .child(
-            row().key("synbot-new-bot")
-                .role("button")
-                .label("New bot".to_string())
-                .w_fit()
-                .px(10.0)
-                .py(5.0)
-                .radius(7.0)
-                .items_center()
-                .gap(5.0)
-                .border(1.0, k.c.border_base)
-                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_muted))
-                .child(text("New bot".to_string()).font(type_::LABEL).color(k.c.text_base)),
-        )
     };
 
     let gate = col().key("synbot-gate")
@@ -6244,10 +6369,7 @@ col().key("synbot-sidebar")
                 .w(380.0)
                 .items_center()
                 .child(
-                    el().key("synbot-gate-mascot")
-                        .size(48.0, 48.0)
-                        .radius(12.0)
-                        .pixels_fit(synbot_avatar_pixels(), rune::SurfaceFit::Fill),
+                    synmate_mascot("synbot-gate-mascot", 48.0, s.dark_theme),
                 )
                 .child(el().key("synbot-gate-gap1").h(10.0))
                 .child(
@@ -6255,7 +6377,7 @@ col().key("synbot-sidebar")
                         .gap(8.0)
                         .items_center()
                         .child(
-                            text("SynBot requires Synara Alto (Pro)".to_string())
+                            text("Mates require Synara Alto (Pro)".to_string())
                                 .font(rune::TextStyle::new(14.0, 500.0))
                                 .color(k.c.text_base),
                         )
@@ -6269,7 +6391,7 @@ col().key("synbot-sidebar")
                         ),
                 )
                 .child(
-                    text("Create coding bots that hand work to each other, run tasks in their own worktrees and report back to you. Included with Synara Alto (Pro).".to_string())
+                    text("Create coding mates that hand work to each other, run tasks in their own worktrees and report back to you. Included with Synara Alto (Pro).".to_string())
                         .font(rune::TextStyle::new(12.0, 400.0).lh(18.0))
                         .color(k.c.text_muted)
                         .w(380.0)
@@ -6346,7 +6468,7 @@ col().key("synbot-sidebar")
                                 .radius(14.0)
                                 .fill(k.c.layer_02)
                                 .child(
-                                    text("I'm SynBot. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree.".to_string())
+                                    text("Ask for anything. SynMate routes the work to the right mate and tells you how it went.".to_string())
                                         .font(rune::TextStyle { size: 13.0, weight: 400.0, line_height: 20.0, ..rune::TextStyle::new(13.0, 400.0) })
                                         .color(k.c.text_base)
                                         .w(574.0)
@@ -6380,7 +6502,7 @@ col().key("synbot-sidebar")
                                 .child(rune::icon(&rune_theme_opencode::icons::PLUS, 12.0).color(k.c.text_muted)),
                         )
                         .child(
-                            text("Message SynBot".to_string()).font(type_::LABEL).color(k.c.text_faint),
+                            text("Message SynMate".to_string()).font(type_::LABEL).color(k.c.text_faint),
                         )
                         .child(el().key("synbot-cspacer").grow(1.0))
                         .child(
@@ -6484,7 +6606,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             ("models", "Models", "Model configuration.", &crate::central_icons::CI_BRAIN, false),
             ("skills", "Skills", "Reusable workflows.", &crate::central_icons::CI_BUILDING_BLOCKS, false),
             ("usage", "Usage", "See remaining", &crate::central_icons::CI_GAUGE, false),
-            ("synbot", "SynBot", "Bots.", &crate::central_icons::CI_ROBOT, true),
+            ("synbot", "Mates", "Choose how mates recap their work, control chats, prove merges and share the load.", &crate::central_icons::CI_ROBOT, true),
         ]),
         ("Connections", &[
             ("connectors", "Connectors", "Remote MCP servers.", &crate::central_icons::CI_CONNECTORS_1, false),
@@ -6839,6 +6961,36 @@ fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
                 .border(1.0, k.c.border_base)
                 .hover_fill(k.c.layer_02)
                 .child(text(control.to_string()).font(type_::LABEL).color(k.c.text_base)),
+        )
+        .into()
+}
+
+fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn(&mut ShellState)) -> El {
+    row().key(format!("src-{label}"))
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(
+            col().key(format!("src-{label}-l"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+        )
+        .child(
+            row().key(format!("src-{label}-c"))
+                .role("button")
+                .label(control)
+                .h(30.0)
+                .px(12.0)
+                .radius(8.0)
+                .items_center()
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .hover_fill(k.c.layer_02)
+                .child(text(control.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(action),
         )
         .into()
 }
@@ -7403,8 +7555,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             ]))
             .child(set_subhead("Getting started", k))
             .child(set_card("sb-gen-start", k, vec![
-                set_row_control("Welcome tour", "Replay the first-run setup: agents, account, iPhone pairing, and first project.", "Open welcome tour", k),
-                set_row_control("App tour", "See where Activity, Tasks, Inbox, and Code review live.", "Replay tour", k),
+                set_row_action("Welcome tour", "Replay the first-run setup: agents, account, iPhone pairing, and first project.", "Open welcome tour", k, |s| { s.onboarding_step = 0; }),
+                set_row_action("App tour", "See where Activity, Tasks, Inbox, and Code review live.", "Replay tour", k, |s| { s.surface = "chat".into(); s.tour_step = 0; }),
             ]))
             .into(),
         "notifications" => col().key("sb-notifications")
@@ -9394,12 +9546,14 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                 .pb(16.0)
                 .pt(4.0)
                 .items_center()
-                .gap(6.0)
+                .gaps(6.0, 6.0)
+                .flex_wrap()
                 .child(
                     row().key("automation-chip-worktree")
                         .role("button")
                         .label("Worktree mode")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::OUTLINE_WORKTREE, 12.0).color(k.c.text_muted))
                         .child(text(s.automation_worktree_mode.clone()).font(type_::LABEL).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
@@ -9416,6 +9570,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                         .role("button")
                         .label("Project")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0).color(k.c.text_muted))
                         .child(text(project_name).font(type_::LABEL).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
@@ -9443,6 +9598,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                         .role("button")
                         .label("Schedule")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(rune::icon(&crate::central_icons::CI_CLOCK, 12.0).color(k.c.text_muted))
                         .child(text(kind_label.to_string()).font(type_::LABEL).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
@@ -9513,6 +9669,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                         .role("button")
                         .label("Model")
                         .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
+                        .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 12.0).color(k.c.text_muted))
                         .child(text(model_label).font(type_::LABEL).color(k.c.text_base))
                         .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
@@ -9533,10 +9690,9 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                     };
                     row().key("automation-chip-mode")
                         .role("button")
-                        .label("Mode")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(mode_label.to_string()).font(type_::LABEL).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .label(mode_label)
+                        .size(28.0, 28.0).center().radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::CUBE, 14.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_mode_menu_open = !s.automation_mode_menu_open;
                             s.automation_schedule_menu_open = false;
@@ -9550,10 +9706,9 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                     let rt_label = if s.automation_runtime == "full-access" { "Full access" } else { "Approval required" };
                     row().key("automation-chip-runtime")
                         .role("button")
-                        .label("Runtime mode")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(rt_label.to_string()).font(type_::LABEL).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
+                        .label(rt_label)
+                        .size(28.0, 28.0).center().radius(6.0)
+                        .child(rune::icon(if s.automation_runtime == "full-access" { &crate::central_icons::CI_SHIELD } else { &crate::central_icons::CI_BRAIN }, 14.0).color(k.c.text_muted))
                         .on_press(|s: &mut ShellState| {
                             s.automation_runtime_menu_open = !s.automation_runtime_menu_open;
                             s.automation_schedule_menu_open = false;
@@ -9561,23 +9716,6 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                             s.automation_project_menu_open = false;
                             s.automation_mode_menu_open = false;
                             s.automation_iterations_menu_open = false;
-                        })
-                })
-                .child({
-                    let iter_label = if s.automation_iterations.is_empty() { "Unlimited".to_string() } else { format!("{} runs", s.automation_iterations) };
-                    row().key("automation-chip-iterations")
-                        .role("button")
-                        .label("Max iterations")
-                        .px(8.0).py(4.0).gap(4.0).items_center().radius(6.0)
-                        .child(text(iter_label).font(type_::LABEL).color(k.c.text_base))
-                        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 9.0).color(k.c.text_muted))
-                        .on_press(|s: &mut ShellState| {
-                            s.automation_iterations_menu_open = !s.automation_iterations_menu_open;
-                            s.automation_schedule_menu_open = false;
-                            s.automation_worktree_menu_open = false;
-                            s.automation_project_menu_open = false;
-                            s.automation_mode_menu_open = false;
-                            s.automation_runtime_menu_open = false;
                         })
                 })
                 .child(el().key("automation-dialog-footer-spacer").grow(1.0))
@@ -9792,6 +9930,43 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
                     })
                     .on_press(move |s: &mut ShellState| {
                         s.automation_mode = v.clone();
+                        s.automation_mode_menu_open = false;
+                    }),
+            );
+        }
+        menu = menu
+            .child(el().key("automation-mode-menu-sep").w_full().h(1.0).my(3.0).fill(k.c.border_base))
+            .child(
+                text("Max iterations".to_string())
+                    .font(type_::MONO_CAPTION)
+                    .color(k.c.text_faint)
+                    .px(10.0)
+                    .py(3.0),
+            );
+        for (value, label) in [("", "Unlimited"), ("10", "10 runs"), ("25", "25 runs"), ("50", "50 runs"), ("100", "100 runs"), ("250", "250 runs")] {
+            let selected = s.automation_iterations == value;
+            let v = value.to_string();
+            let key = if value.is_empty() { "unlimited".to_string() } else { value.to_string() };
+            menu = menu.child(
+                row().key(format!("automation-iterations-{key}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("automation-iterations-label-{key}")).grow(1.0).child(
+                            text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                        ),
+                    )
+                    .child(if selected {
+                        text("✓".to_string()).font(type_::LABEL).color(k.c.text_accent).into()
+                    } else {
+                        el().key(format!("automation-iterations-no-{key}")).w(8.0).into()
+                    })
+                    .on_press(move |s: &mut ShellState| {
+                        s.automation_iterations = v.clone();
                         s.automation_mode_menu_open = false;
                     }),
             );
@@ -10122,6 +10297,108 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
         .into()
 }
 
+fn mates_intro_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    // upstream MatesIntro feature sheet: 480px card, full-bleed 268px hero band,
+    // mascot ring, centered pitch and capsule actions.
+    let dark = s.dark_theme;
+    let hero_bg = crate::theme::c(if dark { "#17151d" } else { "#f6f3ee" });
+    let ring: [(f32, f32, &str); 6] = [
+        (-78.0, -84.0, "circle"),
+        (78.0, -84.0, "star"),
+        (152.0, 0.0, "drop"),
+        (78.0, 84.0, "hexagon"),
+        (-78.0, 84.0, "pill"),
+        (-152.0, 0.0, "clover"),
+    ];
+    let mut ring_box = el().key("mates-intro-ring").w_full().h_full();
+    for (idx, (x, y, shape)) in ring.iter().enumerate() {
+        ring_box = ring_box.child(
+            el().key(format!("mates-intro-orbit-{idx}"))
+                .pin(Some(240.0 + x - 30.0), Some(134.0 + y - 30.0), None, None)
+                .child(intro_mate_mascot(&format!("mates-intro-mate-{shape}"), shape, 60.0)),
+        );
+    }
+    ring_box = ring_box.child(
+        el().key("mates-intro-main-pos")
+            .pin(Some(194.0), Some(88.0), None, None)
+            .child(synmate_mascot("mates-intro-main", 92.0, dark)),
+    );
+    let card = col().key("mates-intro-card")
+        .w(480.0)
+        .radius(20.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            el().key("mates-intro-hero")
+                .w_full()
+                .h(268.0)
+                .fill(hero_bg)
+                .center()
+                .child(ring_box),
+        )
+        .child(
+            col().key("mates-intro-copy")
+                .px(40.0)
+                .pt(28.0)
+                .pb(32.0)
+                .items_center()
+                .gap(8.0)
+                .child(text("Say hi to your mates".to_string()).font(rune::TextStyle::new(20.0, 600.0)).color(k.c.text_base))
+                .child(
+                    text("Little teammates that take a job, work on their own and come back with the result. Give each one a name, a face and a task.".to_string())
+                        .w(380.0)
+                        .wrap()
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    row().key("mates-intro-actions")
+                        .pt(18.0)
+                        .gap(12.0)
+                        .child(
+                            el().key("mates-intro-dismiss")
+                                .role("button")
+                                .label("Not now")
+                                .px(20.0)
+                                .py(9.0)
+                                .radius(9999.0)
+                                .fill(k.c.layer_02)
+                                .child(text("Not now".to_string()).font(type_::LABEL).color(k.c.text_base))
+                                .on_press(|s: &mut ShellState| {
+                                    s.mates_intro_open = false;
+                                    crate::mark_mates_intro_seen();
+                                }),
+                        )
+                        .child(
+                            el().key("mates-intro-create")
+                                .role("button")
+                                .label("Create your first mate")
+                                .px(20.0)
+                                .py(9.0)
+                                .radius(9999.0)
+                                .fill(k.c.text_base)
+                                .child(text("Create your first mate".to_string()).font(type_::LABEL).color(k.c.bg_base))
+                                .on_press(|s: &mut ShellState| {
+                                    s.mates_intro_open = false;
+                                    crate::mark_mates_intro_seen();
+                                }),
+                        ),
+                ),
+        );
+    let x = ((win_w - 480.0) * 0.5).max(0.0);
+    let card_h = 268.0 + 190.0;
+    let y = ((win_h - card_h) * 0.5).max(0.0);
+    el().key("mates-intro-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .child(
+            el().key("mates-intro-pos")
+                .pin(Some(x), Some(y), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     // TODO: light theme — upstream supports it, the port is dark-only for now.
     // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
@@ -10189,6 +10466,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.tour_step >= 0 {
         overlays.push(tour::tour_overlay(s, &k, win_w, win_h));
+    }
+    if s.mates_intro_open {
+        overlays.push(mates_intro_overlay(s, &k, win_w, win_h));
     }
     if s.env_panel_open {
         overlays.push(env_overlay(s, &k));

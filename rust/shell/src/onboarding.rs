@@ -135,10 +135,7 @@ pub fn primary_advance(s: &mut ShellState) {
 fn finish(s: &mut ShellState) {
     s.onboarding_step = -1;
     mark_onboarding_seen();
-    // upstream: the feature tour follows the first-run wizard.
-    if s.tour_step < 0 && !crate::tour_seen() {
-        s.tour_step = 0;
-    }
+    // upstream: first launch shows only onboarding; the feature tour never starts by itself.
 }
 
 // ---------------------------------------------------------------------------

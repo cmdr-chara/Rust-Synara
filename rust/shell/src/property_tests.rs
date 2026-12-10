@@ -1225,8 +1225,11 @@ fn prop_automation_overlays_track_window_size() {
     rt.frame(0.0);
     rt.frame(0.35);
     assert_eq!(rt.presented("automation-dialog-overlay").expect("dialog overlay").0, [0.0, 0.0, 1600.0, 1200.0]);
-    assert_eq!(rt.presented("automation-dialog-card").expect("dialog card").0[0], 416.0);
-    assert_eq!(rt.presented("automation-dialog-card").expect("dialog card").0[1], 310.0);
+    let card = rt.presented("automation-dialog-card").expect("dialog card").0;
+    assert_eq!(card[0], 416.0);
+    assert_eq!(card[1], 310.0);
+    let create = rt.presented("automation-dialog-create").expect("create button").0;
+    assert!(create[0] + create[2] <= card[0] + card[2], "create button overflows the dialog card");
 
     let mut s = crate::state::ShellState::default();
     s.tour_step = -1;
@@ -1239,4 +1242,44 @@ fn prop_automation_overlays_track_window_size() {
     assert_eq!(rt.presented("automation-delete-overlay").expect("delete overlay").0, [0.0, 0.0, 1600.0, 1200.0]);
     assert_eq!(rt.presented("automation-delete-card").expect("delete card").0[0], 600.0);
     assert_eq!(rt.presented("automation-delete-card").expect("delete card").0[1], 520.0);
+}
+#[test]
+fn prop_mates_intro_overlay_is_centered() {
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.mates_intro_open = true;
+    let mut rt = rune::Runtime::new(s, crate::view, (1600.0, 1200.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.presented("mates-intro-overlay").expect("mates intro overlay").0, [0.0, 0.0, 1600.0, 1200.0]);
+    let card = rt.presented("mates-intro-card").expect("mates intro card").0;
+    assert_eq!(card[0], 560.0);
+    assert_eq!(card[1], 371.0);
+    assert!(rt.presented("mates-intro-main").is_some());
+}
+#[test]
+fn prop_account_menu_offers_upgrade_only_for_known_non_alto_plan() {
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.account_popover_open = true;
+    s.account_state = "signed-in".into();
+    s.billing_status = "loaded".into();
+    s.billing_available = true;
+    s.billing_access = "none".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("account-upgrade-row").is_some());
+
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.account_popover_open = true;
+    s.account_state = "signed-in".into();
+    s.billing_status = "loaded".into();
+    s.billing_available = true;
+    s.billing_access = "granted".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("account-usage-row").is_some());
 }
