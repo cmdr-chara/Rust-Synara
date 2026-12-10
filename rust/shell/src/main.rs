@@ -2079,9 +2079,16 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     let vibrant = translucent_sidebar_on(s);
     // Electron desktopChrome.ts: MAC_DESKTOP_TOP_BAR_TRAFFIC_LIGHT_GUTTER_CSS_PX = 90.
     let traffic_pad = if cfg!(target_os = "macos") { 90.0 } else { 0.0 };
+    let toggle_slot_w = if cfg!(target_os = "macos") {
+        traffic_pad + 32.0
+    } else {
+        // Windows/Linux have no traffic-light gutter: upstream places the
+        // toggle 16px into the fixed 51px rail instead of pinning it to the edge.
+        51.0
+    };
     let left_toggle = row().key("sidebar-toggle-slot")
-        .pl(traffic_pad)
-        .w(traffic_pad + 32.0)
+        .pl(if cfg!(target_os = "macos") { traffic_pad } else { 16.0 })
+        .w(toggle_slot_w)
         .h_full()
         .items_center()
         .child(
@@ -2101,7 +2108,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     } else if s.surface == "settings" {
         270.0
     } else {
-        (traffic_pad + 32.0).max(50.0)
+        (traffic_pad + 32.0).max(51.0)
     };
     let mut left_strip = row().key("tab-bar-left")
         .w(left_w)
@@ -12263,6 +12270,8 @@ fn main() {
         init_state()
     });
     rune::set_app_id("dev.synara.shell");
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
     rune::fast_exit(crate::backend::shutdown_managed_backend);
     app.run();
 }
