@@ -622,6 +622,7 @@ mod tests {
         assert_eq!(respawn_delay(99), Duration::from_secs(30));
     }
 
+    #[cfg(unix)]
     #[test]
     fn armed_helper_escape_reaches_callback() {
         use std::os::unix::fs::PermissionsExt;
@@ -649,6 +650,7 @@ mod tests {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn release_acknowledgement_requires_released_true() {
     let dir = std::env::temp_dir().join(format!("release-held-test-{}", std::process::id()));
