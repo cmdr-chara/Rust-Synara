@@ -9252,7 +9252,7 @@ fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
-fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
+fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     if !s.automation_dialog_open {
         return el().key("automation-dialog-none").w(0.0).h(0.0).into();
     }
@@ -9616,15 +9616,16 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
                         }),
                 ),
         );
-    // upstream modal: dim backdrop + centered card. default window 1200x800, card 768 wide.
+    // upstream modal: dim backdrop + centered card. the 1200x800 offsets are the
+    // reference layout; extra window space is split equally on both sides.
+    let x_shift = (win_w - 1200.0) * 0.5;
+    let y_shift = (win_h - 800.0) * 0.5;
     let mut root = el().key("automation-dialog-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .w(1200.0)
-        .h(800.0)
         .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
         .child(
             el().key("automation-dialog-pos")
-                .pin(Some(216.0), Some(110.0), None, None)
+                .pin(Some(216.0 + x_shift), Some(110.0 + y_shift), None, None)
                 .child(card),
         );
     if s.automation_schedule_menu_open {
@@ -9675,7 +9676,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         // the footer row lands near y 690, so the menu opens just above it.
         root = root.child(
             el().key("automation-schedule-menu-pos")
-                .pin(Some(420.0), Some(266.0), None, None)
+                .pin(Some(420.0 + x_shift), Some(266.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9715,7 +9716,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-worktree-menu-pos")
-                .pin(Some(232.0), Some(392.0), None, None)
+                .pin(Some(232.0 + x_shift), Some(392.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9757,7 +9758,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-project-menu-pos")
-                .pin(Some(310.0), Some(392.0), None, None)
+                .pin(Some(310.0 + x_shift), Some(392.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9797,7 +9798,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-mode-menu-pos")
-                .pin(Some(520.0), Some(392.0), None, None)
+                .pin(Some(520.0 + x_shift), Some(392.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9837,7 +9838,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-runtime-menu-pos")
-                .pin(Some(610.0), Some(418.0), None, None)
+                .pin(Some(610.0 + x_shift), Some(418.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9878,7 +9879,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-day-menu-pos")
-                .pin(Some(500.0), Some(290.0), None, None)
+                .pin(Some(500.0 + x_shift), Some(290.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9925,7 +9926,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-interval-menu-pos")
-                .pin(Some(520.0), Some(300.0), None, None)
+                .pin(Some(520.0 + x_shift), Some(300.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -9968,7 +9969,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         // the Use template button sits in the dialog header at the right; menu opens below it.
         root = root.child(
             el().key("automation-template-menu-pos")
-                .pin(Some(730.0), Some(190.0), None, None)
+                .pin(Some(730.0 + x_shift), Some(190.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -10009,7 +10010,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-model-menu-pos")
-                .pin(Some(460.0), Some(170.0), None, None)
+                .pin(Some(460.0 + x_shift), Some(170.0 + y_shift), None, None)
                 .child(menu),
         );
     }
@@ -10050,14 +10051,14 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit) -> El {
         }
         root = root.child(
             el().key("automation-iterations-menu-pos")
-                .pin(Some(760.0), Some(314.0), None, None)
+                .pin(Some(760.0 + x_shift), Some(314.0 + y_shift), None, None)
                 .child(menu),
         );
     }
     root.into()
 }
 
-fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
+fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(id) = &s.automation_delete_confirm else {
         return el().key("automation-delete-none").w(0.0).h(0.0).into();
     };
@@ -10108,14 +10109,14 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
                         }),
                 ),
         );
+    let x_shift = (win_w - 1200.0) * 0.5;
+    let y_shift = (win_h - 800.0) * 0.5;
     el().key("automation-delete-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .w(1200.0)
-        .h(800.0)
         .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
         .child(
             el().key("automation-delete-pos")
-                .pin(Some(400.0), Some(320.0), None, None)
+                .pin(Some(400.0 + x_shift), Some(320.0 + y_shift), None, None)
                 .child(card),
         )
         .into()
@@ -10193,10 +10194,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         overlays.push(env_overlay(s, &k));
     }
     if s.automation_dialog_open {
-        overlays.push(automation_dialog_overlay(s, &k));
+        overlays.push(automation_dialog_overlay(s, &k, win_w, win_h));
     }
     if s.automation_delete_confirm.is_some() {
-        overlays.push(automation_delete_overlay(s, &k));
+        overlays.push(automation_delete_overlay(s, &k, win_w, win_h));
     }
     if s.cr_sort_menu_open {
         overlays.push(cr_sort_menu_overlay(s, &k));

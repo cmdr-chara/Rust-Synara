@@ -1213,3 +1213,30 @@ fn prop_invariant_composer_mention_utf8_and_roundtrip() {
         }
     }
 }
+
+#[test]
+fn prop_automation_overlays_track_window_size() {
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "automations".into();
+    s.automation_dialog_open = true;
+    let mut rt = rune::Runtime::new(s, crate::view, (1600.0, 1200.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert_eq!(rt.presented("automation-dialog-overlay").expect("dialog overlay").0, [0.0, 0.0, 1600.0, 1200.0]);
+    assert_eq!(rt.presented("automation-dialog-card").expect("dialog card").0[0], 416.0);
+    assert_eq!(rt.presented("automation-dialog-card").expect("dialog card").0[1], 310.0);
+
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "automations".into();
+    s.automation_delete_confirm = Some("a1".into());
+    let mut rt = rune::Runtime::new(s, crate::view, (1600.0, 1200.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.35);
+    assert_eq!(rt.presented("automation-delete-overlay").expect("delete overlay").0, [0.0, 0.0, 1600.0, 1200.0]);
+    assert_eq!(rt.presented("automation-delete-card").expect("delete card").0[0], 600.0);
+    assert_eq!(rt.presented("automation-delete-card").expect("delete card").0[1], 520.0);
+}
