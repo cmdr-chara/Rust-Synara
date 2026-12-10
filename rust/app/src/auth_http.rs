@@ -235,6 +235,12 @@ pub async fn bootstrap(headers: HeaderMap, body: Bytes) -> Response {
         "UPDATE auth_pairing_links SET consumed_at = ?2 WHERE id = ?1",
         params![link_id, now],
     );
+    // The desktop shell re-bootstraps whenever its persisted session expires
+    // while a managed backend outlives it. Rotating a fresh credential into
+    // the secrets file after every consume keeps that file usable for the
+    // next shell launch instead of stranding it on the consumed one.
+    drop(conn);
+    seed_bootstrap_credential();
     let expires_at = iso_plus_ms(auth_sessions::SESSION_TTL_MS);
     let cookie = format!(
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Expires={}",
@@ -547,6 +553,8 @@ pub async fn bootstrap_bearer(headers: HeaderMap, body: Bytes) -> Response {
         "UPDATE auth_pairing_links SET consumed_at = ?2 WHERE id = ?1",
         params![link_id, now],
     );
+    drop(conn);
+    seed_bootstrap_credential();
     json_response(
         StatusCode::OK,
         json!({

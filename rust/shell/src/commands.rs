@@ -1210,7 +1210,7 @@ fn upload_pasted_images(thread_id: &str, names: &[String]) -> Result<Vec<Value>,
     let base = crate::ws_client::BACKEND_BASE
         .get()
         .cloned()
-        .unwrap_or_else(|| std::env::var("SYNARA_HTTP").unwrap_or_else(|_| "http://127.0.0.1:8080".into()));
+        .unwrap_or_else(crate::backend::active_backend_base);
     let base = base.trim_end_matches('/');
     let agent = ureq::AgentBuilder::new().build();
     for name in names {

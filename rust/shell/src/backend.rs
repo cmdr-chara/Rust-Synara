@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -703,14 +703,92 @@ fn terminate_child(child: &mut Child) -> io::Result<()> {
     }
 }
 
+
+/// Port the managed backend is actually listening on in this shell process.
+/// Zero until `ensure_backend` has picked one; the ws client falls back to
+/// the default when no decision has been made yet.
+static ACTIVE_BACKEND_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub const DEFAULT_BACKEND_PORT: u16 = 8080;
+
+/// Base URL the rest of the shell should talk to. Environment configuration
+/// wins; otherwise the port chosen by backend supervision, falling back to
+/// the historical default before supervision has run.
+pub fn active_backend_base() -> String {
+    if let Ok(url) = std::env::var("SYNARA_HTTP") {
+        return url;
+    }
+    let port = ACTIVE_BACKEND_PORT.load(Ordering::SeqCst);
+    format!(
+        "http://127.0.0.1:{}",
+        if port == 0 { DEFAULT_BACKEND_PORT } else { port }
+    )
+}
+
+fn backend_port_file(home_dir: &Path) -> PathBuf {
+    home_dir.join("userdata").join("backend.port")
+}
+
+fn read_persisted_port(home_dir: &Path) -> Option<u16> {
+    std::fs::read_to_string(backend_port_file(home_dir))
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn persist_port(home_dir: &Path, port: u16) {
+    let path = backend_port_file(home_dir);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, format!("{port}\n"));
+}
+
+/// A port is usable for the managed backend only when nothing else is
+/// listening on it: a foreign occupant makes the child panic on bind and the
+/// supervisor restart-loops while every client call hits the foreign service.
+fn tcp_port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn pick_bindable_port(preferred: u16) -> u16 {
+    if tcp_port_free(preferred) {
+        return preferred;
+    }
+    eprintln!(
+        "backend supervision: porta {preferred} occupata da un altro processo; cerco una porta libera"
+    );
+    for candidate in (preferred + 1)..=(preferred + 100) {
+        if tcp_port_free(candidate) {
+            return candidate;
+        }
+    }
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|addr| addr.port())
+        .unwrap_or(preferred)
+}
+
 pub fn ensure_backend() -> BackendLaunch {
     if std::env::var("SYNARA_BACKEND_AUTOSTART").ok().as_deref() == Some("0") {
         return BackendLaunch::External;
     }
-    let port = configured_port();
-    if backend_ready(port) {
-        eprintln!("backend supervision: backend esistente riutilizzato sulla porta {port}");
-        return BackendLaunch::External;
+    let home_dir = configured_home_dir();
+    // Reuse a healthy backend regardless of which port it landed on: first
+    // the persisted supervision port, then the configured/default one.
+    let preferred = configured_port();
+    let mut reuse_candidates = vec![preferred];
+    if let Some(persisted) = read_persisted_port(&home_dir) {
+        if persisted != preferred {
+            reuse_candidates.insert(0, persisted);
+        }
+    }
+    for candidate in reuse_candidates {
+        if backend_ready(candidate) {
+            ACTIVE_BACKEND_PORT.store(candidate, Ordering::SeqCst);
+            eprintln!("backend supervision: backend esistente riutilizzato sulla porta {candidate}");
+            return BackendLaunch::External;
+        }
     }
 
     let Some(binary) = resolve_backend_binary() else {
@@ -718,7 +796,9 @@ pub fn ensure_backend() -> BackendLaunch {
             "backend non trovato: imposta SYNARA_BACKEND_BIN o avvia rust/app manualmente".into(),
         );
     };
-    let home_dir = configured_home_dir();
+    let port = pick_bindable_port(preferred);
+    ACTIVE_BACKEND_PORT.store(port, Ordering::SeqCst);
+    persist_port(&home_dir, port);
     let log_path = home_dir.join("userdata").join("logs").join("backend.log");
     let config = BackendConfig {
         binary,
@@ -745,7 +825,7 @@ fn configured_port() -> u16 {
     std::env::var("PORT")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(8080)
+        .unwrap_or(DEFAULT_BACKEND_PORT)
 }
 
 fn port_from_http_url(value: &str) -> Option<u16> {

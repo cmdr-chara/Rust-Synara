@@ -106,6 +106,20 @@ impl Client {
                 return (Some(cookie.clone()), token);
             }
         }
+        // Across shell restarts the persisted session cookie is reused like a
+        // browser would (30-day sessions): bootstrapping again would consume
+        // the one-time credential for nothing.
+        let session_file = crate::backend::configured_home_dir()
+            .join("userdata")
+            .join("shell-session");
+        if let Ok(persisted) = std::fs::read_to_string(&session_file) {
+            let persisted = persisted.trim().to_string();
+            if !persisted.is_empty() {
+                if let Some(token) = Self::websocket_token_for_cookie(&agent, base, &persisted) {
+                    return (Some(persisted), token);
+                }
+            }
+        }
         // The backend seeds the owner bootstrap credential into its private
         // secret store; the desktop shell is the trusted local peer and reads
         // it from the same SYNARA_HOME rather than using a hard-coded token.
@@ -140,6 +154,21 @@ impl Client {
                     .map(|c| c.split(';').next().unwrap_or("").to_string())
             });
         eprintln!("ws_client: cookie present={}", cookie.is_some());
+        if let Some(cookie) = cookie.as_ref().filter(|c| c.contains('=')) {
+            if let Some(parent) = session_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&session_file, format!("{cookie}\n")).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &session_file,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+            }
+        }
         let token = cookie
             .as_ref()
             .and_then(|cookie| Self::websocket_token_for_cookie(&agent, base, cookie));
@@ -148,7 +177,7 @@ impl Client {
     }
 
     pub fn connect() -> Option<Arc<Self>> {
-        let base = std::env::var("SYNARA_HTTP").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+        let base = crate::backend::active_backend_base();
         let (cookie, token) = Self::mint_session(&base);
         if let Some(c) = &cookie {
             let _ = SESSION_COOKIE.set(c.clone());
