@@ -89,6 +89,7 @@ mod mind;
 mod native_ws;
 mod omp_import;
 mod opencode_runner;
+mod os_random;
 mod orchestration_engine;
 mod orchestration_reads;
 mod orchestration_snapshot;

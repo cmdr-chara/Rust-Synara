@@ -176,11 +176,7 @@ pub struct CreatedInvite {
 /// stored as the credential, nine-minute expiry below the account API's
 /// ten-minute publication limit.
 pub fn create_invite(conn: &Connection, scope: &TrustScope) -> Result<CreatedInvite, String> {
-    use std::io::Read;
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("randomness unavailable: {e}"))?;
+    let bytes = crate::os_random::random_bytes(32);
     let secret = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
     let invite_id = uuid_v4();
     let created_at = now_iso();

@@ -43,27 +43,7 @@ pub fn agent_gateway_token() -> &'static str {
                 return token;
             }
         }
-        let bytes = std::fs::File::open("/dev/urandom")
-            .and_then(|mut file| {
-                use std::io::Read;
-                let mut bytes = [0u8; 32];
-                file.read_exact(&mut bytes).map(|_| bytes.to_vec())
-            })
-            .unwrap_or_else(|_| {
-                let mut seed = format!(
-                    "{}:{}:{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or_default(),
-                    std::thread::current().name().unwrap_or("synara")
-                )
-                .into_bytes();
-                seed.resize(32, 0);
-                seed
-            });
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        crate::os_random::random_hex(32)
     })
 }
 
@@ -77,20 +57,7 @@ fn thread_tokens() -> &'static std::sync::Mutex<std::collections::HashMap<String
 }
 
 pub fn issue_thread_token(thread_id: &str) -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut bytes);
-    } else {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = (nanos.wrapping_add(i as u128) & 0xff) as u8;
-        }
-    }
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token = crate::os_random::random_hex(16);
     if let Ok(mut map) = thread_tokens().lock() {
         map.insert(token.clone(), thread_id.to_string());
     }

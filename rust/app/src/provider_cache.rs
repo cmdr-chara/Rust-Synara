@@ -2162,12 +2162,7 @@ fn base64url(data: &[u8]) -> String {
 }
 
 fn random_opaque(prefix: &str) -> String {
-    let mut bytes = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    }
-    format!("{prefix}{}", base64url(&bytes))
+    format!("{prefix}{}", base64url(&crate::os_random::random_bytes(32)))
 }
 
 /// `externalMcpLauncher`: the native binary stands in for

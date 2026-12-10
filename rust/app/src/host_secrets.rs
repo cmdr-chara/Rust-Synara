@@ -46,9 +46,7 @@ pub(crate) fn sync_key_path() -> PathBuf {
 }
 
 fn random_bytes(length: usize) -> Vec<u8> {
-    let mut bytes = vec![0u8; length];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
-    bytes
+    crate::os_random::random_bytes(length)
 }
 
 pub(crate) fn generate_sync_key() -> [u8; 32] {

@@ -38,12 +38,7 @@ fn iso_plus_ms(ms: u64) -> String {
 }
 
 fn generate_pairing_token() -> String {
-    use std::io::Read;
-    let mut bytes = vec![0u8; PAIRING_TOKEN_LENGTH];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut bytes);
-    }
-    bytes
+    crate::os_random::random_bytes(PAIRING_TOKEN_LENGTH)
         .iter()
         .map(|b| PAIRING_TOKEN_ALPHABET[(b % 32) as usize] as char)
         .collect()

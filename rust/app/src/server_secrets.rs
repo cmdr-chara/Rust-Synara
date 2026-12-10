@@ -66,24 +66,9 @@ pub fn get_or_create_secret(name: &str) -> std::io::Result<Vec<u8>> {
     if let Some(existing) = get_secret(name) {
         return Ok(existing);
     }
-    let bytes: Vec<u8> = (0..32).map(|_| rand_byte()).collect();
+    let bytes = crate::os_random::random_bytes(32);
     put_secret(name, &bytes)?;
     Ok(bytes)
-}
-
-fn rand_byte() -> u8 {
-    // Cryptographic randomness from the OS — /dev/urandom on every unix this
-    // server targets. Signing keys must never come from a weaker source.
-    use std::io::Read;
-    let mut byte = [0u8; 1];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut byte).is_ok() {
-            return byte[0];
-        }
-    }
-    // Fallback is unreachable in practice; panic rather than emit weak key
-    // material silently.
-    panic!("OS cryptographic randomness unavailable");
 }
 
 pub fn delete_secret(name: &str) -> std::io::Result<()> {

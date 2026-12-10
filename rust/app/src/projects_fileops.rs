@@ -98,19 +98,7 @@ static GRANTS: LazyLock<Mutex<HashMap<String, Grant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn grant_token() -> String {
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
-    } else {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        buf[..8].copy_from_slice(&nanos.to_le_bytes());
-        buf[8..].copy_from_slice(&std::process::id().to_le_bytes());
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    crate::os_random::random_hex(16)
 }
 
 fn grant_lookup(token: &str) -> Option<PathBuf> {

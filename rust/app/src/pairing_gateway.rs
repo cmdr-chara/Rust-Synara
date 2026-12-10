@@ -131,12 +131,7 @@ struct PairingContext {
 }
 
 fn random_nonce() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut bytes);
-    }
-    b64url(&bytes)
+    b64url(&crate::os_random::random_bytes(32))
 }
 
 async fn accept_owner_grant(grant: &str, scope: &rp::TrustScope, device_jkt: &str) -> bool {

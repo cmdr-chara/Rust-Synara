@@ -40,15 +40,9 @@ fn now_ms() -> i64 {
 }
 
 fn random_urlsafe(len: usize) -> String {
-    // /dev/urandom only — OAuth state and verifiers are bearer-equivalent.
-    let mut bytes = vec![0u8; len];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    } else {
-        panic!("/dev/urandom unavailable; refusing weak randomness for OAuth secrets");
-    }
-    crate::auth_sessions::base64url_encode(&bytes)
+    // OAuth state and verifiers are bearer-equivalent, so they come from the
+    // platform CSPRNG rather than a predictable fallback.
+    crate::auth_sessions::base64url_encode(&crate::os_random::random_bytes(len))
 }
 
 fn pkce_challenge(verifier: &str) -> String {

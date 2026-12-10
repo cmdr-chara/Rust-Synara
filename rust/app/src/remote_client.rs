@@ -271,12 +271,7 @@ fn ws_accept_key(key: &str) -> String {
 }
 
 fn random_websocket_key() -> String {
-    use std::io::Read as _;
-    let mut bytes = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut bytes);
-    }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    base64::engine::general_purpose::STANDARD.encode(crate::os_random::random_bytes(16))
 }
 
 async fn inner_upgrade<S>(
