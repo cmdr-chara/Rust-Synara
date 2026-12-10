@@ -72,6 +72,10 @@ fn backend_restart_delay(attempt: u32) -> Duration {
     Duration::from_millis(millis).min(BACKEND_RESTART_MAX_DELAY)
 }
 
+fn restart_window_elapsed(last_restart_at: Option<Instant>, now: Instant) -> bool {
+    last_restart_at.is_some_and(|at| now.duration_since(at) >= RESTART_STABILITY_WINDOW)
+}
+
 /// Shared rotating backend log sink. The child owns neither the rotation nor
 /// the file descriptor, so output remains bounded across crashes/restarts.
 struct RotatingFile {
@@ -246,6 +250,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const READY_POLL: Duration = Duration::from_millis(100);
 const STOP_GRACE: Duration = Duration::from_secs(4);
 const MAX_RESTARTS: u32 = 5;
+const RESTART_STABILITY_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 struct BackendConfig {
@@ -259,6 +264,7 @@ struct SharedState {
     child: Option<Child>,
     config: BackendConfig,
     start_failures: u32,
+    last_restart_at: Option<Instant>,
     output_tail: OutputTail,
     restart_pending: bool,
 }
@@ -271,9 +277,35 @@ struct SupervisorInner {
 
 static MANAGED_SUPERVISOR: std::sync::OnceLock<Mutex<Option<BackendSupervisor>>> =
     std::sync::OnceLock::new();
+static MANAGED_BACKEND_FATAL: std::sync::OnceLock<Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
 
 fn managed_supervisor_slot() -> &'static Mutex<Option<BackendSupervisor>> {
     MANAGED_SUPERVISOR.get_or_init(|| Mutex::new(None))
+}
+
+fn managed_backend_fatal_slot() -> &'static Mutex<Option<String>> {
+    MANAGED_BACKEND_FATAL.get_or_init(|| Mutex::new(None))
+}
+
+fn current_managed_supervisor() -> Option<BackendSupervisor> {
+    managed_supervisor_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned())
+}
+
+fn managed_backend_fatal() -> Option<String> {
+    managed_backend_fatal_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned())
+}
+
+fn set_managed_backend_fatal(message: String) {
+    if let Ok(mut slot) = managed_backend_fatal_slot().lock() {
+        *slot = Some(message);
+    }
 }
 
 fn register_managed_supervisor(supervisor: &BackendSupervisor) {
@@ -329,6 +361,7 @@ impl BackendSupervisor {
                 child: Some(child),
                 config,
                 start_failures: 0,
+                last_restart_at: None,
                 output_tail,
                 restart_pending: false,
             }),
@@ -397,14 +430,9 @@ impl BackendSupervisor {
     }
 }
 
-impl Drop for BackendSupervisor {
-    fn drop(&mut self) {
-        // `shutdown` is idempotent. The signal thread intentionally retains a
-        // clone for the whole process lifetime, so strong-count ownership is
-        // not a usable shutdown signal here.
-        self.shutdown();
-    }
-}
+// Clones are inexpensive references to the shared supervisor: dropping one must
+// not stop the backend. Shutdown is explicit through `shutdown_managed_backend`
+// in Rune's fast-exit hook, after the UI event loop has finished.
 
 fn watchdog_loop(inner: Arc<SupervisorInner>) {
     let mut last_stall_count: Option<u64> = None;
@@ -466,12 +494,18 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
 
         let (restart_index, config) = {
             let mut state = inner.state.lock().expect("supervisor state");
+            if restart_window_elapsed(state.last_restart_at, Instant::now()) {
+                state.start_failures = 0;
+            }
             if state.start_failures >= MAX_RESTARTS - 1 {
-                eprintln!(
-                    "backend supervision: processo uscito ({reason}); limite di {MAX_RESTARTS} restart raggiunto
-{}",
-                    summarize_backend_failure_output(&state.output_tail.read())
-                );
+                let detail = summarize_backend_failure_output(&state.output_tail.read());
+                let message = if detail.is_empty() {
+                    format!("backend supervision: processo uscito ({reason}); limite di {MAX_RESTARTS} restart raggiunto")
+                } else {
+                    format!("backend supervision: processo uscito ({reason}); limite di {MAX_RESTARTS} restart raggiunto\n{detail}")
+                };
+                eprintln!("{message}");
+                set_managed_backend_fatal(message);
                 return;
             }
             state.start_failures += 1;
@@ -486,6 +520,7 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
             return;
         }
 
+        let restart_started_at = Instant::now();
         let restart = spawn_backend(&config)
             .map_err(|e| e.to_string())
             .and_then(
@@ -502,7 +537,7 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
                 let mut state = inner.state.lock().expect("supervisor state");
                 state.child = Some(child);
                 state.output_tail = output_tail;
-                state.start_failures = 0;
+                state.last_restart_at = Some(restart_started_at);
                 state.restart_pending = false;
                 eprintln!(
                     "backend supervision: backend riavviato sulla porta {}",
@@ -510,6 +545,11 @@ fn watchdog_loop(inner: Arc<SupervisorInner>) {
                 );
             }
             Err(e) => {
+                inner
+                    .state
+                    .lock()
+                    .expect("supervisor state")
+                    .last_restart_at = Some(restart_started_at);
                 eprintln!("backend supervision: restart fallito: {e}");
                 interruptible_sleep(&inner, Duration::from_secs(1));
             }
@@ -790,6 +830,14 @@ pub fn ensure_backend() -> BackendLaunch {
             return BackendLaunch::External;
         }
     }
+    if let Some(error) = managed_backend_fatal() {
+        return BackendLaunch::Unavailable(error);
+    }
+    if let Some(supervisor) = current_managed_supervisor() {
+        if supervisor.inner.running.load(Ordering::SeqCst) {
+            return BackendLaunch::Managed(supervisor);
+        }
+    }
 
     let Some(binary) = resolve_backend_binary() else {
         return BackendLaunch::Unavailable(
@@ -809,8 +857,7 @@ pub fn ensure_backend() -> BackendLaunch {
 
     match BackendSupervisor::start(config) {
         // `start` publishes the supervisor before waiting for readiness so a
-        // fast shell exit cannot leak a still-booting child. Re-registering
-        // here would replace that clone and its Drop would stop the backend.
+        // fast shell exit cannot leak a still-booting child.
         Ok(supervisor) => BackendLaunch::Managed(supervisor),
         Err(error) => BackendLaunch::Unavailable(error),
     }
@@ -960,6 +1007,74 @@ mod tests {
         assert_eq!(backend_restart_delay(5), Duration::from_secs(8));
         assert_eq!(backend_restart_delay(6), Duration::from_secs(10));
         assert_eq!(backend_restart_delay(99), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn restart_window_requires_stable_uptime() {
+        let now = Instant::now();
+        assert!(!restart_window_elapsed(None, now));
+        assert!(!restart_window_elapsed(Some(now), now));
+        let stable = now
+            .checked_sub(RESTART_STABILITY_WINDOW + Duration::from_secs(1))
+            .unwrap();
+        assert!(restart_window_elapsed(Some(stable), now));
+    }
+
+    #[test]
+    fn dropping_supervisor_clone_does_not_stop_child() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd");
+            command.args(["/c", "ping 127.0.0.1 -n 30 >nul"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        };
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "synara-supervisor-drop-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let supervisor = BackendSupervisor {
+            inner: Arc::new(SupervisorInner {
+                state: Mutex::new(SharedState {
+                    child: Some(child),
+                    config: BackendConfig {
+                        binary: PathBuf::from("supervisor-drop-test"),
+                        port: 0,
+                        home_dir: home.clone(),
+                        log_path: home.join("backend.log"),
+                    },
+                    start_failures: 0,
+                    last_restart_at: None,
+                    output_tail: OutputTail::new(),
+                    restart_pending: false,
+                }),
+                running: AtomicBool::new(true),
+                watchdog: Mutex::new(None),
+            }),
+        };
+        drop(supervisor.clone());
+        thread::sleep(Duration::from_millis(100));
+        let alive = {
+            let mut state = supervisor.inner.state.lock().expect("supervisor state");
+            state
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_none())
+        };
+        assert!(alive, "dropping a clone must not terminate the managed child");
+        supervisor.shutdown();
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
