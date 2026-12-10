@@ -21,6 +21,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust/shell
+            rust/app
+
       # Static CRT: the prebuilt onnxruntime static libs are /MT, so the whole
       # link must agree (LNK2038 otherwise). Also makes the exe more portable.
       - name: Build shell (release)
@@ -54,6 +60,9 @@ jobs:
           REF_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
           VERSION="${REF_NAME#v}"
+          MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
+          [ -x "$MAKENSIS" ] || MAKENSIS="/c/ProgramData/chocolatey/bin/makensis.exe"
+          export MAKENSIS
           SYNARA_DESKTOP_VERSION="$VERSION" bash scripts/build-rust-windows-artifact.sh --no-build
 
       - name: Upload artifact
