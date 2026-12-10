@@ -221,7 +221,7 @@ fn ascii_frame_pixels(dark: bool, win_w: f32, win_h: f32) -> Option<rune::Pixels
 // frame
 // ---------------------------------------------------------------------------
 
-pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_scale: f32) -> El {
+pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_scale: f32, caption_trailing: f32) -> El {
     if s.onboarding_step < 0 {
         return el().key("onboarding-none");
     }
@@ -282,7 +282,8 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_
                 .w_full()
                 .h(44.0)
                 .pl(if cfg!(target_os = "macos") { 90.0 } else { 20.0 })
-                .pr(20.0)
+                .pr(if caption_trailing > 0.0 { caption_trailing } else { 20.0 })
+                .window_drag()
                 .gap(10.0)
                 .items_center()
                 .border(1.0, k.c.border_base)

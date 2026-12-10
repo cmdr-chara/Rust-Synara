@@ -2071,7 +2071,7 @@ fn hero(s: &ShellState, _k: &Kit, win_w: f32, win_h: f32, env_scale: f32) -> El 
         .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
 }
 
-fn tab_bar(s: &ShellState, k: &Kit) -> El {
+fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
     // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
@@ -2136,7 +2136,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
         .grow(1.0)
         .h_full()
         .pl(if s.surface == "chat" && !s.sidebar_hidden { 8.0 } else { 4.0 })
-        .pr(12.0)
+        .pr(if caption_trailing > 0.0 { caption_trailing } else { 12.0 })
         .gap(4.0)
         .items_center()
         .fill(bar_bg);
@@ -2309,6 +2309,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     row().key("tab-bar")
         .w_full()
         .h(44.0)
+        .window_drag()
         .child(left_el)
         .child(bar)
 }
@@ -10431,9 +10432,11 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
         k.c.text_muted = muted;
         k.c.text_faint = faint;
     }
+    cx.caption_color(k.c.text_base);
+    let caption_trailing = cx.chrome_insets().trailing;
     if s.onboarding_step >= 0 {
         release_hero_cache();
-        let onboarding = onboarding::onboarding_overlay(s, &k, win_w, win_h, cx.env().scale);
+        let onboarding = onboarding::onboarding_overlay(s, &k, win_w, win_h, cx.env().scale, caption_trailing);
         return rune_kit::root(
             el().key("onboarding-underlay").fill(k.c.bg_base).grow(1.0),
             [onboarding],
@@ -10507,7 +10510,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.rename_thread.is_some() {
         overlays.push(rename_overlay(s, &k));
     }
-    return rune_kit::root(app_shell(s, &k, win_w, win_h, cx.env().scale), overlays);
+    return rune_kit::root(app_shell(s, &k, win_w, win_h, cx.env().scale, caption_trailing), overlays);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -11725,7 +11728,7 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
         .into()
 }
 
-fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32) -> El {
+fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, caption_trailing: f32) -> El {
     let chat_surface = s.surface == "chat";
     // upstream chrome layering (measured on the Electron reference): window
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
@@ -11771,7 +11774,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32) ->
         .w_full()
         .h_full()
         .fill(if translucent_sidebar_on(s) { rune::Color::TRANSPARENT } else { chrome })
-        .child(tab_bar(s, &k))
+        .child(tab_bar(s, &k, caption_trailing))
         .child(
             row().key("body")
                 .grow(1.0)
@@ -12261,6 +12264,8 @@ fn main() {
         })
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_key_capture(app_keys);
+    #[cfg(target_os = "windows")]
+    let app = app.titlebar(rune::Titlebar::new(44.0));
     let handle = app.handle();
     let app = app.init(move || {
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() != Ok("1") {
