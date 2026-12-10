@@ -25,7 +25,7 @@ case "$FLAVOR" in
     PRODUCT_STEM="Synara"
     EXECUTABLE="Synara.exe"
     INSTALL_GUID="368107a8-afe6-5db5-ab3b-d4f331684868"
-    ICON_SOURCE="$ROOT/apps/desktop/resources/app-icon-windows.ico"
+    ICON_SOURCE="$ROOT/rust/assets/app-icon-windows.ico"
     ;;
   beta)
     APP_NAME="Synara Beta"
@@ -41,7 +41,7 @@ case "$FLAVOR" in
     EXECUTABLE="Synara Remote.exe"
     CHANNEL="remote"
     INSTALL_GUID="7639a24e-c753-4f4c-b4e3-37b259bdc793"
-    ICON_SOURCE="$ROOT/apps/desktop/resources/app-icon-windows.ico"
+    ICON_SOURCE="$ROOT/rust/assets/app-icon-windows.ico"
     ;;
   *)
     echo "unsupported flavor for the Rust Windows artifact: $FLAVOR" >&2
@@ -59,6 +59,8 @@ case "$(uname -m)" in
 esac
 
 MAKENSIS="${MAKENSIS:-$(command -v makensis || true)}"
+PYTHON="${PYTHON:-$(command -v python3 || command -v python || true)}"
+[[ -n "$PYTHON" ]] || { echo "python3 or python is required" >&2; exit 2; }
 [[ -x "$MAKENSIS" ]] || { echo "makensis is required; install NSIS or set MAKENSIS to its executable" >&2; exit 2; }
 [[ -f "$ICON_SOURCE" ]] || { echo "missing icon source: $ICON_SOURCE" >&2; exit 1; }
 
@@ -109,12 +111,12 @@ rm -f "$INSTALLER_PATH"
   "-DPUBLISHER=$PUBLISHER" \
   "$(winpath "$ROOT/scripts/rust-windows-installer.nsi")"
 
-SHA512="$(python3 - "$INSTALLER_PATH" <<'PY'
+SHA512="$("$PYTHON" - "$INSTALLER_PATH" <<'PY'
 import base64,hashlib,sys
 print(base64.b64encode(hashlib.sha512(open(sys.argv[1],'rb').read()).digest()).decode())
 PY
 )"
-SIZE="$(python3 - "$INSTALLER_PATH" <<'PY'
+SIZE="$("$PYTHON" - "$INSTALLER_PATH" <<'PY'
 import os,sys
 print(os.path.getsize(sys.argv[1]))
 PY

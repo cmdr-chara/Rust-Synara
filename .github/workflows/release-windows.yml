@@ -33,7 +33,7 @@ jobs:
         env:
           RUSTFLAGS: -Ctarget-feature=+crt-static
 
-      - name: Package
+      - name: Package zip
         shell: pwsh
         run: |
           $out = "Synara-windows-x64"
@@ -44,11 +44,26 @@ jobs:
           Copy-Item -Recurse rust/shell/assets "$out/assets"
           Compress-Archive -Path "$out/*" -DestinationPath "Synara-windows-x64.zip" -Force
 
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+
+      - name: Build setup installer
+        shell: bash
+        env:
+          SYNARA_UPDATE_REPO: Rust-Synara
+          REF_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${REF_NAME#v}"
+          SYNARA_DESKTOP_VERSION="$VERSION" bash scripts/build-rust-windows-artifact.sh --no-build
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: Synara-windows-x64
-          path: Synara-windows-x64.zip
+          path: |
+            Synara-windows-x64.zip
+            dist/rust-desktop-windows/*.exe
+            dist/rust-desktop-windows/*.yml
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -56,4 +71,7 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: Synara Native ${{ inputs.tag || github.ref_name }} (Windows)
           prerelease: true
-          files: Synara-windows-x64.zip
+          files: |
+            Synara-windows-x64.zip
+            dist/rust-desktop-windows/*.exe
+            dist/rust-desktop-windows/*.yml
