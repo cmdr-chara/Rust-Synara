@@ -9,6 +9,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -599,6 +601,8 @@ fn spawn_backend(config: &BackendConfig) -> io::Result<(Child, OutputTail)> {
         )
         .env("SYNARA_DESKTOP_BUNDLE_ID", backend_bundle_id())
         .stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     match rotating_log {
         Ok(sink) => {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());

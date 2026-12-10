@@ -4590,6 +4590,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
