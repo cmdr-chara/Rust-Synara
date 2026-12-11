@@ -1526,11 +1526,12 @@ fn provider_glyph(provider: &str) -> &'static rune::Icon {
     }
 }
 
-fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize) -> El {
+fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize) -> El {
     // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
     // leading glyph gutter, truncate-fade title, then the trailing cluster:
     // status slot (w-[15px]) with a 7px accent dot for a completed unread
     // turn and a spinner-ish dot while running.
+    let density_scale = crate::type_scale::ui_density_scale(density);
     let running = matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started");
     let unread_done = t.turn_status == "completed" && !selected;
     let tid2 = tid.clone();
@@ -1540,9 +1541,9 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .label(t.title.clone())
             .grow(1.0)
             .min_w(0.0)
-            .h(28.0)
+            .h(28.0 * density_scale)
             .px(8.0)
-            .gap(8.0)
+            .gap(8.0 * density_scale)
             .items_center()
             .radius(8.0)
             .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
@@ -1662,7 +1663,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
             sub = sub.child(
                 el().key(format!("space-thread-pad-{tid}"))
                     .pl(14.0)
-                    .child(thread_card(t, proj, selected, tid.clone(), k, 10)),
+                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density)),
             );
             let _ = pid.clone();
         }
@@ -1697,6 +1698,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
 }
 
 fn sidebar(s: &ShellState, k: &Kit) -> El {
+    let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     // upstream: threads grouped under their project header rows — unless the
     // spaces rail lens is active, which groups projects under space headers.
     if s.sidebar_mode == "spaces" {
@@ -1821,9 +1823,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             list = list.child(
                 row().key(format!("proj-row-{}", p.id))
                     .w_full()
+                    .h(28.0 * density_scale)
                     .px(6.0)
-                    .py(4.0)
-                    .gap(4.0)
+                    .gap(8.0 * density_scale)
                     .radius(7.0)
                     .hover_fill(k.c.layer_02)
                     .items_center()
@@ -1832,7 +1834,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                             .role("button")
                             .label(format!("Toggle {}", p.name))
                             .grow(1.0)
-                            .gap(6.0)
+                            .gap(8.0 * density_scale)
                             .items_center()
                             .child(
                                 rune::icon(&rune_theme_opencode::icons::FOLDER, 12.0)
@@ -1954,7 +1956,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     row().key(format!("pnest-{}", t.id))
                         .w_full()
                         .pl(18.0)
-                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0)),
+                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density)),
                 );
             }
         }
@@ -1989,7 +1991,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .find(|p| p.id == t.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            list = list.child(thread_card(t, proj, selected, tid, k, 0));
+            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density));
         }
     }
     let chats_open = s.sidebar_chats_open;
@@ -2048,7 +2050,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             kbd_index += 1;
-            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index));
+            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density));
         }
     }
     let sidebar_border = crate::theme::c(if s.dark_theme { "#2a2a2a" } else { "#e0e0e0" });
@@ -3819,6 +3821,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     col().key("transcript")
         .h((win_h - 160.0).max(120.0))
         .w_full()
+        .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
         .child(col().key("transcript-column").w_full().max_w(crate::composer::chat_column_max(s.appearance_chat_width)).min_w(0.0).child(list))
@@ -7806,6 +7809,7 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
 }
 
 fn settings_surface(s: &ShellState, k: &Kit) -> El {
+    let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     // upstream settings: full-screen surface with its own nav sidebar (pinned
     // group then titled groups) and a centered content column per section.
     // upstream settingsNavigation.ts verbatim: group order, item order, icons, beta badges.
@@ -7901,13 +7905,13 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                 .role("button")
                 .label(*label)
                 .w_full()
+                .h(28.0 * density_scale)
                 .px(8.0)
-                .py(4.0)
                 .radius(6.0)
                 .child(
                     row().key(format!("settings-navrow-{id}"))
                         .w_full()
-                        .gap(8.0)
+                        .gap(8.0 * density_scale)
                         .items_center()
                         .child(rune::icon(*icon, 14.0).color(if active { k.c.text_base } else { k.c.text_muted }))
                         .child(
@@ -8632,6 +8636,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
+            let density_scale = crate::type_scale::ui_density_scale(s_appearance_density);
             let card = |key: &str, children: Vec<El>| -> El {
                 let mut c = col().key(key.to_string())
                     .w_full()
@@ -8709,7 +8714,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 }
                 col().key(key.to_string())
                     .w_full()
-                    .py(6.0)
+                    .py(6.0 * density_scale)
                     .gap(4.0)
                     .child(
                         row().key(format!("{key}-row"))
@@ -8728,7 +8733,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let kk = key.to_string();
                 col().key(format!("at-{key}"))
                     .w_full()
-                    .py(6.0)
+                    .py(6.0 * density_scale)
                     .gap(4.0)
                     .child(
                         row().key(format!("at-{key}-row"))
@@ -8758,7 +8763,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let thumb_x = ((track_w - 20.0) * ratio).round();
                 col().key(key.to_string())
                     .w_full()
-                    .py(6.0)
+                    .py(6.0 * density_scale)
                     .gap(4.0)
                     .child(
                         row().key(format!("{key}-row"))

@@ -13,6 +13,15 @@
 //! toggles, chips and captions at `text-ui` 13px w400 lh19.5; weight 500 appears only on rare
 //! emphasized buttons.
 
+/// Upstream `DENSITY_SCALE_BY_MODE`: compact 0.85, comfortable 1.0, spacious 1.15.
+pub fn ui_density_scale(mode: usize) -> f32 {
+    match mode {
+        0 => 0.85,
+        2 => 1.15,
+        _ => 1.0,
+    }
+}
+
 pub mod type_ {
     use rune::TextStyle;
 
@@ -35,4 +44,17 @@ pub mod type_ {
     pub const UI_XS: TextStyle = TextStyle::new(11.0, 400.0).lh(16.5);
     /// text-ui-timestamp (9px): timestamps.
     pub const UI_TIMESTAMP: TextStyle = TextStyle::new(9.0, 400.0).lh(13.5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ui_density_scale;
+
+    #[test]
+    fn density_scale_matches_upstream_modes() {
+        assert_eq!(ui_density_scale(0), 0.85);
+        assert_eq!(ui_density_scale(1), 1.0);
+        assert_eq!(ui_density_scale(2), 1.15);
+        assert_eq!(ui_density_scale(99), 1.0);
+    }
 }

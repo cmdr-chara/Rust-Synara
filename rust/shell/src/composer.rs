@@ -487,11 +487,12 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
 
     // upstream: the editor row is only the input; "Change model" is the chip's
     // accessibility label, never visible text.
+    let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     let editor = row().key("composer-editor")
-        .px(14.0)
-        .pt(12.0)
-        .pb(6.0)
-        .min_h(74.0)
+        .px(14.0 * density_scale)
+        .pt(12.0 * density_scale)
+        .pb(6.0 * density_scale)
+        .min_h(74.0 * density_scale)
         .items_start()
         .child(input_editor(s, t, "Do anything in Synara", 2, 8));
 
@@ -501,9 +502,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         t.accent_orange
     };
     let footer = row().key("composer-footer")
-        .px(12.0)
-        .pt(4.0)
-        .pb(10.0)
+        .px(12.0 * density_scale)
+        .pt(4.0 * density_scale)
+        .pb(10.0 * density_scale)
         .gap(10.0)
         .items_center()
         .child(
@@ -708,7 +709,7 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .child(composer(s, t));
     row().key("composer-wrap")
         .w_full()
-        .px(20.0)
+        .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))
         .py(12.0)
         .center()
         .child(stack)
