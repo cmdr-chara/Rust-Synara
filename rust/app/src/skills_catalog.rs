@@ -1167,19 +1167,31 @@ fn read_plugin(payload: &Value) -> Result<Value, WsErr> {
                 .unwrap_or(provider)
         )));
     }
+    let marketplace_path = payload
+        .get("marketplacePath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| err("marketplacePath is required"))?;
+    let plugin_name = payload
+        .get("pluginName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| err("pluginName is required"))?;
+    if provider == "codex" {
+        return crate::codex_runner::read_plugin_detail(
+            payload.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
+            payload.get("instanceId").and_then(|v| v.as_str()),
+            marketplace_path,
+            plugin_name,
+        );
+    }
     if provider != "droid" {
         return Err(err(format!(
             "Plugin discovery is unavailable for provider '{provider}'."
         )));
     }
-    let marketplace_path = payload
-        .get("marketplacePath")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| err("marketplacePath is required"))?;
-    let plugin_name = payload
-        .get("pluginName")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| err("pluginName is required"))?;
     read_factory_plugin(
         marketplace_path,
         plugin_name,

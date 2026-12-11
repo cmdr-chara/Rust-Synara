@@ -1084,6 +1084,141 @@ pub fn discover_plugins(
     Ok(parse_codex_plugin_list_response(&response))
 }
 
+fn parse_codex_skill_descriptor(skill: &Value) -> Option<Value> {
+    let record = skill.as_object()?;
+    let record_value = Value::Object(record.clone());
+    let name = trimmed_field(&record_value, "name")?;
+    let path = trimmed_field(&record_value, "path")?;
+    let mut out = json!({
+        "name": name,
+        "path": path,
+        "enabled": record.get("enabled").and_then(Value::as_bool) != Some(false),
+    });
+    if let Some(description) = trimmed_field(&record_value, "description") {
+        out["description"] = json!(description);
+    }
+    if let Some(scope) = trimmed_field(&record_value, "scope") {
+        out["scope"] = json!(scope);
+    }
+    if let Some(interface) = record.get("interface").and_then(Value::as_object) {
+        let interface_value = Value::Object(interface.clone());
+        let mut parsed = serde_json::Map::new();
+        for key in ["displayName", "shortDescription"] {
+            if let Some(value) = trimmed_field(&interface_value, key) {
+                parsed.insert(key.to_string(), json!(value));
+            }
+        }
+        out["interface"] = Value::Object(parsed);
+    }
+    if let Some(dependencies) = record.get("dependencies") {
+        out["dependencies"] = dependencies.clone();
+    }
+    Some(out)
+}
+
+fn parse_codex_plugin_app_summary(value: &Value) -> Option<Value> {
+    let record = value.as_object()?;
+    let record_value = Value::Object(record.clone());
+    let id = trimmed_field(&record_value, "id")?;
+    let name = trimmed_field(&record_value, "name")?;
+    let mut out = json!({
+        "id": id,
+        "name": name,
+        "needsAuth": record.get("needsAuth").and_then(Value::as_bool) == Some(true),
+    });
+    if let Some(description) = trimmed_field(&record_value, "description") {
+        out["description"] = json!(description);
+    }
+    if let Some(install_url) = trimmed_field(&record_value, "installUrl") {
+        out["installUrl"] = json!(install_url);
+    }
+    Some(out)
+}
+
+fn parse_codex_plugin_read_response(response: &Value) -> Option<Value> {
+    let result = response
+        .get("result")
+        .filter(|value| value.is_object())
+        .unwrap_or(response);
+    let plugin_record = result
+        .get("plugin")
+        .filter(|value| value.is_object())
+        .unwrap_or(result);
+    let marketplace_name = trimmed_field(plugin_record, "marketplaceName")?;
+    let marketplace_path = trimmed_field(plugin_record, "marketplacePath")?;
+    let summary = parse_codex_plugin_summary(plugin_record.get("summary")?)?;
+    let skills = plugin_record
+        .get("skills")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_codex_skill_descriptor)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let apps = plugin_record
+        .get("apps")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_codex_plugin_app_summary)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mcp_servers = plugin_record
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut out = json!({
+        "marketplaceName": marketplace_name,
+        "marketplacePath": marketplace_path,
+        "summary": summary,
+        "skills": skills,
+        "apps": apps,
+        "mcpServers": mcp_servers,
+    });
+    if let Some(description) = trimmed_field(plugin_record, "description") {
+        out["description"] = json!(description);
+    }
+    Some(out)
+}
+
+/// Read one Codex plugin detail through a temporary official app-server.
+pub fn read_plugin_detail(
+    cwd: &str,
+    instance_id: Option<&str>,
+    marketplace_path: &str,
+    plugin_name: &str,
+) -> Result<Value, WsErr> {
+    let response = codex_app_server_request(
+        cwd,
+        "plugin/read",
+        &json!({
+            "marketplacePath": marketplace_path.trim(),
+            "pluginName": plugin_name.trim(),
+        }),
+        instance_id,
+    )?;
+    let plugin = parse_codex_plugin_read_response(&response)
+        .ok_or_else(|| err("plugin/read response did not include a valid plugin payload."))?;
+    Ok(json!({
+        "plugin": plugin,
+        "source": "codex-app-server",
+        "cached": false,
+    }))
+}
+
 fn codex_launch_key(
     runtime_mode: &str,
     selected_model: Option<&str>,
@@ -2094,6 +2229,62 @@ mod tests {
     }
 
     #[test]
+    fn parses_plugin_read_response_detail() {
+        let parsed = super::parse_codex_plugin_read_response(&json!({
+            "result": {
+                "plugin": {
+                    "marketplaceName": " openai-curated ",
+                    "marketplacePath": " /plugins/marketplace.json ",
+                    "description": " Repository automation plugin. ",
+                    "summary": {
+                        "id": "plugin/github",
+                        "name": "github",
+                        "source": {"path": "/plugins/github"},
+                        "installed": true,
+                        "enabled": false,
+                        "installPolicy": "AVAILABLE",
+                        "authPolicy": "ON_INSTALL",
+                        "interface": {"displayName": "GitHub"}
+                    },
+                    "skills": [{
+                        "name": " review ",
+                        "path": " /plugins/github/skills/review ",
+                        "enabled": false,
+                        "description": " Review pull requests ",
+                        "scope": " project ",
+                        "interface": {
+                            "displayName": " Review ",
+                            "shortDescription": " PR review "
+                        },
+                        "dependencies": {"requires": ["git"]}
+                    }, {
+                        "name": "broken"
+                    }],
+                    "apps": [{
+                        "id": " app/github ",
+                        "name": " GitHub App ",
+                        "description": " GitHub integration ",
+                        "installUrl": " https://example.com/install ",
+                        "needsAuth": true
+                    }],
+                    "mcpServers": [" github ", " "]
+                }
+            }
+        }))
+        .expect("valid plugin detail");
+        assert_eq!(parsed["marketplaceName"], "openai-curated");
+        assert_eq!(parsed["marketplacePath"], "/plugins/marketplace.json");
+        assert_eq!(parsed["description"], "Repository automation plugin.");
+        assert_eq!(parsed["summary"]["interface"]["displayName"], "GitHub");
+        assert_eq!(parsed["skills"][0]["name"], "review");
+        assert_eq!(parsed["skills"][0]["enabled"], false);
+        assert_eq!(parsed["skills"][0]["interface"]["shortDescription"], "PR review");
+        assert_eq!(parsed["skills"][0]["dependencies"]["requires"], json!(["git"]));
+        assert_eq!(parsed["apps"][0]["needsAuth"], true);
+        assert_eq!(parsed["mcpServers"], json!(["github"]));
+    }
+
+    #[test]
     fn discovers_plugins_through_app_server_jsonrpc() {
         let python = ["python3", "python"].into_iter().find(|binary| {
             std::process::Command::new(binary)
@@ -2123,11 +2314,14 @@ mod tests {
         let work = home.join("work");
         std::fs::create_dir_all(&work).unwrap();
         let capture = home.join("plugin-list-params.json");
+        let capture_read = home.join("plugin-read-params.json");
         let fake = home.join("fake-codex.py");
         let capture_literal = serde_json::to_string(&capture.to_string_lossy()).unwrap();
+        let capture_read_literal = serde_json::to_string(&capture_read.to_string_lossy()).unwrap();
         let script = r#"import json, sys
 
 CAPTURE = __CAPTURE__
+CAPTURE_READ = __CAPTURE_READ__
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2170,7 +2364,35 @@ for line in sys.stdin:
             "marketplaceLoadErrors": [],
             "featuredPluginIds": []
         }})
-"#.replace("__CAPTURE__", &capture_literal);
+    elif method == "plugin/read" and rid is not None:
+        with open(CAPTURE_READ, "w", encoding="utf-8") as fh:
+            json.dump(msg.get("params", {}), fh)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "plugin": {
+                "marketplaceName": "openai-curated",
+                "marketplacePath": "/plugins/marketplace.json",
+                "summary": {
+                    "id": "plugin/github",
+                    "name": "github",
+                    "source": {"path": "/plugins/github"},
+                    "installed": True,
+                    "enabled": True,
+                    "installPolicy": "INSTALLED_BY_DEFAULT",
+                    "authPolicy": "ON_USE",
+                    "interface": {"displayName": "GitHub"}
+                },
+                "skills": [{
+                    "name": "review",
+                    "path": "/plugins/github/skills/review",
+                    "enabled": True,
+                    "interface": {"displayName": "Review"}
+                }],
+                "apps": [],
+                "mcpServers": ["github"]
+            }
+        }})
+"#.replace("__CAPTURE__", &capture_literal)
+            .replace("__CAPTURE_READ__", &capture_read_literal);
         std::fs::write(&fake, script).unwrap();
         #[cfg(windows)]
         let launcher = {
@@ -2201,6 +2423,12 @@ for line in sys.stdin:
             std::env::set_var("SYNARA_CODEX_CLI", &launcher);
         }
         let result = super::discover_plugins(&work.to_string_lossy(), None, true);
+        let detail_result = super::read_plugin_detail(
+            &work.to_string_lossy(),
+            None,
+            "/plugins/marketplace.json",
+            "github",
+        );
         unsafe {
             match previous_cli {
                 Some(value) => std::env::set_var("SYNARA_CODEX_CLI", value),
@@ -2208,6 +2436,11 @@ for line in sys.stdin:
             }
         }
         let result = result.expect("plugin/list should complete");
+        let detail = detail_result.expect("plugin/read should complete");
+        assert_eq!(detail["source"], "codex-app-server");
+        assert_eq!(detail["plugin"]["summary"]["name"], "github");
+        assert_eq!(detail["plugin"]["skills"][0]["interface"]["displayName"], "Review");
+        assert_eq!(detail["plugin"]["mcpServers"], json!(["github"]));
         assert_eq!(result["source"], "codex-app-server");
         assert_eq!(
             result["marketplaces"][0]["plugins"][0]["interface"]["logo"],
@@ -2219,6 +2452,12 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(params["cwds"][0], work.to_string_lossy().to_string());
         assert_eq!(params["forceRemoteSync"], true);
+        let read_params: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&capture_read).expect("plugin/read params captured"),
+        )
+        .unwrap();
+        assert_eq!(read_params["marketplacePath"], "/plugins/marketplace.json");
+        assert_eq!(read_params["pluginName"], "github");
         let _ = std::fs::remove_dir_all(&home);
     }
 
