@@ -7959,16 +7959,21 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
     col().key("settings")
         .grow(1.0)
         .w_full()
+        .h_full()
+        .min_h(0.0)
         .fill(if translucent_sidebar_on(s) { rune::Color::TRANSPARENT } else { k.c.bg_base })
         .child(
             row().key("settings-row")
                 .grow(1.0)
+                .min_h(0.0)
                 .w_full()
                 .child(nav)
                 .child(
                     col().key("settings-content-scroll")
                         .grow(1.0)
+                        .min_h(0.0)
                         .h_full()
+                        .scroll(rune::ScrollSpec::default())
                         .fill(k.c.bg_base)
                         .items_center()
                         .child(
@@ -8645,7 +8650,38 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let subhead = |label: &str| -> El {
                 text(label.to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).into()
             };
-            let seg = |key: &str, label: &str, caption: &str, options: &[&str], sel: usize, group: &str| -> El {
+            let title_with_reset = |key: &str, label: &str, visible: bool, group: &str| -> El {
+                let base = el().key(format!("{key}-reset"))
+                    .size(20.0, 20.0);
+                let reset = if visible {
+                    let action = group.to_string();
+                    base.role("button")
+                        .label(format!("Reset {label} to default"))
+                        .radius(6.0)
+                        .center()
+                        .hover_fill(k.c.layer_02)
+                        .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            match action.as_str() {
+                                "density" => s.appearance_density = 1,
+                                "chatwidth" => s.appearance_chat_width = 0,
+                                "bgstyle" => s.appearance_bg_style = 0,
+                                "bgintensity" => s.appearance_bg_intensity = 100,
+                                _ => {}
+                            }
+                            save_appearance_settings(s);
+                        })
+                } else {
+                    base
+                };
+                row().key(format!("{key}-title-row"))
+                    .gap(6.0)
+                    .items_center()
+                    .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(reset)
+                    .into()
+            };
+            let seg = |key: &str, label: &str, caption: &str, options: &[&str], sel: usize, group: &str, default_sel: usize| -> El {
                 let mut btns = row().key(format!("{key}-seg")).gap(4.0);
                 for (i, o) in options.iter().enumerate() {
                     let active = i == sel;
@@ -8680,7 +8716,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                             .w_full()
                             .items_center()
                             .child(el().key(format!("{key}-l")).grow(1.0).child(
-                                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                                title_with_reset(key, label, sel != default_sel, group),
                             ))
                             .child(btns),
                     )
@@ -8729,7 +8765,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                             .w_full()
                             .items_center()
                             .child(el().key(format!("{key}-l")).grow(1.0).child(
-                                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                                title_with_reset(key, label, value != 100, "bgintensity"),
                             ))
                             .child(
                                 row().key(format!("{key}-control"))
@@ -8943,15 +8979,15 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
                     tog("translucent-sidebar", "Translucent sidebar", "Blend the sidebar with the desktop wallpaper using native system vibrancy."),
-                    seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
+                    seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle", 0),
                     intensity_slider("sb-bgintensity", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
                     tog("trail-sound", "Message trail sound", "Make the message marks on the left of long threads play a soft tick as they pass."),
                 ]))
                 .child(subhead("Typography and spacing"))
                 .child(card("sb-ts-card", vec![
                     tog("system-ui-font", "Use system UI font", "Ignore the theme's custom UI font and render interface text in the platform default."),
-                    seg("sb-density", "UI density", "Control spacing in the sidebar, composer, chat gutters and lists.", &["Compact", "Comfortable", "Spacious"], s_appearance_density, "density"),
-                    seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Standard", "Wide", "Full"], s_appearance_chat_width, "chatwidth"),
+                    seg("sb-density", "UI density", "Control spacing in the sidebar, composer, chat gutters and lists.", &["Compact", "Comfortable", "Spacious"], s_appearance_density, "density", 1),
+                    seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Standard", "Wide", "Full"], s_appearance_chat_width, "chatwidth", 0),
                     settings_row("Base font size", "13 px", k),
                     settings_row("Terminal font size", "12 px", k),
                     settings_row("Terminal font family", "Default (JetBrains Mono)", k),
