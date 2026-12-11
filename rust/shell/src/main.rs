@@ -61,6 +61,46 @@ fn onboarding_seen() -> bool {
     onboarding_marker_path().exists()
 }
 
+fn theme_mode_path() -> std::path::PathBuf {
+    crate::desktop_identity::configured_home_dir().join("theme-mode")
+}
+
+fn load_theme_mode() -> String {
+    let mode = std::fs::read_to_string(theme_mode_path())
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "system".to_string());
+    match mode.as_str() {
+        "light" | "dark" | "system" => mode,
+        _ => "system".to_string(),
+    }
+}
+
+fn save_theme_mode(mode: &str) {
+    let path = theme_mode_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, mode);
+}
+
+fn startup_theme_mode() -> String {
+    if let Ok(value) = std::env::var("SYNARA_FORCE_DARK") {
+        return if value == "1" { "dark".to_string() } else { "light".to_string() };
+    }
+    load_theme_mode()
+}
+
+fn apply_startup_theme(s: &mut ShellState) {
+    let theme_mode = startup_theme_mode();
+    s.dark_theme = match theme_mode.as_str() {
+        "light" => false,
+        "dark" => true,
+        _ => crate::system_dark_mode(),
+    };
+    s.theme_mode = theme_mode;
+}
+
 pub(crate) fn disabled_providers_path() -> std::path::PathBuf {
     crate::desktop_identity::configured_home_dir().join("disabled-providers.json")
 }
@@ -9511,6 +9551,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
                 "Dark" => rune::ColorScheme::Dark,
                 _ => rune::ColorScheme::System,
             };
+            save_theme_mode(&s.theme_mode);
             tx.set_color_scheme(scheme);
         });
     card.child(
@@ -11710,8 +11751,6 @@ fn mates_intro_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
-    // TODO: light theme — upstream supports it, the port is dark-only for now.
-    // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
     let win_w = cx.window_size().0;
     let win_h = cx.window_size().1;
     let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
@@ -13909,6 +13948,7 @@ fn main() {
     let fonts = bundled_fonts();
     let init_state = || {
         let mut s = ShellState::default();
+        apply_startup_theme(&mut s);
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() == Ok("1") {
             s.dark_theme = true;
             s.status = "connected".into();
@@ -13990,9 +14030,6 @@ fn main() {
             s.prompt = rune::TextEdit::new("/");
             s.dock_panes = vec!["device".into()];
             s.dock_active = "device".into();
-        }
-        if let Ok(v) = std::env::var("SYNARA_FORCE_DARK") {
-            s.theme_mode = if v == "1" { "dark".into() } else { "light".into() };
         }
         if let Ok(surf) = std::env::var("SYNARA_START_SURFACE") {
             if !surf.is_empty() {
@@ -14133,10 +14170,10 @@ fn main() {
             drag_regions: false,
         })
         .window_options(win_opts)
-        .color_scheme(if system_dark_mode() {
-            rune::ColorScheme::Dark
-        } else {
-            rune::ColorScheme::Light
+        .color_scheme(match startup_theme_mode().as_str() {
+            "light" => rune::ColorScheme::Light,
+            "dark" => rune::ColorScheme::Dark,
+            _ => rune::ColorScheme::System,
         })
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_focus(|s: &mut ShellState, focused, _tx| {
