@@ -1856,34 +1856,81 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         return;
     }
 
-    let capabilities = if cached_capabilities.len() == PLUGIN_PROVIDER_ORDER.len()
-        && cached_capabilities.iter().all(|row| row.resolved)
-    {
-        cached_capabilities
-    } else {
-        let mut capabilities = Vec::new();
-        for provider in PLUGIN_PROVIDER_ORDER {
-            if let Ok(Some(value)) = client.call_result(
-                "provider.getComposerCapabilities",
-                json!({ "provider": provider }),
-            ) {
-                capabilities.push(crate::state::ProviderCapabilityRow {
-                    provider: provider.to_string(),
-                    plugins: value.get("supportsPluginDiscovery").and_then(Value::as_bool).unwrap_or(false),
-                    skills: value.get("supportsSkillDiscovery").and_then(Value::as_bool).unwrap_or(false),
-                    resolved: true,
-                });
-            } else {
-                capabilities.push(crate::state::ProviderCapabilityRow {
+    let mut resolved_capabilities: std::collections::HashMap<
+        &'static str,
+        crate::state::ProviderCapabilityRow,
+    > = std::collections::HashMap::new();
+    for row in cached_capabilities {
+        if !row.resolved {
+            continue;
+        }
+        if let Some(provider) = PLUGIN_PROVIDER_ORDER
+            .iter()
+            .copied()
+            .find(|provider| *provider == row.provider)
+        {
+            resolved_capabilities.insert(provider, row);
+        }
+    }
+    let missing_providers = PLUGIN_PROVIDER_ORDER
+        .iter()
+        .copied()
+        .filter(|provider| !resolved_capabilities.contains_key(provider))
+        .collect::<Vec<_>>();
+    if !missing_providers.is_empty() {
+        // Upstream issues one React Query per provider; parallel probes keep a
+        // slow CLI from serially starving the rest of the picker.
+        let jobs = missing_providers
+            .iter()
+            .map(|provider| {
+                let provider = *provider;
+                let client = Arc::clone(client);
+                (
+                    provider,
+                    std::thread::spawn(move || {
+                        client.call_result(
+                            "provider.getComposerCapabilities",
+                            json!({ "provider": provider }),
+                        )
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (provider, job) in jobs {
+            let value = job.join().ok().and_then(Result::ok).flatten();
+            if let Some(value) = value {
+                resolved_capabilities.insert(
+                    provider,
+                    crate::state::ProviderCapabilityRow {
+                        provider: provider.to_string(),
+                        plugins: value
+                            .get("supportsPluginDiscovery")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        skills: value
+                            .get("supportsSkillDiscovery")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        resolved: true,
+                    },
+                );
+            }
+        }
+    }
+    let capabilities = PLUGIN_PROVIDER_ORDER
+        .iter()
+        .copied()
+        .map(|provider| {
+            resolved_capabilities.remove(provider).unwrap_or_else(|| {
+                crate::state::ProviderCapabilityRow {
                     provider: provider.to_string(),
                     plugins: false,
                     skills: false,
                     resolved: false,
-                });
-            }
-        }
-        capabilities
-    };
+                }
+            })
+        })
+        .collect::<Vec<_>>();
     let effective_provider = plugin_effective_provider(&capabilities, &selected_provider, &preferred_provider, &tab, &disabled);
     if cwd.is_empty() {
         if !plugin_server_cwd.is_empty() {
