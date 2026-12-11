@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -786,16 +786,24 @@ pub fn parse_codex_models_response(response: &Value) -> Vec<Value> {
     models
 }
 
-/// Discover the account-aware Codex catalog through the official app-server.
-/// The process is temporary and is killed after `model/list`; no credential
-/// file is opened or copied by Synara.
-pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
+fn codex_app_server_request(
+    cwd: &str,
+    method: &str,
+    params: &Value,
+    instance_id: Option<&str>,
+) -> Result<Value, WsErr> {
     let mut __cmd = crate::acp_runner::provider_process_command(&codex_binary());
     crate::provider_env::sanitize_provider_child(&mut __cmd);
-    crate::provider_instances::apply_instance_environment(&mut __cmd, "codex");
-    let mut child = __cmd
-        .arg("app-server")
-        .current_dir(if cwd.is_empty() { "/" } else { cwd })
+    crate::provider_instances::apply_instance_environment_for(&mut __cmd, "codex", instance_id);
+    let child_command = __cmd.arg("app-server");
+    if cwd.trim().is_empty() {
+        if let Ok(current_dir) = std::env::current_dir() {
+            child_command.current_dir(current_dir);
+        }
+    } else {
+        child_command.current_dir(cwd);
+    }
+    let mut child = child_command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -834,9 +842,10 @@ pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
     let deadline = std::time::Duration::from_secs(20);
     let started = std::time::Instant::now();
     let mut initialized = false;
-    let mut models_response = None;
-    let mut sent_model_list = false;
-    while started.elapsed() < deadline && models_response.is_none() {
+    let mut response = None;
+    let mut sent_request = false;
+    let mut stdout_closed = false;
+    while started.elapsed() < deadline && response.is_none() {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(value) => {
                 if value.get("id").and_then(Value::as_i64) == Some(1) {
@@ -849,29 +858,230 @@ pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
                     write_json_line(&mut stdin, &json!({"jsonrpc":"2.0","method":"initialized"}))?;
                     write_json_line(
                         &mut stdin,
-                        &json!({"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}),
+                        &json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
                     )?;
-                    sent_model_list = true;
+                    sent_request = true;
                 } else if initialized
-                    && sent_model_list
+                    && sent_request
                     && value.get("id").and_then(Value::as_i64) == Some(2)
                 {
-                    models_response = Some(value);
+                    response = Some(value);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                stdout_closed = true;
+                break;
+            }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    let response = models_response.ok_or_else(|| err("codex model/list timed out"))?;
+    let response = response.ok_or_else(|| {
+        if stdout_closed {
+            err(format!("codex app-server exited before {method} completed"))
+        } else {
+            err(format!("codex {method} timed out"))
+        }
+    })?;
     if let Some(error) = response.get("error") {
-        return Err(err(format!("codex model/list failed: {error}")));
+        return Err(err(format!("codex {method} failed: {error}")));
     }
+    Ok(response)
+}
+
+/// Discover the account-aware Codex catalog through the official app-server.
+/// The process is temporary and is killed after `model/list`; no credential
+/// file is opened or copied by Synara.
+pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
+    let response = codex_app_server_request(cwd, "model/list", &json!({}), None)?;
     Ok(parse_codex_models_response(
         response.get("result").unwrap_or(&Value::Null),
     ))
+}
+
+fn trimmed_field(record: &Value, key: &str) -> Option<String> {
+    record
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn trimmed_string_array(record: &Value, key: &str) -> Vec<String> {
+    record
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_codex_plugin_interface(value: Option<&Value>) -> Option<Value> {
+    let record = value?.as_object()?;
+    let record_value = Value::Object(record.clone());
+    let mut out = serde_json::Map::new();
+    for key in [
+        "displayName",
+        "shortDescription",
+        "longDescription",
+        "developerName",
+        "category",
+        "websiteUrl",
+        "privacyPolicyUrl",
+        "termsOfServiceUrl",
+        "brandColor",
+        "composerIcon",
+        "logo",
+    ] {
+        if let Some(value) = trimmed_field(&record_value, key) {
+            out.insert(key.to_string(), json!(value));
+        }
+    }
+    for key in ["capabilities", "defaultPrompt", "screenshots"] {
+        let values = trimmed_string_array(&record_value, key);
+        if !values.is_empty() {
+            out.insert(key.to_string(), json!(values));
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn parse_codex_plugin_summary(plugin: &Value) -> Option<Value> {
+    let record = plugin.as_object()?;
+    let record_value = Value::Object(record.clone());
+    let id = trimmed_field(&record_value, "id")?;
+    let name = trimmed_field(&record_value, "name")?;
+    let source_path = record
+        .get("source")
+        .and_then(|source| trimmed_field(source, "path"))?;
+    let install_policy = trimmed_field(&record_value, "installPolicy")?;
+    let auth_policy = trimmed_field(&record_value, "authPolicy")?;
+    if !matches!(
+        install_policy.as_str(),
+        "NOT_AVAILABLE" | "AVAILABLE" | "INSTALLED_BY_DEFAULT"
+    ) || !matches!(auth_policy.as_str(), "ON_INSTALL" | "ON_USE")
+    {
+        return None;
+    }
+    let mut out = json!({
+        "id": id,
+        "name": name,
+        "source": {"type": "local", "path": source_path},
+        "installed": record.get("installed").and_then(Value::as_bool).unwrap_or(false),
+        "enabled": record.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "installPolicy": install_policy,
+        "authPolicy": auth_policy,
+    });
+    if let Some(interface) = parse_codex_plugin_interface(record.get("interface")) {
+        out["interface"] = interface;
+    }
+    Some(out)
+}
+
+fn parse_codex_plugin_list_response(response: &Value) -> Value {
+    let result = response
+        .get("result")
+        .filter(|value| value.is_object())
+        .unwrap_or(response);
+    let marketplaces = result
+        .get("marketplaces")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|marketplace| {
+                    let name = trimmed_field(marketplace, "name")?;
+                    let path = trimmed_field(marketplace, "path")?;
+                    let plugins = marketplace
+                        .get("plugins")
+                        .and_then(Value::as_array)
+                        .map(|plugins| {
+                            plugins
+                                .iter()
+                                .filter_map(parse_codex_plugin_summary)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let mut out = json!({
+                        "name": name,
+                        "path": path,
+                        "plugins": plugins,
+                    });
+                    if let Some(display_name) = marketplace
+                        .get("interface")
+                        .and_then(|interface| trimmed_field(interface, "displayName"))
+                    {
+                        out["interface"] = json!({"displayName": display_name});
+                    }
+                    Some(out)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let marketplace_load_errors = result
+        .get("marketplaceLoadErrors")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|error| {
+                    Some(json!({
+                        "marketplacePath": trimmed_field(error, "marketplacePath")?,
+                        "message": trimmed_field(error, "message")?,
+                    }))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let featured_plugin_ids = result
+        .get("featuredPluginIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "marketplaces": marketplaces,
+        "marketplaceLoadErrors": marketplace_load_errors,
+        "remoteSyncError": trimmed_field(result, "remoteSyncError").map_or(Value::Null, Value::String),
+        "featuredPluginIds": featured_plugin_ids,
+        "source": "codex-app-server",
+        "cached": false,
+    })
+}
+
+/// Discover Codex plugin marketplaces through a temporary official app-server.
+/// Like upstream, the request is account-aware because the official binary reads
+/// its own credentials; Synara never opens or copies those credential files.
+pub fn discover_plugins(
+    cwd: &str,
+    instance_id: Option<&str>,
+    force_remote_sync: bool,
+) -> Result<Value, WsErr> {
+    let mut params = json!({});
+    if !cwd.trim().is_empty() {
+        params["cwds"] = json!([cwd]);
+    }
+    if force_remote_sync {
+        params["forceRemoteSync"] = json!(true);
+    }
+    let response = codex_app_server_request(cwd, "plugin/list", &params, instance_id)?;
+    Ok(parse_codex_plugin_list_response(&response))
 }
 
 fn codex_launch_key(
@@ -1822,6 +2032,196 @@ fn event_thread_id(v: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn parses_plugin_list_response_metadata() {
+        let parsed = super::parse_codex_plugin_list_response(&json!({
+            "result": {
+                "marketplaces": [{
+                    "name": " openai-curated ",
+                    "path": "/Users/test/.agents/plugins/marketplace.json",
+                    "interface": {"displayName": " OpenAI Curated "},
+                    "plugins": [{
+                        "id": "plugin/github",
+                        "name": "github",
+                        "source": {"path": "/Users/test/.codex/plugins/cache/openai-curated/github"},
+                        "installed": true,
+                        "enabled": true,
+                        "installPolicy": "INSTALLED_BY_DEFAULT",
+                        "authPolicy": "ON_USE",
+                        "interface": {
+                            "displayName": "GitHub",
+                            "shortDescription": "Inspect repositories and pull requests",
+                            "capabilities": ["pull_requests", "issues", " "],
+                            "defaultPrompt": ["Help with repository tasks"],
+                            "websiteUrl": "https://github.com",
+                            "brandColor": "#24292f",
+                            "composerIcon": "github",
+                            "logo": "https://example.com/github-logo.png",
+                            "screenshots": ["https://example.com/github.png"]
+                        }
+                    }, {
+                        "id": "plugin/broken",
+                        "name": "broken",
+                        "source": {"path": "/broken"},
+                        "installPolicy": "UNKNOWN",
+                        "authPolicy": "ON_USE"
+                    }]
+                }],
+                "marketplaceLoadErrors": [{
+                    "marketplacePath": "/broken/marketplace.json",
+                    "message": "Invalid marketplace manifest"
+                }],
+                "featuredPluginIds": ["plugin/github", " "],
+                "remoteSyncError": " Remote sync unavailable "
+            }
+        }));
+        assert_eq!(parsed["source"], "codex-app-server");
+        assert_eq!(parsed["cached"], false);
+        assert_eq!(parsed["remoteSyncError"], "Remote sync unavailable");
+        assert_eq!(parsed["featuredPluginIds"], json!(["plugin/github"]));
+        assert_eq!(parsed["marketplaceLoadErrors"][0]["marketplacePath"], "/broken/marketplace.json");
+        let marketplace = &parsed["marketplaces"][0];
+        assert_eq!(marketplace["name"], "openai-curated");
+        assert_eq!(marketplace["interface"]["displayName"], "OpenAI Curated");
+        assert_eq!(marketplace["plugins"].as_array().expect("plugins").len(), 1);
+        let plugin = &marketplace["plugins"][0];
+        assert_eq!(plugin["source"]["type"], "local");
+        assert_eq!(plugin["interface"]["logo"], "https://example.com/github-logo.png");
+        assert_eq!(plugin["interface"]["composerIcon"], "github");
+        assert_eq!(plugin["interface"]["capabilities"], json!(["pull_requests", "issues"]));
+    }
+
+    #[test]
+    fn discovers_plugins_through_app_server_jsonrpc() {
+        let python = ["python3", "python"].into_iter().find(|binary| {
+            std::process::Command::new(binary)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        });
+        let Some(python) = python else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-codex-plugin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(unique);
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let capture = home.join("plugin-list-params.json");
+        let fake = home.join("fake-codex.py");
+        let capture_literal = serde_json::to_string(&capture.to_string_lossy()).unwrap();
+        let script = r#"import json, sys
+
+CAPTURE = __CAPTURE__
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "fake"}})
+    elif method == "plugin/list" and rid is not None:
+        with open(CAPTURE, "w", encoding="utf-8") as fh:
+            json.dump(msg.get("params", {}), fh)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "marketplaces": [{
+                "name": "openai-curated",
+                "path": "/plugins/marketplace.json",
+                "plugins": [{
+                    "id": "plugin/github",
+                    "name": "github",
+                    "source": {"path": "/plugins/github"},
+                    "installed": True,
+                    "enabled": True,
+                    "installPolicy": "INSTALLED_BY_DEFAULT",
+                    "authPolicy": "ON_USE",
+                    "interface": {
+                        "displayName": "GitHub",
+                        "logo": "https://example.com/github-logo.png",
+                        "composerIcon": "github"
+                    }
+                }]
+            }],
+            "marketplaceLoadErrors": [],
+            "featuredPluginIds": []
+        }})
+"#.replace("__CAPTURE__", &capture_literal);
+        std::fs::write(&fake, script).unwrap();
+        #[cfg(windows)]
+        let launcher = {
+            let launcher = home.join("fake-codex.cmd");
+            std::fs::write(
+                &launcher,
+                format!("@echo off\r\n\"{python}\" \"{}\" %*\r\n", fake.display()),
+            )
+            .unwrap();
+            launcher
+        };
+        #[cfg(not(windows))]
+        let launcher = {
+            use std::os::unix::fs::PermissionsExt;
+            let launcher = home.join("fake-codex");
+            std::fs::write(
+                &launcher,
+                format!("#!/bin/sh\nexec \"{python}\" \"{}\" \"$@\"\n", fake.display()),
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&launcher).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&launcher, permissions).unwrap();
+            launcher
+        };
+        let previous_cli = std::env::var_os("SYNARA_CODEX_CLI");
+        unsafe {
+            std::env::set_var("SYNARA_CODEX_CLI", &launcher);
+        }
+        let result = super::discover_plugins(&work.to_string_lossy(), None, true);
+        unsafe {
+            match previous_cli {
+                Some(value) => std::env::set_var("SYNARA_CODEX_CLI", value),
+                None => std::env::remove_var("SYNARA_CODEX_CLI"),
+            }
+        }
+        let result = result.expect("plugin/list should complete");
+        assert_eq!(result["source"], "codex-app-server");
+        assert_eq!(
+            result["marketplaces"][0]["plugins"][0]["interface"]["logo"],
+            "https://example.com/github-logo.png"
+        );
+        let params: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&capture).expect("plugin/list params captured"),
+        )
+        .unwrap();
+        assert_eq!(params["cwds"][0], work.to_string_lossy().to_string());
+        assert_eq!(params["forceRemoteSync"], true);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// End-to-end verification of codex multi-agent mirroring: a fake `codex`
     /// app-server speaks just enough JSON-RPC to emit subAgentActivity items;
     /// the runner must mirror the subagent into a native child thread named

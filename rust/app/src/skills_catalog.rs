@@ -1135,6 +1135,16 @@ fn list_plugins(payload: &Value) -> Result<Value, WsErr> {
     if !provider_enabled(payload)? {
         return Ok(empty("disabled"));
     }
+    if provider == "codex" {
+        return crate::codex_runner::discover_plugins(
+            payload.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
+            payload.get("instanceId").and_then(|v| v.as_str()),
+            payload
+                .get("forceRemoteSync")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        );
+    }
     if provider != "droid" {
         return Ok(empty("unsupported"));
     }
