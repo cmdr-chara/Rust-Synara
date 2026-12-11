@@ -8098,6 +8098,7 @@ fn archived_subtree_delete_order(threads: &[state::ThreadRow], root: &str) -> Ve
 }
 
 fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
+    let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     let archived_ids: std::collections::HashSet<&str> = s
         .threads
         .iter()
@@ -8140,7 +8141,7 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                     .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
             )
             .child(set_subhead("Automatic archiving", k))
-            .child(set_card("sb-archive-auto", k, vec![
+            .child(set_card("sb-archive-auto", k, density_scale, vec![
                 set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, &s.settings_toggles),
             ]))
             .into();
@@ -8305,17 +8306,17 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                     .into(),
             );
         }
-        out = out.child(set_card(&format!("sb-archive-list-{project_id}"), k, cards));
+        out = out.child(set_card(&format!("sb-archive-list-{project_id}"), k, density_scale, cards));
     }
 
     out.child(set_subhead("Automatic archiving", k))
-        .child(set_card("sb-archive-auto", k, vec![
+        .child(set_card("sb-archive-auto", k, density_scale, vec![
             set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, &s.settings_toggles),
         ]))
         .into()
 }
 
-fn set_card(key: &str, k: &Kit, children: Vec<El>) -> El {
+fn set_card(key: &str, k: &Kit, density_scale: f32, children: Vec<El>) -> El {
     // Electron SETTINGS_CARD_CLASS_NAME + SETTINGS_STACKED_ROWS_DIVIDER_CLASS_NAME:
     // rounded-xl (12px), 1px border, soft fill, and 1px hairline dividers between rows.
     let mut c = col().key(key.to_string())
@@ -8337,7 +8338,7 @@ fn set_card(key: &str, k: &Kit, children: Vec<El>) -> El {
             el().key(format!("{key}-row-{idx}"))
                 .w_full()
                 .px(14.0)
-                .py(10.0)
+                .py(10.0 * density_scale)
                 .child(ch),
         );
     }
@@ -8653,10 +8654,10 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_appearance_bg_intensity: u8, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+    let density_scale = crate::type_scale::ui_density_scale(s_appearance_density);
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
-            let density_scale = crate::type_scale::ui_density_scale(s_appearance_density);
             let card = |key: &str, children: Vec<El>| -> El {
                 let mut c = col().key(key.to_string())
                     .w_full()
@@ -9170,26 +9171,26 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 }),
                         ),
                 )
-                .child(set_card("sb-providers-card", k, vec![listc.into()]))
+                .child(set_card("sb-providers-card", k, density_scale, vec![listc.into()]))
                 .into()
         }
         "general" => col().key("sb-general")
             .gap(4.0)
             .child(set_subhead("New chats", k))
-            .child(set_card("sb-gen-newchats", k, vec![
+            .child(set_card("sb-gen-newchats", k, density_scale, vec![
                 set_row_control("Agent and account", "New chats start on this account until you pick another in the model picker. After that they reuse your most recent choice.", "Codex", k),
                 set_row_control("New threads", "Pick the default workspace mode for newly created draft threads.", "Local", k),
             ]))
             .child(set_subhead("Power", k))
-            .child(set_card("sb-gen-power", k, vec![
+            .child(set_card("sb-gen-power", k, density_scale, vec![
                 set_row_segmented_with_status("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", Some("Off · Idle"), &["On", "Agent", "Off"], 2, k),
             ]))
             .child(set_subhead("Time", k))
-            .child(set_card("sb-gen-time", k, vec![
+            .child(set_card("sb-gen-time", k, density_scale, vec![
                 set_row_control("Time format", "System default follows your browser or OS clock preference.", "System default", k),
             ]))
             .child(set_subhead("Getting started", k))
-            .child(set_card("sb-gen-start", k, vec![
+            .child(set_card("sb-gen-start", k, density_scale, vec![
                 set_row_action("Welcome tour", "Replay the first-run setup: agents, account, iPhone pairing, and first project.", "Open welcome tour", k, |s| { s.onboarding_step = 0; }),
                 set_row_action("App tour", "See where Activity, Tasks, Inbox, and Code review live.", "Replay tour", k, |s| { s.surface = "chat".into(); s.tour_step = 0; }),
             ]))
@@ -9197,20 +9198,20 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "notifications" => col().key("sb-notifications")
             .gap(4.0)
             .child(set_subhead("Activity alerts", k))
-            .child(set_card("sb-notif-activity", k, vec![
+            .child(set_card("sb-notif-activity", k, density_scale, vec![
                 set_tog("notif-toast", "Activity toasts", "Show an in-app toast when a chat or managed terminal agent finishes or needs input.", k, toggles),
                 set_tog("notif-desktop", "Desktop notifications", "Show an OS notification when a chat or managed terminal agent finishes or needs input while the app is in the background. Allow browser notifications to get alerts when chats or terminal agents finish or need input in the background.", k, toggles),
                 set_tog("notif-subagents", "Wait for subagents", "Alert once the agent and all of its background subagents have finished. Turn this off to be alerted each time the agent or one of its subagents stops.", k, toggles),
             ]))
             .child(set_subhead("Sounds", k))
-            .child(set_card("sb-notif-sounds", k, vec![
+            .child(set_card("sb-notif-sounds", k, density_scale, vec![
                 set_tog("notif-appsnap-sound", "AppSnap capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
             ]))
             .into(),
         "chats" => col().key("sb-chats")
             .gap(4.0)
             .child(set_subhead("Conversation", k))
-            .child(set_card("sb-chats-conv", k, vec![
+            .child(set_card("sb-chats-conv", k, density_scale, vec![
                 set_row_segmented("Follow-up behavior", "Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message.", &["Queue", "Steer"], 0, k),
                 set_row_segmented("Side chat expiry", "Expire a side chat after it sits idle, unviewed and not running, for this long. Expired side chats are read-only and unload their provider session.", &["1 hour", "24 hours", "Never"], 2, k),
                 set_row_control("Max title words", "Auto-generated thread titles use at most this many words. Titles you set yourself are not changed.", "6 words", k),
@@ -9221,12 +9222,12 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 set_tog("chats-suggestions", "Show suggestions", "After a reply finishes, show a predicted next message in the empty composer. Press Tab to insert it as a draft you can edit before sending.", k, toggles),
             ]))
             .child(set_subhead("Composer", k))
-            .child(set_card("sb-chats-composer", k, vec![
+            .child(set_card("sb-chats-composer", k, density_scale, vec![
                 set_tog("chats-effort-slider", "Show effort slider in the composer", "Show effort as a slider at the bottom of the composer's model picker, with fast mode and reset controls.", k, toggles),
                 set_tog("chats-effort-bars", "Show effort bars in the composer", "Show reasoning effort as bars next to the model. Scroll over them or click a bar to change it.", k, toggles),
             ]))
             .child(set_subhead("Safety confirmations", k))
-            .child(set_card("sb-chats-safety", k, vec![
+            .child(set_card("sb-chats-safety", k, density_scale, vec![
                 set_tog("chats-confirm-archive", "Confirm thread archive", "Ask before archiving a thread.", k, toggles),
                 set_tog("chats-confirm-delete", "Confirm thread deletion", "Ask before deleting a thread and its chat history.", k, toggles),
                 set_tog("chats-confirm-terminal", "Confirm terminal tab close", "Ask before closing a terminal tab and clearing its history.", k, toggles),
@@ -9248,7 +9249,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
                     .child(text("Search shortcuts".to_string()).font(type_::LABEL).color(k.c.text_faint)),
             )
-            .child(set_card("sb-kb-main", k, vec![
+            .child(set_card("sb-kb-main", k, density_scale, vec![
                 set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", platform_shortcut_label("\u{2318}B", "Ctrl+B"), k),
                 set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", platform_shortcut_label("\u{21e7}\u{2318}O", "Ctrl+Shift+O"), k),
                 set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", platform_shortcut_label("\u{2318}K", "Ctrl+K"), k),
@@ -9285,7 +9286,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     ),
             )
             .child(set_subhead("Sidebar · up to 4 accounts", k))
-            .child(set_card("sb-usage-providers", k, vec![
+            .child(set_card("sb-usage-providers", k, density_scale, vec![
                 set_tog_slim("usage-side-codex", "Codex", "codex", k, toggles),
                 set_tog_slim("usage-side-claude", "Claude", "claude", k, toggles),
                 set_tog_slim("usage-side-cursor", "Cursor", "cursor", k, toggles),
@@ -9297,19 +9298,19 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 set_tog_slim("usage-side-devin", "Devin", "devin", k, toggles),
             ]))
             .child(set_subhead("Usage popovers", k))
-            .child(set_card("sb-usage-popovers", k, vec![
+            .child(set_card("sb-usage-popovers", k, density_scale, vec![
                 set_tog("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", k, toggles),
                 set_tog("usage-details-default", "Show details by default", "Show usage details by default in usage popovers.", k, toggles),
                 set_tog("usage-banked-resets", "Show banked resets", "Show banked resets in usage popovers.", k, toggles),
                 set_tog("usage-credits-totals", "Show credits and token totals", "Show credits and token totals in usage popovers.", k, toggles),
             ]))
             .child(set_subhead("Ring", k))
-            .child(set_card("sb-usage-sidebar", k, vec![
+            .child(set_card("sb-usage-sidebar", k, density_scale, vec![
                 set_row_segmented("Sidebar usage rings", "Show both limits as two rings, or a single ring for one of them.", &["Both", "5h", "Weekly"], 0, k),
                 set_tog("usage-sidebar-bottom", "Show usage at the bottom of the sidebar", "Show usage at the bottom of the sidebar.", k, toggles),
             ]))
             .child(set_subhead("When you hit a limit", k))
-            .child(set_card("sb-usage-limits", k, vec![
+            .child(set_card("sb-usage-limits", k, density_scale, vec![
                 set_tog("usage-rate-warnings", "Rate limit warnings", "Warn when a provider reports that you are close to a rate limit.", k, toggles),
                 settings_caption("No usage data reported yet.", k),
             ]))
@@ -9435,12 +9436,12 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .color(k.c.text_muted),
                 ),
             ]);
-            let org_card = set_card("sb-layout-org", k, vec![
+            let org_card = set_card("sb-layout-org", k, density_scale, vec![
                 set_row_control("Project order", "Controls how projects are arranged in the main sidebar.", "Manual order", k),
                 set_row_control("Thread order", "Controls how threads are arranged inside each project in the main sidebar.", "Recently active", k),
                 set_tog("layout-working-top", "Working and unread on top", "With Recently active order, move working and unread threads above the rest. The list holds still while your pointer is over it.", k, toggles),
             ]);
-            let sect_card = set_card("sb-layout-sect", k, vec![
+            let sect_card = set_card("sb-layout-sect", k, density_scale, vec![
                 set_tog("layout-sect-chats", "Chats", "Show the standalone Chats list in the sidebar footer (chats not tied to a project).", k, toggles),
                 set_tog("layout-sect-hubs", "Hubs", "Show the Hubs tab in the sidebar switcher.", k, toggles),
                 set_tog("layout-sect-automation", "Automation runs", "Show the thread each standalone automation run creates. Runs stay listed on the automation's page either way; threads owned by dedicated or heartbeat automations always stay visible.", k, toggles),
@@ -9461,7 +9462,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
 "connectors" => col().key("sb-connectors")
             .gap(4.0)
             .child(set_subhead("Connectors", k))
-            .child(set_card("sb-conn-main", k, vec![
+            .child(set_card("sb-conn-main", k, density_scale, vec![
                 settings_row("Search connectors", "", k),
                 settings_row("Add custom", "Add", k),
                 settings_caption("Agents in new chats can use the services you connect here. Popular connectors are suggested below; use Add custom for any MCP server URL.", k),
@@ -9473,7 +9474,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "devices" => col().key("sb-devices")
             .gap(4.0)
             .child(set_subhead("Connections", k))
-            .child(set_card("sb-devices-main", k, vec![
+            .child(set_card("sb-devices-main", k, density_scale, vec![
                 settings_row("Unavailable in this build", "", k),
                 settings_caption("Remote connections require the Node 24 server runtime.", k),
             ]))
@@ -9498,7 +9499,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             col().key("sb-computer")
                 .gap(4.0)
                 .child(set_subhead("Browser runtime (Ego Lite & Obscura)", k))
-                .child(set_card("sb-computer-browser", k, vec![
+                .child(set_card("sb-computer-browser", k, density_scale, vec![
                     settings_row("Exposed browser (dock / sidebar)", if cdp_ok { "Ego Lite (Chrome CDP)" } else { "WKWebView (fallback)" }, k),
                     settings_row("Headless agent browser", if cdp_ok { "Obscura (headless CDP)" } else { "Chrome not found" }, k),
                     settings_row("Fallback engine", "WKWebView (native macOS)", k),
@@ -9506,7 +9507,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     settings_caption("Ego Lite is exposed in the sidebar/dock for interactive browsing, Obscura runs headless for agent automation, and WKWebView is used automatically as fallback.", k),
                 ]))
                 .child(set_subhead("Computer control", k))
-                .child(set_card("sb-computer-main", k, vec![
+                .child(set_card("sb-computer-main", k, density_scale, vec![
                     set_tog("computer-preview", "Live preview", "Show the live preview the first time an agent acts on the desktop.", k, toggles),
                     settings_row("Cursor colors", "#rrggbb", k),
                     settings_caption("The agent pointer follows your theme accent by default. Custom colors override it per cursor role.", k),
@@ -9514,7 +9515,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
                 ]))
                 .child(set_subhead("Desktop abilities", k))
-                .child(set_card("sb-computer-abilities", k, vec![
+                .child(set_card("sb-computer-abilities", k, density_scale, vec![
                     settings_row("Screen capture", "Checking\u{2026}", k),
                     settings_row("Accessibility", "Checking\u{2026}", k),
                     settings_caption("The agent can act on the desktop but cannot see it until screen capture is allowed in System Settings.", k),
@@ -9524,7 +9525,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "integrations" => col().key("sb-integrations")
             .gap(4.0)
             .child(set_subhead("Connect a coding agent", k))
-            .child(set_card("sb-int-main", k, vec![
+            .child(set_card("sb-int-main", k, density_scale, vec![
                 settings_row("Access all of Synara", "", k),
                 settings_caption("The agent can discover and work in every project, including creating and following Synara tasks.", k),
                 settings_row("1. Give your agent this prompt", "Copy", k),
@@ -9535,7 +9536,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("The connection lasts 30 days and can be revoked at any time.", k),
             ]))
             .child(set_subhead("Connected agents", k))
-            .child(set_card("sb-int-agents", k, vec![
+            .child(set_card("sb-int-agents", k, density_scale, vec![
                 settings_row("No connected agents", "", k),
                 settings_caption("Agents you connect appear here with their connection status and expiry.", k),
             ]))
@@ -9543,7 +9544,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "appsnap" => col().key("sb-appsnap")
             .gap(4.0)
             .child(set_subhead("AppSnap", k))
-            .child(set_card("sb-appsnap-main", k, vec![
+            .child(set_card("sb-appsnap-main", k, density_scale, vec![
                 set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
                 settings_row("Capture shortcut", platform_shortcut_label("\u{21e7}\u{2318}S", "Ctrl+Shift+S"), k),
                 settings_row("Screen recording", "Permission granted", k),
@@ -9557,12 +9558,12 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "profile" => col().key("sb-profile")
             .gap(4.0)
             .child(set_subhead("Synara account", k))
-            .child(set_card("sb-profile-account", k, vec![
+            .child(set_card("sb-profile-account", k, density_scale, vec![
                 settings_row("Account", "Not signed in", k),
                 settings_caption("Sign in to sync your profile and share your stats.", k),
             ]))
             .child(set_subhead("Activity insights", k))
-            .child(set_card("sb-profile-stats", k, vec![
+            .child(set_card("sb-profile-stats", k, density_scale, vec![
                 settings_row("Lifetime tokens", "\u{2014}", k),
                 settings_row("Total prompts", "\u{2014}", k),
                 settings_row("Current streak", "\u{2014}", k),
@@ -9577,13 +9578,13 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "accounts" => col().key("sb-accounts")
             .gap(4.0)
             .child(set_subhead("Accounts", k))
-            .child(set_card("sb-accounts-main", k, vec![
+            .child(set_card("sb-accounts-main", k, density_scale, vec![
                 settings_row("Command Code", "Connected", k),
                 settings_row("Codex", "Not installed", k),
                 settings_row("Claude", "Not installed", k),
                 settings_caption("Enable an agent under Providers to add its accounts. Not installed agents can be installed under Providers to add their accounts.", k),
             ]))
-            .child(set_card("sb-accounts-footnote", k, vec![
+            .child(set_card("sb-accounts-footnote", k, density_scale, vec![
                 settings_caption("A chat stays on the account it started with. Pick the account for a new chat in the model picker.", k),
             ]))
             .into(),
@@ -9598,17 +9599,17 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             col().key("sb-models-wrap")
                 .gap(4.0)
                 .child(set_subhead("Generation defaults", k))
-                .child(set_card("sb-models-gen", k, vec![
+                .child(set_card("sb-models-gen", k, density_scale, vec![
                     set_row_control("Source control writing style", "In each project, matches recent change descriptions and change request titles.", "Repository conventions", k),
                     set_tog("models-attribution", "Add Synara attribution", "Adds a \"Created with Synara\" link to the end of pull request descriptions that Synara creates. Commits and branch names are never changed.", k, toggles),
                     set_row_control("Git writing model", "Used for generated commit messages, PR titles, and branch names.", "GPT-6 Luna", k),
                 ]))
                 .child(set_subhead("Custom models", k))
-                .child(set_card("sb-models-custom", k, vec![
+                .child(set_card("sb-models-custom", k, density_scale, vec![
                     set_row_control("Saved model slugs", "Add custom model slugs for supported providers.", "+ Add", k),
                 ]))
                 .child(set_subhead("Available models", k))
-                .child(set_card("sb-models-card", k, rows))
+                .child(set_card("sb-models-card", k, density_scale, rows))
                 .into()
         }
         "skills" => {
@@ -9616,7 +9617,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             col().key("sb-skills")
                 .gap(4.0)
                 .child(set_subhead("Portable skills & plugins", k))
-                .child(set_card("sb-skills-folder", k, vec![
+                .child(set_card("sb-skills-folder", k, density_scale, vec![
                     settings_row("Synara skills folder", &format!("{inst_count} installed"), k),
                     settings_caption("Skills placed here are available on every provider. When a provider already ships its own copy of a skill, that copy is used, otherwise Synara's copy is the fallback.", k),
                     row().key("sb-skills-browse-row")
@@ -9644,7 +9645,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .into(),
                 ]))
                 .child(set_subhead("Skills", k))
-                .child(set_card("sb-skills-list", k, vec![
+                .child(set_card("sb-skills-list", k, density_scale, vec![
                     settings_row("Active skills & plugins", &format!("{inst_count} enabled"), k),
                     settings_caption("Add a skill folder containing a SKILL.md to the Synara skills folder above, or install skills for any supported provider.", k),
                 ]))
@@ -9653,7 +9654,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "privacy" => col().key("sb-privacy")
             .gap(4.0)
             .child(set_subhead("Privacy", k))
-            .child(set_card("sb-privacy-main", k, vec![
+            .child(set_card("sb-privacy-main", k, density_scale, vec![
                 set_tog("privacy-error-reports", "Share error reports", "Send anonymized crash and error reports to help fix bugs. Never includes chat content, prompts, file contents or credentials.", k, toggles),
                 set_tog("privacy-usage-stats", "Share usage statistics", "Send anonymized product usage statistics. Never includes chat content, prompts, file contents or credentials.", k, toggles),
             ]))
@@ -9661,20 +9662,20 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "advanced" => col().key("sb-advanced")
             .gap(4.0)
             .child(set_subhead("Developer tools", k))
-            .child(set_card("sb-adv-dev", k, vec![
+            .child(set_card("sb-adv-dev", k, density_scale, vec![
                 settings_row("Keybindings file", "Open", k),
                 settings_caption("Open the persisted keybindings.json file to edit advanced bindings directly. Opens in your preferred editor.", k),
                 settings_row("Version", "View release history", k),
                 settings_caption("A running log of every update, newest first.", k),
             ]))
             .child(set_subhead("Recovery tools", k))
-            .child(set_card("sb-adv-recovery", k, vec![
+            .child(set_card("sb-adv-recovery", k, density_scale, vec![
                 settings_row("Repair local state", "Repair", k),
                 settings_caption("Rebuild local project indexes without clearing existing chats when the local state looks inconsistent.", k),
                 settings_row("Restore defaults", "Restore", k),
             ]))
             .child(set_subhead("Session", k))
-            .child(set_card("sb-adv-session", k, vec![
+            .child(set_card("sb-adv-session", k, density_scale, vec![
                 settings_row("Sign out", "Sign out", k),
                 settings_caption("Revoke this browser session and close every live Synara connection it owns.", k),
             ]))
@@ -9682,7 +9683,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "worktrees" => col().key("sb-worktrees")
             .gap(4.0)
             .child(set_subhead("Conversations", k))
-            .child(set_card("sb-wt-conv", k, vec![
+            .child(set_card("sb-wt-conv", k, density_scale, vec![
                 set_tog("wt-delete-on-archive", "Delete worktree on archive", "After Archive's Undo period, remove a clean worktree only if the task has stopped and no other task uses it. Its branch remains available for recovery.", k, toggles),
                 set_tog("wt-shared-checkout", "Use the shared local checkout", "Share dependencies and build outputs across worktrees of the same project instead of copying them into each one.", k, toggles),
                 settings_row("Shared credential directory", "Optional", k),
@@ -10195,6 +10196,7 @@ pub(crate) fn format_minor_price(amount_minor: i64, currency: &str) -> String {
 }
 
 fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
+    let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     let signed_in = !s.account_state.is_empty() && s.account_state != "signed-out";
     let mut plan_rows: Vec<El> = vec![
         settings_caption(
@@ -10394,13 +10396,13 @@ fn settings_alto_body(s: &ShellState, k: &Kit) -> El {
     col().key("sb-alto")
         .gap(8.0)
         .child(set_subhead("Synara Alto (Pro)", k))
-        .child(set_card("sb-alto-intro", k, plan_rows))
-        .child(set_card("sb-alto-features", k, vec![
+        .child(set_card("sb-alto-intro", k, density_scale, plan_rows))
+        .child(set_card("sb-alto-features", k, density_scale, vec![
             settings_row("Synara Design", "Visual canvas & design pages beside your chat", k),
             settings_row("Remote & Devices", "Control agents from any computer or phone", k),
             settings_row("Hubs", "Coordinated multi-repo workspaces", k),
         ]))
-        .child(set_card("sb-alto-action", k, vec![cta_row]))
+        .child(set_card("sb-alto-action", k, density_scale, vec![cta_row]))
         .into()
 }
 
