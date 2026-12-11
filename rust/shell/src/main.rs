@@ -164,6 +164,7 @@ mod state {
         pub composer_thread_mode: String,
         pub plugins_tab: String,
         pub plugins_provider_filter: String,
+        pub plugin_provider_hover: String,
         pub plugins_search_input: rune::TextEdit,
         pub skills_search_input: rune::TextEdit,
         pub plugin_capabilities: Vec<ProviderCapabilityRow>,
@@ -460,11 +461,13 @@ mod state {
         pub runtime_mode: String,
     }
 
+    #[derive(Default)]
     pub struct ProjectRow {
         pub id: String,
         pub name: String,
         pub root: String,
         pub kind: String,
+        pub default_model_selection: Value,
     }
 
     #[derive(Clone)]
@@ -603,6 +606,7 @@ mod state {
                 composer_thread_mode: "worktree".into(),
                 plugins_tab: "plugins".into(),
                 plugins_provider_filter: "codex".into(),
+                plugin_provider_hover: String::new(),
                 plugins_search_input: rune::TextEdit::new(""),
                 skills_search_input: rune::TextEdit::new(""),
                 plugin_capabilities: Vec::new(),
@@ -1154,6 +1158,10 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("project")
                                 .to_string(),
+                            default_model_selection: r
+                                .get("defaultModelSelection")
+                                .cloned()
+                                .unwrap_or(Value::Null),
                         })
                     })
                     .collect()
@@ -6318,10 +6326,27 @@ fn design_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
 }
 
 fn plugin_library_preferred_provider(s: &ShellState) -> String {
-    s.selected_thread
+    let active_thread = s
+        .selected_thread
         .as_deref()
-        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id))
-        .and_then(|thread| thread.model_selection.get("provider").and_then(serde_json::Value::as_str))
+        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id));
+    if let Some(provider) = active_thread
+        .and_then(|thread| thread.model_selection.get("provider"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|provider| !provider.is_empty())
+    {
+        return provider.to_string();
+    }
+    let active_project = active_thread
+        .and_then(|thread| {
+            s.projects
+                .iter()
+                .find(|project| project.id == thread.project_id)
+        })
+        .or_else(|| s.projects.first());
+    active_project
+        .and_then(|project| project.default_model_selection.get("provider"))
+        .and_then(serde_json::Value::as_str)
         .filter(|provider| !provider.is_empty())
         .unwrap_or("codex")
         .to_string()
@@ -6534,11 +6559,11 @@ fn plugin_library_ranked<'a, T>(
 
 fn plugin_library_name_hue(name: &str) -> f32 {
     let mut hash = 0i32;
-    for byte in name.bytes() {
+    for unit in name.encode_utf16() {
         hash = hash
             .wrapping_shl(5)
             .wrapping_sub(hash)
-            .wrapping_add(byte as i32);
+            .wrapping_add(unit as i32);
     }
     (hash.unsigned_abs() % 360) as f32
 }
@@ -6654,9 +6679,9 @@ fn plugin_library_glyph_accent(key: String, icon: &'static rune::Icon, seed: &st
     } else {
         let accent_color = crate::theme::c(accent);
         (
-            accent_color.alpha(0.80),
-            accent_color.alpha(0.47),
-            accent_color.alpha(0.21),
+            accent_color.alpha(0xcc as f32 / 255.0),
+            accent_color.alpha(0x77 as f32 / 255.0),
+            accent_color.alpha(0x35 as f32 / 255.0),
         )
     };
     el().key(key)
@@ -6740,8 +6765,10 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
     let effective_provider = plugin_library_effective_provider(s);
     let provider_label = plugin_library_provider_label(&effective_provider);
     let supported = s.plugins_tab == "mods"
-        || s.plugins_loading
         || plugin_library_supports(s, &effective_provider, &s.plugins_tab);
+    let any_enabled_provider = plugin_library_provider_order()
+        .iter()
+        .any(|provider| !s.disabled_providers.iter().any(|disabled| disabled == provider));
 
     let mut tabs = row().key("plugins-tabs").gap(12.0).items_center();
     for (tab_id, tab_label) in [("plugins", "Plugins"), ("skills", "Skills"), ("mods", "Mods")] {
@@ -6782,8 +6809,18 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             continue;
         }
         let capability = plugin_library_capability(s, provider);
-        let disabled = capability.map(|row| !row.plugins && !row.skills).unwrap_or(false);
+        let disabled = capability.map(|row| !row.plugins && !row.skills).unwrap_or(true);
         let active = effective_provider == provider;
+        let hovered = s.plugin_provider_hover == provider;
+        let ink = if active {
+            k.c.bg_base
+        } else if disabled {
+            k.c.text_faint
+        } else if hovered {
+            k.c.text_base
+        } else {
+            k.c.text_muted
+        };
         let provider_value = provider.to_string();
         let label = plugin_library_provider_label(provider);
         let mut pill = row().key(format!("plugin-provider-{provider}"))
@@ -6794,25 +6831,36 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .gap(6.0)
             .items_center()
             .radius(9999.0)
+            .disabled(disabled)
             .opacity(if disabled { 0.35 } else { 1.0 })
             .fill(if active { k.c.text_base } else { Color::TRANSPARENT })
-            .child(rune::icon(plugin_library_provider_icon(provider), 14.0).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }))
-            .child(text(label).font(type_::LABEL_MEDIUM).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }));
+            .child(rune::icon(plugin_library_provider_icon(provider), 14.0).color(ink))
+            .child(text(label).font(type_::LABEL_MEDIUM).color(ink));
         if active {
             pill = pill.shadow(1.0, 2.0, Color::BLACK.alpha(0.05));
         }
         if !disabled {
-            pill = pill.hover_fill(if active { k.c.text_base } else { k.c.layer_02 }).on_press(move |s: &mut ShellState| {
-                s.plugins_provider_filter = provider_value.clone();
-                if let Some(cap) = plugin_library_capability(s, &provider_value) {
-                    if s.plugins_tab == "plugins" && !cap.plugins && cap.skills {
-                        s.plugins_tab = "skills".into();
-                    } else if s.plugins_tab == "skills" && !cap.skills && cap.plugins {
-                        s.plugins_tab = "plugins".into();
+            let hover_provider = provider_value.clone();
+            pill = pill
+                .hover_fill(if active { k.c.text_base } else { k.c.layer_02 })
+                .on_hover_change(move |s: &mut ShellState, inside, _tx| {
+                    if inside {
+                        s.plugin_provider_hover = hover_provider.clone();
+                    } else if s.plugin_provider_hover == hover_provider {
+                        s.plugin_provider_hover.clear();
                     }
-                }
-                crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
-            });
+                })
+                .on_press(move |s: &mut ShellState| {
+                    s.plugins_provider_filter = provider_value.clone();
+                    if let Some(cap) = plugin_library_capability(s, &provider_value) {
+                        if s.plugins_tab == "plugins" && !cap.plugins && cap.skills {
+                            s.plugins_tab = "skills".into();
+                        } else if s.plugins_tab == "skills" && !cap.skills && cap.plugins {
+                            s.plugins_tab = "plugins".into();
+                        }
+                    }
+                    crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
+                });
         }
         provider_pills = provider_pills.child(pill);
     }
@@ -6838,12 +6886,16 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                 ),
         );
 
+    let provider_in_enabled_order = plugin_library_provider_order()
+        .iter()
+        .any(|provider| *provider == effective_provider)
+        && !s.disabled_providers.iter().any(|provider| provider == &effective_provider);
     let hero = row().key("plugins-hero")
         .w_full()
         .py(40.0)
         .justify_center()
         .child(
-            text(if supported { format!("Make {provider_label} work your way") } else { "Plugins and skills".to_string() })
+            text(if provider_in_enabled_order { format!("Make {provider_label} work your way") } else { "Plugins and skills".to_string() })
                 .font(rune::TextStyle::new(28.0, 600.0))
                 .color(k.c.text_base),
         );
@@ -6854,6 +6906,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .label("Search plugins")
             .placeholder("Search plugins", k.c.text_faint)
             .grow(1.0)
+            .disabled(!any_enabled_provider)
             .on_edit(|s: &mut ShellState| &mut s.plugins_search_input)
     } else {
         rune::text_input(&s.skills_search_input, type_::LABEL)
@@ -6861,6 +6914,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .label("Search skills")
             .placeholder("Search skills", k.c.text_faint)
             .grow(1.0)
+            .disabled(!any_enabled_provider)
             .on_edit(|s: &mut ShellState| &mut s.skills_search_input)
     };
     let search = row().key("plugins-search-center")
@@ -6914,14 +6968,11 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         );
     }
 
-    let mut body = col().key("plugins-body").w_full().px(20.0).pb(40.0).gap(24.0);
+    let mut body = col().key("plugins-body").w_full().px(if win_w < 640.0 { 12.0 } else { 20.0 }).pb(40.0).gap(24.0);
     if s.plugins_tab == "mods" {
         body = body.child(crate::mods_ui::render_mods_catalog(s, k, &query));
     } else if !supported {
         let noun = if s.plugins_tab == "plugins" { "Plugins" } else { "Skills" };
-        let any_enabled_provider = plugin_library_provider_order()
-            .iter()
-            .any(|provider| !s.disabled_providers.iter().any(|disabled| disabled == provider));
         let (title, description) = if !any_enabled_provider {
             (
                 "No enabled providers".to_string(),
@@ -6935,10 +6986,6 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         };
         body = body.child(row().key("plugins-unsupported-center").w_full().justify_center().child(
             el().key("plugins-unsupported-width").w_full().max_w(672.0).child(plugin_library_empty(&title, &description, k)),
-        ));
-    } else if !s.plugins_error.is_empty() {
-        body = body.child(row().key("plugins-error-center").w_full().justify_center().child(
-            el().key("plugins-error-width").w_full().max_w(672.0).child(plugin_library_empty("Discovery failed", &s.plugins_error, k)),
         ));
     } else if s.plugins_loading && s.plugin_rows.is_empty() && s.skill_rows.is_empty() {
         let mut skeletons = col().key("plugin-skeletons").w_full().gap(4.0);
@@ -13664,7 +13711,7 @@ fn main() {
                 state::ModelOption { provider: "devin".into(), slug: "devin/swe-2.1".into(), name: "Devin SWE 2.1".into() },
             ];
             s.starred = vec!["opencode/deepseek-v4.1-flash".into(), "claude/claude-sonnet-4-6".into()];
-            s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into() }];
+            s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into(), ..Default::default() }];
             s.threads = vec![
                 state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, has_fork: false, has_handoff: false, has_pr: true, ..Default::default() },
                 state::ThreadRow { id: "t2".into(), title: "Benchmark ANSI cache".into(), project_id: "p1".into(), preview: "166 ns warm hit".into(), needs_you: false, needs_reason: String::new(), turn_status: "completed".into(), time_display: "14m".into(), provider: "claude".into(), pinned: false, has_worktree: false, has_fork: true, has_handoff: false, has_pr: false, ..Default::default() },
@@ -13775,6 +13822,7 @@ fn main() {
                 name: "synara".into(),
                 root: "/Users/devin/repos/Rust-Synara".into(),
                 kind: "project".into(),
+                ..Default::default()
             }];
             s.threads = vec![
                 state::ThreadRow {
@@ -13877,6 +13925,7 @@ fn main() {
                     name: "synara".into(),
                     root: "/Users/devin/repos/Rust-Synara".into(),
                     kind: "project".into(),
+                    ..Default::default()
                 }];
             }
         }

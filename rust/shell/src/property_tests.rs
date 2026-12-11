@@ -406,6 +406,7 @@ fn prop_motion_builders_and_headless_frame_layout() {
         name: "Rust-Synara".into(),
         root: "/tmp".into(),
         kind: "project".into(),
+        ..Default::default()
     }];
     s.threads = vec![crate::state::ThreadRow {
         id: "t1".into(),
@@ -491,6 +492,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
         name: "Rust-Synara".into(),
         root: "/tmp/repo".into(),
         kind: "project".into(),
+        ..Default::default()
     }];
     s.threads = vec![
         crate::state::ThreadRow {
@@ -717,6 +719,7 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
         name: "Rust-Synara".into(),
         root: env!("CARGO_MANIFEST_DIR").into(),
         kind: "git".into(),
+        ..Default::default()
     }];
     s.prompt = rune::TextEdit::new("inspect @Cargo");
     s.dock_panes = vec!["browser".into()];
@@ -807,6 +810,7 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
         name: "synara".into(),
         root: "/tmp/synara".into(),
         kind: "project".into(),
+        ..Default::default()
     });
     let mut rt = rune::Runtime::new(s, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
@@ -1306,4 +1310,27 @@ fn prop_account_menu_offers_upgrade_only_for_known_non_alto_plan() {
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(false, 1.0));
     rt.frame(0.0);
     assert!(rt.presented("account-usage-row").is_some());
+}
+
+#[test]
+fn plugin_library_project_default_provider_fallback() {
+    let mut s = crate::state::ShellState::default();
+    s.projects = vec![crate::state::ProjectRow {
+        id: "p1".into(),
+        default_model_selection: serde_json::json!({"provider": "droid"}),
+        ..Default::default()
+    }];
+    assert_eq!(crate::plugin_library_preferred_provider(&s), "droid");
+
+    s.threads = vec![crate::state::ThreadRow {
+        id: "t1".into(),
+        project_id: "p1".into(),
+        model_selection: serde_json::json!({"provider": "claudeAgent"}),
+        ..Default::default()
+    }];
+    s.selected_thread = Some("t1".into());
+    assert_eq!(crate::plugin_library_preferred_provider(&s), "claudeAgent");
+
+    s.threads[0].model_selection = serde_json::json!({});
+    assert_eq!(crate::plugin_library_preferred_provider(&s), "droid");
 }

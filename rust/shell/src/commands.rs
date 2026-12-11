@@ -1635,13 +1635,7 @@ fn plugin_caps_for<'a>(
 }
 
 fn plugin_preferred_provider(s: &ShellState) -> String {
-    s.selected_thread
-        .as_deref()
-        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id))
-        .and_then(|thread| thread.model_selection.get("provider").and_then(Value::as_str))
-        .filter(|provider| !provider.is_empty())
-        .unwrap_or("codex")
-        .to_string()
+    crate::plugin_library_preferred_provider(s)
 }
 
 fn plugin_effective_provider(
@@ -1806,8 +1800,6 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             .map(|thread| {
                 if !thread.worktree_path.is_empty() {
                     thread.worktree_path.clone()
-                } else if !thread.working_directory.is_empty() {
-                    thread.working_directory.clone()
                 } else {
                     s.projects
                         .iter()
@@ -1882,6 +1874,12 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 
     let result = if tab == "plugins" {
         client.call_result("provider.listPlugins", payload)
+    } else if workspace_missing {
+        Ok(Some(json!({
+            "skills": [],
+            "source": "synara.catalog",
+            "cached": false,
+        })))
     } else {
         client.call_result("provider.listSkills", payload)
     };
