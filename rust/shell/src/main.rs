@@ -6373,6 +6373,9 @@ fn plugin_library_provider_order() -> [&'static str; 10] {
 }
 
 fn plugin_library_provider_icon(provider: &str) -> &'static rune::Icon {
+    if provider == "codex" {
+        return &crate::central_icons::CI_HAMMER;
+    }
     provider_glyph(match provider { "claudeAgent" => "claude", other => other })
 }
 
@@ -6664,6 +6667,24 @@ fn plugin_library_plugin_glyph(key: String, row: &state::PluginCatalogRow, seed:
     plugin_library_glyph_accent(key, &crate::central_icons::CI_PUZZLE, seed, &row.brand_color)
 }
 
+static PLUGIN_LIBRARY_ALERT_CIRCLE: rune::Icon = rune::Icon {
+    name: "plugin-library-alert-circle",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4"/><path d="M12 16h.01"/></g>"#,
+};
+
+static PLUGIN_LIBRARY_LIST_CHECKS: rune::Icon = rune::Icon {
+    name: "plugin-library-list-checks",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5l1.5 1.5l2.5 -2.5"/><path d="M3.5 11.5l1.5 1.5l2.5 -2.5"/><path d="M3.5 17.5l1.5 1.5l2.5 -2.5"/><path d="M11 6h9"/><path d="M11 12h9"/><path d="M11 18h9"/></g>"#,
+};
+
+static PLUGIN_LIBRARY_CHECK: rune::Icon = rune::Icon {
+    name: "plugin-library-check",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5l10 -10"/></g>"#,
+};
+
 fn plugin_library_glyph(key: String, icon: &'static rune::Icon, seed: &str) -> El {
     plugin_library_glyph_accent(key, icon, seed, "")
 }
@@ -6707,7 +6728,7 @@ fn plugin_library_installed(installed: bool, key: String, k: &Kit) -> El {
         .radius(8.0)
         .center()
         .border(1.0, k.c.border_base)
-        .child(rune::icon(&rune_theme_opencode::icons::CHECK, 14.0).color(k.c.text_muted))
+        .child(rune::icon(&PLUGIN_LIBRARY_CHECK, 14.0).color(k.c.text_muted))
         .into()
 }
 
@@ -6724,11 +6745,12 @@ fn plugin_library_empty(title: &str, description: &str, k: &Kit) -> El {
         .py(24.0)
         .child(
             col().key(format!("plugin-empty-copy-{title}"))
-                .w(384.0)
+                .w_full()
+                .max_w(384.0)
                 .items_center()
                 .gap(4.0)
-                .child(text(title.to_string()).font(rune::TextStyle::new(14.0, 500.0).lh(19.5)).color(k.c.text_base))
-                .child(text(description.to_string()).font(type_::BODY).color(k.c.text_muted).wrap()),
+                .child(text(title.to_string()).font(rune::TextStyle::new(13.0, 500.0).lh(17.875)).color(k.c.text_base))
+                .child(text(description.to_string()).font(rune::TextStyle::new(13.0, 400.0).lh(17.875)).color(k.c.text_muted).wrap()),
         )
         .into()
 }
@@ -6749,8 +6771,8 @@ fn plugin_library_row(key: String, title: String, description: String, glyph: El
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(rune::TextStyle::new(14.0, 600.0).lh(19.5)).color(k.c.text_base).truncate())
-                .child(text(description).font(type_::BODY).color(k.c.text_muted).truncate()),
+                .child(text(title).font(rune::TextStyle::new(13.0, 600.0).lh(17.875)).color(k.c.text_base).truncate())
+                .child(text(description).font(rune::TextStyle::new(13.0, 400.0).lh(17.875)).color(k.c.text_muted).truncate()),
         )
         .child(plugin_library_installed(installed, format!("{key}-installed"), k))
         .into()
@@ -6778,12 +6800,13 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             col().key(format!("plugins-tab-{tab_id}"))
                 .role("button")
                 .label(tab_label)
+                .checked(active)
                 .h(40.0)
                 .px(4.0)
                 .justify_center()
                 .child(
                     text(tab_label)
-                        .font(rune::TextStyle::new(14.0, 500.0))
+                        .font(rune::TextStyle::new(13.0, 500.0))
                         .color(if active { k.c.text_base } else { k.c.text_muted }),
                 )
                 .child(el().key(format!("plugins-tab-line-{tab_id}")).h(2.0).w_full().fill(if active { k.c.text_base } else { Color::TRANSPARENT }))
@@ -6802,7 +6825,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         .px(2.0)
         .py(2.0)
         .radius(9999.0)
-        .fill(k.c.layer_01)
+        .fill(k.c.bg_base.alpha(0.60))
         .border(1.0, k.c.border_base);
     for provider in plugin_library_provider_order() {
         if s.disabled_providers.iter().any(|p| p == provider) {
@@ -6826,6 +6849,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         let mut pill = row().key(format!("plugin-provider-{provider}"))
             .role("button")
             .label(label)
+            .checked(active)
             .h(28.0)
             .px(10.0)
             .gap(6.0)
@@ -6867,8 +6891,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
 
     let header = row().key("plugins-topbar")
         .w_full()
-        .h(49.0)
-        .px(16.0)
+        .px(if win_w < 640.0 { 16.0 } else { 24.0 })
         .gap(12.0)
         .items_center()
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
@@ -6906,6 +6929,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .label("Search plugins")
             .placeholder("Search plugins", k.c.text_faint)
             .grow(1.0)
+            .font(rune::TextStyle::new(13.0, 400.0).lh(17.875))
             .disabled(!any_enabled_provider)
             .on_edit(|s: &mut ShellState| &mut s.plugins_search_input)
     } else {
@@ -6914,25 +6938,34 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
             .label("Search skills")
             .placeholder("Search skills", k.c.text_faint)
             .grow(1.0)
+            .font(rune::TextStyle::new(13.0, 400.0).lh(17.875))
             .disabled(!any_enabled_provider)
             .on_edit(|s: &mut ShellState| &mut s.skills_search_input)
     };
     let search = row().key("plugins-search-center")
         .w_full()
+        .px(24.0)
         .justify_center()
         .child(
             row().key("plugins-search-box")
                 .w_full()
                 .max_w(624.0)
-                .h(38.0)
-                .px(11.0)
-                .gap(8.0)
+                .min_h(32.0)
+                .pl(11.0)
                 .items_center()
                 .radius(12.0)
-                .fill(k.c.layer_01)
+                .opacity(if any_enabled_provider { 1.0 } else { 0.64 })
+                .fill(k.c.bg_base.alpha(0.70))
                 .border(1.0, k.c.border_base)
+                .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
                 .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 16.0).color(k.c.text_faint))
-                .child(search_input),
+                .child(
+                    el().key("plugins-search-input-padding")
+                        .grow(1.0)
+                        .px(12.0)
+                        .py(6.0)
+                        .child(search_input),
+                ),
         );
 
     let has_plugin_warnings = (s.plugins_tab == "skills" && s.plugins_workspace_missing) || !s.plugins_warnings.is_empty();
@@ -6941,30 +6974,30 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         warnings = warnings.child(
             row().key("plugin-warning-workspace")
                 .w_full()
-                .max_w(672.0)
+                .max_w(624.0)
                 .px(12.0)
                 .py(10.0)
                 .gap(8.0)
                 .radius(12.0)
                 .fill(crate::theme::c("#f59e0b").alpha(0.06))
                 .border(1.0, crate::theme::c("#f59e0b").alpha(0.20))
-                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 14.0).color(crate::theme::c("#f59e0b")))
-                .child(text("Skills need a workspace path. Open a project or thread first.").font(type_::BODY).color(k.c.text_muted).wrap()),
+                .child(rune::icon(&PLUGIN_LIBRARY_ALERT_CIRCLE, 14.0).color(crate::theme::c("#f59e0b")))
+                .child(text("Skills need a workspace path. Open a project or thread first.").font(rune::TextStyle::new(13.0, 400.0).lh(17.875)).color(k.c.text_muted).wrap()),
         );
     }
     for (index, warning) in s.plugins_warnings.iter().enumerate() {
         warnings = warnings.child(
             row().key(format!("plugin-warning-{index}"))
                 .w_full()
-                .max_w(672.0)
+                .max_w(624.0)
                 .px(12.0)
                 .py(10.0)
                 .gap(8.0)
                 .radius(12.0)
                 .fill(crate::theme::c("#f59e0b").alpha(0.06))
                 .border(1.0, crate::theme::c("#f59e0b").alpha(0.20))
-                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 14.0).color(crate::theme::c("#f59e0b")))
-                .child(text(warning.clone()).font(type_::BODY).color(k.c.text_muted).wrap()),
+                .child(rune::icon(&PLUGIN_LIBRARY_ALERT_CIRCLE, 14.0).color(crate::theme::c("#f59e0b")))
+                .child(text(warning.clone()).font(rune::TextStyle::new(13.0, 400.0).lh(17.875)).color(k.c.text_muted).wrap()),
         );
     }
 
@@ -7064,8 +7097,12 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                     line = line.child(el().key(format!("skill-cell-{}", item.path)).grow(1.0).min_w(0.0).child(plugin_library_row(
                         format!("skill-row-{}", item.path),
                         item.display_name.clone(),
-                        if item.short_description.is_empty() { item.description.clone() } else { item.short_description.clone() },
-                        plugin_library_glyph(format!("skill-glyph-{}", item.path), &rune_theme_opencode::icons::CHECKLIST, &item.display_name),
+                        if item.short_description.is_empty() {
+                            if item.description.is_empty() { "No description available".to_string() } else { item.description.clone() }
+                        } else {
+                            item.short_description.clone()
+                        },
+                        plugin_library_glyph(format!("skill-glyph-{}", item.path), &PLUGIN_LIBRARY_LIST_CHECKS, &item.display_name),
                         item.enabled,
                         k,
                     )));
@@ -7085,7 +7122,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         .scroll(rune::ScrollSpec::default())
         .child(hero)
         .child(search)
-        .child(el().key("plugins-search-gap").h(18.0));
+        .child(el().key("plugins-search-gap").h(24.0));
     if has_plugin_warnings {
         scroll = scroll.child(warnings);
     }
