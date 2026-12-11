@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -184,6 +184,90 @@ struct DiscoveryAppServer {
 static DISCOVERY_APP_SERVERS: LazyLock<Mutex<HashMap<String, Arc<Mutex<DiscoveryAppServer>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static DISCOVERY_REAPER: std::sync::Once = std::sync::Once::new();
+
+struct DiscoveryStartup {
+    result: Mutex<Option<Result<(), (String, Option<&'static str>)>>>,
+    result_ready: Condvar,
+}
+
+static DISCOVERY_APP_SERVER_STARTUPS: LazyLock<Mutex<HashMap<String, Arc<DiscoveryStartup>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct DiscoveryStartupOwner {
+    key: String,
+    startup: Arc<DiscoveryStartup>,
+    completed: bool,
+}
+
+impl DiscoveryStartupOwner {
+    fn complete(&mut self, result: Result<(), (String, Option<&'static str>)>) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        if let Ok(mut slot) = self.startup.result.lock() {
+            *slot = Some(result);
+        }
+        if let Ok(mut startups) = DISCOVERY_APP_SERVER_STARTUPS.lock() {
+            if startups
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.startup))
+            {
+                startups.remove(&self.key);
+            }
+        }
+        self.startup.result_ready.notify_all();
+    }
+}
+
+impl Drop for DiscoveryStartupOwner {
+    fn drop(&mut self) {
+        self.complete(Err((
+            "codex discovery startup interrupted".to_string(),
+            None,
+        )));
+    }
+}
+
+enum DiscoveryStartupClaim {
+    Wait(Arc<DiscoveryStartup>),
+    Owner(DiscoveryStartupOwner),
+}
+
+fn claim_discovery_startup(key: &str) -> Result<DiscoveryStartupClaim, WsErr> {
+    let mut startups = DISCOVERY_APP_SERVER_STARTUPS
+        .lock()
+        .map_err(|_| err("codex discovery startup lock"))?;
+    if let Some(startup) = startups.get(key).cloned() {
+        return Ok(DiscoveryStartupClaim::Wait(startup));
+    }
+    let startup = Arc::new(DiscoveryStartup {
+        result: Mutex::new(None),
+        result_ready: Condvar::new(),
+    });
+    startups.insert(key.to_string(), startup.clone());
+    Ok(DiscoveryStartupClaim::Owner(DiscoveryStartupOwner {
+        key: key.to_string(),
+        startup,
+        completed: false,
+    }))
+}
+
+fn wait_for_discovery_startup(startup: &Arc<DiscoveryStartup>) -> Result<(), WsErr> {
+    let mut result = startup
+        .result
+        .lock()
+        .map_err(|_| err("codex discovery startup lock"))?;
+    loop {
+        if let Some(result) = result.as_ref() {
+            return result.clone().map_err(|(message, context)| WsErr(message, context));
+        }
+        result = startup
+            .result_ready
+            .wait(result)
+            .map_err(|_| err("codex discovery startup lock"))?;
+    }
+}
 
 fn spawn_codex_app_server_io(
     cwd: &str,
@@ -393,38 +477,59 @@ fn discovery_app_server_session(
     ensure_discovery_reaper();
     reap_idle_discovery_app_servers();
     let key = discovery_session_key(cwd, instance_id);
-    if let Some(existing) = DISCOVERY_APP_SERVERS
-        .lock()
-        .ok()
-        .and_then(|sessions| sessions.get(&key).cloned())
-    {
-        if discovery_app_server_usable(&existing) {
-            return Ok(existing);
+    let mut startup_owner = loop {
+        if let Some(existing) = DISCOVERY_APP_SERVERS
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&key).cloned())
+        {
+            if discovery_app_server_usable(&existing) {
+                return Ok(existing);
+            }
+            remove_discovery_app_server(&key, &existing);
         }
-        remove_discovery_app_server(&key, &existing);
-    }
 
-    let (mut child, mut stdin, rx) = spawn_codex_app_server_io(cwd, instance_id)?;
-    if let Err(error) = initialize_discovery_app_server(&mut stdin, &rx) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+        match claim_discovery_startup(&key)? {
+            DiscoveryStartupClaim::Wait(startup) => {
+                wait_for_discovery_startup(&startup)?;
+            }
+            DiscoveryStartupClaim::Owner(owner) => break owner,
+        }
+    };
+
+    let outcome = (|| {
+        let (mut child, mut stdin, rx) = spawn_codex_app_server_io(cwd, instance_id)?;
+        if let Err(error) = initialize_discovery_app_server(&mut stdin, &rx) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        let session = Arc::new(Mutex::new(DiscoveryAppServer {
+            child,
+            stdin,
+            rx,
+            next_id: 2,
+            last_used: std::time::Instant::now(),
+        }));
+        let replaced = DISCOVERY_APP_SERVERS
+            .lock()
+            .map_err(|_| err("codex discovery session lock"))?
+            .insert(key.clone(), session.clone());
+        if let Some(replaced) = replaced {
+            kill_discovery_app_server(&replaced);
+        }
+        Ok(session)
+    })();
+    match outcome {
+        Ok(session) => {
+            startup_owner.complete(Ok(()));
+            Ok(session)
+        }
+        Err(error) => {
+            startup_owner.complete(Err((error.0.clone(), error.1)));
+            Err(error)
+        }
     }
-    let session = Arc::new(Mutex::new(DiscoveryAppServer {
-        child,
-        stdin,
-        rx,
-        next_id: 2,
-        last_used: std::time::Instant::now(),
-    }));
-    let replaced = DISCOVERY_APP_SERVERS
-        .lock()
-        .map_err(|_| err("codex discovery session lock"))?
-        .insert(key, session.clone());
-    if let Some(replaced) = replaced {
-        kill_discovery_app_server(&replaced);
-    }
-    Ok(session)
 }
 
 /// Send one discovery request through the cwd/account-scoped app-server kept
@@ -2806,7 +2911,7 @@ mod tests {
         let capture_skills_literal =
             serde_json::to_string(&capture_skills.to_string_lossy()).unwrap();
         let capture_pids_literal = serde_json::to_string(&capture_pids.to_string_lossy()).unwrap();
-        let script = r#"import json, os, sys
+        let script = r#"import json, os, sys, time
 
 CAPTURE = __CAPTURE__
 CAPTURE_READ = __CAPTURE_READ__
@@ -2831,6 +2936,7 @@ for line in sys.stdin:
     method = msg.get("method")
     rid = msg.get("id")
     if method == "initialize" and rid is not None:
+        time.sleep(0.25)
         emit({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "fake"}})
     elif method == "model/list" and rid is not None:
         emit({"jsonrpc": "2.0", "id": rid, "result": {"data": []}})
@@ -2935,8 +3041,25 @@ for line in sys.stdin:
         unsafe {
             std::env::set_var("SYNARA_CODEX_CLI", &launcher);
         }
+        let work_cwd = work.to_string_lossy().to_string();
+        let mut plugin_jobs = Vec::new();
+        for _ in 0..3 {
+            let job_cwd = work_cwd.clone();
+            plugin_jobs.push(std::thread::spawn(move || {
+                super::discover_plugins(&job_cwd, None, None, true, true)
+            }));
+        }
+        let mut plugin_results = Vec::new();
+        for job in plugin_jobs {
+            plugin_results.push(job.join().expect("plugin discovery thread should finish"));
+        }
+        let result = plugin_results
+            .remove(0)
+            .expect("first concurrent plugin/list should complete");
+        for concurrent_result in plugin_results {
+            concurrent_result.expect("concurrent plugin/list should complete");
+        }
         let models_result = super::discover_models(&work.to_string_lossy());
-        let result = super::discover_plugins(&work.to_string_lossy(), None, None, true, true);
         let detail_result = super::read_plugin_detail(
             &work.to_string_lossy(),
             None,
@@ -2962,7 +3085,6 @@ for line in sys.stdin:
                 None => std::env::remove_var("SYNARA_CODEX_CLI"),
             }
         }
-        let result = result.expect("plugin/list should complete");
         let detail = detail_result.expect("plugin/read should complete");
         let skills_result = skills_result.expect("skills/list should complete");
         assert_eq!(
@@ -2993,7 +3115,11 @@ for line in sys.stdin:
             .map(str::to_string)
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(pids.len(), 1, "discovery methods reuse one app-server");
-        assert!(models_result.expect("model/list should complete").is_empty());
+        assert!(
+            models_result
+                .expect("model/list should complete")
+                .is_empty()
+        );
         assert_eq!(result["source"], "codex-app-server");
         assert_eq!(
             result["marketplaces"][0]["plugins"][0]["interface"]["logo"],
