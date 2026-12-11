@@ -6746,8 +6746,37 @@ fn plugin_library_installed(installed: bool, key: String, k: &Kit) -> El {
         .size(28.0, 28.0)
         .radius(8.0)
         .center()
-        .border(1.0, k.c.border_base)
-        .child(rune::icon(&PLUGIN_LIBRARY_CHECK, 14.0).color(k.c.text_muted))
+        .border(1.0, k.c.text_base.alpha(0.06))
+        .child(rune::icon(&PLUGIN_LIBRARY_CHECK, 14.0).color(k.c.text_base.alpha(0.45)))
+        .into()
+}
+
+fn plugin_library_skeleton_row(key: String) -> El {
+    let transparent = Color::WHITE.alpha(0.0);
+    let highlight = Color::WHITE.alpha(0.04);
+    let sweep = rune::LoopSpec::slide(2.0, [-1.0, 0.0], [4.0, 0.0]).easing(rune::Easing::LINEAR);
+    el().key(key.clone())
+        .w_full()
+        .h(68.0)
+        .radius(12.0)
+        .fill(Color::WHITE.alpha(0.04))
+        .clip_rounded(12.0)
+        .child(
+            el().key(format!("{key}-highlight"))
+                .w_frac(0.25)
+                .h_full()
+                .linear_gradient(
+                    120.0f32.to_radians(),
+                    [
+                        (0.0, transparent),
+                        (0.4, transparent),
+                        (0.5, highlight),
+                        (0.6, transparent),
+                        (1.0, transparent),
+                    ],
+                )
+                .looping(sweep),
+        )
         .into()
 }
 
@@ -6768,7 +6797,7 @@ fn plugin_library_empty(title: &str, description: &str, k: &Kit) -> El {
                 .max_w(384.0)
                 .items_center()
                 .gap(4.0)
-                .child(text(title.to_string()).font(rune::TextStyle::new(13.0, 500.0).lh(17.875)).color(k.c.text_base))
+                .child(text(title.to_string()).font(rune::TextStyle::new(14.0, 500.0).lh(19.25)).color(k.c.text_base))
                 .child(text(description.to_string()).font(rune::TextStyle::new(13.0, 400.0).lh(17.875)).color(k.c.text_muted).wrap()),
         )
         .into()
@@ -6790,7 +6819,7 @@ fn plugin_library_row(key: String, title: String, description: String, glyph: El
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(rune::TextStyle::new(13.0, 600.0).lh(17.875)).color(k.c.text_base).truncate())
+                .child(text(title).font(rune::TextStyle::new(14.0, 600.0).lh(19.25)).color(k.c.text_base).truncate())
                 .child(text(description).font(rune::TextStyle::new(13.0, 400.0).lh(17.875)).color(k.c.text_muted).truncate()),
         )
         .child(plugin_library_installed(installed, format!("{key}-installed"), k))
@@ -6825,7 +6854,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                 .justify_center()
                 .child(
                     text(tab_label)
-                        .font(rune::TextStyle::new(13.0, 500.0))
+                        .font(rune::TextStyle::new(14.0, 500.0))
                         .color(if active { k.c.text_base } else { k.c.text_muted }),
                 )
                 .child(el().key(format!("plugins-tab-line-{tab_id}")).h(2.0).w_full().fill(if active { k.c.text_base } else { Color::TRANSPARENT }))
@@ -6942,6 +6971,7 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                 .color(k.c.text_base),
         );
 
+    let search_focus_key = if s.plugins_tab == "plugins" { "plugins-search-input" } else { "skills-search-input" };
     let search_focused = if s.plugins_tab == "plugins" {
         s.plugins_search_input.focused
     } else {
@@ -6983,6 +7013,11 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                 .border(1.0, if search_focused { k.c.text_base.alpha(0.16) } else { k.c.border_base })
                 .focus_within_ring(2.0, 0.0, k.c.border_focus)
                 .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
+                .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
+                    if any_enabled_provider {
+                        tx.focus(search_focus_key, false);
+                    }
+                })
                 .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 16.0).color(k.c.text_faint))
                 .child(
                     el().key("plugins-search-input-padding")
@@ -7045,10 +7080,10 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
         body = body.child(row().key("plugins-unsupported-center").w_full().justify_center().child(
             el().key("plugins-unsupported-width").w_full().max_w(672.0).child(plugin_library_empty(&title, &description, k)),
         ));
-    } else if s.plugins_loading && s.plugin_rows.is_empty() && s.skill_rows.is_empty() {
+    } else if s.plugins_loading && if s.plugins_tab == "plugins" { s.plugin_rows.is_empty() } else { s.skill_rows.is_empty() } {
         let mut skeletons = col().key("plugin-skeletons").w_full().gap(4.0);
         for index in 0..6 {
-            skeletons = skeletons.child(el().key(format!("plugin-skeleton-{index}")).w_full().h(68.0).radius(12.0).fill(k.c.layer_01));
+            skeletons = skeletons.child(plugin_library_skeleton_row(format!("plugin-skeleton-{index}")));
         }
         body = body.child(skeletons);
     } else if s.plugins_tab == "plugins" {
