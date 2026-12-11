@@ -858,6 +858,47 @@ fn executable_override(keys: &[&str]) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
+fn windows_path_extensions() -> Vec<String> {
+    let fallback = [".COM", ".EXE", ".BAT", ".CMD"];
+    let configured = std::env::var("PATHEXT").unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let source: Vec<String> = if configured.trim().is_empty() {
+        fallback.iter().map(|ext| ext.to_string()).collect()
+    } else {
+        configured
+            .split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                let upper = ext.to_ascii_uppercase();
+                if upper.starts_with('.') { upper } else { format!(".{upper}") }
+            })
+            .collect()
+    };
+    for ext in source {
+        if !out.iter().any(|existing| existing == &ext) {
+            out.push(ext);
+        }
+    }
+    if out.is_empty() {
+        out.extend(fallback.iter().map(|ext| ext.to_string()));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_executable_names(binary: &str) -> Vec<String> {
+    let mut names = vec![binary.to_string()];
+    let lower = binary.to_ascii_lowercase();
+    for ext in windows_path_extensions() {
+        if !lower.ends_with(&ext.to_ascii_lowercase()) {
+            names.push(format!("{binary}{}", ext.to_ascii_lowercase()));
+        }
+    }
+    names
+}
+
 fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -870,19 +911,87 @@ fn is_executable_file(path: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         return metadata.permissions().mode() & 0o111 != 0;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        let ext = format!(".{}", ext.to_ascii_uppercase());
+        windows_path_extensions().iter().any(|candidate| candidate == &ext)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
 }
 
 fn executable_on_path(binary: &str) -> bool {
-    if binary.contains('/') {
+    if binary.contains('/') || binary.contains(char::from(92)) {
         return is_executable_file(std::path::Path::new(binary));
     }
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(binary))))
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        return resolve_executable_on_path(binary).is_some();
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(binary))))
+            .unwrap_or(false)
+    }
+}
+
+/// Create a provider child process. Windows npm/bun CLIs are often `.cmd`
+/// shims and cannot be spawned directly by CreateProcess; route them through
+/// cmd.exe while preserving piped stdio.
+#[cfg(windows)]
+fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        return is_executable_file(std::path::Path::new(binary)).then(|| PathBuf::from(binary));
+    }
+    let names = windows_executable_names(binary);
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|candidate| is_executable_file(candidate))
+        })
+    })
+}
+
+pub(crate) fn provider_process_command(binary: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let resolved = resolve_executable_on_path(binary)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| binary.to_string());
+        let binary = resolved.as_str();
+        let ext = std::path::Path::new(binary)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut command = if ext == "cmd" || ext == "bat" {
+            let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+            let mut command = Command::new(shell);
+            command.args(["/d", "/s", "/c", "call"]).arg(binary);
+            command
+        } else if ext == "ps1" {
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(binary);
+            command
+        } else {
+            Command::new(binary)
+        };
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(binary)
+    }
 }
 
 /// Package-manager global bin locations used by provider CLIs when the shell
@@ -910,8 +1019,17 @@ fn package_manager_binary_dirs() -> Vec<PathBuf> {
         ".local/share/pnpm",
         "Library/pnpm",
         ".yarn/bin",
+        "scoop/shims",
     ] {
         dirs.push(home.join(rel));
+    }
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(programdata) = std::env::var_os("ProgramData") {
+            dirs.push(PathBuf::from(programdata).join("chocolatey").join("bin"));
+        }
     }
     if let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) {
         for entry in entries.flatten() {
@@ -936,7 +1054,8 @@ fn package_manager_binary_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(pnpm_home));
     }
     if let Some(prefix) = std::env::var_os("npm_config_prefix") {
-        dirs.push(PathBuf::from(prefix).join("bin"));
+        let prefix = PathBuf::from(prefix);
+        dirs.push(if cfg!(windows) { prefix } else { prefix.join("bin") });
     }
     dirs
 }
@@ -950,6 +1069,10 @@ fn resolve_provider_binary(
         return path;
     }
     if executable_on_path(default_binary) {
+        #[cfg(windows)]
+        if let Some(path) = resolve_executable_on_path(default_binary) {
+            return path.to_string_lossy().into_owned();
+        }
         return default_binary.to_string();
     }
     if let Some(home) = std::env::var_os("HOME") {
@@ -1628,7 +1751,7 @@ fn discover_acp_config_models_for_instance(
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = Command::new(&launch_wrapped.0);
+    let mut command = provider_process_command(&launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
@@ -1764,7 +1887,7 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
     let launch = acp_launch_profile("devinCloud", "full-access", None)
         .ok_or_else(|| err("Devin Cloud does not support ACP stdio"))?;
     ensure_devin_cloud_cli_ready("devinCloud", &launch)?;
-    let mut command = Command::new(&launch.binary);
+    let mut command = provider_process_command(&launch.binary);
 
     command
         .args(&launch.args)
@@ -2026,7 +2149,7 @@ fn ensure_devin_cloud_cli_ready(provider: &str, launch: &AcpLaunchProfile) -> Re
     if provider != "devinCloud" {
         return Ok(());
     }
-    match Command::new(&launch.binary)
+    match provider_process_command(&launch.binary)
         .args(["auth", "status"])
         .stdin(Stdio::null())
         .output()
@@ -2163,7 +2286,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = Command::new(&launch_wrapped.0);
+    let mut command = provider_process_command(&launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(&cwd)
@@ -2749,7 +2872,7 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = Command::new(&launch_wrapped.0);
+    let mut command = provider_process_command(&launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
@@ -2840,7 +2963,7 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
 pub(crate) fn discover_copilot_models(cwd: &str) -> Result<Value, WsErr> {
     let launch = acp_launch_profile_ex("copilot", "full-access", None, None, &[])
         .ok_or_else(|| err("Copilot does not support ACP discovery"))?;
-    let binary_missing = std::process::Command::new(&launch.binary)
+    let binary_missing = provider_process_command(&launch.binary)
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2880,7 +3003,7 @@ pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Val
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = Command::new(&launch_wrapped.0);
+    let mut command = provider_process_command(&launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
@@ -4553,7 +4676,7 @@ fn run_turn(
                 let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
                 (b, a)
             };
-            let mut command = Command::new(&launch_wrapped.0);
+            let mut command = provider_process_command(&launch_wrapped.0);
             command
                 .args(&launch_wrapped.1)
                 .current_dir(&cwd)
@@ -6025,6 +6148,22 @@ mod tests {
             Some("bypass".to_string())
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_shim_runs_through_cmd() {
+        let dir = std::env::temp_dir().join(format!("synara-cmd-shim-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("provider.cmd");
+        std::fs::write(&shim, "@echo off\r\necho args:%~1\r\n").unwrap();
+        let output = provider_process_command(&shim.to_string_lossy())
+            .arg("hello world")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("args:hello world"));
+    }
+
     #[test]
     fn executable_file_requires_unix_execute_bit() {
         let path = std::env::temp_dir().join(format!("synara-acp-bin-test-{}", std::process::id()));

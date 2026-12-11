@@ -228,7 +228,7 @@ fn parse_opencode_models_output(output: &str) -> Vec<Value> {
 
 fn discover_opencode_models() -> Result<Vec<Value>, WsErr> {
     let binary = opencode_binary();
-    let mut output = std::process::Command::new(&binary)
+    let mut output = crate::acp_runner::provider_process_command(&binary)
         .args(["models", "--verbose"])
         .output()
         .map_err(|e| err(format!("failed to execute opencode models: {e}")))?;
@@ -240,7 +240,7 @@ fn discover_opencode_models() -> Result<Vec<Value>, WsErr> {
         )
         .to_lowercase();
         if combined.contains("unknown") && combined.contains("verbose") {
-            output = std::process::Command::new(&binary)
+            output = crate::acp_runner::provider_process_command(&binary)
                 .args(["models"])
                 .output()
                 .map_err(|e| err(format!("failed to execute opencode models: {e}")))?;
@@ -998,7 +998,7 @@ pub(crate) fn devin_discovery_result() -> Value {
     let Some(binary) = crate::acp_runner::resolve_provider_cli("devin") else {
         return fallback;
     };
-    let output = match std::process::Command::new(&binary)
+    let output = match crate::acp_runner::provider_process_command(&binary)
         .args(["models", "list", "--format", "json"])
         .output()
     {
@@ -1169,7 +1169,7 @@ fn parse_cursor_models_output(output: &str) -> Vec<Value> {
 fn cursor_discovery_result() -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli("cursor")
         .ok_or_else(|| err("Cursor does not support CLI discovery"))?;
-    let output = std::process::Command::new(&binary)
+    let output = crate::acp_runner::provider_process_command(&binary)
         .arg("models")
         .env("NO_BROWSER", "true")
         .env("BROWSER", "www-browser")
@@ -1310,7 +1310,7 @@ fn parse_antigravity_models_output(output: &str) -> Vec<Value> {
 fn antigravity_discovery_result() -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli("antigravity")
         .ok_or_else(|| err("Antigravity does not support CLI discovery"))?;
-    let output = std::process::Command::new(&binary)
+    let output = crate::acp_runner::provider_process_command(&binary)
         .arg("models")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("NO_BROWSER", "true")
@@ -1485,7 +1485,7 @@ fn parse_grok_models_output(output: &str) -> Vec<(String, bool)> {
 fn grok_discovery_result() -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli("grok")
         .ok_or_else(|| err("Grok does not support CLI discovery"))?;
-    let output = std::process::Command::new(&binary)
+    let output = crate::acp_runner::provider_process_command(&binary)
         .arg("models")
         .output()
         .map_err(|e| err(format!("failed to execute grok models: {e}")))?;
@@ -1523,7 +1523,7 @@ fn grok_discovery_result() -> Result<Value, WsErr> {
 fn omp_discovery_result() -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli("omp")
         .ok_or_else(|| err("OMP does not support CLI discovery"))?;
-    let output = std::process::Command::new(&binary)
+    let output = crate::acp_runner::provider_process_command(&binary)
         .args(["models", "--json"])
         .output()
         .map_err(|e| err(format!("failed to execute omp models --json: {e}")))?;
@@ -2832,7 +2832,7 @@ fn command_output_with_timeout(
     let stderr_path = std::env::temp_dir().join(format!("{unique}.err"));
     let stdout = std::fs::File::create(&stdout_path).ok()?;
     let stderr = std::fs::File::create(&stderr_path).ok()?;
-    let mut child = std::process::Command::new(binary)
+    let mut child = crate::acp_runner::provider_process_command(binary)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(stdout)
@@ -3084,10 +3084,39 @@ fn native_update_command(provider: &str) -> Option<String> {
     }
 }
 
+fn shell_command(command: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", command]);
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+fn shell_escape(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        let escaped_quote = format!("'{}''", char::from(92));
+        format!("'{}'", s.replace('\'', &escaped_quote))
+    }
+}
+
 /// upstream CLI_VERSION_PATTERN: first x.y[.z][-pre] token in --version output.
 fn probe_cli_version(binary: &str) -> Option<String> {
-    let out = std::process::Command::new("sh")
-        .args(["-c", &format!("{} --version 2>/dev/null | head -5", shell_escape(binary))])
+    let stderr_redirect = if cfg!(windows) { "2>nul" } else { "2>/dev/null" };
+    let out = shell_command(&format!("{} --version {}", shell_escape(binary), stderr_redirect))
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -3300,7 +3329,7 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
         ));
     };
     let started = iso_now();
-    let out = std::process::Command::new("sh").args(["-c", &cmd]).output();
+    let out = shell_command(&cmd).output();
     let (status, output) = match out {
         Ok(o) => (
             if o.status.success() {
@@ -3361,11 +3390,29 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
 }
 
 pub(crate) fn binary_on_path(binary: &str) -> bool {
-    std::process::Command::new("sh")
-        .args(["-c", &format!("command -v {}", shell_escape(binary))])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        return std::path::Path::new(binary).is_file();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        return std::process::Command::new("where")
+            .arg(binary)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        shell_command(&format!("command -v {}", shell_escape(binary)))
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
 }
 
 /// Whether the CLI backing a provider is visible on this host, honoring the
@@ -3384,9 +3431,6 @@ pub(crate) fn provider_cli_installed(provider: &str, default_binary: &str) -> bo
     binary_on_path(binary)
 }
 
-fn shell_escape(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
 
 fn iso_now() -> String {
     // RFC3339 UTC seconds.

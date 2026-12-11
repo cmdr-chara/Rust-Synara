@@ -1620,7 +1620,7 @@ pub fn read_external_history(
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command = Command::new(opencode_binary());
+    let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
     crate::provider_instances::apply_instance_environment_for(
         &mut command,
@@ -1745,7 +1745,7 @@ pub fn discover_server_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command = Command::new(opencode_binary());
+    let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
     crate::provider_instances::apply_instance_environment(&mut command, "opencode");
     command
@@ -1867,7 +1867,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command = Command::new(opencode_binary());
+    let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
     crate::provider_instances::apply_instance_environment(&mut command, "opencode");
     command
@@ -2173,7 +2173,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 .map(|a| a.port())
                 .unwrap_or(4096);
             let password = random_token();
-            let mut command = Command::new(opencode_binary());
+            let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
             crate::provider_env::sanitize_provider_child(&mut command);
             crate::provider_instances::apply_instance_environment_for(
                 &mut command,

@@ -346,7 +346,7 @@ impl ShortLivedRpc {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
         let binary = crate::codex_runner::codex_binary();
-        let mut child = Command::new(&binary)
+        let mut child = crate::acp_runner::provider_process_command(&binary)
             .args(["app-server"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

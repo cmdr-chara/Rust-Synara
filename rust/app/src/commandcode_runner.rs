@@ -254,7 +254,7 @@ fn parse_model_list_with_efforts(
 }
 
 pub fn discover_models(cwd: &str, instance_id: Option<&str>) -> Result<Vec<Value>, WsErr> {
-    let mut command = Command::new(configured_binary());
+    let mut command = crate::acp_runner::provider_process_command(&configured_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
     crate::provider_instances::apply_instance_environment_for(
         &mut command,
@@ -623,7 +623,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             original: mcp_original,
         };
 
-        let mut command = Command::new(&binary);
+        let mut command = crate::acp_runner::provider_process_command(&binary);
         crate::provider_env::sanitize_provider_child(&mut command);
         crate::provider_instances::apply_instance_environment_for(
             &mut command,

@@ -286,7 +286,7 @@ pub(crate) fn spawn_credential_keepalive() {
             // Run first, then wait: a boot-time refresh costs nothing and covers
             // sessions parked across the 8h boundary right after startup.
             let binary = claude_binary();
-            let mut command = Command::new(&binary);
+            let mut command = crate::acp_runner::provider_process_command(&binary);
             command
                 .args(["auth", "status"])
                 .stdin(Stdio::null())
@@ -866,7 +866,7 @@ fn spawn_claude(
     args.push("--mcp-config".to_string());
     args.push(mcp_config.to_string());
 
-    let mut command = Command::new(claude_binary());
+    let mut command = crate::acp_runner::provider_process_command(&claude_binary());
     command
         .args(&args)
         .current_dir(cwd)

@@ -63,7 +63,7 @@ pub(crate) fn claude_json_generate(
         })
         .unwrap_or_else(|| "claude".to_string());
 
-    let mut __cmd = Command::new(&binary);
+    let mut __cmd = crate::acp_runner::provider_process_command(&binary);
     crate::provider_env::sanitize_claude_child(&mut __cmd);
     let mut child = __cmd
         .args(&args)
