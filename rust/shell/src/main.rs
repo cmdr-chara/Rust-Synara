@@ -1510,6 +1510,26 @@ fn thread_sidebar_visible(t: &state::ThreadRow) -> bool {
         && t.deleted_at.is_empty()
 }
 
+pub(crate) fn shortcut_label_for_platform<'a>(is_macos: bool, macos: &'a str, other: &'a str) -> &'a str {
+    if is_macos { macos } else { other }
+}
+
+pub(crate) fn platform_shortcut_label<'a>(macos: &'a str, other: &'a str) -> &'a str {
+    shortcut_label_for_platform(cfg!(target_os = "macos"), macos, other)
+}
+
+#[cfg(test)]
+mod shortcut_label_tests {
+    use super::shortcut_label_for_platform;
+
+    #[test]
+    fn shortcut_labels_match_upstream_platform_conventions() {
+        assert_eq!(shortcut_label_for_platform(true, "\u{2318}B", "Ctrl+B"), "\u{2318}B");
+        assert_eq!(shortcut_label_for_platform(false, "\u{2318}B", "Ctrl+B"), "Ctrl+B");
+        assert_eq!(shortcut_label_for_platform(false, "\u{21e7}\u{2318}M", "Ctrl+Shift+M"), "Ctrl+Shift+M");
+    }
+}
+
 fn provider_glyph(provider: &str) -> &'static rune::Icon {
     use crate::provider_icons::*;
     match provider {
@@ -2400,7 +2420,7 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                         .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
                         .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
                         .child(el().key("account-settings-spacer").grow(1.0))
-                        .child(text("\u{2318},".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                        .child(text(platform_shortcut_label("\u{2318},", "Ctrl+,").to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                     k.c.layer_02,
                 )
                 .on_press(|s: &mut ShellState| {
@@ -9229,21 +9249,21 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .child(text("Search shortcuts".to_string()).font(type_::LABEL).color(k.c.text_faint)),
             )
             .child(set_card("sb-kb-main", k, vec![
-                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
-                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", "\u{21e7}\u{2318}O", k),
-                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", "\u{2318}K", k),
-                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", "\u{2325}\u{2318}U", k),
-                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", "\u{2318}I", k),
-                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", "\u{2325}\u{2318}\u{2190}", k),
-                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", "\u{2325}\u{2318}\u{2192}", k),
-                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", "\u{2318}N", k),
-                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", "\u{21e7}\u{2318}N", k),
-                set_row_shortcut("New chat", "Open the empty chat landing view.", "\u{2325}\u{2318}N", k),
-                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", "\u{21e7}\u{2318}T", k),
-                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", "\u{2325}\u{2318}C", k),
-                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", "\u{2325}\u{2318}X", k),
-                set_row_shortcut("Close tab", "Close the current thread tab.", "\u{2318}W", k),
-                set_row_shortcut("Change model", "Open the composer model picker.", "\u{21e7}\u{2318}M", k),
+                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", platform_shortcut_label("\u{2318}B", "Ctrl+B"), k),
+                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", platform_shortcut_label("\u{21e7}\u{2318}O", "Ctrl+Shift+O"), k),
+                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", platform_shortcut_label("\u{2318}K", "Ctrl+K"), k),
+                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", platform_shortcut_label("\u{2325}\u{2318}U", "Ctrl+Alt+U"), k),
+                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", platform_shortcut_label("\u{2318}I", "Ctrl+I"), k),
+                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}Left", "Ctrl+Alt+Left"), k),
+                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}Right", "Ctrl+Alt+Right"), k),
+                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", platform_shortcut_label("\u{2318}N", "Ctrl+N"), k),
+                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", platform_shortcut_label("\u{21e7}\u{2318}N", "Ctrl+Shift+N"), k),
+                set_row_shortcut("New chat", "Open the empty chat landing view.", platform_shortcut_label("\u{2325}\u{2318}N", "Ctrl+Alt+N"), k),
+                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", platform_shortcut_label("\u{21e7}\u{2318}T", "Ctrl+Shift+T"), k),
+                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", platform_shortcut_label("\u{2325}\u{2318}C", "Ctrl+Alt+C"), k),
+                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", platform_shortcut_label("\u{2325}\u{2318}X", "Ctrl+Alt+X"), k),
+                set_row_shortcut("Close tab", "Close the current thread tab.", platform_shortcut_label("\u{2318}W", "Ctrl+W"), k),
+                set_row_shortcut("Change model", "Open the composer model picker.", platform_shortcut_label("\u{21e7}\u{2318}M", "Ctrl+Shift+M"), k),
                 set_row_shortcut("Send message", "Send the composer contents.", "\u{23ce}", k),
                 set_row_shortcut("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
             ]))
@@ -9525,7 +9545,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_subhead("AppSnap", k))
             .child(set_card("sb-appsnap-main", k, vec![
                 set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
-                settings_row("Capture shortcut", "\u{2318}\u{21e7}S", k),
+                settings_row("Capture shortcut", platform_shortcut_label("\u{21e7}\u{2318}S", "Ctrl+Shift+S"), k),
                 settings_row("Screen recording", "Permission granted", k),
                 settings_row("Input Monitoring", "Grant", k),
                 settings_caption("Lets Synara notice the double-Option chord while another app owns the keyboard. Use Grant next to a permission to walk through setup.", k),
@@ -10673,7 +10693,7 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
     );
     panel = panel.child(
-        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", "⌘V", k)
+        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", platform_shortcut_label("⌘V", "Ctrl+V"), k)
             .on_press(|s: &mut ShellState| {
                 s.extras_menu_open = false;
                 crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);

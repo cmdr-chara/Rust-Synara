@@ -262,7 +262,7 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         let selected = s.model_slug == m.slug;
         let starred = s.starred.contains(&m.slug);
         let hint = if idx < 10 {
-            format!("⌘{idx}")
+            if cfg!(target_os = "macos") { format!("⌘{idx}") } else { format!("Ctrl+{idx}") }
         } else {
             String::new()
         };
