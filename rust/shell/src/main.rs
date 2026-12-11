@@ -168,6 +168,8 @@ mod state {
         pub plugins_search_input: rune::TextEdit,
         pub skills_search_input: rune::TextEdit,
         pub plugin_capabilities: Vec<ProviderCapabilityRow>,
+        pub plugin_library_cache: std::collections::HashMap<String, PluginLibraryCacheEntry>,
+        pub plugin_server_cwd: String,
         pub plugin_rows: Vec<PluginCatalogRow>,
         pub plugin_logo_cache: std::collections::HashMap<String, Option<rune::Pixels>>,
         pub plugin_logo_pending: std::collections::HashSet<String>,
@@ -365,13 +367,15 @@ mod state {
         pub action_thread_id: String,
     }
 
+    #[derive(Clone, Default)]
     pub struct ProviderCapabilityRow {
         pub provider: String,
         pub plugins: bool,
         pub skills: bool,
+        pub resolved: bool,
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct PluginCatalogRow {
         pub id: String,
         pub name: String,
@@ -390,6 +394,7 @@ mod state {
         pub logo_failed: bool,
     }
 
+    #[derive(Clone, Default)]
     pub struct SkillCatalogRow {
         pub name: String,
         pub display_name: String,
@@ -398,6 +403,18 @@ mod state {
         pub path: String,
         pub scope: String,
         pub enabled: bool,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct PluginLibraryCacheEntry {
+        pub fetched_ms: u64,
+        pub plugin_rows: Vec<PluginCatalogRow>,
+        pub skill_rows: Vec<SkillCatalogRow>,
+        pub warnings: Vec<String>,
+        pub workspace_missing: bool,
+        pub plugins_installed_count: usize,
+        pub skills_enabled_count: usize,
+        pub installed_plugins: Vec<String>,
     }
 
     pub struct ProviderRow {
@@ -610,6 +627,8 @@ mod state {
                 plugins_search_input: rune::TextEdit::new(""),
                 skills_search_input: rune::TextEdit::new(""),
                 plugin_capabilities: Vec::new(),
+                plugin_library_cache: std::collections::HashMap::new(),
+                plugin_server_cwd: String::new(),
                 plugin_rows: Vec::new(),
                 plugin_logo_cache: std::collections::HashMap::new(),
                 plugin_logo_pending: std::collections::HashSet::new(),

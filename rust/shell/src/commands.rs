@@ -1770,6 +1770,33 @@ fn fetch_plugin_logo_pixels(url: &str) -> Option<rune::Pixels> {
     decode_plugin_logo_bytes(&bytes)
 }
 
+fn prepare_plugin_logo_rows(
+    logo_cache: &std::collections::HashMap<String, Option<rune::Pixels>>,
+    logo_pending: &mut std::collections::HashSet<String>,
+    rows: &mut [crate::state::PluginCatalogRow],
+) -> Vec<String> {
+    let mut logo_jobs = Vec::new();
+    for row in rows.iter_mut() {
+        if row.logo.is_empty() {
+            continue;
+        }
+        match logo_cache.get(&row.logo) {
+            Some(Some(pixels)) => {
+                row.logo_pixels = Some(pixels.clone());
+            }
+            Some(None) => {
+                row.logo_failed = true;
+            }
+            None => {
+                if logo_pending.insert(row.logo.clone()) {
+                    logo_jobs.push(row.logo.clone());
+                }
+            }
+        }
+    }
+    logo_jobs
+}
+
 fn spawn_plugin_logo_fetches(handle: AppHandle<ShellState>, logos: Vec<String>) {
     if logos.is_empty() {
         return;
@@ -1818,41 +1845,54 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             cwd,
             s.selected_thread.clone().unwrap_or_default(),
             s.disabled_providers.clone(),
+            s.plugin_capabilities.clone(),
+            s.plugin_server_cwd.clone(),
         ));
         if s.plugins_tab != "mods" {
             s.plugins_loading = true;
             s.plugins_error.clear();
         }
     });
-    let Ok((selected_provider, preferred_provider, tab, mut cwd, thread_id, disabled)) = rx.recv() else {
+    let Ok((selected_provider, preferred_provider, tab, mut cwd, thread_id, disabled, cached_capabilities, plugin_server_cwd)) = rx.recv() else {
         return;
     };
     if tab == "mods" {
         return;
     }
 
-    let mut capabilities = Vec::new();
-    for provider in PLUGIN_PROVIDER_ORDER {
-        if let Ok(Some(value)) = client.call_result(
-            "provider.getComposerCapabilities",
-            json!({ "provider": provider }),
-        ) {
-            capabilities.push(crate::state::ProviderCapabilityRow {
-                provider: provider.to_string(),
-                plugins: value.get("supportsPluginDiscovery").and_then(Value::as_bool).unwrap_or(false),
-                skills: value.get("supportsSkillDiscovery").and_then(Value::as_bool).unwrap_or(false),
-            });
-        } else {
-            capabilities.push(crate::state::ProviderCapabilityRow {
-                provider: provider.to_string(),
-                plugins: false,
-                skills: false,
-            });
+    let capabilities = if cached_capabilities.len() == PLUGIN_PROVIDER_ORDER.len()
+        && cached_capabilities.iter().all(|row| row.resolved)
+    {
+        cached_capabilities
+    } else {
+        let mut capabilities = Vec::new();
+        for provider in PLUGIN_PROVIDER_ORDER {
+            if let Ok(Some(value)) = client.call_result(
+                "provider.getComposerCapabilities",
+                json!({ "provider": provider }),
+            ) {
+                capabilities.push(crate::state::ProviderCapabilityRow {
+                    provider: provider.to_string(),
+                    plugins: value.get("supportsPluginDiscovery").and_then(Value::as_bool).unwrap_or(false),
+                    skills: value.get("supportsSkillDiscovery").and_then(Value::as_bool).unwrap_or(false),
+                    resolved: true,
+                });
+            } else {
+                capabilities.push(crate::state::ProviderCapabilityRow {
+                    provider: provider.to_string(),
+                    plugins: false,
+                    skills: false,
+                    resolved: false,
+                });
+            }
         }
-    }
+        capabilities
+    };
     let effective_provider = plugin_effective_provider(&capabilities, &selected_provider, &preferred_provider, &tab, &disabled);
     if cwd.is_empty() {
-        if let Ok(Some(config)) = client.call_result("server.getConfig", json!({})) {
+        if !plugin_server_cwd.is_empty() {
+            cwd = plugin_server_cwd.clone();
+        } else if let Ok(Some(config)) = client.call_result("server.getConfig", json!({})) {
             cwd = config
                 .get("cwd")
                 .and_then(Value::as_str)
@@ -1861,12 +1901,84 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         }
     }
     let workspace_missing = cwd.is_empty();
+    let cache_key = if tab == "plugins" {
+        format!("plugins|{effective_provider}|{cwd}|{thread_id}")
+    } else {
+        format!("skills|{effective_provider}|{cwd}")
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let (cache_tx, cache_rx) = channel();
+    let cache_capabilities = capabilities.clone();
+    let cache_key_for_read = cache_key.clone();
+    handle.update(move |s, _tx| {
+        let cached_entry = s.plugin_library_cache.get(&cache_key_for_read).cloned();
+        let fresh = cached_entry
+            .as_ref()
+            .map(|entry| now_ms.saturating_sub(entry.fetched_ms) < 30_000)
+            .unwrap_or(false);
+        if let Some(entry) = cached_entry {
+            s.plugin_capabilities = cache_capabilities;
+            s.plugins_loading = false;
+            s.plugins_error.clear();
+            s.plugins_warnings = entry.warnings;
+            s.plugins_workspace_missing = entry.workspace_missing;
+            s.plugins_installed_count = entry.plugins_installed_count;
+            s.skills_enabled_count = entry.skills_enabled_count;
+            s.installed_plugins = entry.installed_plugins;
+            s.plugin_rows = entry.plugin_rows;
+            s.skill_rows = entry.skill_rows;
+            let logo_jobs = prepare_plugin_logo_rows(&s.plugin_logo_cache, &mut s.plugin_logo_pending, &mut s.plugin_rows);
+            let _ = cache_tx.send((fresh, true, logo_jobs));
+        } else {
+            let _ = cache_tx.send((false, false, Vec::new()));
+        }
+    });
+    let Ok((cache_hit, had_cached_entry, cache_logo_jobs)) = cache_rx.recv() else {
+        return;
+    };
+    if cache_hit {
+        spawn_plugin_logo_fetches(handle.clone(), cache_logo_jobs);
+        return;
+    }
+
+    let capability = capabilities
+        .iter()
+        .find(|row| row.provider == effective_provider);
+    let discovery_enabled = !disabled.iter().any(|provider| provider == &effective_provider)
+        && if tab == "plugins" {
+            capability.map(|row| row.plugins).unwrap_or(false)
+        } else {
+            capability.map(|row| row.skills).unwrap_or(false) && !workspace_missing
+        };
+    if !discovery_enabled {
+        let disabled_capabilities = capabilities.clone();
+        let disabled_cwd = cwd.clone();
+        handle.update(move |s, _tx| {
+            s.plugin_capabilities = disabled_capabilities;
+            s.plugins_loading = false;
+            s.plugins_workspace_missing = workspace_missing;
+            s.plugins_error.clear();
+            s.plugins_warnings.clear();
+            s.plugin_rows.clear();
+            s.skill_rows.clear();
+            s.plugins_installed_count = 0;
+            s.skills_enabled_count = 0;
+            s.installed_plugins.clear();
+            if !disabled_cwd.is_empty() {
+                s.plugin_server_cwd = disabled_cwd;
+            }
+        });
+        return;
+    }
 
     let mut payload = json!({
         "provider": effective_provider,
     });
     if !cwd.is_empty() {
-        payload["cwd"] = json!(cwd);
+        payload["cwd"] = json!(cwd.clone());
     }
     if !thread_id.is_empty() {
         payload["threadId"] = json!(thread_id);
@@ -1874,12 +1986,6 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 
     let result = if tab == "plugins" {
         client.call_result("provider.listPlugins", payload)
-    } else if workspace_missing {
-        Ok(Some(json!({
-            "skills": [],
-            "source": "synara.catalog",
-            "cached": false,
-        })))
     } else {
         client.call_result("provider.listSkills", payload)
     };
@@ -1994,25 +2100,8 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                         }
                     }
                 }
-                let mut logo_jobs = Vec::new();
-                for row in rows.iter_mut() {
-                    if row.logo.is_empty() {
-                        continue;
-                    }
-                    match s.plugin_logo_cache.get(&row.logo) {
-                        Some(Some(pixels)) => {
-                            row.logo_pixels = Some(pixels.clone());
-                        }
-                        Some(None) => {
-                            row.logo_failed = true;
-                        }
-                        None => {
-                            if s.plugin_logo_pending.insert(row.logo.clone()) {
-                                logo_jobs.push(row.logo.clone());
-                            }
-                        }
-                    }
-                }
+                let mut rows = rows;
+                let logo_jobs = prepare_plugin_logo_rows(&s.plugin_logo_cache, &mut s.plugin_logo_pending, &mut rows);
                 s.plugins_installed_count = rows.len();
                 s.installed_plugins = rows.iter().map(|row| row.id.clone()).collect();
                 s.plugin_rows = rows;
@@ -2065,14 +2154,45 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             }
             Ok(None) => {
                 s.plugins_error = "The backend returned an empty plugin discovery reply.".into();
-                s.plugin_rows.clear();
-                s.skill_rows.clear();
+                if !had_cached_entry {
+                    s.plugin_rows.clear();
+                    s.skill_rows.clear();
+                    s.plugins_installed_count = 0;
+                    s.skills_enabled_count = 0;
+                    s.installed_plugins.clear();
+                }
             }
             Err(error) => {
                 s.plugins_error = error;
-                s.plugin_rows.clear();
-                s.skill_rows.clear();
+                if !had_cached_entry {
+                    s.plugin_rows.clear();
+                    s.skill_rows.clear();
+                    s.plugins_installed_count = 0;
+                    s.skills_enabled_count = 0;
+                    s.installed_plugins.clear();
+                }
             }
+        }
+        if !cwd.is_empty() {
+            s.plugin_server_cwd = cwd.clone();
+        }
+        if s.plugins_error.is_empty() {
+            s.plugin_library_cache.insert(
+                cache_key.clone(),
+                crate::state::PluginLibraryCacheEntry {
+                    fetched_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_millis() as u64)
+                        .unwrap_or(0),
+                    plugin_rows: s.plugin_rows.clone(),
+                    skill_rows: s.skill_rows.clone(),
+                    warnings: s.plugins_warnings.clone(),
+                    workspace_missing: s.plugins_workspace_missing,
+                    plugins_installed_count: s.plugins_installed_count,
+                    skills_enabled_count: s.skills_enabled_count,
+                    installed_plugins: s.installed_plugins.clone(),
+                },
+            );
         }
     });
 }

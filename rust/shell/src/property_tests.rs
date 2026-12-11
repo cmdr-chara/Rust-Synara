@@ -834,6 +834,7 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
         provider: "codex".into(),
         plugins: true,
         skills: false,
+        resolved: true,
     }];
     sp.plugin_rows = vec![
         crate::state::PluginCatalogRow {
