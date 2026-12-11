@@ -6565,19 +6565,43 @@ fn plugin_library_brand_key(value: &str) -> String {
         .collect()
 }
 
+fn plugin_library_paper_pixels() -> &'static rune::Pixels {
+    use std::sync::OnceLock;
+    static PIXELS: OnceLock<rune::Pixels> = OnceLock::new();
+    PIXELS.get_or_init(|| {
+        let (w, h, rgba) = rune_image::png_rgba_bytes(include_bytes!("../assets/brand-paper.png"))
+            .expect("paper brand png");
+        rune::Pixels::from_rgba(w, h, rgba)
+    })
+}
+
 fn plugin_library_plugin_glyph(key: String, row: &state::PluginCatalogRow, seed: &str, k: &Kit) -> El {
     for candidate in [&row.composer_icon, &row.display_name, &row.name] {
         let brand_key = plugin_library_brand_key(candidate);
         if brand_key.is_empty() {
             continue;
         }
+        let border = if row.brand_color.is_empty() {
+            k.c.border_base
+        } else {
+            crate::theme::c(&row.brand_color).alpha(0.25)
+        };
+        if brand_key == "paper" {
+            return el().key(key.clone())
+                .size(44.0, 44.0)
+                .radius(14.0)
+                .center()
+                .fill(k.c.bg_base)
+                .border(1.0, border)
+                .child(
+                    el().key(format!("{key}-paper-artwork"))
+                        .size(20.0, 20.0)
+                        .pixels_fit(plugin_library_paper_pixels(), rune::SurfaceFit::Fit),
+                )
+                .into();
+        }
         if let Some((icon, hex)) = crate::brand_icons::named(&brand_key) {
             let ink = if crate::brand_icons::readable(hex) { crate::theme::c(hex) } else { k.c.text_base };
-            let border = if row.brand_color.is_empty() {
-                k.c.border_base
-            } else {
-                crate::theme::c(&row.brand_color).alpha(0.25)
-            };
             return el().key(key)
                 .size(44.0, 44.0)
                 .radius(14.0)
