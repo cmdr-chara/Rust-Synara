@@ -172,6 +172,7 @@ mod state {
         pub plugins_loading: bool,
         pub plugins_error: String,
         pub plugins_warnings: Vec<String>,
+        pub plugins_workspace_missing: bool,
         pub plugins_installed_count: usize,
         pub skills_enabled_count: usize,
         pub installed_plugins: Vec<String>,
@@ -371,7 +372,12 @@ mod state {
         pub id: String,
         pub name: String,
         pub display_name: String,
+        pub short_description: String,
         pub description: String,
+        pub category: String,
+        pub developer_name: String,
+        pub composer_icon: String,
+        pub brand_color: String,
         pub marketplace_name: String,
         pub marketplace_path: String,
         pub installed: bool,
@@ -380,6 +386,7 @@ mod state {
     pub struct SkillCatalogRow {
         pub name: String,
         pub display_name: String,
+        pub short_description: String,
         pub description: String,
         pub path: String,
         pub scope: String,
@@ -598,6 +605,7 @@ mod state {
                 plugins_loading: false,
                 plugins_error: String::new(),
                 plugins_warnings: Vec::new(),
+                plugins_workspace_missing: false,
                 plugins_installed_count: 0,
                 skills_enabled_count: 0,
                 installed_plugins: Vec::new(),
@@ -6347,17 +6355,173 @@ fn plugin_library_supports(s: &ShellState, provider: &str, tab: &str) -> bool {
 
 fn plugin_library_effective_provider(s: &ShellState) -> String {
     let selected = s.plugins_provider_filter.as_str();
-    if plugin_library_supports(s, selected, &s.plugins_tab) {
+    let selected_enabled = !s.disabled_providers.iter().any(|disabled| disabled == selected);
+    if selected_enabled && plugin_library_supports(s, selected, &s.plugins_tab) {
         return selected.to_string();
     }
-    plugin_library_provider_order()
+    let enabled_order: Vec<&str> = plugin_library_provider_order()
         .iter()
-        .find(|provider| {
-            !s.disabled_providers.iter().any(|disabled| disabled == *provider)
-                && plugin_library_supports(s, provider, &s.plugins_tab)
-        })
-        .map(|provider| (*provider).to_string())
+        .copied()
+        .filter(|provider| !s.disabled_providers.iter().any(|disabled| disabled == provider))
+        .collect();
+    let fallback_order: Vec<String> = if s.plugins_tab == "skills" {
+        let preferred = plugin_library_preferred_provider(s);
+        let mut order = Vec::new();
+        if !s.disabled_providers.iter().any(|disabled| disabled == &preferred) {
+            order.push(preferred.clone());
+        }
+        order.extend(
+            enabled_order
+                .iter()
+                .filter(|provider| **provider != preferred)
+                .map(|provider| (*provider).to_string()),
+        );
+        order
+    } else {
+        enabled_order.iter().map(|provider| (*provider).to_string()).collect()
+    };
+    fallback_order
+        .iter()
+        .find(|provider| plugin_library_supports(s, provider, &s.plugins_tab))
+        .cloned()
+        .or_else(|| fallback_order.first().cloned())
         .unwrap_or_else(|| selected.to_string())
+}
+
+fn plugin_library_normalize_text(value: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if matches!(ch, ':' | '/' | '_' | '-') || ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
+fn plugin_library_compact_text(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn plugin_library_subsequence_score(value: &str, query: &str) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let value_chars: Vec<char> = value.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut query_index = 0usize;
+    let mut first_match_index = None;
+    let mut previous_match_index = None;
+    let mut gap_penalty = 0usize;
+
+    for (value_index, ch) in value_chars.iter().enumerate() {
+        if *ch != query_chars[query_index] {
+            continue;
+        }
+        if first_match_index.is_none() {
+            first_match_index = Some(value_index);
+        }
+        if let Some(previous) = previous_match_index {
+            gap_penalty += value_index - previous - 1;
+        }
+        previous_match_index = Some(value_index);
+        query_index += 1;
+        if query_index == query_chars.len() {
+            let length_penalty = (value_chars.len() - query_chars.len()).min(64);
+            return Some(first_match_index? * 2 + gap_penalty * 4 + length_penalty);
+        }
+    }
+    None
+}
+
+fn plugin_library_token_coverage_score(value: &str, query: &str) -> Option<usize> {
+    let tokens: Vec<&str> = query.split(' ').filter(|token| !token.is_empty()).collect();
+    if tokens.len() <= 1 {
+        return None;
+    }
+    let mut offset = 0usize;
+    let mut total_distance = 0usize;
+    for token in tokens {
+        let index = value.get(offset..)?.find(token).map(|position| position + offset)?;
+        total_distance += index - offset;
+        offset = index + token.len();
+    }
+    Some(total_distance)
+}
+
+fn plugin_library_text_score(value: &str, query: &str, allow_fuzzy: bool) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    if value.is_empty() {
+        return None;
+    }
+    let compact_value = plugin_library_compact_text(value);
+    let compact_query = plugin_library_compact_text(query);
+    if value == query || compact_value == compact_query {
+        return Some(0);
+    }
+    if value.starts_with(query) || compact_value.starts_with(&compact_query) {
+        return Some(10);
+    }
+    let words: Vec<&str> = value.split(' ').filter(|word| !word.is_empty()).collect();
+    if let Some(index) = words.iter().position(|word| word.starts_with(query)) {
+        return Some(20 + index);
+    }
+    if let Some(index) = value.find(&format!(" {query}")) {
+        return Some(30 + index);
+    }
+    if let Some(index) = value.find(query) {
+        return Some(40 + index);
+    }
+    if let Some(score) = plugin_library_token_coverage_score(value, query) {
+        return Some(80 + score);
+    }
+    if !allow_fuzzy {
+        return None;
+    }
+    plugin_library_subsequence_score(&compact_value, &compact_query).map(|score| 120 + score)
+}
+
+fn plugin_library_search_score(normalized_query: &str, fields: &[(&str, usize)]) -> Option<usize> {
+    if normalized_query.is_empty() {
+        return Some(0);
+    }
+    let mut best_score = None;
+    for (value, weight) in fields {
+        let normalized_value = plugin_library_normalize_text(value);
+        let Some(score) = plugin_library_text_score(&normalized_value, normalized_query, *weight == 0) else {
+            continue;
+        };
+        let weighted = weight + score;
+        if best_score.is_none_or(|best| weighted < best) {
+            best_score = Some(weighted);
+        }
+    }
+    best_score
+}
+
+fn plugin_library_ranked<'a, T>(
+    items: &'a [T],
+    normalized_query: &str,
+    fields_for_item: impl Fn(&T) -> Vec<(&str, usize)>,
+) -> Vec<&'a T> {
+    let mut ranked: Vec<(usize, usize, &T)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            plugin_library_search_score(normalized_query, &fields_for_item(item))
+                .map(|score| (score, index, item))
+        })
+        .collect();
+    ranked.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
 }
 
 fn plugin_library_name_hue(name: &str) -> f32 {
@@ -6394,13 +6558,66 @@ fn plugin_library_hsl(hue: f32, saturation: f32, lightness: f32) -> Color {
         .unwrap_or(Color::TRANSPARENT)
 }
 
+fn plugin_library_brand_key(value: &str) -> String {
+    value.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+fn plugin_library_plugin_glyph(key: String, row: &state::PluginCatalogRow, seed: &str, k: &Kit) -> El {
+    for candidate in [&row.composer_icon, &row.display_name, &row.name] {
+        let brand_key = plugin_library_brand_key(candidate);
+        if brand_key.is_empty() {
+            continue;
+        }
+        if let Some((icon, hex)) = crate::brand_icons::named(&brand_key) {
+            let ink = if crate::brand_icons::readable(hex) { crate::theme::c(hex) } else { k.c.text_base };
+            let border = if row.brand_color.is_empty() {
+                k.c.border_base
+            } else {
+                crate::theme::c(&row.brand_color).alpha(0.25)
+            };
+            return el().key(key)
+                .size(44.0, 44.0)
+                .radius(14.0)
+                .center()
+                .fill(k.c.bg_base)
+                .border(1.0, border)
+                .child(rune::icon(icon, 20.0).color(ink))
+                .into();
+        }
+    }
+    plugin_library_glyph_accent(key, &crate::central_icons::CI_PUZZLE, seed, &row.brand_color)
+}
+
 fn plugin_library_glyph(key: String, icon: &'static rune::Icon, seed: &str) -> El {
+    plugin_library_glyph_accent(key, icon, seed, "")
+}
+
+fn plugin_library_glyph_accent(key: String, icon: &'static rune::Icon, seed: &str, accent: &str) -> El {
+    let hue = plugin_library_name_hue(seed);
+    let (start, end, ring) = if accent.is_empty() {
+        (
+            plugin_library_hsl(hue, 0.55, 0.30),
+            plugin_library_hsl(hue, 0.45, 0.18),
+            plugin_library_hsl(hue, 0.40, 0.30).alpha(0.35),
+        )
+    } else {
+        let accent_color = crate::theme::c(accent);
+        (
+            accent_color.alpha(0.80),
+            accent_color.alpha(0.47),
+            accent_color.alpha(0.21),
+        )
+    };
     el().key(key)
         .size(44.0, 44.0)
         .radius(14.0)
         .center()
-        .fill(plugin_library_hsl(plugin_library_name_hue(seed), 0.55, 0.30))
-        .child(rune::icon(icon, 18.0).color(Color::WHITE.alpha(0.80)))
+        .linear_gradient(145.0f32.to_radians(), [(0.0, start), (1.0, end)])
+        .border(1.0, ring)
+        .child(rune::icon(icon, 20.0).color(Color::WHITE.alpha(0.80)))
         .into()
 }
 
@@ -6413,7 +6630,7 @@ fn plugin_library_installed(installed: bool, key: String, k: &Kit) -> El {
         .radius(8.0)
         .center()
         .border(1.0, k.c.border_base)
-        .child(rune::icon(&rune_theme_opencode::icons::CHECK, 13.0).color(k.c.text_muted))
+        .child(rune::icon(&rune_theme_opencode::icons::CHECK, 14.0).color(k.c.text_muted))
         .into()
 }
 
@@ -6424,14 +6641,17 @@ fn plugin_library_empty(title: &str, description: &str, k: &Kit) -> El {
         .center()
         .radius(12.0)
         .border(1.0, k.c.border_base)
-        .fill(k.c.layer_01.alpha(0.45))
+        .border_dash(4.0, 3.0)
+        .fill(k.c.bg_base.alpha(0.40))
+        .px(20.0)
+        .py(24.0)
         .child(
             col().key(format!("plugin-empty-copy-{title}"))
-                .w(360.0)
+                .w(384.0)
                 .items_center()
                 .gap(4.0)
-                .child(text(title.to_string()).font(type_::TITLE).color(k.c.text_base))
-                .child(text(description.to_string()).font(type_::LABEL).color(k.c.text_muted).wrap()),
+                .child(text(title.to_string()).font(rune::TextStyle::new(14.0, 500.0).lh(19.5)).color(k.c.text_base))
+                .child(text(description.to_string()).font(type_::BODY).color(k.c.text_muted).wrap()),
         )
         .into()
 }
@@ -6452,8 +6672,8 @@ fn plugin_library_row(key: String, title: String, description: String, glyph: El
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(title).font(type_::LABEL).color(k.c.text_base).truncate())
-                .child(text(description).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()),
+                .child(text(title).font(rune::TextStyle::new(14.0, 600.0).lh(19.5)).color(k.c.text_base).truncate())
+                .child(text(description).font(type_::BODY).color(k.c.text_muted).truncate()),
         )
         .child(plugin_library_installed(installed, format!("{key}-installed"), k))
         .into()
@@ -6461,9 +6681,9 @@ fn plugin_library_row(key: String, title: String, description: String, glyph: El
 
 fn plugins_surface(s: &ShellState, k: &Kit) -> El {
     let query = if s.plugins_tab == "plugins" {
-        s.plugins_search_input.text.trim().to_ascii_lowercase()
+        plugin_library_normalize_text(&s.plugins_search_input.text)
     } else {
-        s.skills_search_input.text.trim().to_ascii_lowercase()
+        plugin_library_normalize_text(&s.skills_search_input.text)
     };
     let effective_provider = plugin_library_effective_provider(s);
     let provider_label = plugin_library_provider_label(&effective_provider);
@@ -6484,7 +6704,7 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
                 .justify_center()
                 .child(
                     text(tab_label)
-                        .font(rune::TextStyle::new(14.0, if active { 600.0 } else { 500.0 }))
+                        .font(rune::TextStyle::new(14.0, 500.0))
                         .color(if active { k.c.text_base } else { k.c.text_muted }),
                 )
                 .child(el().key(format!("plugins-tab-line-{tab_id}")).h(2.0).w_full().fill(if active { k.c.text_base } else { Color::TRANSPARENT }))
@@ -6523,8 +6743,8 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
             .items_center()
             .radius(9999.0)
             .fill(if active { k.c.text_base } else { Color::TRANSPARENT })
-            .child(rune::icon(plugin_library_provider_icon(provider), 12.0).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }))
-            .child(text(label).font(type_::MONO_CAPTION).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }));
+            .child(rune::icon(plugin_library_provider_icon(provider), 14.0).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }))
+            .child(text(label).font(type_::LABEL_MEDIUM).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }));
         if !disabled {
             pill = pill.hover_fill(if active { k.c.text_base } else { k.c.layer_02 }).on_press(move |s: &mut ShellState| {
                 s.plugins_provider_filter = provider_value.clone();
@@ -6549,15 +6769,25 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
         .items_center()
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
         .child(tabs)
-        .child(el().key("plugins-topbar-spacer").grow(1.0))
-        .child(provider_pills);
+        .child(
+            el().key("plugins-provider-scroll")
+                .grow(1.0)
+                .min_w(0.0)
+                .scroll_x()
+                .child(
+                    row().key("plugins-provider-scroll-content")
+                        .w_full()
+                        .child(el().key("plugins-topbar-spacer").grow(1.0))
+                        .child(provider_pills),
+                ),
+        );
 
     let hero = row().key("plugins-hero")
         .w_full()
-        .py(38.0)
+        .py(40.0)
         .justify_center()
         .child(
-            text(if supported { format!("Make {provider_label} work your way") } else { "Plugins and Skills".to_string() })
+            text(if supported { format!("Make {provider_label} work your way") } else { "Plugins and skills".to_string() })
                 .font(rune::TextStyle::new(28.0, 600.0))
                 .color(k.c.text_base),
         );
@@ -6582,7 +6812,8 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
         .justify_center()
         .child(
             row().key("plugins-search-box")
-                .w(620.0)
+                .w_full()
+                .max_w(624.0)
                 .h(38.0)
                 .px(11.0)
                 .gap(8.0)
@@ -6590,27 +6821,44 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
                 .radius(12.0)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_base)
-                .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0).color(k.c.text_faint))
+                .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 16.0).color(k.c.text_faint))
                 .child(search_input),
         );
 
-    let mut warnings = col().key("plugins-warnings").w_full().gap(6.0).px(24.0);
+    let has_plugin_warnings = (s.plugins_tab == "skills" && s.plugins_workspace_missing) || !s.plugins_warnings.is_empty();
+    let mut warnings = col().key("plugins-warnings").w_full().gap(6.0).px(24.0).pb(16.0).items_center();
+    if s.plugins_tab == "skills" && s.plugins_workspace_missing {
+        warnings = warnings.child(
+            row().key("plugin-warning-workspace")
+                .w_full()
+                .max_w(672.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(12.0)
+                .fill(crate::theme::c("#f59e0b").alpha(0.06))
+                .border(1.0, crate::theme::c("#f59e0b").alpha(0.20))
+                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 14.0).color(crate::theme::c("#f59e0b")))
+                .child(text("Skills need a workspace path. Open a project or thread first.").font(type_::BODY).color(k.c.text_muted).wrap()),
+        );
+    }
     for (index, warning) in s.plugins_warnings.iter().enumerate() {
         warnings = warnings.child(
             row().key(format!("plugin-warning-{index}"))
                 .w_full()
+                .max_w(672.0)
                 .px(12.0)
-                .py(8.0)
+                .py(10.0)
                 .gap(8.0)
                 .radius(12.0)
-                .fill(crate::theme::c("#5c4412").alpha(0.24))
-                .border(1.0, crate::theme::c("#a16207").alpha(0.35))
-                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 13.0).color(crate::theme::c("#d69d2a")))
-                .child(text(warning.clone()).font(type_::LABEL).color(k.c.text_muted).wrap()),
+                .fill(crate::theme::c("#f59e0b").alpha(0.06))
+                .border(1.0, crate::theme::c("#f59e0b").alpha(0.20))
+                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 14.0).color(crate::theme::c("#f59e0b")))
+                .child(text(warning.clone()).font(type_::BODY).color(k.c.text_muted).wrap()),
         );
     }
 
-    let mut body = col().key("plugins-body").w_full().px(16.0).pb(36.0).gap(18.0);
+    let mut body = col().key("plugins-body").w_full().px(20.0).pb(40.0).gap(24.0);
     if s.plugins_tab == "mods" {
         body = body.child(crate::mods_ui::render_mods_catalog(s, k, &query));
     } else if !supported {
@@ -6630,29 +6878,33 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
             )
         };
         body = body.child(row().key("plugins-unsupported-center").w_full().justify_center().child(
-            el().key("plugins-unsupported-width").w(620.0).child(plugin_library_empty(&title, &description, k)),
+            el().key("plugins-unsupported-width").w_full().max_w(672.0).child(plugin_library_empty(&title, &description, k)),
         ));
     } else if !s.plugins_error.is_empty() {
         body = body.child(row().key("plugins-error-center").w_full().justify_center().child(
-            el().key("plugins-error-width").w(620.0).child(plugin_library_empty("Discovery failed", &s.plugins_error, k)),
+            el().key("plugins-error-width").w_full().max_w(672.0).child(plugin_library_empty("Discovery failed", &s.plugins_error, k)),
         ));
     } else if s.plugins_loading && s.plugin_rows.is_empty() && s.skill_rows.is_empty() {
+        let mut skeletons = col().key("plugin-skeletons").w_full().gap(4.0);
         for index in 0..6 {
-            body = body.child(el().key(format!("plugin-skeleton-{index}")).w_full().h(68.0).radius(12.0).fill(k.c.layer_01));
+            skeletons = skeletons.child(el().key(format!("plugin-skeleton-{index}")).w_full().h(68.0).radius(12.0).fill(k.c.layer_01));
         }
+        body = body.child(skeletons);
     } else if s.plugins_tab == "plugins" {
-        let visible: Vec<&state::PluginCatalogRow> = s.plugin_rows.iter().filter(|row| {
-            query.is_empty()
-                || row.name.to_ascii_lowercase().contains(&query)
-                || row.display_name.to_ascii_lowercase().contains(&query)
-                || row.description.to_ascii_lowercase().contains(&query)
-                || row.marketplace_name.to_ascii_lowercase().contains(&query)
-        }).collect();
+        let visible: Vec<&state::PluginCatalogRow> = plugin_library_ranked(&s.plugin_rows, &query, |row| vec![
+            (row.name.as_str(), 0),
+            (row.display_name.as_str(), 0),
+            (row.short_description.as_str(), 200),
+            (row.category.as_str(), 200),
+            (row.developer_name.as_str(), 200),
+        ]);
         if visible.is_empty() {
-            body = body.child(plugin_library_empty(
-                "No installed plugins found",
-                "This view only shows plugins already available in your provider marketplaces.",
-                k,
+            body = body.child(row().key("plugins-empty-center").w_full().justify_center().child(
+                el().key("plugins-empty-width").w_full().max_w(672.0).child(plugin_library_empty(
+                    "No installed plugins found",
+                    "This view only shows plugins already available in your Codex setup.",
+                    k,
+                )),
             ));
         } else {
             let mut sections: Vec<String> = Vec::new();
@@ -6664,57 +6916,75 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
             for marketplace_path in sections {
                 let rows: Vec<&state::PluginCatalogRow> = visible.iter().copied().filter(|row| row.marketplace_path == marketplace_path).collect();
                 let title = rows.first().map(|row| row.marketplace_name.clone()).unwrap_or_else(|| "Unknown marketplace".into());
-                body = body.child(text(title).font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0));
+                let mut section = col().key(format!("plugin-section-{marketplace_path}")).w_full();
+                section = section.child(text(title).font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0).pb(4.0).pt(8.0));
                 for pair in rows.chunks(2) {
-                    let mut line = row().key(format!("plugin-section-row-{}", pair[0].id)).w_full().gap(8.0);
+                    let mut line = row().key(format!("plugin-section-row-{}", pair[0].id)).w_full();
                     for item in pair {
                         line = line.child(el().key(format!("plugin-cell-{}", item.id)).grow(1.0).min_w(0.0).child(plugin_library_row(
                             format!("plugin-row-{}", item.id),
                             item.display_name.clone(),
                             item.description.clone(),
-                            plugin_library_glyph(format!("plugin-glyph-{}", item.id), plugin_library_provider_icon(&effective_provider), &item.display_name),
+                            plugin_library_plugin_glyph(format!("plugin-glyph-{}", item.id), item, &item.display_name, k),
                             item.installed,
                             k,
                         )));
                     }
                     if pair.len() == 1 {
-                        line = line.child(el().key("plugin-cell-spacer").grow(1.0));
+                        line = line.child(el().key(format!("plugin-cell-spacer-{}", pair[0].id)).grow(1.0));
                     }
-                    body = body.child(line);
+                    section = section.child(line);
                 }
+                body = body.child(section);
             }
         }
     } else {
-        let visible: Vec<&state::SkillCatalogRow> = s.skill_rows.iter().filter(|row| {
-            query.is_empty()
-                || row.name.to_ascii_lowercase().contains(&query)
-                || row.display_name.to_ascii_lowercase().contains(&query)
-                || row.description.to_ascii_lowercase().contains(&query)
-                || row.scope.to_ascii_lowercase().contains(&query)
-        }).collect();
+        let visible: Vec<&state::SkillCatalogRow> = plugin_library_ranked(&s.skill_rows, &query, |row| vec![
+            (row.name.as_str(), 0),
+            (row.display_name.as_str(), 0),
+            (row.short_description.as_str(), 200),
+            (row.description.as_str(), 200),
+            (row.path.as_str(), 400),
+        ]);
         if visible.is_empty() {
-            body = body.child(plugin_library_empty("No skills found", "No skills match this search.", k));
+            body = body.child(row().key("skills-empty-center").w_full().justify_center().child(
+                el().key("skills-empty-width").w_full().max_w(672.0).child(plugin_library_empty("No skills found", "No skills match this search.", k)),
+            ));
         } else {
-            body = body.child(text("Skills").font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0));
+            let mut section = col().key("skills-section").w_full();
+            section = section.child(text("Skills").font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0).pb(4.0).pt(8.0));
             for pair in visible.chunks(2) {
-                let mut line = row().key(format!("skill-section-row-{}", pair[0].path)).w_full().gap(8.0);
+                let mut line = row().key(format!("skill-section-row-{}", pair[0].path)).w_full();
                 for item in pair {
                     line = line.child(el().key(format!("skill-cell-{}", item.path)).grow(1.0).min_w(0.0).child(plugin_library_row(
                         format!("skill-row-{}", item.path),
                         item.display_name.clone(),
-                        item.description.clone(),
+                        if item.short_description.is_empty() { item.description.clone() } else { item.short_description.clone() },
                         plugin_library_glyph(format!("skill-glyph-{}", item.path), &rune_theme_opencode::icons::CHECKLIST, &item.display_name),
                         item.enabled,
                         k,
                     )));
                 }
                 if pair.len() == 1 {
-                    line = line.child(el().key("skill-cell-spacer").grow(1.0));
+                    line = line.child(el().key(format!("skill-cell-spacer-{}", pair[0].path)).grow(1.0));
                 }
-                body = body.child(line);
+                section = section.child(line);
             }
+            body = body.child(section);
         }
     }
+
+    let mut scroll = col().key("plugins-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .child(hero)
+        .child(search)
+        .child(el().key("plugins-search-gap").h(18.0));
+    if has_plugin_warnings {
+        scroll = scroll.child(warnings);
+    }
+    scroll = scroll.child(body);
 
     col().key("plugins-surface")
         .grow(1.0)
@@ -6722,17 +6992,7 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
         .h_full()
         .fill(k.c.bg_base)
         .child(header)
-        .child(
-            col().key("plugins-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec::default())
-                .child(hero)
-                .child(search)
-                .child(el().key("plugins-search-gap").h(18.0))
-                .child(warnings)
-                .child(body),
-        )
+        .child(scroll)
         .into()
 }
 

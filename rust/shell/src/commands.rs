@@ -1634,9 +1634,20 @@ fn plugin_caps_for<'a>(
     caps.iter().find(|row| row.provider == provider)
 }
 
+fn plugin_preferred_provider(s: &ShellState) -> String {
+    s.selected_thread
+        .as_deref()
+        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id))
+        .and_then(|thread| thread.model_selection.get("provider").and_then(Value::as_str))
+        .filter(|provider| !provider.is_empty())
+        .unwrap_or("codex")
+        .to_string()
+}
+
 fn plugin_effective_provider(
     caps: &[crate::state::ProviderCapabilityRow],
     selected: &str,
+    preferred: &str,
     tab: &str,
     disabled: &[String],
 ) -> String {
@@ -1651,10 +1662,31 @@ fn plugin_effective_provider(
     if supports(selected) {
         return selected.to_string();
     }
-    PLUGIN_PROVIDER_ORDER
+    let enabled_order: Vec<&str> = PLUGIN_PROVIDER_ORDER
+        .iter()
+        .copied()
+        .filter(|provider| !disabled.iter().any(|p| p == provider))
+        .collect();
+    let fallback_order: Vec<String> = if tab == "skills" {
+        let mut order = Vec::new();
+        if !disabled.iter().any(|p| p == preferred) {
+            order.push(preferred.to_string());
+        }
+        order.extend(
+            enabled_order
+                .iter()
+                .filter(|provider| **provider != preferred)
+                .map(|provider| (*provider).to_string()),
+        );
+        order
+    } else {
+        enabled_order.iter().map(|provider| (*provider).to_string()).collect()
+    };
+    fallback_order
         .iter()
         .find(|provider| supports(provider))
-        .map(|provider| (*provider).to_string())
+        .cloned()
+        .or_else(|| fallback_order.first().cloned())
         .unwrap_or_else(|| selected.to_string())
 }
 
@@ -1683,6 +1715,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             .unwrap_or_default();
         let _ = tx.send((
             s.plugins_provider_filter.clone(),
+            plugin_preferred_provider(s),
             s.plugins_tab.clone(),
             cwd,
             s.selected_thread.clone().unwrap_or_default(),
@@ -1693,7 +1726,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             s.plugins_error.clear();
         }
     });
-    let Ok((selected_provider, tab, cwd, thread_id, disabled)) = rx.recv() else {
+    let Ok((selected_provider, preferred_provider, tab, mut cwd, thread_id, disabled)) = rx.recv() else {
         return;
     };
     if tab == "mods" {
@@ -1719,7 +1752,17 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             });
         }
     }
-    let effective_provider = plugin_effective_provider(&capabilities, &selected_provider, &tab, &disabled);
+    let effective_provider = plugin_effective_provider(&capabilities, &selected_provider, &preferred_provider, &tab, &disabled);
+    if cwd.is_empty() {
+        if let Ok(Some(config)) = client.call_result("server.getConfig", json!({})) {
+            cwd = config
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+    let workspace_missing = cwd.is_empty();
 
     let mut payload = json!({
         "provider": effective_provider,
@@ -1740,6 +1783,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     handle.update(move |s, _tx| {
         s.plugin_capabilities = capabilities;
         s.plugins_loading = false;
+        s.plugins_workspace_missing = workspace_missing;
         s.plugins_error.clear();
         s.plugins_warnings.clear();
         match result {
@@ -1779,20 +1823,49 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                                     .and_then(Value::as_str)
                                     .unwrap_or(name.as_str())
                                     .to_string();
-                                let description = interface
+                                let short_description = interface
                                     .and_then(|v| v.get("shortDescription"))
                                     .and_then(Value::as_str)
-                                    .or_else(|| interface.and_then(|v| v.get("longDescription")).and_then(Value::as_str))
-                                    .or_else(|| plugin.pointer("/source/path").and_then(Value::as_str))
                                     .unwrap_or("")
                                     .to_string();
+                                let description = if short_description.is_empty() {
+                                    interface
+                                        .and_then(|v| v.get("longDescription"))
+                                        .and_then(Value::as_str)
+                                        .or_else(|| plugin.pointer("/source/path").and_then(Value::as_str))
+                                        .unwrap_or("")
+                                        .to_string()
+                                } else {
+                                    short_description.clone()
+                                };
                                 let id = plugin.get("id").and_then(Value::as_str).unwrap_or(name.as_str()).to_string();
                                 let _is_featured = featured.contains(&id);
                                 rows.push(crate::state::PluginCatalogRow {
                                     id,
                                     name,
                                     display_name,
+                                    short_description,
                                     description,
+                                    category: interface
+                                        .and_then(|v| v.get("category"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    developer_name: interface
+                                        .and_then(|v| v.get("developerName"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    composer_icon: interface
+                                        .and_then(|v| v.get("composerIcon"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    brand_color: interface
+                                        .and_then(|v| v.get("brandColor"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
                                     marketplace_name: marketplace_name.clone(),
                                     marketplace_path: marketplace_path.clone(),
                                     installed,
@@ -1822,10 +1895,14 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                                         .and_then(Value::as_str)
                                         .unwrap_or(name.as_str())
                                         .to_string(),
-                                    description: interface
+                                    short_description: interface
                                         .and_then(|v| v.get("shortDescription"))
                                         .and_then(Value::as_str)
-                                        .or_else(|| skill.get("description").and_then(Value::as_str))
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    description: skill
+                                        .get("description")
+                                        .and_then(Value::as_str)
                                         .unwrap_or("No description available")
                                         .to_string(),
                                     path: skill.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
