@@ -6942,6 +6942,11 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                 .color(k.c.text_base),
         );
 
+    let search_focused = if s.plugins_tab == "plugins" {
+        s.plugins_search_input.focused
+    } else {
+        s.skills_search_input.focused
+    };
     let search_input = if s.plugins_tab == "plugins" {
         rune::text_input(&s.plugins_search_input, type_::LABEL)
             .key("plugins-search-input")
@@ -6975,7 +6980,8 @@ fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
                 .radius(12.0)
                 .opacity(if any_enabled_provider { 1.0 } else { 0.64 })
                 .fill(k.c.bg_base.alpha(0.70))
-                .border(1.0, k.c.border_base)
+                .border(1.0, if search_focused { k.c.text_base.alpha(0.16) } else { k.c.border_base })
+                .focus_within_ring(2.0, 0.0, k.c.border_focus)
                 .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
                 .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 16.0).color(k.c.text_faint))
                 .child(
