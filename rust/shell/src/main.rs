@@ -12582,6 +12582,24 @@ fn open_latest_sidechat_for_thread(s: &mut ShellState) {
     }
 }
 
+fn toggle_dock_pane(s: &mut ShellState, pane: &str) {
+    if let Some(at) = s.dock_panes.iter().position(|open| open == pane) {
+        s.dock_panes.remove(at);
+        if s.dock_active == pane {
+            s.dock_active = s.dock_panes.last().cloned().unwrap_or_default();
+        }
+        return;
+    }
+    s.dock_panes.push(pane.to_string());
+    s.dock_active = pane.to_string();
+    if pane == "terminal" && !s.terminal_active {
+        crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+    }
+    if pane == "sidechat" {
+        open_latest_sidechat_for_thread(s);
+    }
+}
+
 fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
     let Some(selected) = s.selected_thread.clone() else {
         return dock_empty(
@@ -14076,17 +14094,40 @@ fn main() {
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
-        let primary_chord = |key: char, shift: bool| {
-            ev.is_command(key) && ev.mods.shift == shift && !ev.mods.alt
+        let primary_chord = |key: char, shift: bool, alt: bool| {
+            // Windows keeps Ctrl+Alt chords as text input because that pair is
+            // also AltGr; `cmd` can therefore be false even though Ctrl is the
+            // upstream `mod` key for this shortcut.
+            let primary = ev.mods.cmd || (!cfg!(target_os = "macos") && ev.mods.ctrl);
+            let key_matches = match &ev.key {
+                rune::Key::Command(pressed) => *pressed == key,
+                rune::Key::Text(text) => {
+                    primary && text.len() == 1 && text.eq_ignore_ascii_case(&key.to_string())
+                }
+                _ => false,
+            };
+            key_matches && ev.mods.shift == shift && ev.mods.alt == alt
         };
-        let terminal_chord_blocked = s.terminal_active && s.dock_active == "terminal";
+        let terminal_chord_blocked = s.terminal_input.focused;
+        if primary_chord('j', false, false) {
+            toggle_dock_pane(s, "terminal");
+            return true;
+        }
         if !terminal_chord_blocked {
-            if primary_chord('b', false) {
+            if primary_chord('b', false, false) {
                 s.sidebar_hidden = !s.sidebar_hidden;
                 return true;
             }
-            if primary_chord('o', true) {
+            if primary_chord('o', true, false) {
                 crate::commands::open_project_folder_dialog(tx);
+                return true;
+            }
+            if primary_chord('b', true, false) {
+                toggle_dock_pane(s, "browser");
+                return true;
+            }
+            if primary_chord('s', false, true) {
+                toggle_dock_pane(s, "sidechat");
                 return true;
             }
         }
@@ -14158,7 +14199,7 @@ fn main() {
                 return true;
             }
         }
-        if !terminal_chord_blocked && primary_chord('m', true) {
+        if !terminal_chord_blocked && primary_chord('m', true, false) {
             s.picker_open = true;
             return true;
         }
