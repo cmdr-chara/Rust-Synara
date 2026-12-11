@@ -21,6 +21,7 @@ mod inbox_slots;
 mod hero_scene;
 mod visuals;
 mod commands;
+mod notifications;
 mod backend;
 mod bridge;
 mod desktop_identity;
@@ -157,6 +158,7 @@ mod state {
         pub browser_preview_text: String,
         pub browser_engine: String,
         pub browser_frame: Option<rune::Pixels>,
+        pub browser_viewport_size: [f32; 2],
         pub collapsed_projects: Vec<String>,
         pub projects_sort_alpha: bool,
         pub composer_thread_mode: String,
@@ -187,6 +189,19 @@ mod state {
         pub extras_menu_open: bool,
         pub account_popover_open: bool,
         pub explorer_expanded: Vec<String>,
+        pub explorer_file_root: String,
+        pub explorer_file_path: String,
+        pub explorer_file_input: TextEdit,
+        pub explorer_file_original: String,
+        pub explorer_file_version: String,
+        pub explorer_file_encoding: String,
+        pub explorer_file_line_ending: String,
+        pub explorer_file_loading: bool,
+        pub explorer_file_saving: bool,
+        pub explorer_file_truncated: bool,
+        pub archive_search_input: TextEdit,
+        pub archive_delete_confirm: Option<String>,
+        pub window_focused: bool,
         pub extras_view: String,
         pub fast_mode: bool,
         pub settings_toggles: std::collections::HashMap<String, bool>,
@@ -323,6 +338,7 @@ mod state {
     }
 
 
+    #[derive(Default)]
     pub struct ToastRow {
         pub id: u64,
         pub title: String,
@@ -330,6 +346,10 @@ mod state {
         /// upstream actionProps/secondaryActionProps: provider-update toasts
         /// carry "Review updates" + "Update all".
         pub provider_actions: bool,
+        /// Generic single action used for reversible operations such as
+        /// archive Undo. `action_thread_id` is the thread the action applies to.
+        pub action_label: String,
+        pub action_thread_id: String,
     }
 
     pub struct ProviderRow {
@@ -339,6 +359,9 @@ mod state {
         pub installed_version: String,
         pub latest_version: String,
         pub update_available: bool,
+        pub status: String,
+        pub auth_status: String,
+        pub message: String,
     }
 
     pub struct ModelOption {
@@ -373,6 +396,12 @@ mod state {
         pub has_pr: bool,
         pub sidechat_source_thread_id: String,
         pub sidechat_expired_at: String,
+        pub archived_at: String,
+        pub deleted_at: String,
+        pub created_at: String,
+        pub updated_at: String,
+        pub parent_thread_id: String,
+        pub subagent_agent_id: String,
         pub env_mode: String,
         pub branch: String,
         pub worktree_path: String,
@@ -521,6 +550,7 @@ mod state {
                 browser_preview_text: String::new(),
                 browser_engine: "ego-lite".into(),
                 browser_frame: None,
+                browser_viewport_size: [0.0, 0.0],
                 collapsed_projects: Vec::new(),
                 projects_sort_alpha: false,
                 composer_thread_mode: "worktree".into(),
@@ -556,6 +586,19 @@ mod state {
                 extras_menu_open: false,
                 account_popover_open: false,
                 explorer_expanded: Vec::new(),
+                explorer_file_root: String::new(),
+                explorer_file_path: String::new(),
+                explorer_file_input: TextEdit::new(""),
+                explorer_file_original: String::new(),
+                explorer_file_version: String::new(),
+                explorer_file_encoding: String::new(),
+                explorer_file_line_ending: String::new(),
+                explorer_file_loading: false,
+                explorer_file_saving: false,
+                explorer_file_truncated: false,
+                archive_search_input: TextEdit::new(""),
+                archive_delete_confirm: None,
+                window_focused: true,
             extras_view: "main".to_string(),
                 fast_mode: false,
                 settings_toggles: crate::default_layout_toggles(),
@@ -914,7 +957,49 @@ mod state {
         }
     }
 
+    fn turn_active(status: &str) -> bool {
+        matches!(status, "running" | "in-progress" | "in_progress" | "inProgress" | "streaming" | "started" | "queued" | "pending")
+    }
+
+    fn turn_terminal(status: &str) -> bool {
+        matches!(status, "completed" | "failed" | "error" | "interrupted" | "cancelled" | "canceled")
+    }
+
+    fn subtree_ids(threads: &[ThreadRow], root: &str) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let mut stack = vec![root.to_string()];
+        while let Some(id) = stack.pop() {
+            if !out.insert(id.clone()) {
+                continue;
+            }
+            for child in threads.iter().filter(|t| t.parent_thread_id == id) {
+                stack.push(child.id.clone());
+            }
+        }
+        out
+    }
+
+    fn root_thread_id(threads: &[ThreadRow], id: &str) -> String {
+        let mut current = id.to_string();
+        for _ in 0..32 {
+            let Some(thread) = threads.iter().find(|t| t.id == current) else {
+                return current;
+            };
+            if thread.parent_thread_id.is_empty() {
+                return current;
+            }
+            current = thread.parent_thread_id.clone();
+        }
+        current
+    }
+
     pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
+        let had_prior_threads = !s.threads.is_empty();
+        let prior_thread_alerts: std::collections::HashMap<String, (bool, String)> = s
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), (t.needs_you, t.turn_status.clone())))
+            .collect();
         s.provider_rows = snap
             .get("providers")
             .and_then(Value::as_array)
@@ -946,6 +1031,9 @@ mod state {
                                 .pointer("/versionAdvisory/updateAvailable")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                            auth_status: r.get("authStatus").and_then(Value::as_str).unwrap_or("").to_string(),
+                            message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
                             provider,
                         })
                     })
@@ -985,7 +1073,7 @@ mod state {
                         ),
                     )
                 };
-                s.toasts.push(ToastRow { id: 900, title, body, provider_actions: true });
+                s.toasts.push(ToastRow { id: 900, title, body, provider_actions: true, ..Default::default() });
             }
         }
         s.projects = snap
@@ -1071,7 +1159,7 @@ mod state {
                                 String::new()
                             },
                             turn_status: r.get("latestTurn")
-                                .and_then(|t| t.get("status"))
+                                .and_then(|t| t.get("status").or_else(|| t.get("state")))
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
@@ -1088,6 +1176,12 @@ mod state {
                                 || r.get("lastKnownPr").map(|v| !v.is_null()).unwrap_or(false),
                             sidechat_source_thread_id: r.get("sidechatSourceThreadId").and_then(Value::as_str).unwrap_or("").to_string(),
                             sidechat_expired_at: r.get("sidechatExpiredAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                            archived_at: r.get("archivedAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                            deleted_at: r.get("deletedAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                            created_at: r.get("createdAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                            updated_at: r.get("updatedAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                            parent_thread_id: r.get("parentThreadId").and_then(Value::as_str).unwrap_or("").to_string(),
+                            subagent_agent_id: r.get("subagentAgentId").and_then(Value::as_str).unwrap_or("").to_string(),
                             env_mode: r.get("envMode").and_then(Value::as_str).unwrap_or("local").to_string(),
                             branch: r.get("branch").and_then(Value::as_str).unwrap_or("").to_string(),
                             worktree_path: r.get("worktreePath").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -1109,6 +1203,75 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+
+        let desktop_enabled = s
+            .settings_toggles
+            .get("notif-desktop")
+            .copied()
+            .unwrap_or(true);
+        if had_prior_threads && desktop_enabled && !crate::notifications::window_in_foreground(s.window_focused) {
+            let wait_subagents = s
+                .settings_toggles
+                .get("notif-subagents")
+                .copied()
+                .unwrap_or(true);
+            let mut notified_roots = std::collections::HashSet::new();
+            let mut sent = 0usize;
+            for t in &s.threads {
+                if sent >= 3 || !t.archived_at.is_empty() || !t.deleted_at.is_empty() {
+                    continue;
+                }
+                let Some((prior_needs, prior_status)) = prior_thread_alerts.get(&t.id) else {
+                    continue;
+                };
+                if !*prior_needs && t.needs_you {
+                    let reason = if t.needs_reason.is_empty() { "needs input".to_string() } else { t.needs_reason.clone() };
+                    crate::notifications::desktop_notify(
+                        "Synara needs you",
+                        &format!("{}: {}", t.title, reason),
+                    );
+                    sent += 1;
+                    continue;
+                }
+                if !turn_terminal(&t.turn_status) || *prior_status == t.turn_status {
+                    continue;
+                }
+                if !turn_active(prior_status) && !prior_status.is_empty() && !turn_terminal(prior_status) {
+                    continue;
+                }
+                if wait_subagents {
+                    let root_id = root_thread_id(&s.threads, &t.id);
+                    if notified_roots.contains(&root_id) {
+                        continue;
+                    }
+                    let ids = subtree_ids(&s.threads, &root_id);
+                    let any_active = s.threads.iter().any(|candidate| {
+                        ids.contains(&candidate.id) && turn_active(&candidate.turn_status)
+                    });
+                    if any_active {
+                        continue;
+                    }
+                    notified_roots.insert(root_id.clone());
+                    let title = s
+                        .threads
+                        .iter()
+                        .find(|candidate| candidate.id == root_id)
+                        .map(|candidate| candidate.title.as_str())
+                        .unwrap_or(t.title.as_str());
+                    crate::notifications::desktop_notify(
+                        if t.turn_status == "completed" { "Synara task finished" } else { "Synara task stopped" },
+                        title,
+                    );
+                    sent += 1;
+                } else {
+                    crate::notifications::desktop_notify(
+                        if t.turn_status == "completed" { "Synara task finished" } else { "Synara task stopped" },
+                        &t.title,
+                    );
+                    sent += 1;
+                }
+            }
+        }
     }
 }
 
@@ -1116,6 +1279,12 @@ use state::ShellState;
 
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
+fn thread_sidebar_visible(t: &state::ThreadRow) -> bool {
+    t.sidechat_source_thread_id.is_empty()
+        && t.archived_at.is_empty()
+        && t.deleted_at.is_empty()
+}
+
 fn provider_glyph(provider: &str) -> &'static rune::Icon {
     use crate::provider_icons::*;
     match provider {
@@ -1261,7 +1430,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
                 ),
         );
         // drill-in: threads straight under the project row
-        for t in s.threads.iter().filter(|t| t.project_id == p.id && t.sidechat_source_thread_id.is_empty()) {
+        for t in s.threads.iter().filter(|t| t.project_id == p.id && thread_sidebar_visible(t)) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = p.name.clone();
@@ -1315,6 +1484,21 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     let mut sidebar_projects: Vec<_> = s.projects.iter().filter(|p| p.kind == "project").collect();
     if s.projects_sort_alpha {
         sidebar_projects.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    } else {
+        let latest_thread_update = |project_id: &str| {
+            s.threads
+                .iter()
+                .filter(|t| t.project_id == project_id && thread_sidebar_visible(t))
+                .map(|t| t.updated_at.as_str())
+                .max()
+                .unwrap_or("")
+                .to_string()
+        };
+        sidebar_projects.sort_by(|a, b| {
+            latest_thread_update(&b.id)
+                .cmp(&latest_thread_update(&a.id))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
     }
     let all_collapsed = !sidebar_projects.is_empty()
         && sidebar_projects.iter().all(|p| s.collapsed_projects.contains(&p.id));
@@ -1381,8 +1565,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         rune::icon(&rune_theme_opencode::icons::PLUS, 11.0)
                             .color(k.c.text_faint),
                     )
-                    .on_press(|_s: &mut ShellState| {
-                        crate::commands::send(crate::commands::ShellCommand::OpenProjectPicker);
+                    .on_press_tx(|_s: &mut ShellState, tx| {
+                        crate::commands::open_project_folder_dialog(tx);
                     }),
             ),
     );
@@ -1533,7 +1717,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             let q = s.sidebar_search_input.text.trim().to_ascii_lowercase();
             for t in s.threads.iter().filter(|t| {
                 t.project_id == p.id
-                    && t.sidechat_source_thread_id.is_empty()
+                    && thread_sidebar_visible(t)
                     && !t.pinned
                     && (q.is_empty()
                         || t.title.to_ascii_lowercase().contains(&q)
@@ -1554,7 +1738,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     let q_pin = s.sidebar_search_input.text.trim().to_ascii_lowercase();
     let pinned: Vec<&state::ThreadRow> = s.threads.iter().filter(|t| {
         t.pinned
-            && t.sidechat_source_thread_id.is_empty()
+            && thread_sidebar_visible(t)
             && (q_pin.is_empty()
                 || t.title.to_ascii_lowercase().contains(&q_pin)
                 || t.preview.to_ascii_lowercase().contains(&q_pin))
@@ -1629,7 +1813,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        for t in s.threads.iter().filter(|t| !t.pinned && t.sidechat_source_thread_id.is_empty() && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id))) {
+        for t in s.threads.iter().filter(|t| !t.pinned && thread_sidebar_visible(t) && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id))) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = s
@@ -3559,6 +3743,8 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
     for t in s.toasts.iter().take(3) {
         let id = t.id;
         let provider_actions = t.provider_actions;
+        let action_label = t.action_label.clone();
+        let action_thread_id = t.action_thread_id.clone();
         let mut text_col = col().key(format!("toast-text-{id}"))
             .grow(1.0)
             .gap(2.0)
@@ -3603,6 +3789,27 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                                 for p in providers {
                                     crate::commands::send(crate::commands::ShellCommand::UpdateProvider(p));
                                 }
+                                s.toasts.retain(|x| x.id != id);
+                            }),
+                    ),
+            );
+        }
+        if !action_label.is_empty() && !action_thread_id.is_empty() {
+            let action_tid = action_thread_id.clone();
+            text_col = text_col.child(
+                row().key(format!("toast-generic-actions-{id}"))
+                    .gap(2.0)
+                    .mt(6.0)
+                    .child(
+                        el().key(format!("toast-action-{id}"))
+                            .role("button")
+                            .label(action_label.clone())
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(6.0)
+                            .child(text(action_label).font(type_::LABEL).color(k.c.text_base))
+                            .on_press(move |s: &mut ShellState| {
+                                crate::commands::send(crate::commands::ShellCommand::UnarchiveThread(action_tid.clone()));
                                 s.toasts.retain(|x| x.id != id);
                             }),
                     ),
@@ -7076,12 +7283,266 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(el().key("settings-gap").h(22.0))
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
+                                } else if s.settings_section == "archive" {
+                                    settings_archive_panel(s, k)
                                 } else {
                                     settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
                                 }),
                         ),
                 ),
         )
+        .into()
+}
+
+fn archive_button(key: String, label: String, destructive: bool, k: &Kit) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.clone())
+        .px(9.0)
+        .py(4.0)
+        .radius(7.0)
+        .border(1.0, if destructive { crate::theme::c("#7c2d2d") } else { k.c.border_base })
+        .fill(if destructive { crate::theme::c("#3a1717") } else { k.c.layer_02 })
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(if destructive { crate::theme::c("#f0a6a6") } else { k.c.text_base }),
+        )
+        .into()
+}
+
+fn archived_subtree_delete_order(threads: &[state::ThreadRow], root: &str) -> Vec<String> {
+    fn visit(threads: &[state::ThreadRow], id: &str, out: &mut Vec<String>) {
+        let mut children: Vec<&state::ThreadRow> = threads
+            .iter()
+            .filter(|t| t.parent_thread_id == id)
+            .collect();
+        children.sort_by(|a, b| a.id.cmp(&b.id));
+        for child in children.into_iter().rev() {
+            visit(threads, &child.id, out);
+        }
+        out.push(id.to_string());
+    }
+    let mut out = Vec::new();
+    visit(threads, root, &mut out);
+    out
+}
+
+fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
+    let archived_ids: std::collections::HashSet<&str> = s
+        .threads
+        .iter()
+        .filter(|t| !t.archived_at.is_empty())
+        .map(|t| t.id.as_str())
+        .collect();
+    let mut archived: Vec<&state::ThreadRow> = s
+        .threads
+        .iter()
+        .filter(|t| {
+            !t.archived_at.is_empty()
+                && t.deleted_at.is_empty()
+                && t.sidechat_source_thread_id.is_empty()
+                && (t.parent_thread_id.is_empty() || !archived_ids.contains(t.parent_thread_id.as_str()))
+        })
+        .collect();
+    archived.sort_by(|a, b| {
+        let a_key = if !a.archived_at.is_empty() { a.archived_at.as_str() } else if !a.updated_at.is_empty() { a.updated_at.as_str() } else { a.created_at.as_str() };
+        let b_key = if !b.archived_at.is_empty() { b.archived_at.as_str() } else if !b.updated_at.is_empty() { b.updated_at.as_str() } else { b.created_at.as_str() };
+        b_key.cmp(a_key).then_with(|| b.id.cmp(&a.id))
+    });
+
+    let mut out = col().key("sb-archive").gap(4.0);
+    if archived.is_empty() {
+        return out
+            .child(
+                col().key("sb-archive-empty")
+                    .w_full()
+                    .py(28.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        el().key("sb-archive-icon")
+                            .w(36.0).h(36.0).center()
+                            .radius(18.0)
+                            .border(1.0, k.c.border_base)
+                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 14.0).color(k.c.text_muted)),
+                    )
+                    .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
+            )
+            .child(set_subhead("Automatic archiving", k))
+            .child(set_card("sb-archive-auto", k, vec![
+                set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, &s.settings_toggles),
+            ]))
+            .into();
+    }
+
+    let query = s.archive_search_input.text.trim().to_ascii_lowercase();
+    let visible: Vec<&state::ThreadRow> = archived
+        .iter()
+        .copied()
+        .filter(|t| {
+            if query.is_empty() {
+                return true;
+            }
+            let project_name = s
+                .projects
+                .iter()
+                .find(|p| p.id == t.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("Unknown project");
+            t.title.to_ascii_lowercase().contains(&query)
+                || project_name.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
+    out = out.child(
+        row().key("sb-archive-search-row")
+            .w_full()
+            .h(32.0)
+            .px(10.0)
+            .gap(7.0)
+            .items_center()
+            .radius(9.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 12.0).color(k.c.text_faint))
+            .child(
+                rune::text_input(&s.archive_search_input, type_::LABEL)
+                    .key("archive-search")
+                    .label("Search archived threads")
+                    .placeholder("Search archived threads", k.c.text_faint)
+                    .grow(1.0)
+                    .on_edit(|s: &mut ShellState| &mut s.archive_search_input),
+            ),
+    );
+    let count_label = if query.is_empty() {
+        format!("{} archived thread{}", archived.len(), if archived.len() == 1 { "" } else { "s" })
+    } else {
+        format!("{} of {} archived threads", visible.len(), archived.len())
+    };
+    let confirming_all = s.archive_delete_confirm.as_deref() == Some("*");
+    let delete_all_ids: Vec<String> = visible
+        .iter()
+        .flat_map(|t| archived_subtree_delete_order(&s.threads, &t.id))
+        .collect();
+    out = out.child(
+        row().key("sb-archive-count-row")
+            .w_full()
+            .px(2.0)
+            .py(4.0)
+            .items_center()
+            .child(text(count_label).font(type_::MONO_CAPTION).color(k.c.text_muted))
+            .child(el().key("sb-archive-count-spacer").grow(1.0))
+            .child(if query.is_empty() {
+                archive_button(
+                    "sb-archive-delete-all".into(),
+                    if confirming_all { "Confirm delete all".into() } else { "Delete all".into() },
+                    true,
+                    k,
+                )
+                .on_press(move |s: &mut ShellState| {
+                    if s.archive_delete_confirm.as_deref() == Some("*") {
+                        for tid in &delete_all_ids {
+                            crate::commands::send(crate::commands::ShellCommand::DeleteThread(tid.clone()));
+                        }
+                        s.archive_delete_confirm = None;
+                    } else {
+                        s.archive_delete_confirm = Some("*".into());
+                    }
+                })
+            } else {
+                el().key("sb-archive-delete-all-hidden").h(0.0).into()
+            }),
+    );
+
+    if visible.is_empty() {
+        out = out.child(
+            col().key("sb-archive-no-match")
+                .w_full()
+                .py(24.0)
+                .center()
+                .child(
+                    text(format!("No archived threads match “{}”.", s.archive_search_input.text.trim()))
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    let mut project_ids: Vec<String> = s.projects.iter().map(|p| p.id.clone()).collect();
+    if visible.iter().any(|t| !project_ids.iter().any(|id| id == &t.project_id)) {
+        project_ids.push(String::new());
+    }
+    for project_id in project_ids {
+        let rows: Vec<&state::ThreadRow> = visible
+            .iter()
+            .copied()
+            .filter(|t| t.project_id == project_id || (project_id.is_empty() && !s.projects.iter().any(|p| p.id == t.project_id)))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let project_name = s
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Unknown project".to_string());
+        out = out.child(set_subhead(&project_name, k));
+        let mut cards: Vec<El> = Vec::new();
+        for t in rows {
+            let tid_restore = t.id.clone();
+            let tid_delete = t.id.clone();
+            let confirming = s.archive_delete_confirm.as_deref() == Some(t.id.as_str());
+            let stamp = if !t.archived_at.is_empty() { t.archived_at.as_str() } else { t.created_at.as_str() };
+            let delete_label = if confirming { "Confirm delete" } else { "Delete" };
+            cards.push(
+                row().key(format!("archive-thread-{}", t.id))
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        col().key(format!("archive-thread-copy-{}", t.id))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(t.title.clone()).font(type_::LABEL).color(k.c.text_base).truncate())
+                            .child(
+                                text(format!("Archived {}", crate::commands::relative_time_pub(stamp)))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        archive_button(format!("archive-restore-{}", t.id), "Restore".into(), false, k)
+                            .on_press(move |_s: &mut ShellState| {
+                                crate::commands::send(crate::commands::ShellCommand::UnarchiveThread(tid_restore.clone()));
+                            }),
+                    )
+                    .child(
+                        archive_button(format!("archive-delete-{}", t.id), delete_label.into(), true, k)
+                            .on_press(move |s: &mut ShellState| {
+                                if s.archive_delete_confirm.as_deref() == Some(tid_delete.as_str()) {
+                                    for subtree_tid in archived_subtree_delete_order(&s.threads, &tid_delete) {
+                                        crate::commands::send(crate::commands::ShellCommand::DeleteThread(subtree_tid));
+                                    }
+                                    s.archive_delete_confirm = None;
+                                } else {
+                                    s.archive_delete_confirm = Some(tid_delete.clone());
+                                }
+                            }),
+                    )
+                    .into(),
+            );
+        }
+        out = out.child(set_card(&format!("sb-archive-list-{project_id}"), k, cards));
+    }
+
+    out.child(set_subhead("Automatic archiving", k))
+        .child(set_card("sb-archive-auto", k, vec![
+            set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, &s.settings_toggles),
+        ]))
         .into()
 }
 
@@ -7689,7 +8150,9 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let status = if let Some(r) = prow {
                     // upstream captions: version state verbatim.
                     if !r.installed {
-                        if !r.installed_version.is_empty() {
+                        if !r.message.is_empty() {
+                            r.message.clone()
+                        } else if !r.installed_version.is_empty() {
                             format!("Unavailable · Current v{}", r.installed_version)
                         } else {
                             "Unavailable".to_string()
@@ -7698,6 +8161,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         format!("v{} -> v{}", r.installed_version, r.latest_version)
                     } else if !r.installed_version.is_empty() {
                         format!("Connected · Current v{}", r.installed_version)
+                    } else if !r.message.is_empty() && (r.status == "warning" || r.status == "error" || r.auth_status != "authenticated") {
+                        r.message.clone()
                     } else {
                         "Connected".to_string()
                     }
@@ -7773,6 +8238,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                         title: "Provider update started".into(),
                                         body: "The CLI updates in the background.".into(),
                                         provider_actions: false,
+                                        ..Default::default()
                                     });
                                 })
                                 .into()
@@ -8193,29 +8659,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 settings_caption("AppSnap captures a window and attaches it to the composer so the agent can see it.", k),
             ]))
             .into(),
-        "archive" => col().key("sb-archive")
-            .gap(4.0)
-            .child(
-                col().key("sb-archive-empty")
-                    .w_full()
-                    .py(28.0)
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        el().key("sb-archive-icon")
-                            .w(36.0).h(36.0).center()
-                            .radius(18.0)
-                            .border(1.0, k.c.border_base)
-                            .child(rune::icon(&rune_theme_opencode::icons::TRASH, 14.0).color(k.c.text_muted)),
-                    )
-                    .child(text("No archived threads".to_string()).font(type_::LABEL).color(k.c.text_base))
-                    .child(text("Archived threads will appear here and can be restored to the sidebar.".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted).w(360.0).wrap()),
-            )
-            .child(set_subhead("Automatic archiving", k))
-            .child(set_card("sb-archive-auto", k, vec![
-                set_tog("archive-auto", "Archive completed threads", "Automatically archive threads when their task completes and they have been idle for a week.", k, toggles),
-            ]))
-            .into(),
+        "archive" => col().key("sb-archive-unreachable").into(),
         "profile" => col().key("sb-profile")
             .gap(4.0)
             .child(set_subhead("Synara account", k))
@@ -11886,6 +12330,48 @@ fn normalize_browser_url(raw: &str) -> Option<String> {
     }
 }
 
+fn browser_page_point(x: f32, y: f32, w: f32, h: f32, frame: &rune::Pixels) -> Option<(f64, f64)> {
+    let (fw, fh) = frame.size();
+    if fw == 0 || fh == 0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let scale = (w / fw as f32).min(h / fh as f32);
+    if scale <= 0.0 {
+        return None;
+    }
+    let drawn_w = fw as f32 * scale;
+    let drawn_h = fh as f32 * scale;
+    let ox = (w - drawn_w) / 2.0;
+    let oy = (h - drawn_h) / 2.0;
+    let px = (x - ox) / scale;
+    let py = (y - oy) / scale;
+    if px < 0.0 || py < 0.0 || px > fw as f32 || py > fh as f32 {
+        None
+    } else {
+        Some((px as f64, py as f64))
+    }
+}
+
+fn browser_key_command(ev: &rune::KeyEvent) -> Option<crate::commands::ShellCommand> {
+    use crate::commands::ShellCommand;
+    match &ev.key {
+        rune::Key::Text(text) if !ev.is_command_chord() => Some(ShellCommand::BrowserInputText(text.clone())),
+        rune::Key::Enter if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Enter")),
+        rune::Key::Backspace if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Backspace")),
+        rune::Key::Delete if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Delete")),
+        rune::Key::Left if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Left")),
+        rune::Key::Right if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Right")),
+        rune::Key::Up if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Up")),
+        rune::Key::Down if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Down")),
+        rune::Key::Home if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Home")),
+        rune::Key::End if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("End")),
+        rune::Key::PageUp if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("PageUp")),
+        rune::Key::PageDown if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("PageDown")),
+        rune::Key::Tab if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => Some(ShellCommand::BrowserInputKey("Tab")),
+        _ => None,
+    }
+}
+
 fn dock_browser(s: &ShellState, k: &Kit) -> El {
     let can_back = s.browser_history_idx > 0;
     let can_fwd = !s.browser_history.is_empty() && s.browser_history_idx + 1 < s.browser_history.len();
@@ -12086,12 +12572,49 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
             .into()
     } else {
         let viewport: El = if let Some(frame) = s.browser_frame.as_ref() {
+            let frame_for_input = frame.clone();
+            let frame_for_wheel = frame.clone();
             el().key("dock-browser-cdp-frame")
+                .role("application")
+                .label("Embedded browser viewport")
                 .grow(1.0)
                 .w_full()
                 .radius(8.0)
                 .border(1.0, k.c.border_base)
                 .pixels_fit(frame, rune::SurfaceFit::Fit)
+                .focusable(true)
+                .focus_on_press()
+                .on_press(|_s: &mut ShellState| {})
+                .on_any_press(move |_s: &mut ShellState, button, p, _tx| {
+                    if button != rune::PointerButton::Primary {
+                        return;
+                    }
+                    if let Some((x, y)) = browser_page_point(p.x, p.y, p.w, p.h, &frame_for_input) {
+                        crate::commands::send(crate::commands::ShellCommand::BrowserInputClick(x, y));
+                    }
+                })
+                .on_pointer_move_local(|s: &mut ShellState, p, _tx| {
+                    s.browser_viewport_size = [p.w, p.h];
+                })
+                .on_wheel(move |s: &mut ShellState, wheel, _tx| {
+                    let [w, h] = s.browser_viewport_size;
+                    if w <= 0.0 || h <= 0.0 {
+                        return false;
+                    }
+                    let Some((x, y)) = browser_page_point(wheel.x, wheel.y, w, h, &frame_for_wheel) else {
+                        return false;
+                    };
+                    crate::commands::send(crate::commands::ShellCommand::BrowserInputWheel(x, y, -wheel.dx as f64, -wheel.dy as f64));
+                    true
+                })
+                .on_key(|_s: &mut ShellState, ev, _tx| {
+                    if let Some(command) = browser_key_command(ev) {
+                        crate::commands::send(command);
+                        true
+                    } else {
+                        false
+                    }
+                })
                 .into()
         } else {
             col().key("dock-browser-preview")
@@ -12204,17 +12727,164 @@ fn explorer_rows(dir: &std::path::Path, depth: usize, expanded: &[String], k: &K
                 explorer_rows(&path, depth + 1, expanded, k, rows, budget);
             }
         } else {
-            rows.push(row.into());
+            let pk = path_key.clone();
+            rows.push(
+                row.role("button")
+                    .label(format!("Open {name}"))
+                    .hover_fill(k.c.layer_02)
+                    .on_press(move |_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::OpenExplorerFile(pk.clone()));
+                    })
+                    .into(),
+            );
         }
     }
 }
 
-fn dock_explorer(s: &ShellState, k: &Kit) -> El {
-    let root = s
-        .projects
+fn explorer_root(s: &ShellState) -> Option<String> {
+    let selected_project = s
+        .selected_thread
+        .as_deref()
+        .and_then(|tid| s.threads.iter().find(|t| t.id == tid))
+        .map(|t| t.project_id.clone());
+    if let Some(project_id) = selected_project {
+        if let Some(root) = s
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root.clone())
+            .filter(|r| !r.is_empty())
+        {
+            return Some(root);
+        }
+    }
+    s.projects
         .first()
         .map(|p| p.root.clone())
-        .filter(|r| !r.is_empty());
+        .filter(|r| !r.is_empty())
+}
+
+fn dock_explorer_file(s: &ShellState, k: &Kit) -> El {
+    let name = std::path::Path::new(&s.explorer_file_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(s.explorer_file_path.as_str())
+        .to_string();
+    let dirty = s.explorer_file_input.text != s.explorer_file_original;
+    let save_enabled = dirty && !s.explorer_file_saving && !s.explorer_file_truncated;
+    let mut save = el().key("explorer-file-save")
+        .role("button")
+        .label("Save file")
+        .px(8.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(if save_enabled { k.c.text_base } else { k.c.layer_02 })
+        .child(
+            text(if s.explorer_file_saving { "Saving…" } else { "Save" }.to_string())
+                .font(type_::LABEL)
+                .color(if save_enabled { k.c.bg_base } else { k.c.text_faint }),
+        );
+    if save_enabled {
+        save = save.on_press(|_s: &mut ShellState| {
+            crate::commands::send(crate::commands::ShellCommand::SaveExplorerFile);
+        });
+    }
+
+    let header = row().key("explorer-file-header")
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+        .child(
+            el().key("explorer-file-back")
+                .role("button")
+                .label("Back to files")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(k.c.layer_02)
+                .child(text("‹".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                .on_press(|s: &mut ShellState| {
+                    s.explorer_file_path.clear();
+                    s.explorer_file_root.clear();
+                    s.explorer_file_input = rune::TextEdit::new("");
+                    s.explorer_file_original.clear();
+                    s.explorer_file_version.clear();
+                    s.explorer_file_loading = false;
+                    s.explorer_file_saving = false;
+                }),
+        )
+        .child(
+            el().key("explorer-file-title-wrap").grow(1.0).min_w(0.0).child(
+                text(name).font(type_::LABEL).color(k.c.text_base).truncate(),
+            ),
+        )
+        .child(save);
+
+    let body: El = if s.explorer_file_loading {
+        col().key("explorer-file-loading")
+            .grow(1.0)
+            .center()
+            .child(text("Loading file…".to_string()).font(type_::LABEL).color(k.c.text_muted))
+            .into()
+    } else {
+        let input = rune::text_input(&s.explorer_file_input, type_::MONO_CAPTION)
+            .key("explorer-file-input")
+            .label("File editor")
+            .w_full()
+            .on_edit(|s: &mut ShellState| &mut s.explorer_file_input)
+            .on_submit(|s: &mut ShellState, _tx| {
+                s.explorer_file_input.insert("\n");
+            });
+        col().key("explorer-file-body")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(if s.explorer_file_truncated {
+                row().key("explorer-file-truncated")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+                    .child(
+                        text("Large file truncated; saving is disabled.".to_string())
+                            .font(type_::MONO_CAPTION)
+                            .color(k.c.text_muted),
+                    )
+                    .into()
+            } else {
+                el().key("explorer-file-no-banner").h(0.0).into()
+            })
+            .child(
+                el().key("explorer-editor-scroll")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(
+                        col().key("explorer-editor-padding")
+                            .w_full()
+                            .px(10.0)
+                            .py(8.0)
+                            .child(input),
+                    ),
+            )
+            .into()
+    };
+
+    col().key("explorer-file")
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(body)
+        .into()
+}
+
+fn dock_explorer(s: &ShellState, k: &Kit) -> El {
+    if !s.explorer_file_path.is_empty() {
+        return dock_explorer_file(s, k);
+    }
+    let root = explorer_root(s);
     let Some(root) = root else {
         return dock_empty("explorer", "No files open", "Open the file explorer from a thread to browse its files.", k);
     };
@@ -12876,6 +13546,9 @@ fn main() {
             rune::ColorScheme::Light
         })
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
+        .on_focus(|s: &mut ShellState, focused, _tx| {
+            s.window_focused = focused;
+        })
         .on_key_capture(app_keys);
     #[cfg(target_os = "windows")]
     let app = app.windows_window(rune::WindowsWindowOptions::default().undecorated_shadow(true));

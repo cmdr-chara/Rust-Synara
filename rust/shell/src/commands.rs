@@ -5,7 +5,7 @@
 use crate::state::ShellState;
 use crate::ws_client::Client;
 use rune::AppHandle;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +16,8 @@ pub enum ShellCommand {
     CreateSidechat,
     OpenSidechat(String),
     SendSidechatMessage(String),
+    OpenExplorerFile(String),
+    SaveExplorerFile,
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -43,6 +45,7 @@ pub enum ShellCommand {
     ToggleTodo(String, bool),
     StopTurn,
     ArchiveThread(String),
+    UnarchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
     RenameThread(String, String),
@@ -54,7 +57,7 @@ pub enum ShellCommand {
     PairNewCode,
     ImportScan,
     ImportRun(Vec<String>),
-    OpenProjectPicker,
+    CreateProjectAtPath(String),
 
     CanvasList,
     CanvasGet(String),
@@ -66,6 +69,10 @@ pub enum ShellCommand {
     PasteClipboardImage,
     BrowserNavigate(String),
     BrowserOpenNative(String),
+    BrowserInputClick(f64, f64),
+    BrowserInputWheel(f64, f64, f64, f64),
+    BrowserInputText(String),
+    BrowserInputKey(&'static str),
     FetchProviderUsage,
     ModsRefresh,
     ModSetEnabled {
@@ -829,6 +836,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CreateSidechat => create_sidechat(&client, &handle),
                 ShellCommand::OpenSidechat(tid) => open_sidechat(&client, &handle, tid),
                 ShellCommand::SendSidechatMessage(text) => send_sidechat_message(&client, &handle, text),
+                ShellCommand::OpenExplorerFile(path) => open_explorer_file(&client, &handle, path),
+                ShellCommand::SaveExplorerFile => save_explorer_file(&client, &handle),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
@@ -840,15 +849,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
-                ShellCommand::DeleteThread(tid) => {
-                    let cmd = json!({
-                        "type": "thread.delete",
-                        "commandId": uuid(),
-                        "threadId": tid,
-                        "createdAt": now_iso(),
-                    });
-                    let _ = client.call_result("orchestration.dispatchCommand", cmd);
-                }
+                ShellCommand::DeleteThread(tid) => delete_thread(&client, &handle, tid),
                 ShellCommand::PinThread(tid, pinned) => {
                     let cmd = json!({
                         "type": "thread.meta.update",
@@ -859,15 +860,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
-                ShellCommand::ArchiveThread(tid) => {
-                    let cmd = json!({
-                        "type": "thread.archive",
-                        "commandId": uuid(),
-                        "threadId": tid,
-                        "createdAt": now_iso(),
-                    });
-                    let _ = client.call_result("orchestration.dispatchCommand", cmd);
-                }
+                ShellCommand::ArchiveThread(tid) => archive_thread(&client, &handle, tid),
+                ShellCommand::UnarchiveThread(tid) => unarchive_thread(&client, &handle, tid),
                 ShellCommand::FetchBillingStatus => fetch_billing_status(&client, &handle),
                 ShellCommand::BillingCheckout(interval) => billing_redirect(&client, &handle, "account.billingCheckout", json!({ "interval": interval }), "Opened checkout in browser"),
                 ShellCommand::BillingPortal => billing_redirect(&client, &handle, "account.billingPortal", json!({}), "Opened billing portal in browser"),
@@ -876,7 +870,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::PairNewCode => pair_flow(&client, &handle, true),
                 ShellCommand::ImportScan => import_scan(&client, &handle),
                 ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
-                ShellCommand::OpenProjectPicker => open_project_picker(&client, &handle),
+                ShellCommand::CreateProjectAtPath(path) => create_project_at_path(&client, &handle, path),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -892,11 +886,16 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                                 title: "Image pasted".into(),
                                 body: format!("Attached {name} from clipboard."),
                                 provider_actions: false,
+                                ..Default::default()
                             });
                         });
                     }
                 }
                 ShellCommand::BrowserNavigate(url) => browser_navigate(&handle, url),
+                ShellCommand::BrowserInputClick(x, y) => browser_input(&handle, "browser_input_click", json!({"x": x, "y": y})),
+                ShellCommand::BrowserInputWheel(x, y, dx, dy) => browser_input(&handle, "browser_input_wheel", json!({"x": x, "y": y, "dx": dx, "dy": dy})),
+                ShellCommand::BrowserInputText(text) => browser_input(&handle, "browser_input_key", json!({"text": text})),
+                ShellCommand::BrowserInputKey(key) => browser_input(&handle, "browser_input_key", json!({"key": key})),
                 ShellCommand::BrowserOpenNative(url) => {
                     if url.starts_with("https://") || url.starts_with("http://") {
                         let helper = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -918,7 +917,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     );
                 }
                 ShellCommand::UpdateProvider(provider) => {
-                    client.call("server.updateProvider", json!({"provider": provider}));
+                    match client.call_result("server.updateProvider", json!({"provider": provider})) {
+                        Ok(_) => refresh_shell_snapshot(&client, &handle),
+                        Err(error) => handle.update(move |s, _tx| push_error_toast(s, "Provider update failed", &error)),
+                    }
                 }
                 ShellCommand::FetchRecap => {
                     fetch_recap(&client, &handle);
@@ -986,7 +988,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
                 ShellCommand::RefreshProviders => {
-                    client.call("server.refreshProviders", json!({}));
+                    match client.call_result("server.refreshProviders", json!({})) {
+                        Ok(_) => refresh_shell_snapshot(&client, &handle),
+                        Err(error) => handle.update(move |s, _tx| push_error_toast(s, "Provider refresh failed", &error)),
+                    }
                 }
             }
         }
@@ -1430,6 +1435,151 @@ fn send_sidechat_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, t
     }
 }
 
+fn open_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let roots: Vec<String> = s.projects.iter().map(|p| p.root.clone()).filter(|r| !r.is_empty()).collect();
+        let _ = tx.send(roots);
+    });
+    let roots = rx.recv().unwrap_or_default();
+    let target = std::path::Path::new(&path);
+    let Some((root, relative)) = roots.iter().find_map(|root| {
+        let root_path = std::path::Path::new(root);
+        target.strip_prefix(root_path).ok().map(|rel| {
+            (
+                root.clone(),
+                rel.to_string_lossy().replace('\\', "/"),
+            )
+        })
+    }) else {
+        handle.update(|s, _tx| {
+            push_error_toast(s, "File unavailable", "The file is outside the workspace roots known to this window.");
+        });
+        return;
+    };
+    if relative.is_empty() {
+        return;
+    }
+
+    handle.update({
+        let root = root.clone();
+        let relative = relative.clone();
+        move |s, _tx| {
+            s.explorer_file_root = root;
+            s.explorer_file_path = relative;
+            s.explorer_file_input = rune::TextEdit::new("");
+            s.explorer_file_original.clear();
+            s.explorer_file_version.clear();
+            s.explorer_file_encoding.clear();
+            s.explorer_file_line_ending.clear();
+            s.explorer_file_loading = true;
+            s.explorer_file_saving = false;
+            s.explorer_file_truncated = false;
+        }
+    });
+    let result = client.call_result(
+        "projects.readFile",
+        json!({
+            "cwd": root,
+            "relativePath": relative,
+            "maxBytes": 1_000_000,
+        }),
+    );
+    handle.update(move |s, _tx| {
+        s.explorer_file_loading = false;
+        match result {
+            Ok(Some(file)) => {
+                let contents = file.get("contents").and_then(Value::as_str).unwrap_or("");
+                s.explorer_file_input = rune::TextEdit::new(contents);
+                s.explorer_file_original = contents.to_string();
+                s.explorer_file_version = file.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+                s.explorer_file_encoding = file.get("encoding").and_then(Value::as_str).unwrap_or("utf8").to_string();
+                s.explorer_file_line_ending = file.get("lineEnding").and_then(Value::as_str).unwrap_or("lf").to_string();
+                s.explorer_file_truncated = file.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(rel) = file.get("relativePath").and_then(Value::as_str) {
+                    s.explorer_file_path = rel.replace('\\', "/");
+                }
+            }
+            Ok(None) => {
+                s.explorer_file_path.clear();
+                push_error_toast(s, "File not opened", "The backend returned an empty reply.");
+            }
+            Err(error) => {
+                s.explorer_file_path.clear();
+                push_error_toast(s, "File not opened", &error);
+            }
+        }
+    });
+}
+
+fn save_explorer_file(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        if s.explorer_file_saving {
+            let _ = tx.send(None);
+            return;
+        }
+        let data = if s.explorer_file_root.is_empty() || s.explorer_file_path.is_empty() {
+            None
+        } else {
+            s.explorer_file_saving = true;
+            Some((
+                s.explorer_file_root.clone(),
+                s.explorer_file_path.clone(),
+                s.explorer_file_input.text.clone(),
+                s.explorer_file_version.clone(),
+                if s.explorer_file_encoding.is_empty() { "utf8".to_string() } else { s.explorer_file_encoding.clone() },
+                if s.explorer_file_line_ending.is_empty() { "lf".to_string() } else { s.explorer_file_line_ending.clone() },
+                s.explorer_file_truncated,
+            ))
+        };
+        let _ = tx.send(data);
+    });
+    let Some((root, relative, contents, version, encoding, line_ending, truncated)) = rx.recv().ok().flatten() else {
+        handle.update(|s, _tx| {
+            push_error_toast(s, "No file open", "Open a file before saving.");
+        });
+        return;
+    };
+    if truncated {
+        handle.update(|s, _tx| {
+            s.explorer_file_saving = false;
+            push_error_toast(s, "File is read-only", "Large truncated files cannot be saved safely in the dock yet.");
+        });
+        return;
+    }
+
+    let mut payload = Map::new();
+    payload.insert("cwd".into(), json!(root));
+    payload.insert("relativePath".into(), json!(relative));
+    payload.insert("contents".into(), json!(contents.clone()));
+    payload.insert("encoding".into(), json!(encoding));
+    payload.insert("lineEnding".into(), json!(line_ending));
+    payload.insert("format".into(), json!(false));
+    if !version.is_empty() {
+        payload.insert("expectedVersion".into(), json!(version));
+    }
+    let result = client.call_result("projects.writeFile", Value::Object(payload));
+    handle.update(move |s, _tx| {
+        s.explorer_file_saving = false;
+        match result {
+            Ok(Some(saved)) => {
+                if let Some(version) = saved.get("version").and_then(Value::as_str) {
+                    s.explorer_file_version = version.to_string();
+                }
+                s.explorer_file_original = contents;
+                s.status = "file saved".into();
+            }
+            Ok(None) => {
+                push_error_toast(s, "File not saved", "The backend returned an empty reply.");
+            }
+            Err(error) => {
+                push_error_toast(s, "File not saved", &error);
+            }
+        }
+    });
+}
+
 fn runtime_mode(handle: &AppHandle<ShellState>) -> String {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
@@ -1463,6 +1613,95 @@ fn model_selection(handle: &AppHandle<ShellState>) -> Value {
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
 }
 
+fn refresh_shell_snapshot(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    if let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) {
+        handle.update(move |s, _tx| {
+            crate::state::apply_snapshot(s, &snap);
+        });
+    }
+}
+
+fn dispatch_thread_command(
+    client: &Arc<Client>,
+    kind: &str,
+    tid: &str,
+) -> Result<Option<Value>, String> {
+    client.call_result(
+        "orchestration.dispatchCommand",
+        json!({
+            "type": kind,
+            "commandId": uuid(),
+            "threadId": tid,
+            "createdAt": now_iso(),
+        }),
+    )
+}
+
+fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
+    match dispatch_thread_command(client, "thread.archive", &tid) {
+        Ok(Some(_)) => {
+            refresh_shell_snapshot(client, handle);
+            handle.update(move |s, _tx| {
+                let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+                s.toasts.push(crate::state::ToastRow {
+                    id,
+                    title: "Thread archived".into(),
+                    body: "It was removed from the sidebar.".into(),
+                    action_label: "Undo".into(),
+                    action_thread_id: tid.clone(),
+                    ..Default::default()
+                });
+            });
+        }
+        Ok(None) => {
+            handle.update(|s, _tx| push_error_toast(s, "Thread not archived", "The backend returned an empty reply."));
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| push_error_toast(s, "Thread not archived", &error));
+        }
+    }
+}
+
+fn unarchive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
+    match dispatch_thread_command(client, "thread.unarchive", &tid) {
+        Ok(Some(_)) => {
+            refresh_shell_snapshot(client, handle);
+            handle.update(move |s, _tx| {
+                s.archive_delete_confirm = None;
+                s.toasts.retain(|toast| toast.action_thread_id != tid);
+            });
+        }
+        Ok(None) => {
+            handle.update(|s, _tx| push_error_toast(s, "Thread not restored", "The backend returned an empty reply."));
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| push_error_toast(s, "Thread not restored", &error));
+        }
+    }
+}
+
+fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
+    match dispatch_thread_command(client, "thread.delete", &tid) {
+        Ok(Some(_)) => {
+            refresh_shell_snapshot(client, handle);
+            handle.update(move |s, _tx| {
+                if s.selected_thread.as_deref() == Some(tid.as_str()) {
+                    s.selected_thread = None;
+                    s.messages.clear();
+                }
+                s.thread_menu_delete_confirm = None;
+                s.archive_delete_confirm = None;
+            });
+        }
+        Ok(None) => {
+            handle.update(|s, _tx| push_error_toast(s, "Thread not deleted", "The backend returned an empty reply."));
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| push_error_toast(s, "Thread not deleted", &error));
+        }
+    }
+}
+
 fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
     let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
     s.toasts.push(crate::state::ToastRow {
@@ -1470,6 +1709,7 @@ fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
         title: title.into(),
         body: body.into(),
         provider_actions: false,
+        ..Default::default()
     });
 }
 
@@ -1917,16 +2157,23 @@ fn import_scan(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 /// upstream importRecent: import the recommended projects thread by thread,
 /// then continue. The backend copies one conversation per importProject call;
 /// threads whose provider cannot be copied natively fail and are counted.
-/// upstream ready step "Open a project": native folder picker (osascript) then
-/// project.create through the orchestration engine, same command bots use.
-fn open_project_picker(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    let script = "try\nPOSIX path of (choose folder with prompt \"Open a project in Synara\")\non error\nreturn \"\"\nend try";
-    let out = std::process::Command::new("osascript").arg("-e").arg(script).output();
-    let path = out.ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches('/').to_string())
-        .filter(|p| !p.is_empty());
-    let Some(path) = path else { return };
+/// Open the platform-native folder picker used by the ready step and sidebar.
+/// The answer is marshalled back into the shell command queue so project creation
+/// still goes through the same backend command path on every platform.
+pub fn open_project_folder_dialog(tx: &mut rune::Tx) {
+    let mut options = rune::FileDialogOptions::new();
+    options.title = "Open a project in Synara".to_string();
+    tx.open_folder(options, |_s: &mut ShellState, result, _tx| {
+        if let Ok(Some(path)) = result {
+            send(ShellCommand::CreateProjectAtPath(
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+    });
+}
+
+/// Create a project through the orchestration engine, same command bots use.
+fn create_project_at_path(client: &Arc<Client>, handle: &AppHandle<ShellState>, path: String) {
     let title = std::path::Path::new(&path)
         .file_name().and_then(|v| v.to_str()).filter(|v| !v.is_empty())
         .unwrap_or(path.as_str()).to_string();
@@ -2052,6 +2299,7 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
                         title: "Synara Alto (Pro)".into(),
                         body: msg,
                         provider_actions: false,
+                        ..Default::default()
                     });
                 });
             } else {
@@ -2158,6 +2406,7 @@ fn canvas_export_png(
                     title: "Synara Design".into(),
                     body: label,
                     provider_actions: false,
+                    ..Default::default()
                 });
             });
         }
@@ -2232,15 +2481,90 @@ fn decode_cdp_png_to_pixels(b64: &str) -> Option<rune::Pixels> {
     Some(rune::Pixels::from_rgba(w, h, img.into_raw()))
 }
 
-fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return;
-    }
+fn browser_thread_id(handle: &AppHandle<ShellState>) -> String {
     let (tx_tid, rx_tid) = channel();
     handle.update(move |s, _tx| {
         let _ = tx_tid.send(s.selected_thread.clone().unwrap_or_else(|| "default".into()));
     });
-    let thread_id = rx_tid.recv().unwrap_or_else(|_| "default".into());
+    rx_tid.recv().unwrap_or_else(|_| "default".into())
+}
+
+fn decode_browser_shot(shot: Option<&Value>) -> Option<rune::Pixels> {
+    shot.and_then(|v| {
+        v.get("data")
+            .or_else(|| v.get("base64"))
+            .or_else(|| v.pointer("/image/data"))
+            .and_then(|s| s.as_str())
+    })
+    .and_then(decode_cdp_png_to_pixels)
+}
+
+fn browser_input(handle: &AppHandle<ShellState>, action: &'static str, args: Value) {
+    if !browserhost_rs::cdp::cdp_available() {
+        handle.update(|s, _tx| {
+            s.browser_status = "Interactive browser unavailable: Chrome was not found".into();
+        });
+        return;
+    }
+    let thread_id = browser_thread_id(handle);
+    let rt = cdp_runtime();
+    let result = rt.block_on(async move {
+        browserhost_rs::cdp::call_cdp_tool(action, &args, Some(&thread_id)).await?;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let meta = browserhost_rs::cdp::call_cdp_tool(
+            "browser_snapshot",
+            &json!({ "backend": "ego-lite" }),
+            Some(&thread_id),
+        )
+        .await?;
+        let shot = browserhost_rs::cdp::call_cdp_tool(
+            "browser_screenshot",
+            &json!({ "backend": "ego-lite" }),
+            Some(&thread_id),
+        )
+        .await
+        .ok();
+        let pixels = decode_browser_shot(shot.as_ref());
+        Ok::<(Value, Option<rune::Pixels>), String>((meta, pixels))
+    });
+    match result {
+        Ok((meta, pixels)) => {
+            let title = meta.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+            let url = meta.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            handle.update(move |s, _tx| {
+                if !url.is_empty() && url != s.browser_current_url {
+                    if s.browser_history_idx + 1 < s.browser_history.len() {
+                        s.browser_history.truncate(s.browser_history_idx + 1);
+                    }
+                    if s.browser_history.last().map(String::as_str) != Some(url.as_str()) {
+                        s.browser_history.push(url.clone());
+                        s.browser_history_idx = s.browser_history.len().saturating_sub(1);
+                    }
+                    s.browser_current_url = url.clone();
+                    s.browser_url_input = rune::TextEdit::new(url);
+                }
+                if !title.is_empty() {
+                    s.browser_title = title;
+                }
+                s.browser_status = "Ego Lite · interactive".into();
+                if let Some(frame) = pixels {
+                    s.browser_frame = Some(frame);
+                }
+            });
+        }
+        Err(err) => {
+            handle.update(move |s, _tx| {
+                s.browser_status = format!("Interactive input failed: {err}");
+            });
+        }
+    }
+}
+
+fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    let thread_id = browser_thread_id(handle);
 
     // Exposed dock/sidebar browser always uses Ego Lite (visible Chrome CDP);
     // Obscura is reserved for headless agent automation; WKWebView/HTTP is automatic fallback.
@@ -2269,7 +2593,12 @@ fn browser_navigate(handle: &AppHandle<ShellState>, url: String) {
             .ok();
             let pixels = shot
                 .as_ref()
-                .and_then(|v| v.get("data").or_else(|| v.get("base64")).and_then(|s| s.as_str()))
+                .and_then(|v| {
+                    v.get("data")
+                        .or_else(|| v.get("base64"))
+                        .or_else(|| v.pointer("/image/data"))
+                        .and_then(|s| s.as_str())
+                })
                 .and_then(decode_cdp_png_to_pixels);
             Ok::<(String, Option<rune::Pixels>), String>((title, pixels))
         });
@@ -2518,6 +2847,7 @@ fn mods_dispatch_action(
                     title,
                     body: msg,
                     provider_actions: false,
+                    ..Default::default()
                 });
             });
         }
@@ -2549,6 +2879,7 @@ fn mods_run_slash(
                         title,
                         body: msg,
                         provider_actions: false,
+                        ..Default::default()
                     });
                 });
             }

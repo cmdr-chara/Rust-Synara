@@ -609,20 +609,23 @@ fn actions_row(s: &ShellState, k: &Kit, step: &str) -> El {
     }
     let (label, primary_action): (&str, fn(&mut ShellState)) = match step {
         "welcome" => ("Get started", |s| go_next(s)),
-        "ready" => ("Open a project", |s| {
-            crate::commands::send(crate::commands::ShellCommand::OpenProjectPicker);
-            finish(s);
-        }),
+        "ready" => ("Open a project", |s| finish(s)),
         "pair" if !pair_joined => ("Later", |s| go_next(s)),
         _ => ("Continue", |s| go_next(s)),
     };
     // upstream: "Later" is the quiet secondary action; every other advance is primary.
     let quiet = step == "pair" && !pair_joined;
     let show_hint = !quiet;
-    r = r.child(
-        capsule_button("ob-primary", label, !quiet, show_hint, k)
-            .on_press(move |s: &mut ShellState| primary_action(s)),
-    );
+    let primary = capsule_button("ob-primary", label, !quiet, show_hint, k);
+    let primary = if step == "ready" {
+        primary.on_press_tx(|s: &mut ShellState, tx| {
+            crate::commands::open_project_folder_dialog(tx);
+            finish(s);
+        })
+    } else {
+        primary.on_press(move |s: &mut ShellState| primary_action(s))
+    };
+    r = r.child(primary);
     if step == "ready" {
         r = r.child(
             capsule_button("ob-explore", "Explore first", false, false, k)

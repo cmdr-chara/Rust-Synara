@@ -124,7 +124,7 @@ fn chrome_path() -> Option<String> {
             return Some(p);
         }
     }
-    let candidates = [
+    let mut candidates: Vec<String> = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -132,11 +132,27 @@ fn chrome_path() -> Option<String> {
         "/usr/bin/google-chrome",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
-    ];
+    ]
+    .iter()
+    .map(|p| p.to_string())
+    .collect();
+    if cfg!(target_os = "windows") {
+        for (var, suffixes) in [
+            ("ProgramFiles", [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"].as_slice()),
+            ("ProgramFiles(x86)", [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"].as_slice()),
+            ("LocalAppData", [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"].as_slice()),
+        ] {
+            if let Ok(root) = std::env::var(var) {
+                for suffix in suffixes {
+                    candidates.push(std::path::Path::new(&root).join(suffix).to_string_lossy().to_string());
+                }
+            }
+        }
+    }
     candidates
         .iter()
         .find(|p| std::path::Path::new(p).exists())
-        .map(|p| p.to_string())
+        .cloned()
 }
 
 fn cdp_profile_dir(mode: CdpMode) -> std::path::PathBuf {
@@ -1490,6 +1506,9 @@ pub async fn call_cdp_tool(
             | "browser_fill"
             | "browser_type"
             | "browser_press_key"
+            | "browser_input_click"
+            | "browser_input_wheel"
+            | "browser_input_key"
     ) {
         note_agent_activity(&session);
     }
@@ -1615,6 +1634,81 @@ pub async fn call_cdp_tool(
         "browser_reload" => {
             conn.call("Page.reload", json!({}), Some(&session)).await?;
             Ok(json!({"backend": backend}))
+        }
+        "browser_input_click" => {
+            let x = args.get("x").and_then(Value::as_f64).ok_or_else(|| "browser_input_click requires x".to_string())?;
+            let y = args.get("y").and_then(Value::as_f64).ok_or_else(|| "browser_input_click requires y".to_string())?;
+            for event_type in ["mousePressed", "mouseReleased"] {
+                conn.call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": event_type, "x": x, "y": y, "button": "left", "clickCount": 1}),
+                    Some(&session),
+                )
+                .await?;
+            }
+            Ok(json!({"backend": backend, "clicked": true}))
+        }
+        "browser_input_wheel" => {
+            let x = args.get("x").and_then(Value::as_f64).unwrap_or(400.0);
+            let y = args.get("y").and_then(Value::as_f64).unwrap_or(300.0);
+            let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+            let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+            conn.call(
+                "Input.dispatchMouseEvent",
+                json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}),
+                Some(&session),
+            )
+            .await?;
+            Ok(json!({"backend": backend, "scrolled": true}))
+        }
+        "browser_input_key" => {
+            if let Some(text) = args.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                conn.call("Input.insertText", json!({"text": text}), Some(&session)).await?;
+                return Ok(json!({"backend": backend, "inserted": text}));
+            }
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "browser_input_key requires key or text".to_string())?;
+            let (code, vk, text) = match key {
+                "Enter" => ("Enter", 13, Some("\r")),
+                "Backspace" => ("Backspace", 8, None),
+                "Delete" => ("Delete", 46, None),
+                "Left" => ("ArrowLeft", 37, None),
+                "Right" => ("ArrowRight", 39, None),
+                "Up" => ("ArrowUp", 38, None),
+                "Down" => ("ArrowDown", 40, None),
+                "Home" => ("Home", 36, None),
+                "End" => ("End", 35, None),
+                "PageUp" => ("PageUp", 33, None),
+                "PageDown" => ("PageDown", 34, None),
+                "Tab" => ("Tab", 9, None),
+                "Escape" => ("Escape", 27, None),
+                _ => (key, 0, None),
+            };
+            let dom_key = match key {
+                "Left" => "ArrowLeft",
+                "Right" => "ArrowRight",
+                "Up" => "ArrowUp",
+                "Down" => "ArrowDown",
+                other => other,
+            };
+            for event_type in ["keyDown", "keyUp"] {
+                let mut payload = json!({
+                    "type": event_type,
+                    "key": dom_key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                });
+                if event_type == "keyDown" {
+                    if let Some(text) = text {
+                        payload["text"] = json!(text);
+                    }
+                }
+                conn.call("Input.dispatchKeyEvent", payload, Some(&session)).await?;
+            }
+            Ok(json!({"backend": backend, "pressed": dom_key}))
         }
         "browser_screenshot" => {
             let result = conn
