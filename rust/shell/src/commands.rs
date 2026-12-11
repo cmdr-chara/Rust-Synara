@@ -74,6 +74,7 @@ pub enum ShellCommand {
     BrowserInputText(String),
     BrowserInputKey(&'static str),
     FetchProviderUsage,
+    FetchPluginLibrary,
     ModsRefresh,
     ModSetEnabled {
         mod_id: String,
@@ -993,6 +994,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         Err(error) => handle.update(move |s, _tx| push_error_toast(s, "Provider refresh failed", &error)),
                     }
                 }
+                ShellCommand::FetchPluginLibrary => fetch_plugin_library(&client, &handle),
             }
         }
     });
@@ -1619,6 +1621,243 @@ fn refresh_shell_snapshot(client: &Arc<Client>, handle: &AppHandle<ShellState>) 
             crate::state::apply_snapshot(s, &snap);
         });
     }
+}
+
+const PLUGIN_PROVIDER_ORDER: [&str; 10] = [
+    "codex", "claudeAgent", "cursor", "antigravity", "grok", "droid", "opencode", "pi", "devin", "omp",
+];
+
+fn plugin_caps_for<'a>(
+    caps: &'a [crate::state::ProviderCapabilityRow],
+    provider: &str,
+) -> Option<&'a crate::state::ProviderCapabilityRow> {
+    caps.iter().find(|row| row.provider == provider)
+}
+
+fn plugin_effective_provider(
+    caps: &[crate::state::ProviderCapabilityRow],
+    selected: &str,
+    tab: &str,
+    disabled: &[String],
+) -> String {
+    let supports = |provider: &str| {
+        if disabled.iter().any(|p| p == provider) {
+            return false;
+        }
+        plugin_caps_for(caps, provider)
+            .map(|row| if tab == "plugins" { row.plugins } else { row.skills })
+            .unwrap_or(false)
+    };
+    if supports(selected) {
+        return selected.to_string();
+    }
+    PLUGIN_PROVIDER_ORDER
+        .iter()
+        .find(|provider| supports(provider))
+        .map(|provider| (*provider).to_string())
+        .unwrap_or_else(|| selected.to_string())
+}
+
+fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let cwd = s
+            .selected_thread
+            .as_deref()
+            .and_then(|tid| s.threads.iter().find(|thread| thread.id == tid))
+            .map(|thread| {
+                if !thread.worktree_path.is_empty() {
+                    thread.worktree_path.clone()
+                } else if !thread.working_directory.is_empty() {
+                    thread.working_directory.clone()
+                } else {
+                    s.projects
+                        .iter()
+                        .find(|project| project.id == thread.project_id)
+                        .map(|project| project.root.clone())
+                        .unwrap_or_default()
+                }
+            })
+            .filter(|root| !root.is_empty())
+            .or_else(|| s.projects.first().map(|project| project.root.clone()))
+            .unwrap_or_default();
+        let _ = tx.send((
+            s.plugins_provider_filter.clone(),
+            s.plugins_tab.clone(),
+            cwd,
+            s.selected_thread.clone().unwrap_or_default(),
+            s.disabled_providers.clone(),
+        ));
+        if s.plugins_tab != "mods" {
+            s.plugins_loading = true;
+            s.plugins_error.clear();
+        }
+    });
+    let Ok((selected_provider, tab, cwd, thread_id, disabled)) = rx.recv() else {
+        return;
+    };
+    if tab == "mods" {
+        return;
+    }
+
+    let mut capabilities = Vec::new();
+    for provider in PLUGIN_PROVIDER_ORDER {
+        if let Ok(Some(value)) = client.call_result(
+            "provider.getComposerCapabilities",
+            json!({ "provider": provider }),
+        ) {
+            capabilities.push(crate::state::ProviderCapabilityRow {
+                provider: provider.to_string(),
+                plugins: value.get("supportsPluginDiscovery").and_then(Value::as_bool).unwrap_or(false),
+                skills: value.get("supportsSkillDiscovery").and_then(Value::as_bool).unwrap_or(false),
+            });
+        } else {
+            capabilities.push(crate::state::ProviderCapabilityRow {
+                provider: provider.to_string(),
+                plugins: false,
+                skills: false,
+            });
+        }
+    }
+    let effective_provider = plugin_effective_provider(&capabilities, &selected_provider, &tab, &disabled);
+
+    let mut payload = json!({
+        "provider": effective_provider,
+    });
+    if !cwd.is_empty() {
+        payload["cwd"] = json!(cwd);
+    }
+    if !thread_id.is_empty() {
+        payload["threadId"] = json!(thread_id);
+    }
+
+    let result = if tab == "plugins" {
+        client.call_result("provider.listPlugins", payload)
+    } else {
+        client.call_result("provider.listSkills", payload)
+    };
+
+    handle.update(move |s, _tx| {
+        s.plugin_capabilities = capabilities;
+        s.plugins_loading = false;
+        s.plugins_error.clear();
+        s.plugins_warnings.clear();
+        match result {
+            Ok(Some(value)) if tab == "plugins" => {
+                if let Some(remote) = value.get("remoteSyncError").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    s.plugins_warnings.push(remote.to_string());
+                }
+                if let Some(errors) = value.get("marketplaceLoadErrors").and_then(Value::as_array) {
+                    for error in errors {
+                        let path = error.get("marketplacePath").and_then(Value::as_str).unwrap_or("marketplace");
+                        let message = error.get("message").and_then(Value::as_str).unwrap_or("failed to load");
+                        s.plugins_warnings.push(format!("{path}: {message}"));
+                    }
+                }
+                let featured: std::collections::HashSet<String> = value
+                    .get("featuredPluginIds")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let mut rows = Vec::new();
+                if let Some(marketplaces) = value.get("marketplaces").and_then(Value::as_array) {
+                    for marketplace in marketplaces {
+                        let marketplace_name = marketplace.get("name").and_then(Value::as_str).unwrap_or("Unknown marketplace").to_string();
+                        let marketplace_path = marketplace.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+                        if let Some(plugins) = marketplace.get("plugins").and_then(Value::as_array) {
+                            for plugin in plugins {
+                                let installed = plugin.get("installed").and_then(Value::as_bool).unwrap_or(false)
+                                    || plugin.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                                    || plugin.get("installPolicy").and_then(Value::as_str) == Some("INSTALLED_BY_DEFAULT");
+                                if !installed {
+                                    continue;
+                                }
+                                let name = plugin.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                                let interface = plugin.get("interface");
+                                let display_name = interface
+                                    .and_then(|v| v.get("displayName"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(name.as_str())
+                                    .to_string();
+                                let description = interface
+                                    .and_then(|v| v.get("shortDescription"))
+                                    .and_then(Value::as_str)
+                                    .or_else(|| interface.and_then(|v| v.get("longDescription")).and_then(Value::as_str))
+                                    .or_else(|| plugin.pointer("/source/path").and_then(Value::as_str))
+                                    .unwrap_or("")
+                                    .to_string();
+                                let id = plugin.get("id").and_then(Value::as_str).unwrap_or(name.as_str()).to_string();
+                                let _is_featured = featured.contains(&id);
+                                rows.push(crate::state::PluginCatalogRow {
+                                    id,
+                                    name,
+                                    display_name,
+                                    description,
+                                    marketplace_name: marketplace_name.clone(),
+                                    marketplace_path: marketplace_path.clone(),
+                                    installed,
+                                });
+                            }
+                        }
+                    }
+                }
+                s.plugins_installed_count = rows.len();
+                s.installed_plugins = rows.iter().map(|row| row.id.clone()).collect();
+                s.plugin_rows = rows;
+                s.skill_rows.clear();
+            }
+            Ok(Some(value)) => {
+                let rows = value
+                    .get("skills")
+                    .and_then(Value::as_array)
+                    .map(|skills| {
+                        skills
+                            .iter()
+                            .map(|skill| {
+                                let name = skill.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                                let interface = skill.get("interface");
+                                crate::state::SkillCatalogRow {
+                                    display_name: interface
+                                        .and_then(|v| v.get("displayName"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(name.as_str())
+                                        .to_string(),
+                                    description: interface
+                                        .and_then(|v| v.get("shortDescription"))
+                                        .and_then(Value::as_str)
+                                        .or_else(|| skill.get("description").and_then(Value::as_str))
+                                        .unwrap_or("No description available")
+                                        .to_string(),
+                                    path: skill.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    scope: skill.get("scope").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    enabled: skill.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                                    name,
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                s.skills_enabled_count = rows.iter().filter(|row| row.enabled).count();
+                s.installed_plugins = rows
+                    .iter()
+                    .filter(|row| row.enabled)
+                    .map(|row| row.name.clone())
+                    .collect();
+                s.skill_rows = rows;
+                s.plugin_rows.clear();
+            }
+            Ok(None) => {
+                s.plugins_error = "The backend returned an empty plugin discovery reply.".into();
+                s.plugin_rows.clear();
+                s.skill_rows.clear();
+            }
+            Err(error) => {
+                s.plugins_error = error;
+                s.plugin_rows.clear();
+                s.skill_rows.clear();
+            }
+        }
+    });
 }
 
 fn dispatch_thread_command(

@@ -954,7 +954,10 @@ fn marketplace_registrations(factory_dir: &Path) -> Vec<(String, PathBuf)> {
 fn resolve_plugin_path(marketplace: &Path, source: &str) -> Option<PathBuf> {
     let resolved = marketplace.join(source);
     let normalized = resolved.canonicalize().unwrap_or(resolved);
-    if path_within(marketplace, &normalized) {
+    let normalized_marketplace = marketplace
+        .canonicalize()
+        .unwrap_or_else(|_| marketplace.to_path_buf());
+    if path_within(&normalized_marketplace, &normalized) {
         Some(normalized)
     } else {
         None
@@ -1173,4 +1176,46 @@ fn read_plugin(payload: &Value) -> Result<Value, WsErr> {
         payload.get("cwd").and_then(|v| v.as_str()),
     )
     .ok_or_else(|| err("Failed to read the Factory plugin."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(name: &str) -> PathBuf {
+        let unique = format!(
+            "synara-skills-catalog-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        );
+        std::env::temp_dir().join(unique)
+    }
+
+    #[test]
+    fn resolve_plugin_path_accepts_child_after_platform_canonicalization() {
+        let root = test_root("child");
+        let child = root.join("plugin");
+        fs::create_dir_all(&child).expect("create plugin fixture");
+        let resolved = resolve_plugin_path(&root, "plugin");
+        assert_eq!(resolved, child.canonicalize().ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_plugin_path_rejects_marketplace_escape() {
+        let root = test_root("escape");
+        let outside_name = format!(
+            "{}-outside",
+            root.file_name().expect("test root name").to_string_lossy()
+        );
+        let outside = root.parent().expect("temp parent").join(&outside_name);
+        fs::create_dir_all(&root).expect("create marketplace fixture");
+        fs::create_dir_all(&outside).expect("create outside fixture");
+        assert_eq!(resolve_plugin_path(&root, &format!("../{outside_name}")), None);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

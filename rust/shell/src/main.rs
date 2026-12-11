@@ -165,6 +165,15 @@ mod state {
         pub plugins_tab: String,
         pub plugins_provider_filter: String,
         pub plugins_search_input: rune::TextEdit,
+        pub skills_search_input: rune::TextEdit,
+        pub plugin_capabilities: Vec<ProviderCapabilityRow>,
+        pub plugin_rows: Vec<PluginCatalogRow>,
+        pub skill_rows: Vec<SkillCatalogRow>,
+        pub plugins_loading: bool,
+        pub plugins_error: String,
+        pub plugins_warnings: Vec<String>,
+        pub plugins_installed_count: usize,
+        pub skills_enabled_count: usize,
         pub installed_plugins: Vec<String>,
         pub mods: Vec<crate::mods_ui::ShellModItem>,
         pub mod_slots: Vec<crate::mods_ui::ShellSlotRender>,
@@ -350,6 +359,31 @@ mod state {
         /// archive Undo. `action_thread_id` is the thread the action applies to.
         pub action_label: String,
         pub action_thread_id: String,
+    }
+
+    pub struct ProviderCapabilityRow {
+        pub provider: String,
+        pub plugins: bool,
+        pub skills: bool,
+    }
+
+    pub struct PluginCatalogRow {
+        pub id: String,
+        pub name: String,
+        pub display_name: String,
+        pub description: String,
+        pub marketplace_name: String,
+        pub marketplace_path: String,
+        pub installed: bool,
+    }
+
+    pub struct SkillCatalogRow {
+        pub name: String,
+        pub display_name: String,
+        pub description: String,
+        pub path: String,
+        pub scope: String,
+        pub enabled: bool,
     }
 
     pub struct ProviderRow {
@@ -555,14 +589,18 @@ mod state {
                 projects_sort_alpha: false,
                 composer_thread_mode: "worktree".into(),
                 plugins_tab: "plugins".into(),
-                plugins_provider_filter: "all".into(),
+                plugins_provider_filter: "codex".into(),
                 plugins_search_input: rune::TextEdit::new(""),
-                installed_plugins: vec![
-                    "devin-review".into(),
-                    "figma-remote".into(),
-                    "rust-anything".into(),
-                    "screenshots".into(),
-                ],
+                skills_search_input: rune::TextEdit::new(""),
+                plugin_capabilities: Vec::new(),
+                plugin_rows: Vec::new(),
+                skill_rows: Vec::new(),
+                plugins_loading: false,
+                plugins_error: String::new(),
+                plugins_warnings: Vec::new(),
+                plugins_installed_count: 0,
+                skills_enabled_count: 0,
+                installed_plugins: Vec::new(),
                 mods: crate::mods_ui::default_mods(),
                 mod_slots: crate::mods_ui::default_slots(0),
                 quota_title: "Left on Devin, weekly".into(),
@@ -6263,288 +6301,418 @@ fn design_surface(s: &ShellState, dark: bool, k: &Kit) -> El {
         .into()
 }
 
-fn plugins_surface(s: &ShellState, k: &Kit) -> El {
-    let dark = s.dark_theme;
-    let card_bg = crate::theme::c(if dark { "#161618" } else { "#ffffff" });
-    let card_border = crate::theme::c(if dark { "#26262a" } else { "#e4e4e7" });
-    let pill_active_bg = crate::theme::c("#0169cc").alpha(if dark { 0.22 } else { 0.12 });
-    let pill_active_border = crate::theme::c("#0169cc");
-    let query = s.plugins_search_input.text.trim().to_ascii_lowercase();
+fn plugin_library_preferred_provider(s: &ShellState) -> String {
+    s.selected_thread
+        .as_deref()
+        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id))
+        .and_then(|thread| thread.model_selection.get("provider").and_then(serde_json::Value::as_str))
+        .filter(|provider| !provider.is_empty())
+        .unwrap_or("codex")
+        .to_string()
+}
 
-    struct CatalogItem {
-        id: &'static str,
-        name: &'static str,
-        provider: &'static str,
-        kind: &'static str,
-        marketplace: &'static str,
-        desc: &'static str,
-        featured: bool,
+fn plugin_library_provider_label(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claudeAgent" => "Claude",
+        "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
+        "grok" => "Grok",
+        "droid" => "Droid",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "devin" => "Devin",
+        "omp" => "Oh My Pi",
+        _ => "Provider",
     }
-    let catalog: &[CatalogItem] = &[
-        CatalogItem {
-            id: "devin-review",
-            name: "Devin Review",
-            provider: "devin",
-            kind: "plugins",
-            marketplace: "Synara Official",
-            desc: "Automated PR review, inline bug annotations, and merge readiness checks.",
-            featured: true,
-        },
-        CatalogItem {
-            id: "figma-remote",
-            name: "Figma Remote MCP",
-            provider: "claude",
-            kind: "plugins",
-            marketplace: "Design",
-            desc: "Inspect Figma frames, design tokens, and variables directly from chat.",
-            featured: true,
-        },
-        CatalogItem {
-            id: "rust-anything",
-            name: "Rust Anything",
-            provider: "codex",
-            kind: "plugins",
-            marketplace: "Systems",
-            desc: "Port, benchmark, and verify Rust migrations with shadow diffing.",
-            featured: true,
-        },
-        CatalogItem {
-            id: "github-mcp",
-            name: "GitHub Workspace",
-            provider: "claude",
-            kind: "plugins",
-            marketplace: "Synara Official",
-            desc: "Pull requests, Actions logs, code search, and issue triage tools.",
-            featured: false,
-        },
-        CatalogItem {
-            id: "browser-obscura",
-            name: "Obscura & Ego Lite CDP",
-            provider: "devin",
-            kind: "plugins",
-            marketplace: "Browser Host",
-            desc: "Headless Obscura and visible Ego Lite Chrome CDP automation with cookie vault.",
-            featured: true,
-        },
-        CatalogItem {
-            id: "linear-sync",
-            name: "Linear Issues",
-            provider: "cursor",
-            kind: "plugins",
-            marketplace: "Productivity",
-            desc: "Sync Linear tickets, cycles, and PR links into Synara Tasks.",
-            featured: false,
-        },
-        CatalogItem {
-            id: "screenshots",
-            name: "Pixel-Perfect Screenshots",
-            provider: "claude",
-            kind: "skills",
-            marketplace: "Built-in Skills",
-            desc: "Compose labeled side-by-side comparisons and 1:1 visual diffs.",
-            featured: true,
-        },
-        CatalogItem {
-            id: "verify-app",
-            name: "Verify Isolated Instance",
-            provider: "codex",
-            kind: "skills",
-            marketplace: "Built-in Skills",
-            desc: "Spin up an isolated Synara workspace and validate flows end-to-end.",
-            featured: true,
-        },
-        CatalogItem {
-            id: "react-doctor",
-            name: "React Doctor",
-            provider: "cursor",
-            kind: "skills",
-            marketplace: "Frontend Skills",
-            desc: "Scan bundle size, accessibility, and React performance regressions.",
-            featured: false,
-        },
-        CatalogItem {
-            id: "gemini-canvas",
-            name: "Design System Audit",
-            provider: "gemini",
-            kind: "skills",
-            marketplace: "Design Skills",
-            desc: "Audit typography, contrast, and token parity across surfaces.",
-            featured: false,
-        },
-    ];
+}
 
-    let filtered: Vec<&CatalogItem> = catalog
+fn plugin_library_provider_order() -> [&'static str; 10] {
+    ["codex", "claudeAgent", "cursor", "antigravity", "grok", "droid", "opencode", "pi", "devin", "omp"]
+}
+
+fn plugin_library_provider_icon(provider: &str) -> &'static rune::Icon {
+    provider_glyph(match provider { "claudeAgent" => "claude", other => other })
+}
+
+fn plugin_library_capability<'a>(s: &'a ShellState, provider: &str) -> Option<&'a state::ProviderCapabilityRow> {
+    s.plugin_capabilities.iter().find(|row| row.provider == provider)
+}
+
+fn plugin_library_supports(s: &ShellState, provider: &str, tab: &str) -> bool {
+    plugin_library_capability(s, provider)
+        .map(|row| if tab == "plugins" { row.plugins } else { row.skills })
+        .unwrap_or(false)
+}
+
+fn plugin_library_effective_provider(s: &ShellState) -> String {
+    let selected = s.plugins_provider_filter.as_str();
+    if plugin_library_supports(s, selected, &s.plugins_tab) {
+        return selected.to_string();
+    }
+    plugin_library_provider_order()
         .iter()
-        .filter(|it| it.kind == s.plugins_tab)
-        .filter(|it| s.plugins_provider_filter == "all" || it.provider == s.plugins_provider_filter)
-        .filter(|it| {
-            query.is_empty()
-                || it.name.to_ascii_lowercase().contains(&query)
-                || it.desc.to_ascii_lowercase().contains(&query)
-                || it.marketplace.to_ascii_lowercase().contains(&query)
-                || it.provider.to_ascii_lowercase().contains(&query)
+        .find(|provider| {
+            !s.disabled_providers.iter().any(|disabled| disabled == *provider)
+                && plugin_library_supports(s, provider, &s.plugins_tab)
         })
-        .collect();
+        .map(|provider| (*provider).to_string())
+        .unwrap_or_else(|| selected.to_string())
+}
 
-    let mut tab_bar = row().key("plugins-tabs").gap(6.0).items_center();
-    for (tid, tlabel) in [("plugins", "Plugins"), ("skills", "Skills"), ("mods", "Mods")] {
-        let active = s.plugins_tab == tid;
-        let t_val = tid.to_string();
-        tab_bar = tab_bar.child(
-            el().key(format!("plugins-tab-{tid}"))
-                .role("button")
-                .label(tlabel)
-                .px(12.0)
-                .py(5.0)
-                .radius(7.0)
-                .fill(if active { pill_active_bg } else { k.c.layer_01 })
-                .border(1.0, if active { pill_active_border } else { card_border })
-                .hover_fill(k.c.layer_02)
-                .child(
-                    text(tlabel)
-                        .font(type_::LABEL)
-                        .color(if active { k.c.text_base } else { k.c.text_muted }),
-                )
-                .on_press(move |s: &mut ShellState| {
-                    s.plugins_tab = t_val.clone();
-                }),
-        );
+fn plugin_library_name_hue(name: &str) -> f32 {
+    let mut hash = 0i32;
+    for byte in name.bytes() {
+        hash = hash
+            .wrapping_shl(5)
+            .wrapping_sub(hash)
+            .wrapping_add(byte as i32);
     }
+    (hash.unsigned_abs() % 360) as f32
+}
 
-    let mut prov_bar = row().key("plugins-providers").gap(6.0).items_center();
-    for (pid, plabel) in [
-        ("all", "All"),
-        ("claude", "Claude"),
-        ("codex", "Codex"),
-        ("devin", "Devin"),
-        ("cursor", "Cursor"),
-        ("gemini", "Gemini"),
-    ] {
-        let active = s.plugins_provider_filter == pid;
-        let p_val = pid.to_string();
-        prov_bar = prov_bar.child(
-            el().key(format!("plugins-prov-{pid}"))
-                .role("button")
-                .label(plabel)
-                .px(9.0)
-                .py(4.0)
-                .radius(6.0)
-                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
-                .border(1.0, if active { card_border } else { Color::TRANSPARENT })
-                .hover_fill(k.c.layer_02)
-                .child(
-                    text(plabel)
-                        .font(type_::MONO_CAPTION)
-                        .color(if active { k.c.text_base } else { k.c.text_muted }),
-                )
-                .on_press(move |s: &mut ShellState| {
-                    s.plugins_provider_filter = p_val.clone();
-                }),
-        );
-    }
-
-    let mut grid = col().key("plugins-grid").w_full().gap(10.0);
-    if filtered.is_empty() {
-        grid = grid.child(
-            col().key("plugins-empty")
-                .w_full()
-                .py(40.0)
-                .center()
-                .gap(6.0)
-                .child(text("No matching items").font(type_::LABEL).color(k.c.text_base))
-                .child(
-                    text("Try clearing your search or switching provider filter.")
-                        .font(type_::MONO_CAPTION)
-                        .color(k.c.text_muted),
-                ),
-        );
+fn plugin_library_hsl(hue: f32, saturation: f32, lightness: f32) -> Color {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let hue_segment = hue / 60.0;
+    let x = chroma * (1.0 - ((hue_segment % 2.0) - 1.0).abs());
+    let (red, green, blue) = if hue_segment < 1.0 {
+        (chroma, x, 0.0)
+    } else if hue_segment < 2.0 {
+        (x, chroma, 0.0)
+    } else if hue_segment < 3.0 {
+        (0.0, chroma, x)
+    } else if hue_segment < 4.0 {
+        (0.0, x, chroma)
+    } else if hue_segment < 5.0 {
+        (x, 0.0, chroma)
     } else {
-        for pair in filtered.chunks(2) {
-            let mut r = row().key(format!("plugins-row-{}", pair[0].id)).w_full().gap(10.0);
-            for item in pair {
-                let installed = s.installed_plugins.iter().any(|x| x == item.id);
-                let id_str = item.id.to_string();
-                let card = col().key(format!("plugin-card-{}", item.id))
-                    .grow(1.0)
-                    .px(14.0)
-                    .py(14.0)
-                    .gap(8.0)
-                    .radius(10.0)
-                    .fill(card_bg)
-                    .border(1.0, if installed { pill_active_border.alpha(0.55) } else { card_border })
-                    .child(
-                        row().key(format!("plugin-head-{}", item.id))
-                            .w_full()
-                            .items_center()
-                            .gap(8.0)
-                            .child(
-                                text(item.name)
-                                    .font(rune::TextStyle::new(13.5, 600.0))
-                                    .color(k.c.text_base),
-                            )
-                            .child(
-                                el().key(format!("plugin-prov-tag-{}", item.id))
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(5.0)
-                                    .fill(k.c.layer_02)
-                                    .child(text(item.provider).font(type_::MONO_CAPTION).color(k.c.text_muted)),
-                            )
-                            .child(el().key(format!("plugin-sp-{}", item.id)).grow(1.0))
-                            .child(
-                                el().key(format!("plugin-btn-{}", item.id))
-                                    .role("button")
-                                    .label(if installed { "Installed" } else { "Install" })
-                                    .px(10.0)
-                                    .py(4.0)
-                                    .radius(6.0)
-                                    .fill(if installed { pill_active_bg } else { k.c.layer_02 })
-                                    .border(1.0, if installed { pill_active_border } else { card_border })
-                                    .hover_fill(k.c.layer_02)
-                                    .child(
-                                        text(if installed { "Installed ✓" } else { "Install" })
-                                            .font(type_::MONO_CAPTION)
-                                            .color(if installed { k.c.text_base } else { k.c.text_muted }),
-                                    )
-                                    .on_press(move |s: &mut ShellState| {
-                                        if let Some(pos) = s.installed_plugins.iter().position(|x| x == &id_str) {
-                                            s.installed_plugins.remove(pos);
-                                        } else {
-                                            s.installed_plugins.push(id_str.clone());
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(
-                        text(item.desc)
-                            .font(type_::LABEL)
-                            .color(k.c.text_muted)
-                            .wrap(),
-                    )
-                    .child(
-                        row().key(format!("plugin-foot-{}", item.id))
-                            .w_full()
-                            .gap(8.0)
-                            .items_center()
-                            .child(text(item.marketplace).font(type_::MONO_CAPTION).color(k.c.text_faint))
-                            .child(if item.featured {
-                                el().key(format!("plugin-feat-{}", item.id))
-                                    .px(6.0)
-                                    .py(1.0)
-                                    .radius(4.0)
-                                    .fill(k.c.layer_02)
-                                    .child(text("Featured").font(type_::MONO_CAPTION).color(k.c.text_muted))
-                                    .into()
-                            } else {
-                                el().key(format!("plugin-nofeat-{}", item.id)).w(0.0).into()
-                            }),
-                    );
-                r = r.child(card);
+        (chroma, 0.0, x)
+    };
+    let offset = lightness - chroma / 2.0;
+    let to_byte = |value: f32| ((value + offset) * 255.0).round().clamp(0.0, 255.0) as u8;
+    rune::color::hex(&format!("#{:02x}{:02x}{:02x}", to_byte(red), to_byte(green), to_byte(blue)))
+        .unwrap_or(Color::TRANSPARENT)
+}
+
+fn plugin_library_glyph(key: String, icon: &'static rune::Icon, seed: &str) -> El {
+    el().key(key)
+        .size(44.0, 44.0)
+        .radius(14.0)
+        .center()
+        .fill(plugin_library_hsl(plugin_library_name_hue(seed), 0.55, 0.30))
+        .child(rune::icon(icon, 18.0).color(Color::WHITE.alpha(0.80)))
+        .into()
+}
+
+fn plugin_library_installed(installed: bool, key: String, k: &Kit) -> El {
+    if !installed {
+        return el().key(key).w(0.0).into();
+    }
+    el().key(key)
+        .size(28.0, 28.0)
+        .radius(8.0)
+        .center()
+        .border(1.0, k.c.border_base)
+        .child(rune::icon(&rune_theme_opencode::icons::CHECK, 13.0).color(k.c.text_muted))
+        .into()
+}
+
+fn plugin_library_empty(title: &str, description: &str, k: &Kit) -> El {
+    col().key(format!("plugin-empty-{title}"))
+        .w_full()
+        .min_h(160.0)
+        .center()
+        .radius(12.0)
+        .border(1.0, k.c.border_base)
+        .fill(k.c.layer_01.alpha(0.45))
+        .child(
+            col().key(format!("plugin-empty-copy-{title}"))
+                .w(360.0)
+                .items_center()
+                .gap(4.0)
+                .child(text(title.to_string()).font(type_::TITLE).color(k.c.text_base))
+                .child(text(description.to_string()).font(type_::LABEL).color(k.c.text_muted).wrap()),
+        )
+        .into()
+}
+
+fn plugin_library_row(key: String, title: String, description: String, glyph: El, installed: bool, k: &Kit) -> El {
+    row().key(key.clone())
+        .w_full()
+        .min_h(68.0)
+        .px(12.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .radius(12.0)
+        .hover_fill(k.c.layer_01)
+        .child(glyph)
+        .child(
+            col().key(format!("{key}-copy"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(type_::LABEL).color(k.c.text_base).truncate())
+                .child(text(description).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()),
+        )
+        .child(plugin_library_installed(installed, format!("{key}-installed"), k))
+        .into()
+}
+
+fn plugins_surface(s: &ShellState, k: &Kit) -> El {
+    let query = if s.plugins_tab == "plugins" {
+        s.plugins_search_input.text.trim().to_ascii_lowercase()
+    } else {
+        s.skills_search_input.text.trim().to_ascii_lowercase()
+    };
+    let effective_provider = plugin_library_effective_provider(s);
+    let provider_label = plugin_library_provider_label(&effective_provider);
+    let supported = s.plugins_tab == "mods"
+        || s.plugins_loading
+        || plugin_library_supports(s, &effective_provider, &s.plugins_tab);
+
+    let mut tabs = row().key("plugins-tabs").gap(12.0).items_center();
+    for (tab_id, tab_label) in [("plugins", "Plugins"), ("skills", "Skills"), ("mods", "Mods")] {
+        let active = s.plugins_tab == tab_id;
+        let tab_value = tab_id.to_string();
+        tabs = tabs.child(
+            col().key(format!("plugins-tab-{tab_id}"))
+                .role("button")
+                .label(tab_label)
+                .h(40.0)
+                .px(4.0)
+                .justify_center()
+                .child(
+                    text(tab_label)
+                        .font(rune::TextStyle::new(14.0, if active { 600.0 } else { 500.0 }))
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                )
+                .child(el().key(format!("plugins-tab-line-{tab_id}")).h(2.0).w_full().fill(if active { k.c.text_base } else { Color::TRANSPARENT }))
+                .on_press(move |s: &mut ShellState| {
+                    if s.plugins_tab != tab_value {
+                        s.plugins_tab = tab_value.clone();
+                        crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
+                    }
+                }),
+        );
+    }
+
+    let mut provider_pills = row().key("plugins-provider-pills")
+        .gap(2.0)
+        .items_center()
+        .px(2.0)
+        .py(2.0)
+        .radius(9999.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
+    for provider in plugin_library_provider_order() {
+        if s.disabled_providers.iter().any(|p| p == provider) {
+            continue;
+        }
+        let capability = plugin_library_capability(s, provider);
+        let disabled = capability.map(|row| !row.plugins && !row.skills).unwrap_or(false);
+        let active = effective_provider == provider;
+        let provider_value = provider.to_string();
+        let label = plugin_library_provider_label(provider);
+        let mut pill = row().key(format!("plugin-provider-{provider}"))
+            .role("button")
+            .label(label)
+            .h(28.0)
+            .px(10.0)
+            .gap(6.0)
+            .items_center()
+            .radius(9999.0)
+            .fill(if active { k.c.text_base } else { Color::TRANSPARENT })
+            .child(rune::icon(plugin_library_provider_icon(provider), 12.0).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }))
+            .child(text(label).font(type_::MONO_CAPTION).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }));
+        if !disabled {
+            pill = pill.hover_fill(if active { k.c.text_base } else { k.c.layer_02 }).on_press(move |s: &mut ShellState| {
+                s.plugins_provider_filter = provider_value.clone();
+                if let Some(cap) = plugin_library_capability(s, &provider_value) {
+                    if s.plugins_tab == "plugins" && !cap.plugins && cap.skills {
+                        s.plugins_tab = "skills".into();
+                    } else if s.plugins_tab == "skills" && !cap.skills && cap.plugins {
+                        s.plugins_tab = "plugins".into();
+                    }
+                }
+                crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
+            });
+        }
+        provider_pills = provider_pills.child(pill);
+    }
+
+    let header = row().key("plugins-topbar")
+        .w_full()
+        .h(49.0)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+        .child(tabs)
+        .child(el().key("plugins-topbar-spacer").grow(1.0))
+        .child(provider_pills);
+
+    let hero = row().key("plugins-hero")
+        .w_full()
+        .py(38.0)
+        .justify_center()
+        .child(
+            text(if supported { format!("Make {provider_label} work your way") } else { "Plugins and Skills".to_string() })
+                .font(rune::TextStyle::new(28.0, 600.0))
+                .color(k.c.text_base),
+        );
+
+    let search_input = if s.plugins_tab == "plugins" {
+        rune::text_input(&s.plugins_search_input, type_::LABEL)
+            .key("plugins-search-input")
+            .label("Search plugins")
+            .placeholder("Search plugins", k.c.text_faint)
+            .grow(1.0)
+            .on_edit(|s: &mut ShellState| &mut s.plugins_search_input)
+    } else {
+        rune::text_input(&s.skills_search_input, type_::LABEL)
+            .key("skills-search-input")
+            .label("Search skills")
+            .placeholder("Search skills", k.c.text_faint)
+            .grow(1.0)
+            .on_edit(|s: &mut ShellState| &mut s.skills_search_input)
+    };
+    let search = row().key("plugins-search-center")
+        .w_full()
+        .justify_center()
+        .child(
+            row().key("plugins-search-box")
+                .w(620.0)
+                .h(38.0)
+                .px(11.0)
+                .gap(8.0)
+                .items_center()
+                .radius(12.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0).color(k.c.text_faint))
+                .child(search_input),
+        );
+
+    let mut warnings = col().key("plugins-warnings").w_full().gap(6.0).px(24.0);
+    for (index, warning) in s.plugins_warnings.iter().enumerate() {
+        warnings = warnings.child(
+            row().key(format!("plugin-warning-{index}"))
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(12.0)
+                .fill(crate::theme::c("#5c4412").alpha(0.24))
+                .border(1.0, crate::theme::c("#a16207").alpha(0.35))
+                .child(rune::icon(&rune_theme_opencode::icons::WARNING, 13.0).color(crate::theme::c("#d69d2a")))
+                .child(text(warning.clone()).font(type_::LABEL).color(k.c.text_muted).wrap()),
+        );
+    }
+
+    let mut body = col().key("plugins-body").w_full().px(16.0).pb(36.0).gap(18.0);
+    if s.plugins_tab == "mods" {
+        body = body.child(crate::mods_ui::render_mods_catalog(s, k, &query));
+    } else if !supported {
+        let noun = if s.plugins_tab == "plugins" { "Plugins" } else { "Skills" };
+        let any_enabled_provider = plugin_library_provider_order()
+            .iter()
+            .any(|provider| !s.disabled_providers.iter().any(|disabled| disabled == provider));
+        let (title, description) = if !any_enabled_provider {
+            (
+                "No enabled providers".to_string(),
+                "Enable a provider in Settings → Providers to browse plugins and skills.".to_string(),
+            )
+        } else {
+            (
+                format!("{noun} unavailable for {provider_label}"),
+                if s.plugins_tab == "plugins" { "This provider does not expose plugin discovery.".to_string() } else { "This provider does not expose skill discovery.".to_string() },
+            )
+        };
+        body = body.child(row().key("plugins-unsupported-center").w_full().justify_center().child(
+            el().key("plugins-unsupported-width").w(620.0).child(plugin_library_empty(&title, &description, k)),
+        ));
+    } else if !s.plugins_error.is_empty() {
+        body = body.child(row().key("plugins-error-center").w_full().justify_center().child(
+            el().key("plugins-error-width").w(620.0).child(plugin_library_empty("Discovery failed", &s.plugins_error, k)),
+        ));
+    } else if s.plugins_loading && s.plugin_rows.is_empty() && s.skill_rows.is_empty() {
+        for index in 0..6 {
+            body = body.child(el().key(format!("plugin-skeleton-{index}")).w_full().h(68.0).radius(12.0).fill(k.c.layer_01));
+        }
+    } else if s.plugins_tab == "plugins" {
+        let visible: Vec<&state::PluginCatalogRow> = s.plugin_rows.iter().filter(|row| {
+            query.is_empty()
+                || row.name.to_ascii_lowercase().contains(&query)
+                || row.display_name.to_ascii_lowercase().contains(&query)
+                || row.description.to_ascii_lowercase().contains(&query)
+                || row.marketplace_name.to_ascii_lowercase().contains(&query)
+        }).collect();
+        if visible.is_empty() {
+            body = body.child(plugin_library_empty(
+                "No installed plugins found",
+                "This view only shows plugins already available in your provider marketplaces.",
+                k,
+            ));
+        } else {
+            let mut sections: Vec<String> = Vec::new();
+            for row in &visible {
+                if !sections.iter().any(|key| key == &row.marketplace_path) {
+                    sections.push(row.marketplace_path.clone());
+                }
             }
-            if pair.len() == 1 {
-                r = r.child(el().key("plugin-card-spacer").grow(1.0));
+            for marketplace_path in sections {
+                let rows: Vec<&state::PluginCatalogRow> = visible.iter().copied().filter(|row| row.marketplace_path == marketplace_path).collect();
+                let title = rows.first().map(|row| row.marketplace_name.clone()).unwrap_or_else(|| "Unknown marketplace".into());
+                body = body.child(text(title).font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0));
+                for pair in rows.chunks(2) {
+                    let mut line = row().key(format!("plugin-section-row-{}", pair[0].id)).w_full().gap(8.0);
+                    for item in pair {
+                        line = line.child(el().key(format!("plugin-cell-{}", item.id)).grow(1.0).min_w(0.0).child(plugin_library_row(
+                            format!("plugin-row-{}", item.id),
+                            item.display_name.clone(),
+                            item.description.clone(),
+                            plugin_library_glyph(format!("plugin-glyph-{}", item.id), plugin_library_provider_icon(&effective_provider), &item.display_name),
+                            item.installed,
+                            k,
+                        )));
+                    }
+                    if pair.len() == 1 {
+                        line = line.child(el().key("plugin-cell-spacer").grow(1.0));
+                    }
+                    body = body.child(line);
+                }
             }
-            grid = grid.child(r);
+        }
+    } else {
+        let visible: Vec<&state::SkillCatalogRow> = s.skill_rows.iter().filter(|row| {
+            query.is_empty()
+                || row.name.to_ascii_lowercase().contains(&query)
+                || row.display_name.to_ascii_lowercase().contains(&query)
+                || row.description.to_ascii_lowercase().contains(&query)
+                || row.scope.to_ascii_lowercase().contains(&query)
+        }).collect();
+        if visible.is_empty() {
+            body = body.child(plugin_library_empty("No skills found", "No skills match this search.", k));
+        } else {
+            body = body.child(text("Skills").font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0));
+            for pair in visible.chunks(2) {
+                let mut line = row().key(format!("skill-section-row-{}", pair[0].path)).w_full().gap(8.0);
+                for item in pair {
+                    line = line.child(el().key(format!("skill-cell-{}", item.path)).grow(1.0).min_w(0.0).child(plugin_library_row(
+                        format!("skill-row-{}", item.path),
+                        item.display_name.clone(),
+                        item.description.clone(),
+                        plugin_library_glyph(format!("skill-glyph-{}", item.path), &rune_theme_opencode::icons::CHECKLIST, &item.display_name),
+                        item.enabled,
+                        k,
+                    )));
+                }
+                if pair.len() == 1 {
+                    line = line.child(el().key("skill-cell-spacer").grow(1.0));
+                }
+                body = body.child(line);
+            }
         }
     }
 
@@ -6552,62 +6720,19 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
         .grow(1.0)
         .w_full()
         .h_full()
-        .px(28.0)
-        .py(22.0)
-        .gap(14.0)
-        .scroll(rune::ScrollSpec::default())
+        .fill(k.c.bg_base)
+        .child(header)
         .child(
-            row().key("plugins-header")
-                .w_full()
-                .items_center()
-                .gap(12.0)
-                .child(
-                    col().key("plugins-title-col")
-                        .gap(2.0)
-                        .child(
-                            text("Plugins & Skills")
-                                .font(rune::TextStyle::new(20.0, 600.0))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text("Discover provider plugins, MCP integrations, and reusable agent skills.")
-                                .font(type_::LABEL)
-                                .color(k.c.text_muted),
-                        ),
-                )
-                .child(el().key("plugins-hdr-sp").grow(1.0))
-                .child(tab_bar),
+            col().key("plugins-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec::default())
+                .child(hero)
+                .child(search)
+                .child(el().key("plugins-search-gap").h(18.0))
+                .child(warnings)
+                .child(body),
         )
-        .child(
-            row().key("plugins-controls")
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(
-                    row().key("plugins-search-box")
-                        .w(280.0)
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(8.0)
-                        .fill(card_bg)
-                        .border(1.0, card_border)
-                        .items_center()
-                        .child(
-                            rune::text_input(&s.plugins_search_input, type_::LABEL)
-                                .key("plugins-search-input")
-                                .grow(1.0)
-                                .placeholder("Search plugins and skills…", k.c.text_faint)
-                                .color(k.c.text_base)
-                                .on_edit(|s: &mut ShellState| &mut s.plugins_search_input),
-                        ),
-                )
-                .child(prov_bar),
-        )
-        .child(if s.plugins_tab == "mods" {
-            crate::mods_ui::render_mods_catalog(s, k, &query)
-        } else {
-            grid.into()
-        })
         .into()
 }
 
@@ -7286,7 +7411,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 } else if s.settings_section == "archive" {
                                     settings_archive_panel(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count)
                                 }),
                         ),
                 ),
@@ -8742,7 +8867,9 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 .border(1.0, crate::theme::c("#0169cc"))
                                 .child(text("Open Plugin Library →").font(type_::MONO_CAPTION).color(k.c.text_base))
                                 .on_press(|s: &mut ShellState| {
+                                    s.plugins_provider_filter = plugin_library_preferred_provider(s);
                                     s.surface = "plugins".into();
+                                    crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
                                 }),
                         )
                         .into(),
@@ -9608,7 +9735,9 @@ fn more_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 .on_press(|s: &mut ShellState| {
                     s.more_menu_open = false;
                     s.sidebar_mode = "home".into();
+                    s.plugins_provider_filter = plugin_library_preferred_provider(s);
                     s.surface = "plugins".into();
+                    crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
                 }),
         )
         .child(
