@@ -1219,6 +1219,83 @@ pub fn read_plugin_detail(
     }))
 }
 
+fn parse_codex_skills_list_response(response: &Value, cwd: &str) -> Vec<Value> {
+    let result = response
+        .get("result")
+        .filter(|value| value.is_object())
+        .unwrap_or(response);
+    let scoped_skills = result
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.get("cwd").and_then(Value::as_str) == Some(cwd))
+                .and_then(|item| item.get("skills"))
+                .and_then(Value::as_array)
+        });
+    let direct_skills = result.get("skills").and_then(Value::as_array);
+    let raw_skills = scoped_skills.or(direct_skills);
+    let mut skills = raw_skills
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_codex_skill_descriptor)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    skills.sort_by(|left, right| {
+        left.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(right.get("name").and_then(Value::as_str).unwrap_or(""))
+    });
+    skills
+}
+
+fn should_retry_skills_list_with_cwd_fallback(error: &WsErr) -> bool {
+    let message = error.0.to_lowercase();
+    message.contains("skills/list failed")
+        && (message.contains("invalid")
+            || message.contains("unknown field")
+            || message.contains("unrecognized field")
+            || message.contains("missing field")
+            || message.contains("expected")
+            || message.contains("cwds"))
+}
+
+/// Discover Codex skills through the official app-server for one workspace.
+pub fn discover_skills(
+    cwd: &str,
+    instance_id: Option<&str>,
+    force_reload: bool,
+) -> Result<Value, WsErr> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return Err(err("cwd is required"));
+    }
+    let mut params = json!({"cwds": [cwd]});
+    if force_reload {
+        params["forceReload"] = json!(true);
+    }
+    let response = match codex_app_server_request(cwd, "skills/list", &params, instance_id) {
+        Ok(response) => response,
+        Err(error) if should_retry_skills_list_with_cwd_fallback(&error) => {
+            let mut fallback_params = json!({"cwd": cwd});
+            if force_reload {
+                fallback_params["forceReload"] = json!(true);
+            }
+            codex_app_server_request(cwd, "skills/list", &fallback_params, instance_id)?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(json!({
+        "skills": parse_codex_skills_list_response(&response, cwd),
+        "source": "codex-app-server",
+        "cached": false,
+    }))
+}
+
 fn codex_launch_key(
     runtime_mode: &str,
     selected_model: Option<&str>,
@@ -2229,6 +2306,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_skills_list_response_scoped_and_sorted() {
+        let parsed = super::parse_codex_skills_list_response(
+            &json!({
+                "result": {
+                    "data": [{
+                        "cwd": "/other",
+                        "skills": [{"name": "other", "path": "/other/skill"}]
+                    }, {
+                        "cwd": "/work",
+                        "skills": [{
+                            "name": " beta ",
+                            "path": " /work/skills/beta ",
+                            "enabled": false,
+                            "description": " Beta skill ",
+                            "interface": {"displayName": " Beta "}
+                        }, {
+                            "name": "alpha",
+                            "path": "/work/skills/alpha"
+                        }, {
+                            "name": "broken"
+                        }]
+                    }]
+                }
+            }),
+            "/work",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["name"], "alpha");
+        assert_eq!(parsed[1]["name"], "beta");
+        assert_eq!(parsed[1]["enabled"], false);
+        assert_eq!(parsed[1]["interface"]["displayName"], "Beta");
+
+        let direct = super::parse_codex_skills_list_response(
+            &json!({"result": {"skills": [{"name": "direct", "path": "/skills/direct"}]}}),
+            "/missing",
+        );
+        assert_eq!(direct[0]["name"], "direct");
+    }
+
+    #[test]
     fn parses_plugin_read_response_detail() {
         let parsed = super::parse_codex_plugin_read_response(&json!({
             "result": {
@@ -2315,13 +2432,17 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let capture = home.join("plugin-list-params.json");
         let capture_read = home.join("plugin-read-params.json");
+        let capture_skills = home.join("skills-list-params.json");
         let fake = home.join("fake-codex.py");
         let capture_literal = serde_json::to_string(&capture.to_string_lossy()).unwrap();
         let capture_read_literal = serde_json::to_string(&capture_read.to_string_lossy()).unwrap();
+        let capture_skills_literal =
+            serde_json::to_string(&capture_skills.to_string_lossy()).unwrap();
         let script = r#"import json, sys
 
 CAPTURE = __CAPTURE__
 CAPTURE_READ = __CAPTURE_READ__
+CAPTURE_SKILLS = __CAPTURE_SKILLS__
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2364,6 +2485,21 @@ for line in sys.stdin:
             "marketplaceLoadErrors": [],
             "featuredPluginIds": []
         }})
+    elif method == "skills/list" and rid is not None:
+        with open(CAPTURE_SKILLS, "w", encoding="utf-8") as fh:
+            json.dump(msg.get("params", {}), fh)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "data": [{
+                "cwd": msg.get("params", {}).get("cwds", [""])[0],
+                "skills": [{
+                    "name": "review",
+                    "path": "/skills/review",
+                    "enabled": True,
+                    "description": "Review code",
+                    "interface": {"displayName": "Review"}
+                }]
+            }]
+        }})
     elif method == "plugin/read" and rid is not None:
         with open(CAPTURE_READ, "w", encoding="utf-8") as fh:
             json.dump(msg.get("params", {}), fh)
@@ -2391,8 +2527,10 @@ for line in sys.stdin:
                 "mcpServers": ["github"]
             }
         }})
-"#.replace("__CAPTURE__", &capture_literal)
-            .replace("__CAPTURE_READ__", &capture_read_literal);
+"#
+        .replace("__CAPTURE__", &capture_literal)
+        .replace("__CAPTURE_READ__", &capture_read_literal)
+        .replace("__CAPTURE_SKILLS__", &capture_skills_literal);
         std::fs::write(&fake, script).unwrap();
         #[cfg(windows)]
         let launcher = {
@@ -2429,6 +2567,7 @@ for line in sys.stdin:
             "/plugins/marketplace.json",
             "github",
         );
+        let skills_result = super::discover_skills(&work.to_string_lossy(), None, true);
         unsafe {
             match previous_cli {
                 Some(value) => std::env::set_var("SYNARA_CODEX_CLI", value),
@@ -2437,6 +2576,13 @@ for line in sys.stdin:
         }
         let result = result.expect("plugin/list should complete");
         let detail = detail_result.expect("plugin/read should complete");
+        let skills_result = skills_result.expect("skills/list should complete");
+        assert_eq!(skills_result["source"], "codex-app-server");
+        assert_eq!(skills_result["skills"][0]["name"], "review");
+        assert_eq!(
+            skills_result["skills"][0]["interface"]["displayName"],
+            "Review"
+        );
         assert_eq!(detail["source"], "codex-app-server");
         assert_eq!(detail["plugin"]["summary"]["name"], "github");
         assert_eq!(detail["plugin"]["skills"][0]["interface"]["displayName"], "Review");
@@ -2458,6 +2604,12 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(read_params["marketplacePath"], "/plugins/marketplace.json");
         assert_eq!(read_params["pluginName"], "github");
+        let skills_params: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&capture_skills).expect("skills/list params captured"),
+        )
+        .unwrap();
+        assert_eq!(skills_params["cwds"][0], work.to_string_lossy().to_string());
+        assert_eq!(skills_params["forceReload"], true);
         let _ = std::fs::remove_dir_all(&home);
     }
 

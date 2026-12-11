@@ -743,12 +743,55 @@ fn list_skills_catalog(payload: &Value) -> Result<Value, WsErr> {
 }
 
 fn list_skills(payload: &Value) -> Result<Value, WsErr> {
+    if !provider_enabled(payload)? {
+        return Ok(json!({
+            "skills": [],
+            "source": "disabled",
+            "cached": false,
+        }));
+    }
     let input = catalog_input(payload);
     let _ = fs::create_dir_all(synara_skills_dir());
     let ordered = ordered_origins(input.provider.as_deref(), true, true);
     let mut roots = roots_for(&input, &ordered, &base_dir());
     roots.extend(claude_plugin_roots(&input));
-    let merged = dedupe(descriptors_from_roots(&roots));
+    let catalog = dedupe(descriptors_from_roots(&roots));
+    let mut native = Vec::new();
+    let mut native_source = None;
+    let mut native_cached = false;
+    if input.provider.as_deref() == Some("codex") {
+        match crate::codex_runner::discover_skills(
+            input.cwd.as_deref().unwrap_or(""),
+            payload.get("instanceId").and_then(|v| v.as_str()),
+            payload
+                .get("forceReload")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        ) {
+            Ok(value) => {
+                native = value
+                    .get("skills")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                native_source = value
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                native_cached = value
+                    .get("cached")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            Err(error) => {
+                eprintln!(
+                    "provider-native skill discovery failed; serving the Synara skills catalog only: {}",
+                    error.0
+                );
+            }
+        }
+    }
+    let merged = dedupe(native.into_iter().chain(catalog).collect());
     let disabled = disabled_names();
     let skills: Vec<Value> = merged
         .into_iter()
@@ -759,10 +802,13 @@ fn list_skills(payload: &Value) -> Result<Value, WsErr> {
                 .unwrap_or(true)
         })
         .collect();
+    let source = native_source
+        .map(|source| format!("{source}+synara.catalog"))
+        .unwrap_or_else(|| "synara.catalog".to_string());
     Ok(json!({
         "skills": skills,
-        "source": "synara.catalog",
-        "cached": false,
+        "source": source,
+        "cached": native_cached,
     }))
 }
 
