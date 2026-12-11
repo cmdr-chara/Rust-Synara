@@ -10,7 +10,7 @@
 //! are routed through pending approval interactions outside full-access,
 //! while long-lived process parking and collaboration modes remain later slices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +47,128 @@ struct ParkedCodex {
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedCodex>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const CODEX_DISCOVERY_CACHE_MAX_ENTRIES: usize = 128;
+
+#[derive(Default)]
+struct DiscoveryCache {
+    values: HashMap<String, Value>,
+    recent_keys: VecDeque<String>,
+}
+
+impl DiscoveryCache {
+    fn get(&mut self, key: &str) -> Option<Value> {
+        let value = self.values.get(key).cloned()?;
+        if let Some(index) = self.recent_keys.iter().position(|entry| entry == key) {
+            self.recent_keys.remove(index);
+        }
+        self.recent_keys.push_back(key.to_string());
+        Some(value)
+    }
+
+    fn put(&mut self, key: String, value: Value) {
+        self.values.insert(key.clone(), value);
+        if let Some(index) = self.recent_keys.iter().position(|entry| entry == &key) {
+            self.recent_keys.remove(index);
+        }
+        self.recent_keys.push_back(key);
+        while self.recent_keys.len() > CODEX_DISCOVERY_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.recent_keys.pop_front() {
+                self.values.remove(&oldest);
+            }
+        }
+    }
+}
+
+static DISCOVERY_PLUGINS_CACHE: LazyLock<Mutex<DiscoveryCache>> =
+    LazyLock::new(|| Mutex::new(DiscoveryCache::default()));
+static DISCOVERY_SKILLS_CACHE: LazyLock<Mutex<DiscoveryCache>> =
+    LazyLock::new(|| Mutex::new(DiscoveryCache::default()));
+static DISCOVERY_PLUGIN_DETAIL_CACHE: LazyLock<Mutex<DiscoveryCache>> =
+    LazyLock::new(|| Mutex::new(DiscoveryCache::default()));
+
+fn cached_discovery_reply(mut value: Value) -> Value {
+    if let Some(record) = value.as_object_mut() {
+        record.insert("cached".to_string(), json!(true));
+    }
+    value
+}
+
+fn discovery_cache_lookup(cache: &LazyLock<Mutex<DiscoveryCache>>, key: &str) -> Option<Value> {
+    cache.lock().ok()?.get(key).map(cached_discovery_reply)
+}
+
+fn discovery_cache_store(cache: &LazyLock<Mutex<DiscoveryCache>>, key: String, value: &Value) {
+    if let Ok(mut cache) = cache.lock() {
+        cache.put(key, value.clone());
+    }
+}
+
+fn discovery_auth_fingerprint(instance_id: Option<&str>) -> String {
+    // The cache key must change when the account backing a discovery request
+    // changes, but Synara deliberately never opens credential files. Use the
+    // effective home selected for the child process and only metadata of its
+    // auth/config entries: enough to invalidate on ordinary login/config writes
+    // without copying or hashing secret contents.
+    let mut environment_home = None;
+    let mut environment_userprofile = None;
+    let mut environment_codex_home = None;
+    let settings = crate::server_settings::current();
+    if let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("codex"))
+    {
+        for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
+            match key.as_str() {
+                "CODEX_HOME" if !value.trim().is_empty() => environment_codex_home = Some(value),
+                "HOME" if !value.trim().is_empty() => environment_home = Some(value),
+                "USERPROFILE" if !value.trim().is_empty() => environment_userprofile = Some(value),
+                _ => {}
+            }
+        }
+    }
+    let home = environment_codex_home
+        .map(std::path::PathBuf::from)
+        .or_else(|| environment_home.map(|home| std::path::PathBuf::from(home).join(".codex")))
+        .or_else(|| {
+            environment_userprofile.map(|home| std::path::PathBuf::from(home).join(".codex"))
+        })
+        .or_else(|| {
+            std::env::var("CODEX_HOME")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|user| std::path::PathBuf::from(user).join(".codex"))
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|user| std::path::PathBuf::from(user).join(".codex"))
+        });
+    let Some(home) = home else {
+        return "home-unknown".to_string();
+    };
+    let mut parts = Vec::new();
+    for name in ["auth.json", "config.toml"] {
+        let path = home.join(name);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis())
+                    .unwrap_or(0);
+                parts.push(format!("{}:{}:{}", name, metadata.len(), modified));
+            }
+            Err(_) => parts.push(format!("{}:missing", name)),
+        }
+    }
+    parts.join("|")
+}
 
 fn drop_parked(mut parked: ParkedCodex) {
     let _ = parked.child.kill();
@@ -1071,17 +1193,35 @@ fn parse_codex_plugin_list_response(response: &Value) -> Value {
 pub fn discover_plugins(
     cwd: &str,
     instance_id: Option<&str>,
+    thread_id: Option<&str>,
+    force_reload: bool,
     force_remote_sync: bool,
 ) -> Result<Value, WsErr> {
+    let cwd = cwd.trim();
+    let cache_key = json!({
+        "cwd": if cwd.is_empty() { Value::Null } else { json!(cwd) },
+        "threadId": thread_id.map(str::trim).filter(|value| !value.is_empty()).map(Value::from).unwrap_or(Value::Null),
+        "instanceId": instance_id.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("default"),
+        "forceRemoteSync": force_remote_sync,
+        "auth": discovery_auth_fingerprint(instance_id),
+    })
+    .to_string();
+    if !force_reload {
+        if let Some(cached) = discovery_cache_lookup(&DISCOVERY_PLUGINS_CACHE, &cache_key) {
+            return Ok(cached);
+        }
+    }
     let mut params = json!({});
-    if !cwd.trim().is_empty() {
+    if !cwd.is_empty() {
         params["cwds"] = json!([cwd]);
     }
     if force_remote_sync {
         params["forceRemoteSync"] = json!(true);
     }
     let response = codex_app_server_request(cwd, "plugin/list", &params, instance_id)?;
-    Ok(parse_codex_plugin_list_response(&response))
+    let parsed = parse_codex_plugin_list_response(&response);
+    discovery_cache_store(&DISCOVERY_PLUGINS_CACHE, cache_key, &parsed);
+    Ok(parsed)
 }
 
 fn parse_codex_skill_descriptor(skill: &Value) -> Option<Value> {
@@ -1198,9 +1338,22 @@ fn parse_codex_plugin_read_response(response: &Value) -> Option<Value> {
 pub fn read_plugin_detail(
     cwd: &str,
     instance_id: Option<&str>,
+    thread_id: Option<&str>,
     marketplace_path: &str,
     plugin_name: &str,
 ) -> Result<Value, WsErr> {
+    let cwd = cwd.trim();
+    let _discovery_thread_id = thread_id.map(str::trim).filter(|value| !value.is_empty());
+    let cache_key = json!({
+        "instanceId": instance_id.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("default"),
+        "marketplacePath": marketplace_path.trim(),
+        "pluginName": plugin_name.trim(),
+        "auth": discovery_auth_fingerprint(instance_id),
+    })
+    .to_string();
+    if let Some(cached) = discovery_cache_lookup(&DISCOVERY_PLUGIN_DETAIL_CACHE, &cache_key) {
+        return Ok(cached);
+    }
     let response = codex_app_server_request(
         cwd,
         "plugin/read",
@@ -1212,11 +1365,13 @@ pub fn read_plugin_detail(
     )?;
     let plugin = parse_codex_plugin_read_response(&response)
         .ok_or_else(|| err("plugin/read response did not include a valid plugin payload."))?;
-    Ok(json!({
+    let parsed = json!({
         "plugin": plugin,
         "source": "codex-app-server",
         "cached": false,
-    }))
+    });
+    discovery_cache_store(&DISCOVERY_PLUGIN_DETAIL_CACHE, cache_key, &parsed);
+    Ok(parsed)
 }
 
 fn parse_codex_skills_list_response(response: &Value, cwd: &str) -> Vec<Value> {
@@ -1268,11 +1423,24 @@ fn should_retry_skills_list_with_cwd_fallback(error: &WsErr) -> bool {
 pub fn discover_skills(
     cwd: &str,
     instance_id: Option<&str>,
+    thread_id: Option<&str>,
     force_reload: bool,
 ) -> Result<Value, WsErr> {
     let cwd = cwd.trim();
     if cwd.is_empty() {
         return Err(err("cwd is required"));
+    }
+    let cache_key = json!({
+        "cwd": cwd,
+        "threadId": thread_id.map(str::trim).filter(|value| !value.is_empty()).map(Value::from).unwrap_or(Value::Null),
+        "instanceId": instance_id.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("default"),
+        "auth": discovery_auth_fingerprint(instance_id),
+    })
+    .to_string();
+    if !force_reload {
+        if let Some(cached) = discovery_cache_lookup(&DISCOVERY_SKILLS_CACHE, &cache_key) {
+            return Ok(cached);
+        }
     }
     let mut params = json!({"cwds": [cwd]});
     if force_reload {
@@ -1289,11 +1457,13 @@ pub fn discover_skills(
         }
         Err(error) => return Err(error),
     };
-    Ok(json!({
+    let parsed = json!({
         "skills": parse_codex_skills_list_response(&response, cwd),
         "source": "codex-app-server",
         "cached": false,
-    }))
+    });
+    discovery_cache_store(&DISCOVERY_SKILLS_CACHE, cache_key, &parsed);
+    Ok(parsed)
 }
 
 fn codex_launch_key(
@@ -2560,14 +2730,26 @@ for line in sys.stdin:
         unsafe {
             std::env::set_var("SYNARA_CODEX_CLI", &launcher);
         }
-        let result = super::discover_plugins(&work.to_string_lossy(), None, true);
+        let result = super::discover_plugins(&work.to_string_lossy(), None, None, true, true);
         let detail_result = super::read_plugin_detail(
             &work.to_string_lossy(),
+            None,
             None,
             "/plugins/marketplace.json",
             "github",
         );
-        let skills_result = super::discover_skills(&work.to_string_lossy(), None, true);
+        let skills_result = super::discover_skills(&work.to_string_lossy(), None, None, true);
+        let cached_plugins_result =
+            super::discover_plugins(&work.to_string_lossy(), None, None, false, true);
+        let cached_detail_result = super::read_plugin_detail(
+            &work.to_string_lossy(),
+            None,
+            None,
+            "/plugins/marketplace.json",
+            "github",
+        );
+        let cached_skills_result =
+            super::discover_skills(&work.to_string_lossy(), None, None, false);
         unsafe {
             match previous_cli {
                 Some(value) => std::env::set_var("SYNARA_CODEX_CLI", value),
@@ -2577,6 +2759,18 @@ for line in sys.stdin:
         let result = result.expect("plugin/list should complete");
         let detail = detail_result.expect("plugin/read should complete");
         let skills_result = skills_result.expect("skills/list should complete");
+        assert_eq!(
+            cached_plugins_result.expect("cached plugin/list should complete")["cached"],
+            true
+        );
+        assert_eq!(
+            cached_detail_result.expect("cached plugin/read should complete")["cached"],
+            true
+        );
+        assert_eq!(
+            cached_skills_result.expect("cached skills/list should complete")["cached"],
+            true
+        );
         assert_eq!(skills_result["source"], "codex-app-server");
         assert_eq!(skills_result["skills"][0]["name"], "review");
         assert_eq!(

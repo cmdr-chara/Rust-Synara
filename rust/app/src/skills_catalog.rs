@@ -763,6 +763,7 @@ fn list_skills(payload: &Value) -> Result<Value, WsErr> {
         match crate::codex_runner::discover_skills(
             input.cwd.as_deref().unwrap_or(""),
             payload.get("instanceId").and_then(|v| v.as_str()),
+            payload.get("threadId").and_then(|v| v.as_str()),
             payload
                 .get("forceReload")
                 .and_then(|v| v.as_bool())
@@ -1185,6 +1186,11 @@ fn list_plugins(payload: &Value) -> Result<Value, WsErr> {
         return crate::codex_runner::discover_plugins(
             payload.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
             payload.get("instanceId").and_then(|v| v.as_str()),
+            payload.get("threadId").and_then(|v| v.as_str()),
+            payload
+                .get("forceReload")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             payload
                 .get("forceRemoteSync")
                 .and_then(|v| v.as_bool())
@@ -1229,6 +1235,7 @@ fn read_plugin(payload: &Value) -> Result<Value, WsErr> {
         return crate::codex_runner::read_plugin_detail(
             payload.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
             payload.get("instanceId").and_then(|v| v.as_str()),
+            payload.get("threadId").and_then(|v| v.as_str()),
             marketplace_path,
             plugin_name,
         );
