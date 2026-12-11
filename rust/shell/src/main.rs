@@ -274,6 +274,11 @@ mod state {
         pub terminal_active: bool,
         pub terminal_input: TextEdit,
         pub selected_thread: Option<String>,
+        pub sidechat_thread_id: String,
+        pub sidechat_input: TextEdit,
+        pub sidechat_messages: Vec<MessageRow>,
+        pub sidechat_loading: bool,
+        pub sidechat_creating: bool,
         pub messages: Vec<MessageRow>,
         pub tools: Vec<ToolRow>,
         pub expanded_turns: std::collections::HashSet<String>,
@@ -342,6 +347,15 @@ mod state {
         pub name: String,
     }
 
+    pub struct ThreadRowLite {
+        pub id: String,
+        pub title: String,
+        pub preview: String,
+        pub expired: bool,
+        pub running: bool,
+    }
+
+    #[derive(Default)]
     pub struct ThreadRow {
         pub id: String,
         pub title: String,
@@ -357,6 +371,17 @@ mod state {
         pub has_fork: bool,
         pub has_handoff: bool,
         pub has_pr: bool,
+        pub sidechat_source_thread_id: String,
+        pub sidechat_expired_at: String,
+        pub env_mode: String,
+        pub branch: String,
+        pub worktree_path: String,
+        pub working_directory: String,
+        pub associated_worktree_path: String,
+        pub associated_worktree_branch: String,
+        pub associated_worktree_ref: String,
+        pub model_selection: Value,
+        pub runtime_mode: String,
     }
 
     pub struct ProjectRow {
@@ -618,6 +643,11 @@ mod state {
             terminal_active: false,
             terminal_input: TextEdit::new(""),
                 selected_thread: None,
+                sidechat_thread_id: String::new(),
+                sidechat_input: TextEdit::new(""),
+                sidechat_messages: Vec::new(),
+                sidechat_loading: false,
+                sidechat_creating: false,
                 messages: Vec::new(),
             tools: Vec::new(),
             expanded_turns: std::collections::HashSet::new(),
@@ -1056,6 +1086,17 @@ mod state {
                             has_handoff: r.get("handoff").map(|v| !v.is_null()).unwrap_or(false),
                             has_pr: r.get("pullRequests").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false)
                                 || r.get("lastKnownPr").map(|v| !v.is_null()).unwrap_or(false),
+                            sidechat_source_thread_id: r.get("sidechatSourceThreadId").and_then(Value::as_str).unwrap_or("").to_string(),
+                            sidechat_expired_at: r.get("sidechatExpiredAt").and_then(Value::as_str).unwrap_or("").to_string(),
+                            env_mode: r.get("envMode").and_then(Value::as_str).unwrap_or("local").to_string(),
+                            branch: r.get("branch").and_then(Value::as_str).unwrap_or("").to_string(),
+                            worktree_path: r.get("worktreePath").and_then(Value::as_str).unwrap_or("").to_string(),
+                            working_directory: r.get("workingDirectory").and_then(Value::as_str).unwrap_or("").to_string(),
+                            associated_worktree_path: r.get("associatedWorktreePath").and_then(Value::as_str).unwrap_or("").to_string(),
+                            associated_worktree_branch: r.get("associatedWorktreeBranch").and_then(Value::as_str).unwrap_or("").to_string(),
+                            associated_worktree_ref: r.get("associatedWorktreeRef").and_then(Value::as_str).unwrap_or("").to_string(),
+                            model_selection: r.get("modelSelection").cloned().unwrap_or(Value::Null),
+                            runtime_mode: r.get("runtimeMode").and_then(Value::as_str).unwrap_or("full-access").to_string(),
                             time_display: {
                                 let iso = r.get("latestTurn")
                                     .and_then(|t| t.get("completedAt").or_else(|| t.get("startedAt")))
@@ -1220,7 +1261,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
                 ),
         );
         // drill-in: threads straight under the project row
-        for t in s.threads.iter().filter(|t| t.project_id == p.id) {
+        for t in s.threads.iter().filter(|t| t.project_id == p.id && t.sidechat_source_thread_id.is_empty()) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = p.name.clone();
@@ -1492,6 +1533,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             let q = s.sidebar_search_input.text.trim().to_ascii_lowercase();
             for t in s.threads.iter().filter(|t| {
                 t.project_id == p.id
+                    && t.sidechat_source_thread_id.is_empty()
                     && !t.pinned
                     && (q.is_empty()
                         || t.title.to_ascii_lowercase().contains(&q)
@@ -1512,6 +1554,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     let q_pin = s.sidebar_search_input.text.trim().to_ascii_lowercase();
     let pinned: Vec<&state::ThreadRow> = s.threads.iter().filter(|t| {
         t.pinned
+            && t.sidechat_source_thread_id.is_empty()
             && (q_pin.is_empty()
                 || t.title.to_ascii_lowercase().contains(&q_pin)
                 || t.preview.to_ascii_lowercase().contains(&q_pin))
@@ -1586,7 +1629,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        for t in s.threads.iter().filter(|t| !t.pinned && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id))) {
+        for t in s.threads.iter().filter(|t| !t.pinned && t.sidechat_source_thread_id.is_empty() && (t.project_id.is_empty() || !s.projects.iter().any(|p| p.id == t.project_id))) {
             let selected = s.selected_thread.as_deref() == Some(t.id.as_str());
             let tid = t.id.clone();
             let proj = s
@@ -10788,6 +10831,9 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
             if pname == "terminal" && !s.terminal_active {
                 crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
             }
+            if pname == "sidechat" {
+                open_latest_sidechat_for_thread(s);
+            }
         }));
     }
     tabs = tabs.child(el().key("dock-tabs-spacer").grow(1.0)).child(
@@ -10806,6 +10852,9 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
                         s.dock_active = cand.to_string();
                         if cand == "terminal" && !s.terminal_active {
                             crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                        }
+                        if cand == "sidechat" {
+                            open_latest_sidechat_for_thread(s);
                         }
                         break;
                     }
@@ -11432,6 +11481,337 @@ fn dock_pane_label(kind: &str) -> &'static str {
     }
 }
 
+fn open_latest_sidechat_for_thread(s: &mut ShellState) {
+    let Some(selected) = s.selected_thread.clone() else {
+        return;
+    };
+    if !s.sidechat_thread_id.is_empty()
+        && s.threads.iter().any(|t| {
+            t.id == s.sidechat_thread_id
+                && t.sidechat_source_thread_id == selected
+                && t.sidechat_expired_at.is_empty()
+        })
+    {
+        return;
+    }
+    let next = s
+        .threads
+        .iter()
+        .rev()
+        .find(|t| t.sidechat_source_thread_id == selected && t.sidechat_expired_at.is_empty())
+        .map(|t| t.id.clone());
+    if let Some(tid) = next {
+        s.sidechat_thread_id = tid.clone();
+        crate::commands::send(crate::commands::ShellCommand::OpenSidechat(tid));
+    } else if !s.sidechat_creating {
+        crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
+    }
+}
+
+fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
+    let Some(selected) = s.selected_thread.clone() else {
+        return dock_empty(
+            "sidechat",
+            "No thread open",
+            "Open a thread before starting a side chat.",
+            k,
+        );
+    };
+    let sidechats: Vec<state::ThreadRowLite> = s
+        .threads
+        .iter()
+        .filter(|t| t.sidechat_source_thread_id == selected)
+        .map(|t| state::ThreadRowLite {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            preview: t.preview.clone(),
+            expired: !t.sidechat_expired_at.is_empty(),
+            running: matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started"),
+        })
+        .collect();
+    let active = s
+        .threads
+        .iter()
+        .find(|t| t.id == s.sidechat_thread_id)
+        .map(|t| state::ThreadRowLite {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            preview: t.preview.clone(),
+            expired: !t.sidechat_expired_at.is_empty(),
+            running: matches!(t.turn_status.as_str(), "running" | "in-progress" | "inProgress" | "streaming" | "started"),
+        });
+
+    let new_label = if s.sidechat_creating { "Starting…" } else { "New" };
+    let header = row().key("sidechat-header")
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base)
+        .child(if s.sidechat_thread_id.is_empty() {
+            el().key("sidechat-back-empty").w(0.0).into()
+        } else {
+            el().key("sidechat-back")
+                .role("button")
+                .label("Back to side chats")
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(k.c.layer_02)
+                .child(text("‹".to_string()).font(type_::TITLE).color(k.c.text_muted))
+                .on_press(|s: &mut ShellState| {
+                    s.sidechat_thread_id.clear();
+                    s.sidechat_messages.clear();
+                    s.sidechat_loading = false;
+                })
+                .into()
+        })
+        .child(
+            el().key("sidechat-title-wrap").grow(1.0).min_w(0.0).child(
+                text(if let Some(active) = &active { active.title.clone() } else { "Side chats".to_string() })
+                    .font(type_::LABEL)
+                    .color(k.c.text_base)
+                    .truncate(),
+            ),
+        )
+        .child(
+            el().key("sidechat-new")
+                .role("button")
+                .label("Start side chat")
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .hover_fill(k.c.layer_03)
+                .child(text(new_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(|s: &mut ShellState| {
+                    if !s.sidechat_creating {
+                        crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
+                    }
+                }),
+        );
+
+    if s.sidechat_thread_id.is_empty() {
+        let mut body = col().key("sidechat-list").w_full().py(6.0).px(6.0).gap(4.0);
+        if sidechats.is_empty() {
+            body = body.child(
+                col().key("sidechat-empty-copy")
+                    .w_full()
+                    .center()
+                    .gap(6.0)
+                    .py(34.0)
+                    .child(text("No side chats yet").font(type_::TITLE).color(k.c.text_base))
+                    .child(
+                        text("Ask quick questions alongside this thread without losing its main conversation.")
+                            .font(type_::LABEL)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .max_w(300.0),
+                    )
+                    .child(
+                        el().key("sidechat-empty-start")
+                            .role("button")
+                            .label("Start side chat")
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(8.0)
+                            .fill(k.c.layer_02)
+                            .hover_fill(k.c.layer_03)
+                            .child(text("Start side chat".to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .on_press(|_s: &mut ShellState| {
+                                crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
+                            }),
+                    ),
+            );
+        } else {
+            for sc in sidechats {
+                let tid = sc.id.clone();
+                let status = if sc.expired { "Expired" } else if sc.running { "Running" } else { "" };
+                body = body.child(
+                    crate::motion::interactive_row(
+                        row().key(format!("sidechat-row-{}", sc.id))
+                            .role("button")
+                            .label(format!("Open {}", sc.title))
+                            .w_full()
+                            .px(8.0)
+                            .py(7.0)
+                            .gap(8.0)
+                            .items_center()
+                            .radius(8.0)
+                            .child(
+                                col().key(format!("sidechat-row-copy-{}", sc.id))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(1.0)
+                                    .child(text(sc.title.clone()).font(type_::LABEL).color(k.c.text_base).truncate())
+                                    .child(text(if sc.preview.is_empty() { "No replies yet".to_string() } else { sc.preview.clone() }).font(type_::MONO_CAPTION).color(k.c.text_muted).truncate()),
+                            )
+                            .child(text(status.to_string()).font(type_::MONO_CAPTION).color(if sc.expired { k.c.text_faint } else { crate::theme::c("#0ea5e9") })),
+                        k.c.layer_02,
+                    )
+                    .on_press(move |s: &mut ShellState| {
+                        s.sidechat_thread_id = tid.clone();
+                        crate::commands::send(crate::commands::ShellCommand::OpenSidechat(tid.clone()));
+                    }),
+                );
+            }
+        }
+        return col().key("dock-sidechat")
+            .w_full()
+            .h_full()
+            .child(header)
+            .child(
+                el().key("sidechat-list-scroll")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(body),
+            )
+            .into();
+    }
+
+    let mut messages = col().key("sidechat-messages").w_full().px(10.0).py(10.0).gap(14.0);
+    if s.sidechat_loading && s.sidechat_messages.is_empty() {
+        messages = messages.child(
+            text("Loading side chat…".to_string()).font(type_::LABEL).color(k.c.text_muted),
+        );
+    } else if s.sidechat_messages.is_empty() {
+        messages = messages.child(
+            text("Ask a quick question about this thread.")
+                .font(type_::LABEL)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    for (i, m) in s.sidechat_messages.iter().enumerate() {
+        if m.role == "user" {
+            messages = messages.child(
+                col().key(format!("sidechat-msg-{i}"))
+                    .w_full()
+                    .items_end()
+                    .child(
+                        el().key(format!("sidechat-msg-{i}-bubble"))
+                            .max_w(330.0)
+                            .min_w(0.0)
+                            .fill(user_bubble_fill(s.dark_theme))
+                            .radius(if m.body.contains('\n') || m.body.chars().count() > 48 { 16.0 } else { 20.0 })
+                            .px(12.0)
+                            .py(8.0)
+                            .child(text(m.body.clone()).font(type_::LABEL).color(k.c.text_base).wrap().max_w(310.0)),
+                    ),
+            );
+        } else {
+            messages = messages.child(
+                col().key(format!("sidechat-msg-{i}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("sidechat-msg-{i}"), s, k)),
+            );
+        }
+    }
+    if active.as_ref().is_some_and(|a| a.running) {
+        messages = messages.child(
+            crate::motion::thinking_shimmer(
+                text("Thinking").font(type_::LABEL).color(k.c.text_muted),
+            ),
+        );
+    }
+
+    let expired = active.as_ref().is_some_and(|a| a.expired);
+    let composer = if expired {
+        col().key("sidechat-expired-composer")
+            .w_full()
+            .px(10.0)
+            .py(10.0)
+            .gap(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+            .child(
+                text("This side chat expired after a period of inactivity.")
+                    .font(type_::LABEL)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                el().key("sidechat-expired-new")
+                    .role("button")
+                    .label("Start a new side chat")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .fill(k.c.layer_02)
+                    .hover_fill(k.c.layer_03)
+                    .child(text("Start a new side chat".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .on_press(|_s: &mut ShellState| {
+                        crate::commands::send(crate::commands::ShellCommand::CreateSidechat);
+                    }),
+            )
+            .into()
+    } else {
+        row().key("sidechat-composer")
+            .w_full()
+            .px(8.0)
+            .py(8.0)
+            .gap(6.0)
+            .items_end()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+            .child(
+                rune::auto_grow(
+                    rune::text_input(&s.sidechat_input, type_::BODY)
+                        .key("sidechat-input")
+                        .label("Side chat composer")
+                        .w_full()
+                        .placeholder("Ask about this thread…", k.c.text_muted)
+                        .on_edit(|s: &mut ShellState| &mut s.sidechat_input)
+                        .on_submit(|s: &mut ShellState, _tx| {
+                            let text = s.sidechat_input.text.clone();
+                            if !text.trim().is_empty() {
+                                s.sidechat_input = rune::TextEdit::new("");
+                                crate::commands::send(crate::commands::ShellCommand::SendSidechatMessage(text));
+                            }
+                        }),
+                    1,
+                    5,
+                ).grow(1.0),
+            )
+            .child(
+                el().key("sidechat-send")
+                    .role("button")
+                    .label("Send side chat message")
+                    .size(28.0, 28.0)
+                    .radius(999.0)
+                    .center()
+                    .fill(if s.sidechat_input.text.trim().is_empty() { k.c.layer_02 } else { k.c.text_base })
+                    .child(
+                        rune::icon(&rune_theme_opencode::icons::ARROW_UP, 13.0)
+                            .color(if s.sidechat_input.text.trim().is_empty() { k.c.text_faint } else { k.c.bg_base }),
+                    )
+                    .on_press(|s: &mut ShellState| {
+                        let text = s.sidechat_input.text.clone();
+                        if !text.trim().is_empty() {
+                            s.sidechat_input = rune::TextEdit::new("");
+                            crate::commands::send(crate::commands::ShellCommand::SendSidechatMessage(text));
+                        }
+                    }),
+            )
+            .into()
+    };
+
+    col().key("dock-sidechat")
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(
+            el().key("sidechat-transcript")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec::stick_bottom())
+                .child(messages),
+        )
+        .child(composer)
+        .into()
+}
+
 fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellState) -> El {
     match kind {
         "mods" => crate::mods_ui::render_mods_dock_pane(s, k),
@@ -11484,7 +11864,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
         }
         "browser" => dock_browser(s, k),
         "explorer" => dock_explorer(s, k),
-        "sidechat" => dock_empty("sidechat", "No side chats", "Side chats let you ask quick questions alongside a thread.", k),
+        "sidechat" => dock_sidechat(s, k),
         "device" => dock_device(s, k),
         other => dock_empty(other, "Panel", "", k),
     }
@@ -12169,8 +12549,8 @@ fn main() {
             s.starred = vec!["opencode/deepseek-v4.1-flash".into(), "claude/claude-sonnet-4-6".into()];
             s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into() }];
             s.threads = vec![
-                state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, has_fork: false, has_handoff: false, has_pr: true },
-                state::ThreadRow { id: "t2".into(), title: "Benchmark ANSI cache".into(), project_id: "p1".into(), preview: "166 ns warm hit".into(), needs_you: false, needs_reason: String::new(), turn_status: "completed".into(), time_display: "14m".into(), provider: "claude".into(), pinned: false, has_worktree: false, has_fork: true, has_handoff: false, has_pr: false },
+                state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, has_fork: false, has_handoff: false, has_pr: true, ..Default::default() },
+                state::ThreadRow { id: "t2".into(), title: "Benchmark ANSI cache".into(), project_id: "p1".into(), preview: "166 ns warm hit".into(), needs_you: false, needs_reason: String::new(), turn_status: "completed".into(), time_display: "14m".into(), provider: "claude".into(), pinned: false, has_worktree: false, has_fork: true, has_handoff: false, has_pr: false, ..Default::default() },
             ];
             s
         };
@@ -12295,6 +12675,7 @@ fn main() {
                     has_fork: false,
                     has_handoff: false,
                     has_pr: true,
+                    ..Default::default()
                 },
                 state::ThreadRow {
                     id: "t2".into(),
@@ -12311,6 +12692,7 @@ fn main() {
                     has_fork: false,
                     has_handoff: false,
                     has_pr: false,
+                    ..Default::default()
                 },
                 state::ThreadRow {
                     id: "t3".into(),
@@ -12327,6 +12709,7 @@ fn main() {
                     has_fork: true,
                     has_handoff: false,
                     has_pr: false,
+                    ..Default::default()
                 },
             ];
             s.selected_thread = Some("t2".into());

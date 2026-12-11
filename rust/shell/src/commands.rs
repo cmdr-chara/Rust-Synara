@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub enum ShellCommand {
     OpenThread(String),
     SendMessage(String, Vec<String>),
+    CreateSidechat,
+    OpenSidechat(String),
+    SendSidechatMessage(String),
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -823,6 +826,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                 }
                 ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
+                ShellCommand::CreateSidechat => create_sidechat(&client, &handle),
+                ShellCommand::OpenSidechat(tid) => open_sidechat(&client, &handle, tid),
+                ShellCommand::SendSidechatMessage(text) => send_sidechat_message(&client, &handle, text),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
@@ -1027,6 +1033,9 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
         let tid = tid.clone();
         move |s, _tx| {
             s.selected_thread = Some(tid);
+            s.sidechat_thread_id.clear();
+            s.sidechat_messages.clear();
+            s.sidechat_loading = false;
             s.messages.clear();
             s.transcript_visible_limit = 80;
             s.status = "loading thread…".into();
@@ -1136,6 +1145,289 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             }
         });
     });
+}
+
+fn detail_message_rows(detail: &Value) -> Vec<crate::state::MessageRow> {
+    let mut rows: Vec<(String, crate::state::MessageRow)> = detail
+        .get("thread")
+        .and_then(|t| t.get("messages"))
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|m| {
+                    let role = m.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                    let body = m.get("text").and_then(Value::as_str).unwrap_or("");
+                    if body.trim().is_empty() {
+                        return None;
+                    }
+                    let created = m
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Some((
+                        created.clone(),
+                        crate::state::MessageRow {
+                            role: role.to_string(),
+                            body: body.to_string(),
+                            created_at: created,
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+fn sidechat_active(handle: &AppHandle<ShellState>) -> String {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx.send(s.sidechat_thread_id.clone());
+    });
+    rx.recv().unwrap_or_default()
+}
+
+fn open_sidechat(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
+    handle.update({
+        let tid = tid.clone();
+        move |s, _tx| {
+            s.sidechat_thread_id = tid;
+            s.sidechat_messages.clear();
+            s.sidechat_loading = true;
+        }
+    });
+    let payload = json!({"threadId": tid});
+    if let Some(detail) = client.call("orchestration.getThreadDetailSnapshot", payload.clone()) {
+        let tid2 = tid.clone();
+        handle.update(move |s, _tx| {
+            if s.sidechat_thread_id == tid2 {
+                s.sidechat_messages = detail_message_rows(&detail);
+                s.sidechat_loading = false;
+            }
+        });
+    }
+
+    // Creation can win the race against the projection. Poll briefly, then keep
+    // the live thread subscription as the convergence mechanism.
+    {
+        let client = client.clone();
+        let handle = handle.clone();
+        let payload = payload.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(500));
+                let active = sidechat_active(&handle);
+                let tid = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+                if active != tid {
+                    break;
+                }
+                if let Some(detail) = client.call("orchestration.getThreadDetailSnapshot", payload.clone()) {
+                    let tid2 = tid.to_string();
+                    handle.update(move |s, _tx| {
+                        if s.sidechat_thread_id == tid2 {
+                            s.sidechat_messages = detail_message_rows(&detail);
+                            s.sidechat_loading = false;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    let stream_client = client.clone();
+    let fetch_client = client.clone();
+    let stream_payload = payload.clone();
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        stream_client.call_stream("orchestration.subscribeThread", stream_payload.clone(), move |_values| {
+            if let Some(detail) = fetch_client.call("orchestration.getThreadDetailSnapshot", stream_payload.clone()) {
+                let tid = stream_payload
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                handle.update(move |s, _tx| {
+                    if s.sidechat_thread_id == tid {
+                        s.sidechat_messages = detail_message_rows(&detail);
+                        s.sidechat_loading = false;
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn create_sidechat(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        if s.sidechat_creating {
+            let _ = tx.send(None);
+            return;
+        }
+        s.sidechat_creating = true;
+        let data = s.selected_thread.as_deref().and_then(|selected| {
+            s.threads.iter().find(|t| t.id == selected).map(|t| {
+                (
+                    t.id.clone(),
+                    t.project_id.clone(),
+                    t.title.clone(),
+                    t.model_selection.clone(),
+                    t.runtime_mode.clone(),
+                    t.env_mode.clone(),
+                    t.branch.clone(),
+                    t.worktree_path.clone(),
+                    t.working_directory.clone(),
+                    t.associated_worktree_path.clone(),
+                    t.associated_worktree_branch.clone(),
+                    t.associated_worktree_ref.clone(),
+                )
+            })
+        });
+        let _ = tx.send(data);
+    });
+    let Some((
+        source_tid,
+        project_id,
+        source_title,
+        source_model,
+        source_runtime,
+        env_mode,
+        branch,
+        worktree_path,
+        working_directory,
+        associated_path,
+        associated_branch,
+        associated_ref,
+    )) = rx.recv().ok().flatten()
+    else {
+        handle.update(|s, _tx| {
+            s.sidechat_creating = false;
+            push_error_toast(s, "Side chat unavailable", "Open a thread before starting a side chat.");
+        });
+        return;
+    };
+
+    let tid = uuid();
+    let created_at = now_iso();
+    let title_seed: String = source_title.chars().take(56).collect();
+    let null_if_empty = |v: String| if v.is_empty() { Value::Null } else { json!(v) };
+    let model_selection = if source_model.is_object() {
+        source_model
+    } else {
+        model_selection(handle)
+    };
+    let command = json!({
+        "type": "thread.fork.create",
+        "commandId": uuid(),
+        "threadId": tid,
+        "sourceThreadId": source_tid,
+        "sidechatSourceThreadId": source_tid,
+        "projectId": project_id,
+        "title": format!("Sidechat: {title_seed}"),
+        "modelSelection": model_selection,
+        "runtimeMode": if source_runtime.is_empty() { runtime_mode(handle) } else { source_runtime },
+        "interactionMode": "default",
+        "envMode": env_mode,
+        "branch": null_if_empty(branch),
+        "worktreePath": null_if_empty(worktree_path),
+        "workingDirectory": null_if_empty(working_directory),
+        "associatedWorktreePath": null_if_empty(associated_path),
+        "associatedWorktreeBranch": null_if_empty(associated_branch),
+        "associatedWorktreeRef": null_if_empty(associated_ref),
+        // The backend expands this sentinel from the durable source transcript,
+        // avoiding a potentially huge command envelope on long conversations.
+        "importedMessages": "source-thread",
+        "createdAt": created_at,
+    });
+    match client.call_result("orchestration.dispatchCommand", command) {
+        Ok(Some(_)) => {
+            let tid2 = tid.clone();
+            handle.update(move |s, _tx| {
+                s.sidechat_creating = false;
+                s.sidechat_thread_id = tid2.clone();
+                s.sidechat_messages.clear();
+                s.sidechat_loading = true;
+            });
+            open_sidechat(client, handle, tid);
+        }
+        other => {
+            let error = match other {
+                Ok(None) => "empty reply".to_string(),
+                Err(e) => e,
+                _ => unreachable!(),
+            };
+            handle.update(move |s, _tx| {
+                s.sidechat_creating = false;
+                push_error_toast(s, "Could not start side chat", &format!("The backend rejected the side chat: {error}"));
+            });
+        }
+    }
+}
+
+fn send_sidechat_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
+    let prompt = text.trim();
+    if prompt.is_empty() {
+        return;
+    }
+    let tid = sidechat_active(handle);
+    if tid.is_empty() {
+        handle.update(|s, _tx| {
+            push_error_toast(s, "No side chat", "Start or open a side chat first.");
+        });
+        return;
+    }
+    let cmd = json!({
+        "type": "thread.turn.start",
+        "commandId": uuid(),
+        "threadId": tid,
+        "message": {
+            "messageId": uuid(),
+            "role": "user",
+            "text": prompt,
+            "attachments": [],
+        },
+        "runtimeMode": runtime_mode(handle),
+        "interactionMode": "default",
+        "modelSelection": model_selection(handle),
+        "createdAt": now_iso(),
+    });
+    let optimistic = prompt.to_string();
+    handle.update(move |s, _tx| {
+        s.sidechat_messages.push(crate::state::MessageRow {
+            role: "user".into(),
+            body: optimistic,
+            created_at: now_iso(),
+        });
+    });
+    match client.call_result("orchestration.dispatchCommand", cmd) {
+        Ok(Some(_)) => {
+            open_sidechat(client, handle, tid);
+        }
+        other => {
+            let error = match other {
+                Ok(None) => "empty reply".to_string(),
+                Err(e) => e,
+                _ => unreachable!(),
+            };
+            let optimistic = prompt.to_string();
+            let restore = prompt.to_string();
+            handle.update(move |s, _tx| {
+                if s.sidechat_messages
+                    .last()
+                    .is_some_and(|m| m.role == "user" && m.body == optimistic)
+                {
+                    s.sidechat_messages.pop();
+                }
+                if s.sidechat_input.text.trim().is_empty() {
+                    s.sidechat_input = rune::TextEdit::new(restore);
+                }
+                push_error_toast(s, "Side chat message not sent", &format!("The backend rejected the message: {error}"));
+            });
+        }
+    }
 }
 
 fn runtime_mode(handle: &AppHandle<ShellState>) -> String {
