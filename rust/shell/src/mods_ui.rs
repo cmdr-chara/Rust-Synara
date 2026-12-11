@@ -373,12 +373,12 @@ pub fn render_composer_bands(s: &ShellState, t: &Synara) -> El {
     if bands.is_empty() {
         return el().key("mod-composer-bands-empty").w(0.0).h(0.0).into();
     }
-    let tray_bg = if s.dark_theme {
+    let tray_bg = if s.ui_dark_theme() {
         crate::theme::c("#18191b").alpha(0.90)
     } else {
         crate::theme::c("#ffffff").alpha(0.88)
     };
-    let divider = if s.dark_theme {
+    let divider = if s.ui_dark_theme() {
         crate::theme::c("#ffffff12")
     } else {
         crate::theme::c("#0000000f")
@@ -406,7 +406,7 @@ pub fn render_composer_bands(s: &ShellState, t: &Synara) -> El {
                 .child(render_node(
                     &b.mod_id,
                     &b.root,
-                    s.dark_theme,
+                    s.ui_dark_theme(),
                     &format!("mod-band-node-{}-{idx}", b.mod_id),
                 )),
         );
@@ -425,12 +425,12 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
         .iter()
         .filter(|r| r.slot == "dock.pane")
         .collect();
-    let card_bg = if s.dark_theme {
+    let card_bg = if s.ui_dark_theme() {
         crate::theme::c("#18191b")
     } else {
         k.c.layer_01
     };
-    let card_border = if s.dark_theme {
+    let card_border = if s.ui_dark_theme() {
         crate::theme::c("#ffffff14")
     } else {
         k.c.border_base
@@ -512,7 +512,7 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
                     .child(render_node(
                         &p.mod_id,
                         &p.root,
-                        s.dark_theme,
+                        s.ui_dark_theme(),
                         &format!("dock-mod-node-{}-{idx}", p.mod_id),
                     )),
             );
@@ -526,7 +526,7 @@ pub fn render_mods_dock_pane(s: &ShellState, k: &Kit) -> El {
 /// using Synara's native `plugins_surface` 2-column card layout, Codex `#0169cc`
 /// tokens, and `rune_kit::Switch`.
 pub fn render_mods_catalog(s: &ShellState, k: &Kit, query: &str) -> El {
-    let dark = s.dark_theme;
+    let dark = s.ui_dark_theme();
     let card_bg = crate::theme::c(if dark { "#161618" } else { "#ffffff" });
     let card_border = crate::theme::c(if dark { "#26262a" } else { "#e4e4e7" });
     let accent = crate::theme::c("#0169cc");

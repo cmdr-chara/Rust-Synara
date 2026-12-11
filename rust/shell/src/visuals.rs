@@ -558,7 +558,7 @@ pub fn render_assistant_content(
         let Some(start) = rest.find(fence) else { break };
         let before = &rest[..start];
         if !before.trim().is_empty() {
-            parts.push(el().key(format!("{key}-seg{seg}")).child(chat_md(before.to_string(), k, s.dark_theme)).into());
+            parts.push(el().key(format!("{key}-seg{seg}")).child(chat_md(before.to_string(), k, s.ui_dark_theme())).into());
             seg += 1;
         }
         let after = &rest[start + fence.len()..];
@@ -574,10 +574,10 @@ pub fn render_assistant_content(
         rest = &trimmed[end..].trim_start_matches('`');
     }
     if !rest.trim().is_empty() {
-        parts.push(el().key(format!("{key}-seg{seg}")).w_full().min_w(0.0).child(chat_md(rest.to_string(), k, s.dark_theme)).into());
+        parts.push(el().key(format!("{key}-seg{seg}")).w_full().min_w(0.0).child(chat_md(rest.to_string(), k, s.ui_dark_theme())).into());
     }
     if parts.is_empty() {
-        parts.push(el().key(format!("{key}-segx")).w_full().min_w(0.0).child(chat_md(body.to_string(), k, s.dark_theme)).into());
+        parts.push(el().key(format!("{key}-segx")).w_full().min_w(0.0).child(chat_md(body.to_string(), k, s.ui_dark_theme())).into());
     }
     let mut wrap = col().key(format!("{key}-content")).gap(6.0).w_full().max_w(704.0).min_w(0.0);
     for (pi, p) in parts.into_iter().enumerate() {

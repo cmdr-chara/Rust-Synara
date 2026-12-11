@@ -306,7 +306,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             t.foreground
         } else {
             // measured upstream disabled prominent circle: #3a3a3a dark / #cdcdcd light
-            crate::theme::c(if s.dark_theme { "#3a3a3a" } else { "#cdcdcd" })
+            crate::theme::c(if s.ui_dark_theme() { "#3a3a3a" } else { "#cdcdcd" })
         })
         .press_scale(0.94)
         .press_motion(crate::motion::press_in(), crate::motion::press_out())
@@ -314,7 +314,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             rune::icon(&ARROW_UP, 14.0).color(if has_text {
                 t.background
             } else {
-                crate::theme::c(if s.dark_theme { "#141414" } else { "#ffffff" })
+                crate::theme::c(if s.ui_dark_theme() { "#141414" } else { "#ffffff" })
             }),
         )
         .on_press(|s: &mut ShellState| {
@@ -357,7 +357,7 @@ fn plus_button(t: &Synara) -> El {
 }
 
 fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize, max_lines: usize) -> El {
-    let placeholder_color = if s.dark_theme {
+    let placeholder_color = if s.ui_dark_theme() {
         crate::theme::c("#666666")
     } else {
         t.muted_foreground
@@ -436,7 +436,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(
             col().key("composer-outer")
                 .w_full()
-                .fill(t.composer_outer_fill(s.dark_theme))
+                .fill(t.composer_outer_fill(s.ui_dark_theme()))
                 .border(1.0, t.border)
                 .radius(22.0)
                 .px(6.0)
@@ -496,7 +496,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .items_start()
         .child(input_editor(s, t, "Do anything in Synara", 2, 8));
 
-    let runtime_color = if s.dark_theme {
+    let runtime_color = if s.ui_dark_theme() {
         crate::theme::c("#e07b42")
     } else {
         t.accent_orange
@@ -514,11 +514,11 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                     .label("Add attachment")
                     .size(28.0, 28.0)
                     .center()
-                    .fill(if s.dark_theme { crate::theme::c("#242424") } else { t.chip_fill })
+                    .fill(if s.ui_dark_theme() { crate::theme::c("#242424") } else { t.chip_fill })
                     .radius(9999.0)
                     .child(
                         rune::icon(&rune_theme_opencode::icons::PLUS, 13.0)
-                            .color(if s.dark_theme { crate::theme::c("#d4d4d4") } else { t.muted_foreground }),
+                            .color(if s.ui_dark_theme() { crate::theme::c("#d4d4d4") } else { t.muted_foreground }),
                     ),
                 t.button_secondary_hover,
             )
@@ -647,17 +647,17 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 })
                 .into()
         });
-    let outer_fill = if s.dark_theme {
+    let outer_fill = if s.ui_dark_theme() {
         crate::theme::c("#151515")
     } else {
         t.composer_outer_fill(false)
     };
-    let outer_border = if s.dark_theme {
+    let outer_border = if s.ui_dark_theme() {
         crate::theme::c("#ffffff12")
     } else {
         t.border
     };
-    let inner_border = if s.dark_theme {
+    let inner_border = if s.ui_dark_theme() {
         crate::theme::c("#ffffff0e")
     } else {
         t.border
@@ -679,7 +679,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .child(
                     col().key("composer-surface")
                         .w_full()
-                        .fill(if s.dark_theme { t.card } else { crate::theme::c("#ffffff").alpha(0.55) })
+                        .fill(if s.ui_dark_theme() { t.card } else { crate::theme::c("#ffffff").alpha(0.55) })
                         .border(1.0, inner_border)
                         .radius(19.2)
                         .child(attach_row)
@@ -763,8 +763,8 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
         .py(6.0)
         .gap(1.0)
         .radius(12.0)
-        .fill(crate::theme::c(if s.dark_theme { "#18181a" } else { "#ffffff" }).alpha(0.74))
-        .border(1.0, crate::theme::c(if s.dark_theme { "#ffffff1a" } else { "#00000018" }))
+        .fill(crate::theme::c(if s.ui_dark_theme() { "#18181a" } else { "#ffffff" }).alpha(0.74))
+        .border(1.0, crate::theme::c(if s.ui_dark_theme() { "#ffffff1a" } else { "#00000018" }))
         .child(
             el().key("slash-section-hdr")
                 .px(8.0)
@@ -775,7 +775,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
     for (idx, (name, desc, cmd)) in matches.into_iter().enumerate() {
         let cmd_str = cmd.to_string();
         let active_bg = if cmd == "/goal" {
-            crate::theme::c(if s.dark_theme { "#ffffff" } else { "#000000" }).alpha(0.08)
+            crate::theme::c(if s.ui_dark_theme() { "#ffffff" } else { "#000000" }).alpha(0.08)
         } else {
             Color::TRANSPARENT
         };

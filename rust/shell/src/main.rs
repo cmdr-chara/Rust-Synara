@@ -41,6 +41,18 @@ fn text(body: impl Into<String>) -> El {
 }
 use rune_kit::Kit;
 
+thread_local! {
+    static RUNTIME_SYSTEM_DARK: std::cell::Cell<bool> = std::cell::Cell::new(system_dark_mode());
+}
+
+fn sync_runtime_system_dark(dark: bool) {
+    RUNTIME_SYSTEM_DARK.with(|value| value.set(dark));
+}
+
+fn runtime_system_dark() -> bool {
+    RUNTIME_SYSTEM_DARK.with(|value| value.get())
+}
+
 fn tour_marker_path() -> std::path::PathBuf {
     crate::desktop_identity::configured_home_dir().join("tour-seen")
 }
@@ -242,6 +254,18 @@ fn mark_mates_intro_seen() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(p, b"1");
+}
+
+impl state::ShellState {
+    /// Resolved UI theme. `dark_theme` is the explicit/startup value; System follows the
+    /// runtime OS appearance, which Rune keeps current while the window is open.
+    pub(crate) fn ui_dark_theme(&self) -> bool {
+        if self.theme_mode == "system" {
+            runtime_system_dark()
+        } else {
+            self.dark_theme
+        }
+    }
 }
 
 mod state {
@@ -488,6 +512,8 @@ mod state {
         pub dock_active: String,
         pub providers_failed: Vec<String>,
         pub provider_rows: Vec<ProviderRow>,
+        /// Explicit/startup fallback only; render code must use `ui_dark_theme()` so
+        /// System can follow live OS appearance changes.
         pub dark_theme: bool,
         pub theme_mode: String,
         pub tour_step: i32,
@@ -1692,7 +1718,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
     let mut panel = col().key("sidebar")
         .w_full()
         .h_full();
-    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let sidebar_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#ffffff" });
     if !translucent_sidebar_on(s) {
         panel = panel.fill(sidebar_bg);
     }
@@ -1711,7 +1737,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
         )
         .into();
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("sidebar-vibrant", 240.0, s.dark_theme, [0.0; 4], panel)
+        wrap_vibrant_sidebar("sidebar-vibrant", 240.0, s.ui_dark_theme(), [0.0; 4], panel)
     } else {
         el().key("sidebar-wrap").w(240.0).h_full().child(panel)
     }
@@ -2073,9 +2099,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density));
         }
     }
-    let sidebar_border = crate::theme::c(if s.dark_theme { "#2a2a2a" } else { "#e0e0e0" });
-    let sidebar_icon_muted = crate::theme::c(if s.dark_theme { "#6f6f6f" } else { "#71717a" });
-    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let sidebar_border = crate::theme::c(if s.ui_dark_theme() { "#2a2a2a" } else { "#e0e0e0" });
+    let sidebar_icon_muted = crate::theme::c(if s.ui_dark_theme() { "#6f6f6f" } else { "#71717a" });
+    let sidebar_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#ffffff" });
     let mut panel = col().key("sidebar")
         .w(256.0)
         .h_full()
@@ -2102,7 +2128,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .items_center()
                         .hover_fill(k.c.layer_01)
-                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                                 .color(sidebar_icon_muted),
@@ -2155,9 +2181,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .radius(8.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
+                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
                 )
-                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
@@ -2203,7 +2229,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
         })
         .child(list);
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("sidebar-vibrant", 256.0, s.dark_theme, [0.0; 4], panel_el)
+        wrap_vibrant_sidebar("sidebar-vibrant", 256.0, s.ui_dark_theme(), [0.0; 4], panel_el)
     } else {
         panel_el
     }
@@ -2211,8 +2237,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 
 fn rail(s: &ShellState, k: &Kit) -> El {
     // upstream far-left narrow icon rail (aligned below 36px top chrome bar, seamless #1d1d1d frame)
-    let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
+    let chrome_bg = crate::theme::c(if s.ui_dark_theme() { "#1d1d1d" } else { "#f7f7f7" });
+    let pill_bg = crate::theme::c(if s.ui_dark_theme() { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(51.0)
         .h_full()
@@ -2262,7 +2288,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         .w(5.0)
                         .h(5.0)
                         .radius(9999.0)
-                        .fill(crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" }))
+                        .fill(crate::theme::c(if s.ui_dark_theme() { "#f2612d" } else { "#c74614" }))
                         .into()
                 } else {
                     el().key("rail-no-dot").w(0.0).h(0.0).into()
@@ -2355,7 +2381,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         );
     }
     if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("rail-vibrant", 50.0, s.dark_theme, [0.0; 4], strip)
+        wrap_vibrant_sidebar("rail-vibrant", 50.0, s.ui_dark_theme(), [0.0; 4], strip)
     } else {
         strip
     }
@@ -2524,7 +2550,7 @@ fn hero(s: &ShellState, _k: &Kit, win_w: f32, win_h: f32, env_scale: f32) -> El 
                     &hero_pixels(
                         (win_w - 51.0 - if s.sidebar_hidden { 0.0 } else { 256.0 }) as f64,
                         (win_h - 44.0) as f64,
-                        s.dark_theme,
+                        s.ui_dark_theme(),
                         env_scale,
                         s.appearance_bg_style,
                     ),
@@ -2542,18 +2568,18 @@ fn hero(s: &ShellState, _k: &Kit, win_w: f32, win_h: f32, env_scale: f32) -> El 
                 .center()
                 .child(
                     rune::icon(&crate::logo::SYNARA_LOGO, 40.0)
-                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
+                        .color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
                     // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
                         .font(rune::TextStyle::new(30.0, 400.0).lh(34.5).tracking(-0.45))
-                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
+                        .color(if s.ui_dark_theme() { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
                 ),
         )
         // upstream: the dither is full-bleed — the composer floats over it.
-        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
+        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.ui_dark_theme())))
 }
 
 #[derive(Clone, Copy)]
@@ -2776,7 +2802,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
     // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
-    let bar_bg = crate::theme::c(if s.dark_theme { "#141515" } else { "#f9f9fa" });
+    let bar_bg = crate::theme::c(if s.ui_dark_theme() { "#141515" } else { "#f9f9fa" });
     let vibrant = translucent_sidebar_on(s);
     // Electron desktopChrome.ts: MAC_DESKTOP_TOP_BAR_TRAFFIC_LIGHT_GUTTER_CSS_PX = 90.
     let traffic_pad = if cfg!(target_os = "macos") { 90.0 } else { 0.0 };
@@ -2799,7 +2825,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                 .size(28.0, 28.0)
                 .center()
                 .radius(6.0)
-                .child(rune::icon(&crate::central_icons::CI_SIDEBAR_LEFT, 16.0).color(if s.dark_theme { crate::theme::c("#707070") } else { k.c.text_muted }))
+                .child(rune::icon(&crate::central_icons::CI_SIDEBAR_LEFT, 16.0).color(if s.ui_dark_theme() { crate::theme::c("#707070") } else { k.c.text_muted }))
                 .on_press(|s: &mut ShellState| {
                     s.sidebar_hidden = !s.sidebar_hidden;
                 }),
@@ -2829,7 +2855,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
         left_strip = left_strip.child(el().key("tab-settings-spacer").grow(1.0));
     }
     let left_el = if vibrant {
-        wrap_vibrant_sidebar("tab-bar-vibrant", left_w, s.dark_theme, [0.0; 4], left_strip)
+        wrap_vibrant_sidebar("tab-bar-vibrant", left_w, s.ui_dark_theme(), [0.0; 4], left_strip)
     } else {
         left_strip.fill(bar_bg)
     };
@@ -2988,7 +3014,7 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
             &crate::central_icons::CI_SIDEBAR_BOTTOM,
             &crate::central_icons::CI_SIDEBAR_RIGHT,
         ];
-        let right_icon_color = if s.dark_theme { crate::theme::c("#9f9f9f") } else { k.c.text_muted };
+        let right_icon_color = if s.ui_dark_theme() { crate::theme::c("#9f9f9f") } else { k.c.text_muted };
         for (i, ic) in icons.iter().enumerate() {
             let toggle = i == 1;
             bar = bar.child(
@@ -3322,7 +3348,7 @@ fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::st
         wrap = wrap.child(
             col().key(format!("toolout-{i}"))
                 .my(6.0)
-                .border(1.0, crate::theme::of(s.dark_theme).border)
+                .border(1.0, crate::theme::of(s.ui_dark_theme()).border)
                 .radius(10.0)
                 .child(
                     row().key(format!("toolout-{i}-hd"))
@@ -3630,7 +3656,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .w_fit()
                 .max_w(448.0)
                 .min_w(0.0)
-                .fill(user_bubble_fill(s.dark_theme))
+                .fill(user_bubble_fill(s.ui_dark_theme()))
                 // upstream: radius scales with chat font — 21.56 single-line,
                 // 18.85 multiline (text longer than one line)
                 .radius(if m.body.contains('\n') || m.body.chars().count() > 60 { 18.85 } else { 21.56 })
@@ -4332,8 +4358,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                         .py(12.0)
                         .gap(4.0)
                         .radius(16.0)
-                        .fill(if s.dark_theme { crate::theme::c("#131313") } else { crate::theme::c("#f6f6f6") })
-                        .border(1.0, if s.dark_theme { crate::theme::c("#ffffff08") } else { k.c.border_base })
+                        .fill(if s.ui_dark_theme() { crate::theme::c("#131313") } else { crate::theme::c("#f6f6f6") })
+                        .border(1.0, if s.ui_dark_theme() { crate::theme::c("#ffffff08") } else { k.c.border_base })
                         .child(
                             row().key("inbox-tabs")
                                 .w_full()
@@ -4392,8 +4418,8 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                 .px(20.0)
                                 .py(18.0)
                                 .radius(16.0)
-                                .fill(if s.dark_theme { crate::theme::c("#131313") } else { k.c.layer_02 })
-                                .border(1.0, if s.dark_theme { crate::theme::c("#ffffff08") } else { k.c.border_base })
+                                .fill(if s.ui_dark_theme() { crate::theme::c("#131313") } else { k.c.layer_02 })
+                                .border(1.0, if s.ui_dark_theme() { crate::theme::c("#ffffff08") } else { k.c.border_base })
                                 .child(
                                     text("Nothing ran yet today. This fills in as your agents work.".to_string())
                                         .font(rune::TextStyle::new(14.0, 400.0))
@@ -5357,7 +5383,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .px(12.0)
                                         .py(4.0)
                                         .radius(12.0)
-                                        .fill(if s.dark_theme { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
+                                        .fill(if s.ui_dark_theme() { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
                                         .on_press(move |_s: &mut ShellState| {
                                             let parts: Vec<&str> = sel.splitn(3, ':').collect();
                                             if parts.len() == 3 {
@@ -5366,7 +5392,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                 }
                                             }
                                         })
-                                        .child(text("Merge").font(rune::TextStyle::new(12.0, 500.0)).color(if s.dark_theme { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
+                                        .child(text("Merge").font(rune::TextStyle::new(12.0, 500.0)).color(if s.ui_dark_theme() { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
                                         .into()
                                 } else {
                                     el().key("cr-merge-none").h(0.0).into()
@@ -5379,11 +5405,11 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                         .px(6.0)
                                         .py(4.0)
                                         .radius(12.0)
-                                        .fill(if s.dark_theme { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
+                                        .fill(if s.ui_dark_theme() { crate::theme::c("#f0f0f0") } else { crate::theme::c("#1a1a1a") })
                                         .on_press(|s: &mut ShellState| {
                                             s.cr_merge_menu_open = !s.cr_merge_menu_open;
                                         })
-                                        .child(text("⌄".to_string()).font(rune::TextStyle::new(12.0, 500.0)).color(if s.dark_theme { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
+                                        .child(text("⌄".to_string()).font(rune::TextStyle::new(12.0, 500.0)).color(if s.ui_dark_theme() { crate::theme::c("#1a1a1a") } else { crate::theme::c("#f0f0f0") }))
                                         .into()
                                 } else {
                                     el().key("cr-merge-chevron-none").h(0.0).into()
@@ -7577,7 +7603,7 @@ col().key("synbot-sidebar")
                 .py(8.0)
                 .gap(6.0)
                 .child(
-                    synmate_mascot("synbot-avatar-img", 56.0, s.dark_theme),
+                    synmate_mascot("synbot-avatar-img", 56.0, s.ui_dark_theme()),
                 )
                 .child(text("SynMate".to_string()).font(type_::LABEL).color(k.c.text_base)),
         )
@@ -7614,7 +7640,7 @@ col().key("synbot-sidebar")
                 .w(380.0)
                 .items_center()
                 .child(
-                    synmate_mascot("synbot-gate-mascot", 48.0, s.dark_theme),
+                    synmate_mascot("synbot-gate-mascot", 48.0, s.ui_dark_theme()),
                 )
                 .child(el().key("synbot-gate-gap1").h(10.0))
                 .child(
@@ -7655,11 +7681,11 @@ col().key("synbot-sidebar")
                                 .px(16.0)
                                 .py(7.0)
                                 .radius(16.0)
-                                .fill(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#1c1c1e") })
+                                .fill(if s.ui_dark_theme() { crate::theme::c("#f5f5f5") } else { crate::theme::c("#1c1c1e") })
                                 .child(
                                     text("Sign in".to_string())
                                         .font(rune::TextStyle::new(13.0, 500.0))
-                                        .color(if s.dark_theme { crate::theme::c("#171717") } else { crate::theme::c("#f5f5f5") }),
+                                        .color(if s.ui_dark_theme() { crate::theme::c("#171717") } else { crate::theme::c("#f5f5f5") }),
                                 ),
                         )
                         .child(
@@ -7669,7 +7695,7 @@ col().key("synbot-sidebar")
                                 .px(16.0)
                                 .py(7.0)
                                 .radius(16.0)
-                                .fill(if s.dark_theme { k.c.layer_02 } else { crate::theme::c("#eeeeee") })
+                                .fill(if s.ui_dark_theme() { k.c.layer_02 } else { crate::theme::c("#eeeeee") })
                                 .child(
                                     text("View Alto plans".to_string())
                                         .font(rune::TextStyle::new(13.0, 500.0))
@@ -7871,7 +7897,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
             ("about", "About", "Version and releases.", &crate::central_icons::CI_CIRCLE_INFO, false),
         ]),
     ];
-    let settings_nav_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let settings_nav_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#ffffff" });
     let mut nav = col().key("settings-nav")
         .w(220.0)
         .h_full()
@@ -7976,7 +8002,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         }
     }
     let nav = if translucent_sidebar_on(s) {
-        wrap_vibrant_sidebar("settings-nav-vibrant", 220.0, s.dark_theme, [0.0; 4], nav)
+        wrap_vibrant_sidebar("settings-nav-vibrant", 220.0, s.ui_dark_theme(), [0.0; 4], nav)
     } else {
         nav
     };
@@ -8055,7 +8081,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 } else if s.settings_section == "archive" {
                                     settings_archive_panel(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.appearance_bg_intensity, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count)
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.appearance_bg_intensity, s.ui_dark_theme(), &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count)
                                 }),
                         ),
                 ),
@@ -11028,7 +11054,7 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
     if !s.automation_dialog_open {
         return el().key("automation-dialog-none").w(0.0).h(0.0).into();
     }
-    let dark = s.dark_theme;
+    let dark = s.ui_dark_theme();
     let project_name = s.projects.iter()
         .find(|p| p.id == s.automation_project_id)
         .or_else(|| s.projects.first())
@@ -11857,7 +11883,7 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
     let Some(id) = &s.automation_delete_confirm else {
         return el().key("automation-delete-none").w(0.0).h(0.0).into();
     };
-    let dark = s.dark_theme;
+    let dark = s.ui_dark_theme();
     let name = s.automations.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
     let delete_id = id.clone();
     let card = motion::dialog_pop_motion(
@@ -11920,7 +11946,7 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
 fn mates_intro_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     // upstream MatesIntro feature sheet: 480px card, full-bleed 268px hero band,
     // mascot ring, centered pitch and capsule actions.
-    let dark = s.dark_theme;
+    let dark = s.ui_dark_theme();
     let hero_bg = crate::theme::c(if dark { "#17151d" } else { "#f6f3ee" });
     let ring: [(f32, f32, &str); 6] = [
         (-78.0, -84.0, "circle"),
@@ -12020,10 +12046,11 @@ fn mates_intro_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
+    sync_runtime_system_dark(cx.system_dark());
     let win_w = cx.window_size().0;
     let win_h = cx.window_size().1;
-    let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
-    if s.dark_theme {
+    let mut k = rune_theme_opencode::kit(s.ui_dark_theme()).clone();
+    if s.ui_dark_theme() {
         // Align kit tokens to exact Electron Emanuele-web04/synara dark RGBs
         // (#111111 inner canvas, #141414 elevated card, #1d1d1d chrome/pill, #ffffff12 border).
         static DARK_KIT: std::sync::OnceLock<[Color; 6]> = std::sync::OnceLock::new();
@@ -12062,7 +12089,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     // Only build overlays that are actually open instead of allocating 19 empty overlay trees per frame.
     let mut overlays: Vec<El> = Vec::new();
-    let th = crate::theme::of(s.dark_theme);
+    let th = crate::theme::of(s.ui_dark_theme());
     if s.picker_open {
         overlays.push(picker::picker_overlay(s, &th, &k));
     }
@@ -12218,7 +12245,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
             }),
     );
     let dock_w = if s.dock_active == "device" { 614.0 } else { 440.0 };
-    let dock_bg = if s.dark_theme { crate::theme::c("#141515") } else { k.c.layer_01 };
+    let dock_bg = if s.ui_dark_theme() { crate::theme::c("#141515") } else { k.c.layer_01 };
     col().key("dock")
         .w(dock_w)
         .h_full()
@@ -13055,7 +13082,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
                         el().key(format!("sidechat-msg-{i}-bubble"))
                             .max_w(330.0)
                             .min_w(0.0)
-                            .fill(user_bubble_fill(s.dark_theme))
+                            .fill(user_bubble_fill(s.ui_dark_theme()))
                             .radius(if m.body.contains('\n') || m.body.chars().count() > 48 { 16.0 } else { 20.0 })
                             .px(12.0)
                             .py(8.0)
@@ -13421,7 +13448,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
                 .px(8.0)
                 .py(2.0)
                 .radius(6.0)
-                .fill(crate::theme::c("#0169cc").alpha(if s.dark_theme { 0.20 } else { 0.12 }))
+                .fill(crate::theme::c("#0169cc").alpha(if s.ui_dark_theme() { 0.20 } else { 0.12 }))
                 .border(1.0, crate::theme::c("#0169cc").alpha(0.55))
                 .child(
                     text(active_engine_label)
@@ -13825,8 +13852,8 @@ fn dock_explorer(s: &ShellState, k: &Kit) -> El {
 }
 
 fn dock_device(s: &ShellState, k: &Kit) -> El {
-    let screen_bg = crate::theme::c(if s.dark_theme { "#000000" } else { "#111114" });
-    let bezel_border = crate::theme::c(if s.dark_theme { "#8e8e93" } else { "#636366" });
+    let screen_bg = crate::theme::c(if s.ui_dark_theme() { "#000000" } else { "#111114" });
+    let bezel_border = crate::theme::c(if s.ui_dark_theme() { "#8e8e93" } else { "#636366" });
     let muted = crate::theme::c("#7a7a80");
     let ctrl_icon = crate::theme::c("#5c5c62");
     col().key("dock-device")
@@ -13930,18 +13957,18 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
     // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
     // sidebar is #151515 and every content surface lives inside a rounded-top
     // card #111111 with a 1px #262626 border, flush with the window bottom.
-    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
-    let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
+    let chrome = crate::theme::c(if s.ui_dark_theme() { "#1d1d1d" } else { "#f7f7f7" });
+    let card_fill = crate::theme::c(if s.ui_dark_theme() { "#111111" } else { "#ffffff" });
+    let card_border = crate::theme::c(if s.ui_dark_theme() { "#262626" } else { "#e0e0e0" });
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
             "tasks" => tasks_surface(s, &k),
             "codereview" => codereview_surface(s, &k),
-            "automations" => automations_surface(s, s.dark_theme, &k),
-            "hubs" => hubs_surface(s.dark_theme, &k),
+            "automations" => automations_surface(s, s.ui_dark_theme(), &k),
+            "hubs" => hubs_surface(s.ui_dark_theme(), &k),
             "plugins" => plugins_surface(s, &k, win_w),
-            "design" => design_surface(s, s.dark_theme, &k),
+            "design" => design_surface(s, s.ui_dark_theme(), &k),
             "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
             other => placeholder_surface(other, &k),
@@ -13960,7 +13987,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
                         // the reference UI can ever show.
                         .child(el().key("statusbar-empty").h(0.0))
                         .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
-                            composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
+                            composer::composer_wrap(s, &crate::theme::of(s.ui_dark_theme()))
                         } else {
                             el().key("composer-in-hero").h(0.0).into()
                         })
@@ -14041,11 +14068,50 @@ pub fn system_dark_mode() -> bool {
     if let Ok(v) = std::env::var("SYNARA_FORCE_DARK") {
         return v != "0";
     }
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
-        .unwrap_or(true)
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ,
+        };
+        let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let mut key = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                return false;
+            }
+            let mut light = 1u32;
+            let mut bytes = std::mem::size_of::<u32>() as u32;
+            let status = RegQueryValueExW(
+                key,
+                value.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&mut light as *mut u32).cast::<u8>(),
+                &mut bytes,
+            );
+            RegCloseKey(key);
+            return status == 0 && bytes >= 4 && light == 0;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
+            .unwrap_or(false);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        true
+    }
 }
 
 pub(crate) fn bundled_fonts() -> &'static [&'static [u8]] {

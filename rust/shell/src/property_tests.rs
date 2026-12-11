@@ -49,6 +49,28 @@ impl Rng {
 // Pillar 3: Property tests for every historical bug fixed on branch Rune
 // ---------------------------------------------------------------------------
 
+#[test]
+fn system_theme_resolves_runtime_appearance_and_explicit_overrides() {
+    let mut state = crate::state::ShellState::default();
+    state.theme_mode = "system".to_string();
+    state.dark_theme = true;
+
+    crate::sync_runtime_system_dark(false);
+    assert!(!state.ui_dark_theme());
+    crate::sync_runtime_system_dark(true);
+    assert!(state.ui_dark_theme());
+
+    state.theme_mode = "light".to_string();
+    state.dark_theme = false;
+    crate::sync_runtime_system_dark(true);
+    assert!(!state.ui_dark_theme());
+
+    state.theme_mode = "dark".to_string();
+    state.dark_theme = true;
+    crate::sync_runtime_system_dark(false);
+    assert!(state.ui_dark_theme());
+}
+
 /// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
 /// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
 /// mean 127.5 across every 8x8 tile.

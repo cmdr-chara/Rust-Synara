@@ -842,9 +842,9 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
     let vp = &page.viewport;
     let zoom_f = vp.zoom as f32;
     let zoom_pct = (vp.zoom * 100.0).round() as i32;
-    let accent = crate::theme::c(if s.dark_theme { "#f2612d" } else { "#c74614" });
-    let surface_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#f5f5f5" });
-    let canvas_bg = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#ebebeb" });
+    let accent = crate::theme::c(if s.ui_dark_theme() { "#f2612d" } else { "#c74614" });
+    let surface_bg = crate::theme::c(if s.ui_dark_theme() { "#151515" } else { "#f5f5f5" });
+    let canvas_bg = crate::theme::c(if s.ui_dark_theme() { "#0e0e0e" } else { "#ebebeb" });
 
     // Top toolbar
     let topbar = row().key("dc-topbar")
@@ -902,7 +902,7 @@ pub fn design_editor_surface(s: &ShellState, k: &Kit) -> El {
                         s.canvas.status_msg = "Exporting PNG…".into();
                         crate::commands::send(crate::commands::ShellCommand::CanvasExportPng {
                             page: pg,
-                            dark: s.dark_theme,
+                            dark: s.ui_dark_theme(),
                         });
                     }
                 }),

@@ -538,9 +538,9 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
         );
     }
 
-    let caption_color = if s.dark_theme { sky400() } else { sky600() };
-    let next_bg = if s.dark_theme { theme::c("#f5f5f5") } else { theme::c("#0e0e0e") };
-    let next_fg = if s.dark_theme { theme::c("#0e0e0e") } else { theme::c("#f5f5f5") };
+    let caption_color = if s.ui_dark_theme() { sky400() } else { sky600() };
+    let next_bg = if s.ui_dark_theme() { theme::c("#f5f5f5") } else { theme::c("#0e0e0e") };
+    let next_fg = if s.ui_dark_theme() { theme::c("#0e0e0e") } else { theme::c("#f5f5f5") };
 
     let mut footer = row().key("tour-foot")
         .w_full()
@@ -596,11 +596,11 @@ pub fn tour_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
         .radius(20.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
-        .shadow(28.0, 60.0, theme::c("#000000").alpha(if s.dark_theme { 0.8 } else { 0.45 }))
+        .shadow(28.0, 60.0, theme::c("#000000").alpha(if s.ui_dark_theme() { 0.8 } else { 0.45 }))
         .child(
             el().key("tour-band-wrap")
                 .w_full()
-                .child(hero_band(idx, k, s.dark_theme))
+                .child(hero_band(idx, k, s.ui_dark_theme()))
                 .child(
                     // upstream close: absolute end-2.5 top-2.5, ghost icon button over the band
                     el().key("tour-close")

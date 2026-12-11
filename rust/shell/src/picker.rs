@@ -405,7 +405,7 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
         );
     }
 
-    let thumb_border = if s.dark_theme {
+    let thumb_border = if s.ui_dark_theme() {
         Color::BLACK.alpha(0.35)
     } else {
         Color::BLACK.alpha(0.14)

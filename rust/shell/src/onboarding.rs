@@ -245,12 +245,12 @@ pub fn onboarding_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, _env_
             // bitmap sized exactly to the window — pinned pixel elements render 1:1 at
             // bitmap size (same pattern as the home hero backdrop), so scaling or flex
             // anchoring inside the layout tree is never involved.
-            match ascii_frame_pixels(s.dark_theme, win_w, win_h) {
+            match ascii_frame_pixels(s.ui_dark_theme(), win_w, win_h) {
                 Some(px) => {
                     let mut img = el().key("ob-ascii")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .pixels_fit(&px, rune::SurfaceFit::Fill);
-                    if s.dark_theme {
+                    if s.ui_dark_theme() {
                         img = img.opacity(0.85);
                     }
                     img.into()
@@ -833,7 +833,7 @@ fn packet_loop(dx: f32, dy: f32, index: usize) -> rune::LoopSpec {
 fn provider_ring(s: &ShellState, k: &Kit) -> El {
     let center = CANVAS / 2.0;
     let count = PROVIDERS.len() as f32;
-    let dark = s.dark_theme;
+    let dark = s.ui_dark_theme();
     let mut c = canvas("ob-ring", CANVAS, CANVAS);
     // solid guide rings r118/r190 drawn natively as vector borders (0 bytes bitmap/texture)
     let guide_color = crate::theme::c(if dark { "#ffffff1f" } else { "#0000001f" });
@@ -1037,7 +1037,7 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
             let disabled = s.disabled_providers.iter().any(|p| p == kind);
             let enabled = installed && !disabled;
             let tint = |c: rune::Color| -> rune::Color {
-                let mix = if s.dark_theme { 1.0f32 } else { 0.0 };
+                let mix = if s.ui_dark_theme() { 1.0f32 } else { 0.0 };
                 rune::Color {
                     r: c.r * 0.97 + mix * 0.03,
                     g: c.g * 0.97 + mix * 0.03,
@@ -1051,7 +1051,7 @@ fn agents_stage(s: &ShellState, k: &Kit) -> El {
             // interactive: installed providers toggle the local disabled list
             // (backend disabledProviders is a known capability gap; persisted in home).
             let (track, knob_x) = if enabled {
-                (theme::of(s.dark_theme).accent_orange, 18.0)
+                (theme::of(s.ui_dark_theme()).accent_orange, 18.0)
             } else {
                 (k.c.text_muted.alpha(0.25), 2.0)
             };
