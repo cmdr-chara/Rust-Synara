@@ -168,6 +168,8 @@ mod state {
         pub skills_search_input: rune::TextEdit,
         pub plugin_capabilities: Vec<ProviderCapabilityRow>,
         pub plugin_rows: Vec<PluginCatalogRow>,
+        pub plugin_logo_cache: std::collections::HashMap<String, Option<rune::Pixels>>,
+        pub plugin_logo_pending: std::collections::HashSet<String>,
         pub skill_rows: Vec<SkillCatalogRow>,
         pub plugins_loading: bool,
         pub plugins_error: String,
@@ -368,6 +370,7 @@ mod state {
         pub skills: bool,
     }
 
+    #[derive(Default)]
     pub struct PluginCatalogRow {
         pub id: String,
         pub name: String,
@@ -381,6 +384,9 @@ mod state {
         pub marketplace_name: String,
         pub marketplace_path: String,
         pub installed: bool,
+        pub logo: String,
+        pub logo_pixels: Option<rune::Pixels>,
+        pub logo_failed: bool,
     }
 
     pub struct SkillCatalogRow {
@@ -601,6 +607,8 @@ mod state {
                 skills_search_input: rune::TextEdit::new(""),
                 plugin_capabilities: Vec::new(),
                 plugin_rows: Vec::new(),
+                plugin_logo_cache: std::collections::HashMap::new(),
+                plugin_logo_pending: std::collections::HashSet::new(),
                 skill_rows: Vec::new(),
                 plugins_loading: false,
                 plugins_error: String::new(),
@@ -6598,6 +6606,15 @@ fn plugin_library_brand_tile(key: String, accent: &str, k: &Kit) -> El {
 }
 
 fn plugin_library_plugin_glyph(key: String, row: &state::PluginCatalogRow, seed: &str, k: &Kit) -> El {
+    if !row.logo.is_empty() && !row.logo_failed {
+        let mut artwork = el().key(format!("{key}-logo-artwork")).size(24.0, 24.0);
+        if let Some(pixels) = &row.logo_pixels {
+            artwork = artwork.pixels_fit(pixels, rune::SurfaceFit::Fit);
+        }
+        return plugin_library_brand_tile(key, &row.brand_color, k)
+            .child(artwork)
+            .into();
+    }
     for candidate in [&row.composer_icon, &row.display_name, &row.name] {
         let brand_key = plugin_library_brand_key(candidate);
         if brand_key.is_empty() {

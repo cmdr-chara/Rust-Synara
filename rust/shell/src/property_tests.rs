@@ -422,6 +422,7 @@ fn prop_motion_builders_and_headless_frame_layout() {
         has_fork: false,
         has_handoff: false,
         has_pr: true,
+        ..Default::default()
     }];
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
@@ -507,6 +508,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
             has_fork: false,
             has_handoff: false,
             has_pr: false,
+            ..Default::default()
         },
         crate::state::ThreadRow {
             id: "t2".into(),
@@ -523,6 +525,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
             has_fork: false,
             has_handoff: false,
             has_pr: false,
+            ..Default::default()
         },
     ];
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -823,11 +826,32 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     sp.tour_step = -1;
     sp.onboarding_step = -1;
     sp.surface = "plugins".into();
+    sp.plugin_capabilities = vec![crate::state::ProviderCapabilityRow {
+        provider: "codex".into(),
+        plugins: true,
+        skills: false,
+    }];
+    sp.plugin_rows = vec![
+        crate::state::PluginCatalogRow {
+            id: "devin-review".into(),
+            name: "devin-review".into(),
+            display_name: "Devin Review".into(),
+            installed: true,
+            ..Default::default()
+        },
+        crate::state::PluginCatalogRow {
+            id: "browser-obscura".into(),
+            name: "browser-obscura".into(),
+            display_name: "Obscura Browser".into(),
+            installed: true,
+            ..Default::default()
+        },
+    ];
     let mut rtp = rune::Runtime::new(sp, crate::view, (1320.0, 820.0), rune::Env::new(true, 1.0));
     rtp.frame(0.0);
     assert!(rtp.presented("plugins-surface").is_some(), "Plugins surface must render");
-    assert!(rtp.presented("plugin-card-devin-review").is_some(), "Featured plugin card must render");
-    assert!(rtp.presented("plugin-card-browser-obscura").is_some(), "Obscura/Ego Lite plugin card must render");
+    assert!(rtp.presented("plugin-row-devin-review").is_some(), "Featured plugin row must render");
+    assert!(rtp.presented("plugin-row-browser-obscura").is_some(), "Obscura/Ego Lite plugin row must render");
 
     let mut sc = crate::state::ShellState::default();
     sc.dark_theme = true;

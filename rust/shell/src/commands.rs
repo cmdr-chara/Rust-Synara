@@ -1690,6 +1690,112 @@ fn plugin_effective_provider(
         .unwrap_or_else(|| selected.to_string())
 }
 
+fn plugin_logo_percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_plugin_logo_bytes(bytes: &[u8]) -> Option<rune::Pixels> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let head_len = bytes.len().min(512);
+    let head = std::str::from_utf8(&bytes[..head_len]).unwrap_or("").trim_start();
+    let is_svg = head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"));
+    if is_svg {
+        let (width, height, rgba) = rune_image::svg_rgba(bytes, 40).ok()?;
+        return Some(rune::Pixels::from_rgba(width, height, rgba));
+    }
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(rune::Pixels::from_rgba(width, height, img.into_raw()))
+}
+
+fn fetch_plugin_logo_pixels(url: &str) -> Option<rune::Pixels> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    const MAX_LOGO_BYTES: usize = 5 * 1024 * 1024;
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let bytes = if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?;
+        if meta.split(';').any(|part| part.eq_ignore_ascii_case("base64")) {
+            base64::engine::general_purpose::STANDARD.decode(data).ok()?
+        } else {
+            plugin_logo_percent_decode(data)
+        }
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(4))
+            .build();
+        let response = agent.get(url).call().ok()?;
+        if response.status() >= 400 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take((MAX_LOGO_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > MAX_LOGO_BYTES {
+            return None;
+        }
+        bytes
+    } else {
+        let path = if let Some(rest) = url.strip_prefix("file://") {
+            let decoded = plugin_logo_percent_decode(rest);
+            let mut path = String::from_utf8(decoded).ok()?;
+            if path.as_bytes().len() >= 3 && path.as_bytes()[0] == b'/' && path.as_bytes()[2] == b':' {
+                path.remove(0);
+            }
+            path
+        } else {
+            url.to_string()
+        };
+        std::fs::read(path).ok()?
+    };
+    decode_plugin_logo_bytes(&bytes)
+}
+
+fn spawn_plugin_logo_fetches(handle: AppHandle<ShellState>, logos: Vec<String>) {
+    if logos.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for logo in logos {
+            let pixels = fetch_plugin_logo_pixels(&logo);
+            let logo_key = logo.clone();
+            handle.update(move |s, _tx| {
+                s.plugin_logo_pending.remove(&logo_key);
+                s.plugin_logo_cache.insert(logo_key.clone(), pixels.clone());
+                for row in s.plugin_rows.iter_mut().filter(|row| row.logo == logo_key) {
+                    row.logo_failed = pixels.is_none();
+                    row.logo_pixels = pixels.clone();
+                }
+            });
+        }
+    });
+}
+
 fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
@@ -1780,6 +1886,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         client.call_result("provider.listSkills", payload)
     };
 
+    let logo_handle = handle.clone();
     handle.update(move |s, _tx| {
         s.plugin_capabilities = capabilities;
         s.plugins_loading = false;
@@ -1846,6 +1953,11 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                                 };
                                 let id = plugin.get("id").and_then(Value::as_str).unwrap_or(name.as_str()).to_string();
                                 let _is_featured = featured.contains(&id);
+                                let brand_color = interface
+                                    .and_then(|v| v.get("brandColor"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
                                 rows.push(crate::state::PluginCatalogRow {
                                     id,
                                     name,
@@ -1867,15 +1979,38 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_string(),
-                                    brand_color: interface
-                                        .and_then(|v| v.get("brandColor"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string(),
+                                    brand_color,
                                     marketplace_name: marketplace_name.clone(),
                                     marketplace_path: marketplace_path.clone(),
                                     installed,
+                                    logo: interface
+                                        .and_then(|v| v.get("logo"))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    logo_pixels: None,
+                                    logo_failed: false,
                                 });
+                            }
+                        }
+                    }
+                }
+                let mut logo_jobs = Vec::new();
+                for row in rows.iter_mut() {
+                    if row.logo.is_empty() {
+                        continue;
+                    }
+                    match s.plugin_logo_cache.get(&row.logo) {
+                        Some(Some(pixels)) => {
+                            row.logo_pixels = Some(pixels.clone());
+                        }
+                        Some(None) => {
+                            row.logo_failed = true;
+                        }
+                        None => {
+                            if s.plugin_logo_pending.insert(row.logo.clone()) {
+                                logo_jobs.push(row.logo.clone());
                             }
                         }
                     }
@@ -1884,6 +2019,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                 s.installed_plugins = rows.iter().map(|row| row.id.clone()).collect();
                 s.plugin_rows = rows;
                 s.skill_rows.clear();
+                spawn_plugin_logo_fetches(logo_handle.clone(), logo_jobs);
             }
             Ok(Some(value)) => {
                 let rows = value
@@ -3399,4 +3535,23 @@ fn pair_flow(client: &Arc<Client>, handle: &AppHandle<ShellState>, cancel_first:
             }
         }
     });
+}
+
+#[cfg(test)]
+mod plugin_logo_tests {
+    use super::*;
+
+    #[test]
+    fn plugin_logo_fetches_png_data_url() {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let pixels = fetch_plugin_logo_pixels(url).expect("png data url should decode");
+        assert_eq!(pixels.size(), (1, 1));
+    }
+
+    #[test]
+    fn plugin_logo_decodes_svg_bytes() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8"><rect width="10" height="8" fill="#f00"/></svg>"##;
+        let pixels = decode_plugin_logo_bytes(svg).expect("svg should rasterize");
+        assert_eq!(pixels.size().0, 40);
+    }
 }
