@@ -8996,7 +8996,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", "\u{2325}\u{2318}C", k),
                 set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", "\u{2325}\u{2318}X", k),
                 set_row_shortcut("Close tab", "Close the current thread tab.", "\u{2318}W", k),
-                set_row_shortcut("Change model", "Open the composer model picker.", "\u{2318}M", k),
+                set_row_shortcut("Change model", "Open the composer model picker.", "\u{21e7}\u{2318}M", k),
                 set_row_shortcut("Send message", "Send the composer contents.", "\u{23ce}", k),
                 set_row_shortcut("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
             ]))
@@ -14076,7 +14076,20 @@ fn main() {
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
-        let _ = tx;
+        let primary_chord = |key: char, shift: bool| {
+            ev.is_command(key) && ev.mods.shift == shift && !ev.mods.alt
+        };
+        let terminal_chord_blocked = s.terminal_active && s.dock_active == "terminal";
+        if !terminal_chord_blocked {
+            if primary_chord('b', false) {
+                s.sidebar_hidden = !s.sidebar_hidden;
+                return true;
+            }
+            if primary_chord('o', true) {
+                crate::commands::open_project_folder_dialog(tx);
+                return true;
+            }
+        }
         if s.onboarding_step >= 0 && ev.key == rune::Key::Enter {
             crate::onboarding::primary_advance(s);
             return true;
@@ -14145,8 +14158,8 @@ fn main() {
                 return true;
             }
         }
-        if ev.is_command('m') {
-            s.picker_open = !s.picker_open;
+        if !terminal_chord_blocked && primary_chord('m', true) {
+            s.picker_open = true;
             return true;
         }
         if ev.is_command(',') {
