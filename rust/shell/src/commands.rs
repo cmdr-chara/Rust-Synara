@@ -2697,22 +2697,31 @@ fn resolve_thread_workspace_cwd(
     working_directory.or(project_cwd)
 }
 
+fn selected_thread_workspace_cwd(s: &ShellState) -> Option<String> {
+    let selected = s.selected_thread.as_deref()?;
+    let thread = s.threads.iter().find(|thread| thread.id == selected)?;
+    let project_cwd = s
+        .projects
+        .iter()
+        .find(|project| project.id == thread.project_id)
+        .map(|project| project.root.as_str())
+        .unwrap_or("");
+    resolve_thread_workspace_cwd(
+        project_cwd,
+        &thread.env_mode,
+        &thread.worktree_path,
+        &thread.working_directory,
+    )
+}
+
 fn terminal_workspace_cwd(s: &ShellState) -> Option<String> {
-    if let Some(selected) = s.selected_thread.as_deref() {
-        if let Some(thread) = s.threads.iter().find(|thread| thread.id == selected) {
-            let project_cwd = s
-                .projects
-                .iter()
-                .find(|project| project.id == thread.project_id)
-                .map(|project| project.root.as_str())
-                .unwrap_or("");
-            return resolve_thread_workspace_cwd(
-                project_cwd,
-                &thread.env_mode,
-                &thread.worktree_path,
-                &thread.working_directory,
-            );
-        }
+    if s
+        .selected_thread
+        .as_deref()
+        .and_then(|selected| s.threads.iter().find(|thread| thread.id == selected))
+        .is_some()
+    {
+        return selected_thread_workspace_cwd(s);
     }
     s.projects
         .first()
@@ -3908,6 +3917,61 @@ mod terminal_workspace_tests {
             resolve_thread_workspace_cwd("", "worktree", "", "/previous/worktree/apps/api"),
             None,
         );
+    }
+
+    #[test]
+    fn selected_thread_workspace_cwd_uses_project_root_and_thread_fields() {
+        let mut state = crate::state::ShellState::default();
+        state.projects.push(crate::state::ProjectRow {
+            id: "project-1".to_string(),
+            root: "C:/repo".to_string(),
+            ..Default::default()
+        });
+        state.threads.push(crate::state::ThreadRow {
+            id: "thread-1".to_string(),
+            project_id: "project-1".to_string(),
+            env_mode: "worktree".to_string(),
+            worktree_path: "C:/worktrees/feature".to_string(),
+            working_directory: "C:/worktrees/feature/apps/api".to_string(),
+            ..Default::default()
+        });
+        state.selected_thread = Some("thread-1".to_string());
+
+        assert_eq!(
+            selected_thread_workspace_cwd(&state).as_deref(),
+            Some("C:/worktrees/feature/apps/api"),
+        );
+    }
+
+    #[test]
+    fn pending_selected_worktree_does_not_fall_back_to_project_root() {
+        let mut state = crate::state::ShellState::default();
+        state.projects.push(crate::state::ProjectRow {
+            id: "project-1".to_string(),
+            root: "C:/repo".to_string(),
+            ..Default::default()
+        });
+        state.threads.push(crate::state::ThreadRow {
+            id: "thread-1".to_string(),
+            project_id: "project-1".to_string(),
+            env_mode: "worktree".to_string(),
+            ..Default::default()
+        });
+        state.selected_thread = Some("thread-1".to_string());
+
+        assert_eq!(terminal_workspace_cwd(&state), None);
+    }
+
+    #[test]
+    fn unselected_terminal_falls_back_to_first_project_root() {
+        let mut state = crate::state::ShellState::default();
+        state.projects.push(crate::state::ProjectRow {
+            id: "project-1".to_string(),
+            root: "C:/repo".to_string(),
+            ..Default::default()
+        });
+
+        assert_eq!(terminal_workspace_cwd(&state).as_deref(), Some("C:/repo"));
     }
 
     #[test]
