@@ -11,7 +11,7 @@
 //! while long-lived process parking and collaboration modes remain later slices.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -168,6 +168,299 @@ fn discovery_auth_fingerprint(instance_id: Option<&str>) -> String {
         }
     }
     parts.join("|")
+}
+
+const CODEX_DISCOVERY_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+const CODEX_APP_SERVER_MAX_DISCOVERY_FRAME_BYTES: u64 = 32 * 1024 * 1024;
+
+struct DiscoveryAppServer {
+    child: Child,
+    stdin: ChildStdin,
+    rx: std::sync::mpsc::Receiver<Value>,
+    next_id: i64,
+    last_used: std::time::Instant,
+}
+
+static DISCOVERY_APP_SERVERS: LazyLock<Mutex<HashMap<String, Arc<Mutex<DiscoveryAppServer>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static DISCOVERY_REAPER: std::sync::Once = std::sync::Once::new();
+
+fn spawn_codex_app_server_io(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<(Child, ChildStdin, std::sync::mpsc::Receiver<Value>), WsErr> {
+    let mut __cmd = crate::acp_runner::provider_process_command(&codex_binary());
+    crate::provider_env::sanitize_provider_child(&mut __cmd);
+    crate::provider_instances::apply_instance_environment_for(&mut __cmd, "codex", instance_id);
+    let child_command = __cmd.arg("app-server");
+    if cwd.trim().is_empty() {
+        if let Ok(current_dir) = std::env::current_dir() {
+            child_command.current_dir(current_dir);
+        }
+    } else {
+        child_command.current_dir(cwd);
+    }
+    let mut child = child_command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| err(format!("could not launch `codex app-server`: {e}")))?;
+    let stdin = child.stdin.take().ok_or_else(|| err("codex stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| err("codex stdout"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            let Ok(n) = reader
+                .by_ref()
+                .take(CODEX_APP_SERVER_MAX_DISCOVERY_FRAME_BYTES + 1)
+                .read_line(&mut line)
+            else {
+                break;
+            };
+            if n == 0 || line.len() as u64 > CODEX_APP_SERVER_MAX_DISCOVERY_FRAME_BYTES {
+                break;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(
+                line.trim_end_matches([char::from(10), char::from(13)]),
+            ) {
+                let _ = tx.send(value);
+            }
+        }
+    });
+    Ok((child, stdin, rx))
+}
+
+fn initialize_discovery_app_server(
+    stdin: &mut ChildStdin,
+    rx: &std::sync::mpsc::Receiver<Value>,
+) -> Result<(), WsErr> {
+    write_json_line(
+        stdin,
+        &json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"initialize",
+            "params":{
+                "clientInfo":{"name":"synara_desktop","title":"Synara Desktop","version":"0.1.0"},
+                "capabilities":{"experimentalApi":true},
+            },
+        }),
+    )?;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(20) {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(value) if value.get("id").and_then(Value::as_i64) == Some(1) => {
+                if value.get("error").is_some() {
+                    return Err(err(format!("codex initialize failed: {value}")));
+                }
+                write_json_line(stdin, &json!({"jsonrpc":"2.0","method":"initialized"}))?;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(err("codex app-server exited during initialize"));
+            }
+        }
+    }
+    Err(err("codex initialize timed out"))
+}
+
+fn discovery_app_server_call(
+    session: &mut DiscoveryAppServer,
+    method: &str,
+    params: &Value,
+) -> Result<Value, WsErr> {
+    let id = session.next_id;
+    session.next_id += 1;
+    write_json_line(
+        &mut session.stdin,
+        &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+    )?;
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(20) {
+        match session
+            .rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+        {
+            Ok(value) if value.get("id").and_then(Value::as_i64) == Some(id) => {
+                return Ok(value);
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(err(format!(
+                    "codex app-server exited before {method} completed"
+                )));
+            }
+        }
+    }
+    Err(err(format!("codex {method} timed out")))
+}
+
+fn kill_discovery_app_server(session: &Arc<Mutex<DiscoveryAppServer>>) {
+    if let Ok(mut session) = session.lock() {
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+    }
+}
+
+fn remove_discovery_app_server(key: &str, session: &Arc<Mutex<DiscoveryAppServer>>) {
+    let stale = if let Ok(mut sessions) = DISCOVERY_APP_SERVERS.lock() {
+        if sessions
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            sessions.remove(key)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(stale) = stale {
+        kill_discovery_app_server(&stale);
+    }
+}
+
+fn discovery_app_server_usable(session: &Arc<Mutex<DiscoveryAppServer>>) -> bool {
+    let Ok(mut session) = session.try_lock() else {
+        return true;
+    };
+    if session.last_used.elapsed() >= CODEX_DISCOVERY_SESSION_IDLE {
+        return false;
+    }
+    matches!(session.child.try_wait(), Ok(None))
+}
+
+fn reap_idle_discovery_app_servers() {
+    let stale = if let Ok(mut sessions) = DISCOVERY_APP_SERVERS.lock() {
+        let keys = sessions
+            .iter()
+            .filter_map(|(key, session)| {
+                let Ok(session) = session.try_lock() else {
+                    return None;
+                };
+                (session.last_used.elapsed() >= CODEX_DISCOVERY_SESSION_IDLE).then(|| key.clone())
+            })
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|key| sessions.remove(&key))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    for session in stale {
+        kill_discovery_app_server(&session);
+    }
+}
+
+fn ensure_discovery_reaper() {
+    DISCOVERY_REAPER.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                reap_idle_discovery_app_servers();
+            }
+        });
+    });
+}
+
+fn discovery_session_key(cwd: &str, instance_id: Option<&str>) -> String {
+    let cwd = cwd.trim();
+    let effective_cwd = if cwd.is_empty() {
+        std::env::current_dir()
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        cwd.to_string()
+    };
+    json!({
+        "cwd": effective_cwd,
+        "instanceId": instance_id.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("default"),
+        "auth": discovery_auth_fingerprint(instance_id),
+    })
+    .to_string()
+}
+
+fn discovery_app_server_session(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Arc<Mutex<DiscoveryAppServer>>, WsErr> {
+    ensure_discovery_reaper();
+    reap_idle_discovery_app_servers();
+    let key = discovery_session_key(cwd, instance_id);
+    if let Some(existing) = DISCOVERY_APP_SERVERS
+        .lock()
+        .ok()
+        .and_then(|sessions| sessions.get(&key).cloned())
+    {
+        if discovery_app_server_usable(&existing) {
+            return Ok(existing);
+        }
+        remove_discovery_app_server(&key, &existing);
+    }
+
+    let (mut child, mut stdin, rx) = spawn_codex_app_server_io(cwd, instance_id)?;
+    if let Err(error) = initialize_discovery_app_server(&mut stdin, &rx) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    let session = Arc::new(Mutex::new(DiscoveryAppServer {
+        child,
+        stdin,
+        rx,
+        next_id: 2,
+        last_used: std::time::Instant::now(),
+    }));
+    let replaced = DISCOVERY_APP_SERVERS
+        .lock()
+        .map_err(|_| err("codex discovery session lock"))?
+        .insert(key, session.clone());
+    if let Some(replaced) = replaced {
+        kill_discovery_app_server(&replaced);
+    }
+    Ok(session)
+}
+
+/// Send one discovery request through the cwd/account-scoped app-server kept
+/// warm for upstream's 15s idle window. Cache misses for plugins, skills and
+/// plugin details therefore share one official process instead of paying a
+/// cold start per method. This is the dedicated-session half of upstream's
+/// discovery behavior; reusing an active turn's app-server needs a separate
+/// refactor because turn RPC ownership is currently single-consumer.
+fn codex_discovery_app_server_request(
+    cwd: &str,
+    method: &str,
+    params: &Value,
+    instance_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    let key = discovery_session_key(cwd, instance_id);
+    let session_arc = discovery_app_server_session(cwd, instance_id)?;
+    let result = {
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| err("codex discovery session lock"))?;
+        session.last_used = std::time::Instant::now();
+        let result = discovery_app_server_call(&mut session, method, params);
+        session.last_used = std::time::Instant::now();
+        result
+    };
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            remove_discovery_app_server(&key, &session_arc);
+            return Err(error);
+        }
+    };
+    if let Some(error) = response.get("error") {
+        return Err(err(format!("codex {method} failed: {error}")));
+    }
+    Ok(response)
 }
 
 fn drop_parked(mut parked: ParkedCodex) {
@@ -914,82 +1207,26 @@ fn codex_app_server_request(
     params: &Value,
     instance_id: Option<&str>,
 ) -> Result<Value, WsErr> {
-    let mut __cmd = crate::acp_runner::provider_process_command(&codex_binary());
-    crate::provider_env::sanitize_provider_child(&mut __cmd);
-    crate::provider_instances::apply_instance_environment_for(&mut __cmd, "codex", instance_id);
-    let child_command = __cmd.arg("app-server");
-    if cwd.trim().is_empty() {
-        if let Ok(current_dir) = std::env::current_dir() {
-            child_command.current_dir(current_dir);
-        }
-    } else {
-        child_command.current_dir(cwd);
+    let (mut child, mut stdin, rx) = spawn_codex_app_server_io(cwd, instance_id)?;
+    if let Err(error) = initialize_discovery_app_server(&mut stdin, &rx) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
     }
-    let mut child = child_command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| err(format!("could not launch `codex app-server`: {e}")))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| err("codex stdin"))?;
-    let stdout = child.stdout.take().ok_or_else(|| err("codex stdout"))?;
     write_json_line(
         &mut stdin,
-        &json!({
-            "jsonrpc":"2.0",
-            "id":1,
-            "method":"initialize",
-            "params":{
-                "clientInfo":{"name":"synara_desktop","title":"Synara Desktop","version":"0.1.0"},
-                "capabilities":{"experimentalApi":true},
-            },
-        }),
+        &json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
     )?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        loop {
-            let mut line = String::new();
-            let Ok(n) = reader.read_line(&mut line) else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(line.trim_end_matches(['\n', '\r'])) {
-                let _ = tx.send(value);
-            }
-        }
-    });
     let deadline = std::time::Duration::from_secs(20);
     let started = std::time::Instant::now();
-    let mut initialized = false;
     let mut response = None;
-    let mut sent_request = false;
     let mut stdout_closed = false;
     while started.elapsed() < deadline && response.is_none() {
         match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(value) => {
-                if value.get("id").and_then(Value::as_i64) == Some(1) {
-                    if value.get("error").is_some() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(err(format!("codex initialize failed: {value}")));
-                    }
-                    initialized = true;
-                    write_json_line(&mut stdin, &json!({"jsonrpc":"2.0","method":"initialized"}))?;
-                    write_json_line(
-                        &mut stdin,
-                        &json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
-                    )?;
-                    sent_request = true;
-                } else if initialized
-                    && sent_request
-                    && value.get("id").and_then(Value::as_i64) == Some(2)
-                {
-                    response = Some(value);
-                }
+            Ok(value) if value.get("id").and_then(Value::as_i64) == Some(2) => {
+                response = Some(value);
             }
+            Ok(_) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 stdout_closed = true;
@@ -1218,7 +1455,7 @@ pub fn discover_plugins(
     if force_remote_sync {
         params["forceRemoteSync"] = json!(true);
     }
-    let response = codex_app_server_request(cwd, "plugin/list", &params, instance_id)?;
+    let response = codex_discovery_app_server_request(cwd, "plugin/list", &params, instance_id)?;
     let parsed = parse_codex_plugin_list_response(&response);
     discovery_cache_store(&DISCOVERY_PLUGINS_CACHE, cache_key, &parsed);
     Ok(parsed)
@@ -1354,7 +1591,7 @@ pub fn read_plugin_detail(
     if let Some(cached) = discovery_cache_lookup(&DISCOVERY_PLUGIN_DETAIL_CACHE, &cache_key) {
         return Ok(cached);
     }
-    let response = codex_app_server_request(
+    let response = codex_discovery_app_server_request(
         cwd,
         "plugin/read",
         &json!({
@@ -1446,17 +1683,23 @@ pub fn discover_skills(
     if force_reload {
         params["forceReload"] = json!(true);
     }
-    let response = match codex_app_server_request(cwd, "skills/list", &params, instance_id) {
-        Ok(response) => response,
-        Err(error) if should_retry_skills_list_with_cwd_fallback(&error) => {
-            let mut fallback_params = json!({"cwd": cwd});
-            if force_reload {
-                fallback_params["forceReload"] = json!(true);
+    let response =
+        match codex_discovery_app_server_request(cwd, "skills/list", &params, instance_id) {
+            Ok(response) => response,
+            Err(error) if should_retry_skills_list_with_cwd_fallback(&error) => {
+                let mut fallback_params = json!({"cwd": cwd});
+                if force_reload {
+                    fallback_params["forceReload"] = json!(true);
+                }
+                codex_discovery_app_server_request(
+                    cwd,
+                    "skills/list",
+                    &fallback_params,
+                    instance_id,
+                )?
             }
-            codex_app_server_request(cwd, "skills/list", &fallback_params, instance_id)?
-        }
-        Err(error) => return Err(error),
-    };
+            Err(error) => return Err(error),
+        };
     let parsed = json!({
         "skills": parse_codex_skills_list_response(&response, cwd),
         "source": "codex-app-server",
@@ -2603,16 +2846,22 @@ mod tests {
         let capture = home.join("plugin-list-params.json");
         let capture_read = home.join("plugin-read-params.json");
         let capture_skills = home.join("skills-list-params.json");
+        let capture_pids = home.join("process-pids.txt");
         let fake = home.join("fake-codex.py");
         let capture_literal = serde_json::to_string(&capture.to_string_lossy()).unwrap();
         let capture_read_literal = serde_json::to_string(&capture_read.to_string_lossy()).unwrap();
         let capture_skills_literal =
             serde_json::to_string(&capture_skills.to_string_lossy()).unwrap();
-        let script = r#"import json, sys
+        let capture_pids_literal = serde_json::to_string(&capture_pids.to_string_lossy()).unwrap();
+        let script = r#"import json, os, sys
 
 CAPTURE = __CAPTURE__
 CAPTURE_READ = __CAPTURE_READ__
 CAPTURE_SKILLS = __CAPTURE_SKILLS__
+CAPTURE_PIDS = __CAPTURE_PIDS__
+
+with open(CAPTURE_PIDS, "a", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()) + chr(10))
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2698,6 +2947,7 @@ for line in sys.stdin:
             }
         }})
 "#
+        .replace("__CAPTURE_PIDS__", &capture_pids_literal)
         .replace("__CAPTURE__", &capture_literal)
         .replace("__CAPTURE_READ__", &capture_read_literal)
         .replace("__CAPTURE_SKILLS__", &capture_skills_literal);
@@ -2781,6 +3031,12 @@ for line in sys.stdin:
         assert_eq!(detail["plugin"]["summary"]["name"], "github");
         assert_eq!(detail["plugin"]["skills"][0]["interface"]["displayName"], "Review");
         assert_eq!(detail["plugin"]["mcpServers"], json!(["github"]));
+        let pids = std::fs::read_to_string(&capture_pids)
+            .expect("fake process pids captured")
+            .lines()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(pids.len(), 1, "discovery methods reuse one app-server");
         assert_eq!(result["source"], "codex-app-server");
         assert_eq!(
             result["marketplaces"][0]["plugins"][0]["interface"]["logo"],
@@ -2804,6 +3060,14 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(skills_params["cwds"][0], work.to_string_lossy().to_string());
         assert_eq!(skills_params["forceReload"], true);
+        let session_key = super::discovery_session_key(&work.to_string_lossy(), None);
+        let active_session = super::DISCOVERY_APP_SERVERS
+            .lock()
+            .ok()
+            .and_then(|mut sessions| sessions.remove(&session_key));
+        if let Some(session) = active_session {
+            super::kill_discovery_app_server(&session);
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
