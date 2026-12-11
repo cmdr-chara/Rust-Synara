@@ -215,6 +215,129 @@ fn env_pairs(payload: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ShellCandidate {
+    shell: String,
+    args: Vec<String>,
+}
+
+fn normalize_shell_command(value: Option<&str>, windows: bool) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if windows {
+        return Some(trimmed.to_string());
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .map(|token| token.trim_matches(|c| c == '\'' || c == '"').to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn shell_candidate_from_command(command: Option<String>, windows: bool) -> Option<ShellCandidate> {
+    let shell = command?;
+    if shell.is_empty() {
+        return None;
+    }
+    let shell_name = shell
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(&shell)
+        .to_ascii_lowercase();
+    let args = if !windows && shell_name == "zsh" {
+        vec!["-l".to_string(), "-o".to_string(), "nopromptsp".to_string()]
+    } else {
+        Vec::new()
+    };
+    Some(ShellCandidate { shell, args })
+}
+
+fn push_shell_candidate(candidates: &mut Vec<ShellCandidate>, candidate: Option<ShellCandidate>) {
+    let Some(candidate) = candidate else { return };
+    let key = format!(
+        "{}{}{}",
+        candidate.shell,
+        if candidate.args.is_empty() { "" } else { " " },
+        candidate.args.join(" "),
+    );
+    if candidates.iter().any(|existing| {
+        format!(
+            "{}{}{}",
+            existing.shell,
+            if existing.args.is_empty() { "" } else { " " },
+            existing.args.join(" "),
+        ) == key
+    }) {
+        return;
+    }
+    candidates.push(candidate);
+}
+
+fn resolve_shell_candidates(
+    windows: bool,
+    requested_shell: Option<&str>,
+    env_shell: Option<&str>,
+    env_comspec: Option<&str>,
+) -> Vec<ShellCandidate> {
+    let requested = shell_candidate_from_command(
+        normalize_shell_command(requested_shell, windows),
+        windows,
+    );
+    let mut candidates = Vec::new();
+    push_shell_candidate(&mut candidates, requested);
+    if windows {
+        push_shell_candidate(
+            &mut candidates,
+            shell_candidate_from_command(env_comspec.map(str::to_string), true),
+        );
+        push_shell_candidate(
+            &mut candidates,
+            shell_candidate_from_command(Some("powershell.exe".to_string()), true),
+        );
+        push_shell_candidate(
+            &mut candidates,
+            shell_candidate_from_command(Some("cmd.exe".to_string()), true),
+        );
+    } else {
+        push_shell_candidate(
+            &mut candidates,
+            shell_candidate_from_command(normalize_shell_command(env_shell, false), false),
+        );
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh", "zsh", "bash", "sh"] {
+            push_shell_candidate(
+                &mut candidates,
+                shell_candidate_from_command(Some(shell.to_string()), false),
+            );
+        }
+    }
+    candidates
+}
+
+fn default_shell_command() -> String {
+    if cfg!(target_os = "windows") {
+        "powershell.exe".to_string()
+    } else {
+        std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string())
+    }
+}
+
+fn shell_candidates() -> Vec<ShellCandidate> {
+    let windows = cfg!(target_os = "windows");
+    let requested = default_shell_command();
+    let env_shell = std::env::var("SHELL").ok();
+    let env_comspec = std::env::var("ComSpec")
+        .ok()
+        .or_else(|| std::env::var("COMSPEC").ok());
+    resolve_shell_candidates(
+        windows,
+        Some(&requested),
+        env_shell.as_deref(),
+        env_comspec.as_deref(),
+    )
+}
+
 fn spawn(
     thread_id: &str,
     terminal_id: &str,
@@ -232,19 +355,33 @@ fn spawn(
             pixel_height: 0,
         })
         .map_err(|e| WsErr(format!("openpty failed: {e}"), Some("TERMINAL_OPEN_FAILED")))?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    let mut cmd = CommandBuilder::new(&shell);
-    cmd.arg("-l");
-    cmd.cwd(cwd);
-    for (k, v) in env {
-        cmd.env(k, v);
+    let mut errors = Vec::new();
+    let mut child = None;
+    for candidate in shell_candidates() {
+        let mut cmd = CommandBuilder::new(&candidate.shell);
+        for arg in &candidate.args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(cwd);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.env("TERM", if cfg!(target_os = "windows") { "xterm-color" } else { "xterm-256color" });
+        cmd.env("SYNARA_TERMINAL_ID", terminal_id);
+        match pair.slave.spawn_command(cmd) {
+            Ok(spawned) => {
+                child = Some(spawned);
+                break;
+            }
+            Err(error) => errors.push(format!("{}: {error}", candidate.shell)),
+        }
     }
-    cmd.env("TERM", "xterm-256color");
-    cmd.env("SYNARA_TERMINAL_ID", terminal_id);
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| WsErr(format!("spawn failed: {e}"), Some("TERMINAL_OPEN_FAILED")))?;
+    let child = child.ok_or_else(|| {
+        WsErr(
+            format!("spawn failed: {}", errors.join("; ")),
+            Some("TERMINAL_OPEN_FAILED"),
+        )
+    })?;
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| {
         WsErr(
@@ -285,6 +422,17 @@ fn spawn(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let data = String::from_utf8_lossy(&buf[..n]).to_string();
+                    // Interactive PowerShell/PSReadLine asks for the cursor position
+                    // before printing its first prompt. xterm.js answers this in the
+                    // upstream app; without at least a valid CPR the shell waits
+                    // forever and terminal input never executes. This lightweight
+                    // terminal has no cursor model yet, so report the home position.
+                    if data.contains("\u{1b}[6n") {
+                        if let Ok(mut writer) = drain.writer.lock() {
+                            let _ = writer.write_all(b"\x1b[1;1R");
+                            let _ = writer.flush();
+                        }
+                    }
                     {
                         let mut history = drain.history.lock().unwrap_or_else(|e| e.into_inner());
                         history.push_str(&data);
@@ -516,5 +664,52 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             Ok(None)
         }
         _ => Err(WsErr(format!("unknown terminal method: {tag}"), None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_shell_candidates_match_upstream_fallback_order() {
+        let candidates = resolve_shell_candidates(
+            true,
+            Some("powershell.exe"),
+            Some("/bin/zsh"),
+            Some(r"C:\Windows\System32\cmd.exe"),
+        );
+        assert_eq!(candidates[0].shell, "powershell.exe");
+        assert_eq!(candidates[1].shell, r"C:\Windows\System32\cmd.exe");
+        assert_eq!(candidates[2].shell, "cmd.exe");
+        assert!(candidates.iter().all(|candidate| candidate.args.is_empty()));
+    }
+
+    #[test]
+    fn unix_shell_candidates_normalize_zsh_and_keep_fallbacks() {
+        let candidates = resolve_shell_candidates(
+            false,
+            Some("\"/bin/zsh\" -f"),
+            Some("/bin/bash"),
+            None,
+        );
+        assert_eq!(candidates[0].shell, "/bin/zsh");
+        assert_eq!(candidates[0].args, vec!["-l", "-o", "nopromptsp"]);
+        assert!(candidates.iter().any(|candidate| candidate.shell == "/bin/bash"));
+        assert!(candidates.iter().any(|candidate| candidate.shell == "sh"));
+    }
+
+    #[test]
+    fn shell_candidate_dedupes_identical_commands() {
+        let candidates = resolve_shell_candidates(
+            true,
+            Some("powershell.exe"),
+            None,
+            Some("powershell.exe"),
+        );
+        assert_eq!(
+            candidates.iter().filter(|candidate| candidate.shell == "powershell.exe").count(),
+            1,
+        );
     }
 }
