@@ -687,6 +687,259 @@ pub fn build_hero_scene_themed(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GradientCell {
+    bg: [u8; 3],
+    opacity: f32,
+    has_dot: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_gradient_rows(
+    py_start: usize,
+    chunk: &mut [u8],
+    cols: usize,
+    scale: usize,
+    row_stride: usize,
+    cov_lut: &[f32],
+    cells: &[GradientCell],
+    accent: (u8, u8, u8),
+) {
+    let cell_bytes = scale * 4;
+    let accentf = (accent.0 as f32, accent.1 as f32, accent.2 as f32);
+    for (local_py, dst_row) in chunk.chunks_exact_mut(row_stride).enumerate() {
+        let py = py_start + local_py;
+        let row = py / scale;
+        let oy = py - row * scale;
+        for col in 0..cols {
+            let cell = cells[row * cols + col];
+            let x_off = col * cell_bytes;
+            for ox in 0..scale {
+                let coverage = if cell.has_dot { cov_lut[oy * scale + ox] * cell.opacity } else { 0.0 };
+                let inv = 1.0 - coverage;
+                let o = x_off + ox * 4;
+                dst_row[o] = (accentf.0 * coverage + cell.bg[0] as f32 * inv).round() as u8;
+                dst_row[o + 1] = (accentf.1 * coverage + cell.bg[1] as f32 * inv).round() as u8;
+                dst_row[o + 2] = (accentf.2 * coverage + cell.bg[2] as f32 * inv).round() as u8;
+                dst_row[o + 3] = 255;
+            }
+        }
+    }
+}
+
+const GRADIENT_PATCH_PX: f64 = 260.0;
+const GRADIENT_DETAIL_PX: f64 = 110.0;
+const GRADIENT_PATCHINESS: f64 = 0.85;
+const GRADIENT_FLOOR_Y: f64 = 0.6;
+const GRADIENT_MAX_DENSITY: f64 = 0.62;
+const GRADIENT_MIN_OPACITY: f64 = 0.2;
+const GRADIENT_HAZE_PERCENT: f64 = 0.18;
+const GRADIENT_SEED: i32 = 17;
+const GRADIENT_COS: f64 = 0.8253356149096783;
+const GRADIENT_SIN: f64 = 0.5646424733950354;
+const GRADIENT_WAVE_LENGTH_PX: f64 = 95.0;
+const GRADIENT_WAVE_DEPTH: f64 = 0.38;
+const GRADIENT_LATTICE_CELLS: usize = 6;
+const GRADIENT_BLOBS: [(f64, f64, f64, f64); 3] = [
+    (0.15, -0.05, 0.45, 0.9),
+    (0.6, 0.0, 0.4, 0.75),
+    (1.0, 0.15, 0.32, 0.6),
+];
+
+fn gradient_hash2(x: i32, y: i32) -> f64 {
+    let mut h = x
+        .wrapping_mul(374761393)
+        .wrapping_add(y.wrapping_mul(668265263))
+        .wrapping_add(GRADIENT_SEED);
+    h = (h ^ (((h as u32) >> 13) as i32)).wrapping_mul(1274126177);
+    (((h ^ (((h as u32) >> 16) as i32)) as u32) as f64) / 4294967296.0
+}
+
+fn gradient_noise(x: f64, y: f64) -> f64 {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = smoothstep(0.0, 1.0, x - x0);
+    let fy = smoothstep(0.0, 1.0, y - y0);
+    let xi = x0 as i32;
+    let yi = y0 as i32;
+    let top = gradient_hash2(xi, yi)
+        + (gradient_hash2(xi + 1, yi) - gradient_hash2(xi, yi)) * fx;
+    let bottom = gradient_hash2(xi, yi + 1)
+        + (gradient_hash2(xi + 1, yi + 1) - gradient_hash2(xi, yi + 1)) * fx;
+    top + (bottom - top) * fy
+}
+
+/// Build the upstream empty-chat `gradient` backdrop at a fixed animation frame.
+/// Rune does not yet drive the upstream 6-15fps canvas animation; time zero keeps
+/// the fixed-seed field deterministic until frame scheduling is ported.
+pub fn build_gradient_scene_themed(
+    pane_w: f64,
+    pane_h: f64,
+    accent: (u8, u8, u8),
+    zones: &[QuietZone],
+    dark: bool,
+    px_per_cell: usize,
+) -> HeroScene {
+    if !pane_w.is_finite() || !pane_h.is_finite() || pane_w <= 0.0 || pane_h <= 0.0 {
+        return HeroScene {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    }
+    let width = pane_w.max(2.0);
+    let height = pane_h.max(2.0);
+    let cols = (width / CELL_PX).ceil().max(1.0) as usize;
+    let rows = (height / CELL_PX).ceil().max(1.0) as usize;
+    let diagonal_squared = width * width + height * height;
+    let scale = px_per_cell.max(2);
+    let out_w = cols * scale;
+    let out_h = rows * scale;
+    let mut rgba = vec![0u8; out_w * out_h * 4];
+    let dot_r = if dark { 1.6 } else { 2.0 };
+    let cov_lut = dot_coverage_lut(dot_r * scale as f64 / 4.0, scale);
+    let background = if dark { 17.0 } else { 255.0 };
+    let row_stride = out_w * 4;
+    let accentf = (accent.0 as f32, accent.1 as f32, accent.2 as f32);
+
+    let mut cells = vec![
+        GradientCell {
+            bg: [background as u8, background as u8, background as u8],
+            opacity: 0.0,
+            has_dot: false,
+        };
+        cols * rows
+    ];
+    let mut base = vec![0.0f64; cols * rows];
+    let mut active_rows = 0usize;
+    for row in 0..rows {
+        let y = row as f64 * CELL_PX + CELL_PX / 2.0;
+        let falloff = 1.0 - smoothstep(0.0, height * GRADIENT_FLOOR_Y, y);
+        if falloff > 0.0 {
+            active_rows = row + 1;
+        }
+        let haze_mask = (1.0 - y / (height * 0.7)).clamp(0.0, 1.0);
+        for col in 0..cols {
+            let x = col as f64 * CELL_PX + CELL_PX / 2.0;
+            let mut glow = 0.0f64;
+            let mut haze_transparent = 1.0f64;
+            for &(bx, by, radius, strength) in &GRADIENT_BLOBS {
+                let cx = bx * width;
+                let cy = by * height;
+                let decay = -1.6 / (radius * radius * diagonal_squared);
+                let dx = x - cx;
+                let dy = y - cy;
+                glow += strength * ((dx * dx + dy * dy) * decay).exp();
+                let nx = dx / (width * radius * 1.4);
+                let ny = dy / (height * radius * 1.2);
+                let ellipse = (nx * nx + ny * ny).sqrt();
+                let alpha = strength * GRADIENT_HAZE_PERCENT * (1.0 - ellipse / 0.7).max(0.0);
+                haze_transparent *= 1.0 - alpha.min(1.0);
+            }
+            let quiet = if zones.is_empty() { 1.0 } else { quiet_factor(x, y, zones) };
+            base[row * cols + col] = glow.min(1.0) * falloff * quiet;
+            let haze_a = ((1.0 - haze_transparent) * haze_mask).clamp(0.0, 1.0) as f32;
+            cells[row * cols + col] = GradientCell {
+                bg: [
+                    (accentf.0 * haze_a + background as f32 * (1.0 - haze_a)).round() as u8,
+                    (accentf.1 * haze_a + background as f32 * (1.0 - haze_a)).round() as u8,
+                    (accentf.2 * haze_a + background as f32 * (1.0 - haze_a)).round() as u8,
+                ],
+                opacity: 0.0,
+                has_dot: false,
+            };
+        }
+    }
+
+    // Match upstream's coarse time-zero motion lattice, then bilinearly interpolate it
+    // into individual dot cells. Sampling the noise per cell makes the bands far too busy.
+    let step = GRADIENT_LATTICE_CELLS;
+    let lattice_cols = cols.div_ceil(step) + 1;
+    let lattice_rows = active_rows.div_ceil(step) + 1;
+    let mut lattice = vec![0.0f64; lattice_cols * lattice_rows];
+    for ly in 0..lattice_rows {
+        let y = ly as f64 * step as f64 * CELL_PX;
+        for lx in 0..lattice_cols {
+            let x = lx as f64 * step as f64 * CELL_PX;
+            let u = x * GRADIENT_COS - y * GRADIENT_SIN;
+            let v = x * GRADIENT_SIN + y * GRADIENT_COS;
+            let noise = 0.65 * gradient_noise(u / GRADIENT_PATCH_PX, v / GRADIENT_PATCH_PX)
+                + 0.35 * gradient_noise(u / GRADIENT_DETAIL_PX + 31.0, v / GRADIENT_DETAIL_PX + 7.0);
+            let patch = 1.0 - GRADIENT_PATCHINESS
+                + GRADIENT_PATCHINESS * smoothstep(0.3, 0.72, noise);
+            let band = 0.5 + 0.5 * (u / GRADIENT_WAVE_LENGTH_PX + noise * 4.0).sin();
+            lattice[ly * lattice_cols + lx] =
+                patch * (1.0 - GRADIENT_WAVE_DEPTH + GRADIENT_WAVE_DEPTH * band);
+        }
+    }
+    for row in 0..active_rows {
+        let ly = row / step;
+        let fy = (row - ly * step) as f64 / step as f64;
+        let top = ly * lattice_cols;
+        let bottom = (ly + 1).min(lattice_rows - 1) * lattice_cols;
+        for col in 0..cols {
+            let index = row * cols + col;
+            let level = base[index];
+            if level == 0.0 {
+                continue;
+            }
+            let lx = col / step;
+            let fx = (col - lx * step) as f64 / step as f64;
+            let lx1 = (lx + 1).min(lattice_cols - 1);
+            let upper = lattice[top + lx] + (lattice[top + lx1] - lattice[top + lx]) * fx;
+            let lower = lattice[bottom + lx] + (lattice[bottom + lx1] - lattice[bottom + lx]) * fx;
+            let motion = upper + (lower - upper) * fy;
+            let density = (255.0 * GRADIENT_MAX_DENSITY * level * motion)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let has_dot = density > BAYER_8[((row & 7) << 3) | (col & 7)];
+            let cell = &mut cells[index];
+            cell.has_dot = has_dot;
+            cell.opacity = if has_dot {
+                let dot_level = (density as f64 / (255.0 * GRADIENT_MAX_DENSITY)).min(1.0);
+                (GRADIENT_MIN_OPACITY + (1.0 - GRADIENT_MIN_OPACITY) * dot_level) as f32
+            } else {
+                0.0
+            };
+        }
+    }
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1);
+    if n_threads > 1 && out_h >= 128 {
+        let chunk_py = out_h.div_ceil(n_threads);
+        let chunk_bytes = chunk_py * row_stride;
+        let cov_ref = &cov_lut;
+        let cells_ref = &cells;
+        std::thread::scope(|scope| {
+            for (t_idx, chunk) in rgba.chunks_mut(chunk_bytes).enumerate() {
+                let py_start = t_idx * chunk_py;
+                scope.spawn(move || {
+                    render_gradient_rows(
+                        py_start,
+                        chunk,
+                        cols,
+                        scale,
+                        row_stride,
+                        cov_ref,
+                        cells_ref,
+                        accent,
+                    );
+                });
+            }
+        });
+    } else {
+        render_gradient_rows(0, &mut rgba, cols, scale, row_stride, &cov_lut, &cells, accent);
+    }
+
+    HeroScene {
+        width: out_w as u32,
+        height: out_h as u32,
+        rgba,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +974,17 @@ mod tests {
     }
 
     #[test]
+    fn gradient_scene_is_deterministic_and_draws_accent() {
+        let first = build_gradient_scene_themed(240.0, 140.0, (0xf2, 0x61, 0x2d), &[], true, 4);
+        let second = build_gradient_scene_themed(240.0, 140.0, (0xf2, 0x61, 0x2d), &[], true, 4);
+        assert_eq!(first.width, second.width);
+        assert_eq!(first.height, second.height);
+        assert_eq!(first.rgba, second.rgba);
+        assert!(first.rgba.chunks_exact(4).any(|px| px[3] == 255));
+        assert!(first.rgba.chunks_exact(4).any(|px| px[0] > 100 && px[0] > px[2]));
+    }
+
+    #[test]
     fn hero_scene_handles_degenerate_dimensions_without_panic() {
         for (w, h) in [
             (0.0, 0.0),
@@ -734,6 +998,8 @@ mod tests {
         ] {
             let s = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &[]);
             assert_eq!(s.rgba.len(), s.width as usize * s.height as usize * 4);
+            let g = build_gradient_scene_themed(w, h, (0xc7, 0x46, 0x14), &[], true, 4);
+            assert_eq!(g.rgba.len(), g.width as usize * g.height as usize * 4);
         }
     }
 }

@@ -10,6 +10,17 @@ use rune::{Color, El, col, el, row, text, text_input};
 use rune_theme_opencode::icons::{ARROW_UP, CHEVRON_DOWN};
 
 pub const CHAT_COLUMN_MAX: f32 = 736.0;
+pub const CHAT_COLUMN_WIDE: f32 = 1152.0;
+pub const CHAT_COLUMN_FULL: f32 = 100_000.0;
+
+/// Upstream `--app-chat-max-width`: standard 46rem, wide 72rem, full unbounded.
+pub fn chat_column_max(mode: usize) -> f32 {
+    match mode {
+        1 => CHAT_COLUMN_WIDE,
+        2 => CHAT_COLUMN_FULL,
+        _ => CHAT_COLUMN_MAX,
+    }
+}
 
 /// Upstream chips show the short model name, not the full provider/model slug.
 pub fn display_name(name_or_slug: &str) -> String {
@@ -691,7 +702,7 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
     let stack = col()
         .key("composer-wrap-stack")
         .grow(1.0)
-        .max_w(CHAT_COLUMN_MAX)
+        .max_w(chat_column_max(s.appearance_chat_width))
         .min_w(0.0)
         .child(crate::mods_ui::render_composer_bands(s, t))
         .child(composer(s, t));

@@ -84,6 +84,108 @@ fn save_theme_mode(mode: &str) {
     let _ = std::fs::write(path, mode);
 }
 
+fn appearance_settings_path() -> std::path::PathBuf {
+    crate::desktop_identity::configured_home_dir().join("appearance-settings.json")
+}
+
+fn appearance_choice_index(value: Option<&str>, options: &[&str], fallback: usize) -> usize {
+    value
+        .and_then(|choice| options.iter().position(|option| *option == choice))
+        .unwrap_or(fallback)
+}
+
+fn load_appearance_settings() -> (usize, usize, usize, u8) {
+    let Ok(text) = std::fs::read_to_string(appearance_settings_path()) else {
+        return (1, 0, 0, 100);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (1, 0, 0, 100);
+    };
+    let density = appearance_choice_index(
+        value.get("uiDensity").and_then(serde_json::Value::as_str),
+        &["compact", "comfortable", "spacious"],
+        1,
+    );
+    let chat_width = appearance_choice_index(
+        value.get("chatWidth").and_then(serde_json::Value::as_str),
+        &["standard", "wide", "full"],
+        0,
+    );
+    let backdrop_enabled = value
+        .get("showAsciiBackground")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let backdrop = if backdrop_enabled {
+        appearance_choice_index(
+            value.get("emptyChatBackdropStyle").and_then(serde_json::Value::as_str),
+            &["temple", "gradient"],
+            0,
+        )
+    } else {
+        2
+    };
+    let intensity = value
+        .get("emptyChatBackdropIntensity")
+        .and_then(serde_json::Value::as_f64)
+        .map(|number| number.round().clamp(10.0, 100.0) as u8)
+        .unwrap_or(100);
+    (density, chat_width, backdrop, intensity)
+}
+
+fn set_backdrop_intensity(s: &mut ShellState, value: f64, persist: bool) {
+    let snapped = ((value / 5.0).round() * 5.0).clamp(10.0, 100.0);
+    let next = snapped as u8;
+    if s.appearance_bg_intensity != next {
+        s.appearance_bg_intensity = next;
+    }
+    if persist {
+        save_appearance_settings(s);
+    }
+}
+
+fn save_appearance_settings(s: &ShellState) {
+    let mut object = std::fs::read_to_string(appearance_settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    object.insert(
+        "uiDensity".to_string(),
+        serde_json::json!(["compact", "comfortable", "spacious"][s.appearance_density.min(2)]),
+    );
+    object.insert(
+        "chatWidth".to_string(),
+        serde_json::json!(["standard", "wide", "full"][s.appearance_chat_width.min(2)]),
+    );
+    let backdrop_enabled = s.appearance_bg_style != 2;
+    object.insert("showAsciiBackground".to_string(), serde_json::json!(backdrop_enabled));
+    if backdrop_enabled || !object.contains_key("emptyChatBackdropStyle") {
+        object.insert(
+            "emptyChatBackdropStyle".to_string(),
+            serde_json::json!(if s.appearance_bg_style == 1 { "gradient" } else { "temple" }),
+        );
+    }
+    object.insert(
+        "emptyChatBackdropIntensity".to_string(),
+        serde_json::json!(s.appearance_bg_intensity),
+    );
+    let path = appearance_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) {
+        let _ = std::fs::write(path, format!("{text}\n"));
+    }
+}
+
+fn apply_startup_appearance(s: &mut ShellState) {
+    let (density, chat_width, backdrop, intensity) = load_appearance_settings();
+    s.appearance_density = density;
+    s.appearance_chat_width = chat_width;
+    s.appearance_bg_style = backdrop;
+    s.appearance_bg_intensity = intensity;
+}
+
 fn startup_theme_mode() -> String {
     if let Ok(value) = std::env::var("SYNARA_FORCE_DARK") {
         return if value == "1" { "dark".to_string() } else { "light".to_string() };
@@ -263,6 +365,7 @@ mod state {
         pub appearance_density: usize,
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
+        pub appearance_bg_intensity: u8,
         pub attachments: Vec<String>,
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
@@ -722,6 +825,7 @@ mod state {
             appearance_density: 1,
             appearance_chat_width: 0,
             appearance_bg_style: 0,
+            appearance_bg_intensity: 100,
             attachments: Vec::new(),
             todos: Vec::new(),
             automations: Vec::new(),
@@ -2321,6 +2425,7 @@ fn display_font(size: f32) -> rune::TextStyle {
 // composer, approximating the upstream DOM-measured rects.
 struct HeroCache {
     dark: bool,
+    style: usize,
     dims: (u32, u32),
     scale: usize,
     pixels: rune::Pixels,
@@ -2333,7 +2438,7 @@ fn release_hero_cache() {
     }
 }
 
-fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pixels {
+fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32, style: usize) -> rune::Pixels {
     // exact pane size: quantizing up and letting SurfaceFit::Fill resample the
     // binary dither destroys dot contrast (muddy look). recomposition only
     // happens on resize and is cached per exact dimension.
@@ -2342,7 +2447,7 @@ fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pi
     let mut guard = HERO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let px_per_cell = (env_scale as f64 * 2.0).round().max(2.0) as usize;
     if let Some(cache) = guard.as_ref() {
-        if cache.dark == dark && cache.dims == dims && cache.scale == px_per_cell {
+        if cache.dark == dark && cache.style == style && cache.dims == dims && cache.scale == px_per_cell {
             return cache.pixels.clone();
         }
     }
@@ -2357,7 +2462,11 @@ fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pi
         hero_scene::QuietZone { left: pane_w / 2.0 - 380.0, top: h - 210.0, right: pane_w / 2.0 + 380.0, bottom: h - 20.0 },
     ];
     let accent = if dark { (0xf2, 0x61, 0x2d) } else { (0xc7, 0x46, 0x14) };
-    let scene = hero_scene::build_hero_scene_themed(w, h, accent, &zones, dark, px_per_cell);
+    let scene = if style == 1 {
+        hero_scene::build_gradient_scene_themed(w, h, accent, &zones, dark, px_per_cell)
+    } else {
+        hero_scene::build_hero_scene_themed(w, h, accent, &zones, dark, px_per_cell)
+    };
     let pixels = match guard.as_ref() {
         Some(cache) => {
             cache.pixels.replace(scene.width, scene.height, scene.rgba);
@@ -2365,7 +2474,7 @@ fn hero_pixels(pane_w: f64, pane_h: f64, dark: bool, env_scale: f32) -> rune::Pi
         }
         None => rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba),
     };
-    *guard = Some(HeroCache { dark, dims, scale: px_per_cell, pixels: pixels.clone() });
+    *guard = Some(HeroCache { dark, style, dims, scale: px_per_cell, pixels: pixels.clone() });
     pixels
 }
 
@@ -2379,12 +2488,14 @@ fn hero(s: &ShellState, _k: &Kit, win_w: f32, win_h: f32, env_scale: f32) -> El 
         Some(name) if !name.is_empty() => format!("What should we do in {name}?"),
         _ => "What should we work on?".to_string(),
     };
-    col().key("hero")
+    let mut out = col().key("hero")
         .grow(1.0)
-        .w_full()
-        .child(
+        .w_full();
+    if s.appearance_bg_style != 2 {
+        out = out.child(
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .opacity(s.appearance_bg_intensity as f32 / 100.0)
                 // pane = window minus rail (51) and sidebar (256 when shown), below the
                 // 44px chrome strip, flush with the window bottom.
                 .pixels_fit(
@@ -2393,11 +2504,13 @@ fn hero(s: &ShellState, _k: &Kit, win_w: f32, win_h: f32, env_scale: f32) -> El 
                         (win_h - 44.0) as f64,
                         s.dark_theme,
                         env_scale,
+                        s.appearance_bg_style,
                     ),
                     rune::SurfaceFit::Fill,
                 ),
-        )
-        .child(
+        );
+    }
+    out.child(
             // grow to fill remaining space above composer_wrap so composer.band strips
             // never push the Home composer past the bottom edge of the window.
             col().key("hero-inner")
@@ -3708,7 +3821,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
         .w_full()
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
-        .child(col().key("transcript-column").w_full().max_w(crate::composer::CHAT_COLUMN_MAX).min_w(0.0).child(list))
+        .child(col().key("transcript-column").w_full().max_w(crate::composer::chat_column_max(s.appearance_chat_width)).min_w(0.0).child(list))
 }
 
 
@@ -7913,7 +8026,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 } else if s.settings_section == "archive" {
                                     settings_archive_panel(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count)
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.appearance_bg_intensity, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count)
                                 }),
                         ),
                 ),
@@ -8510,7 +8623,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_appearance_bg_intensity: u8, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -8553,6 +8666,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                     "bgstyle" => s.appearance_bg_style = i,
                                     _ => {}
                                 }
+                                save_appearance_settings(s);
                             }),
                     );
                     let _ = kk;
@@ -8594,6 +8708,98 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                         s.settings_toggles.insert(kk.clone(), !cur);
                                     })
                                     .build(k),
+                            ),
+                    )
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .into()
+            };
+            let intensity_slider = |key: &str, label: &str, caption: &str| -> El {
+                let enabled = s_appearance_bg_style != 2;
+                let value = s_appearance_bg_intensity;
+                let track_w = 128.0f32;
+                let ratio = (value as f32 - 10.0) / 90.0;
+                let fill_w = track_w * ratio;
+                let thumb_x = ((track_w - 20.0) * ratio).round();
+                col().key(key.to_string())
+                    .w_full()
+                    .py(6.0)
+                    .gap(4.0)
+                    .child(
+                        row().key(format!("{key}-row"))
+                            .w_full()
+                            .items_center()
+                            .child(el().key(format!("{key}-l")).grow(1.0).child(
+                                text(label.to_string()).font(type_::LABEL).color(k.c.text_base),
+                            ))
+                            .child(
+                                row().key(format!("{key}-control"))
+                                    .gap(8.0)
+                                    .items_center()
+                                    .child(
+                                        el().key(format!("{key}-slider"))
+                                            .w(track_w)
+                                            .h(24.0)
+                                            .label(label.to_string())
+                                            .range_value(value as f64, 10.0, 100.0)
+                                            .range_step(5.0)
+                                            .a11y_value(format!("{value}%"))
+                                            .disabled(!enabled)
+                                            .opacity(if enabled { 1.0 } else { 0.64 })
+                                            .child(
+                                                el().key(format!("{key}-track"))
+                                                    .pin(Some(0.0), Some(6.0), Some(0.0), None)
+                                                    .h(12.0)
+                                                    .radius(9999.0)
+                                                    .fill(k.c.text_base.alpha(0.14)),
+                                            )
+                                            .child(
+                                                el().key(format!("{key}-fill"))
+                                                    .pin(Some(0.0), Some(6.0), None, None)
+                                                    .w(fill_w)
+                                                    .h(12.0)
+                                                    .radius(9999.0)
+                                                    .fill(k.c.bg_accent),
+                                            )
+                                            .child(
+                                                el().key(format!("{key}-thumb"))
+                                                    .pin(Some(thumb_x), Some(2.0), None, None)
+                                                    .size(20.0, 20.0)
+                                                    .radius(9999.0)
+                                                    .fill(crate::theme::c("#ffffff"))
+                                                    .shadow(1.0, 2.0, crate::theme::c("#000000").alpha(0.12)),
+                                            )
+                                            .on_drag(|s: &mut ShellState, d: &mut rune::Drag, _tx| {
+                                                if s.appearance_bg_style == 2 {
+                                                    return;
+                                                }
+                                                let raw = 10.0 + (d.x / d.w.max(1.0)).clamp(0.0, 1.0) as f64 * 90.0;
+                                                set_backdrop_intensity(s, raw, d.phase == rune::Phase::Up);
+                                            })
+                                            .on_step(|s: &mut ShellState, delta, _tx| {
+                                                if s.appearance_bg_style == 2 {
+                                                    return;
+                                                }
+                                                let next = s.appearance_bg_intensity as i32 + delta * 5;
+                                                set_backdrop_intensity(s, next as f64, true);
+                                            })
+                                            .on_step_limit(|s: &mut ShellState, max, _tx| {
+                                                if s.appearance_bg_style == 2 {
+                                                    return;
+                                                }
+                                                set_backdrop_intensity(s, if max { 100.0 } else { 10.0 }, true);
+                                            })
+                                            .on_set_value(|s: &mut ShellState, next, _tx| {
+                                                if s.appearance_bg_style == 2 {
+                                                    return;
+                                                }
+                                                set_backdrop_intensity(s, next, true);
+                                            }),
+                                    )
+                                    .child(
+                                        text(format!("{value}%"))
+                                            .font(type_::MONO_CAPTION)
+                                            .color(if enabled { k.c.text_muted } else { k.c.text_faint }),
+                                    ),
                             ),
                     )
                     .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
@@ -8738,14 +8944,14 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(card("sb-ae-card", vec![
                     tog("translucent-sidebar", "Translucent sidebar", "Blend the sidebar with the desktop wallpaper using native system vibrancy."),
                     seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
-                    tog("bg-intensity-on", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
+                    intensity_slider("sb-bgintensity", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
                     tog("trail-sound", "Message trail sound", "Make the message marks on the left of long threads play a soft tick as they pass."),
                 ]))
                 .child(subhead("Typography and spacing"))
                 .child(card("sb-ts-card", vec![
                     tog("system-ui-font", "Use system UI font", "Ignore the theme's custom UI font and render interface text in the platform default."),
                     seg("sb-density", "UI density", "Control spacing in the sidebar, composer, chat gutters and lists.", &["Compact", "Comfortable", "Spacious"], s_appearance_density, "density"),
-                    seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Default", "Wide", "Full"], s_appearance_chat_width, "chatwidth"),
+                    seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Standard", "Wide", "Full"], s_appearance_chat_width, "chatwidth"),
                     settings_row("Base font size", "13 px", k),
                     settings_row("Terminal font size", "12 px", k),
                     settings_row("Terminal font family", "Default (JetBrains Mono)", k),
@@ -13967,6 +14173,7 @@ fn main() {
     let init_state = || {
         let mut s = ShellState::default();
         apply_startup_theme(&mut s);
+        apply_startup_appearance(&mut s);
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() == Ok("1") {
             s.dark_theme = true;
             s.status = "connected".into();
