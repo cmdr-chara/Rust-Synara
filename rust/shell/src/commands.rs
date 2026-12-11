@@ -1792,10 +1792,16 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                     s.plugins_warnings.push(remote.to_string());
                 }
                 if let Some(errors) = value.get("marketplaceLoadErrors").and_then(Value::as_array) {
-                    for error in errors {
-                        let path = error.get("marketplacePath").and_then(Value::as_str).unwrap_or("marketplace");
-                        let message = error.get("message").and_then(Value::as_str).unwrap_or("failed to load");
-                        s.plugins_warnings.push(format!("{path}: {message}"));
+                    let messages: Vec<String> = errors
+                        .iter()
+                        .map(|error| {
+                            let path = error.get("marketplacePath").and_then(Value::as_str).unwrap_or("");
+                            let message = error.get("message").and_then(Value::as_str).unwrap_or("failed to load");
+                            format!("{}: {message}", crate::plugin_library_section_title(path))
+                        })
+                        .collect();
+                    if !messages.is_empty() {
+                        s.plugins_warnings.push(messages.join(" • "));
                     }
                 }
                 let featured: std::collections::HashSet<String> = value

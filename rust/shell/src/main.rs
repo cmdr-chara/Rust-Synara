@@ -6565,6 +6565,11 @@ fn plugin_library_brand_key(value: &str) -> String {
         .collect()
 }
 
+pub(crate) fn plugin_library_section_title(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() { "Unknown".to_string() } else { trimmed.to_string() }
+}
+
 fn plugin_library_paper_pixels() -> &'static rune::Pixels {
     use std::sync::OnceLock;
     static PIXELS: OnceLock<rune::Pixels> = OnceLock::new();
@@ -6575,24 +6580,31 @@ fn plugin_library_paper_pixels() -> &'static rune::Pixels {
     })
 }
 
+fn plugin_library_brand_tile(key: String, accent: &str, k: &Kit) -> El {
+    let mut tile = el().key(key)
+        .size(44.0, 44.0)
+        .radius(14.0)
+        .center()
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base);
+    if !accent.is_empty() {
+        tile = tile.box_shadow(rune::Shadow {
+            spread: 0.5,
+            color: crate::theme::c(accent).alpha(0x25 as f32 / 255.0),
+            ..rune::Shadow::default()
+        });
+    }
+    tile
+}
+
 fn plugin_library_plugin_glyph(key: String, row: &state::PluginCatalogRow, seed: &str, k: &Kit) -> El {
     for candidate in [&row.composer_icon, &row.display_name, &row.name] {
         let brand_key = plugin_library_brand_key(candidate);
         if brand_key.is_empty() {
             continue;
         }
-        let border = if row.brand_color.is_empty() {
-            k.c.border_base
-        } else {
-            crate::theme::c(&row.brand_color).alpha(0.25)
-        };
         if brand_key == "paper" {
-            return el().key(key.clone())
-                .size(44.0, 44.0)
-                .radius(14.0)
-                .center()
-                .fill(k.c.bg_base)
-                .border(1.0, border)
+            return plugin_library_brand_tile(key.clone(), &row.brand_color, k)
                 .child(
                     el().key(format!("{key}-paper-artwork"))
                         .size(20.0, 20.0)
@@ -6602,12 +6614,7 @@ fn plugin_library_plugin_glyph(key: String, row: &state::PluginCatalogRow, seed:
         }
         if let Some((icon, hex)) = crate::brand_icons::named(&brand_key) {
             let ink = if crate::brand_icons::readable(hex) { crate::theme::c(hex) } else { k.c.text_base };
-            return el().key(key)
-                .size(44.0, 44.0)
-                .radius(14.0)
-                .center()
-                .fill(k.c.bg_base)
-                .border(1.0, border)
+            return plugin_library_brand_tile(key, &row.brand_color, k)
                 .child(rune::icon(icon, 20.0).color(ink))
                 .into();
         }
@@ -6640,7 +6647,11 @@ fn plugin_library_glyph_accent(key: String, icon: &'static rune::Icon, seed: &st
         .radius(14.0)
         .center()
         .linear_gradient(145.0f32.to_radians(), [(0.0, start), (1.0, end)])
-        .border(1.0, ring)
+        .box_shadow(rune::Shadow {
+            spread: 0.5,
+            color: ring,
+            ..rune::Shadow::default()
+        })
         .child(rune::icon(icon, 20.0).color(Color::WHITE.alpha(0.80)))
         .into()
 }
@@ -6703,7 +6714,7 @@ fn plugin_library_row(key: String, title: String, description: String, glyph: El
         .into()
 }
 
-fn plugins_surface(s: &ShellState, k: &Kit) -> El {
+fn plugins_surface(s: &ShellState, k: &Kit, win_w: f32) -> El {
     let query = if s.plugins_tab == "plugins" {
         plugin_library_normalize_text(&s.plugins_search_input.text)
     } else {
@@ -6766,9 +6777,13 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
             .gap(6.0)
             .items_center()
             .radius(9999.0)
+            .opacity(if disabled { 0.35 } else { 1.0 })
             .fill(if active { k.c.text_base } else { Color::TRANSPARENT })
             .child(rune::icon(plugin_library_provider_icon(provider), 14.0).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }))
             .child(text(label).font(type_::LABEL_MEDIUM).color(if active { k.c.bg_base } else if disabled { k.c.text_faint } else { k.c.text_muted }));
+        if active {
+            pill = pill.shadow(1.0, 2.0, Color::BLACK.alpha(0.05));
+        }
         if !disabled {
             pill = pill.hover_fill(if active { k.c.text_base } else { k.c.layer_02 }).on_press(move |s: &mut ShellState| {
                 s.plugins_provider_filter = provider_value.clone();
@@ -6939,10 +6954,11 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
             }
             for marketplace_path in sections {
                 let rows: Vec<&state::PluginCatalogRow> = visible.iter().copied().filter(|row| row.marketplace_path == marketplace_path).collect();
-                let title = rows.first().map(|row| row.marketplace_name.clone()).unwrap_or_else(|| "Unknown marketplace".into());
+                let title = rows.first().map(|row| plugin_library_section_title(&row.marketplace_name)).unwrap_or_else(|| "Unknown".into());
                 let mut section = col().key(format!("plugin-section-{marketplace_path}")).w_full();
                 section = section.child(text(title).font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0).pb(4.0).pt(8.0));
-                for pair in rows.chunks(2) {
+                let columns = if win_w < 640.0 { 1 } else { 2 };
+                for pair in rows.chunks(columns) {
                     let mut line = row().key(format!("plugin-section-row-{}", pair[0].id)).w_full();
                     for item in pair {
                         line = line.child(el().key(format!("plugin-cell-{}", item.id)).grow(1.0).min_w(0.0).child(plugin_library_row(
@@ -6954,7 +6970,7 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
                             k,
                         )));
                     }
-                    if pair.len() == 1 {
+                    if columns == 2 && pair.len() == 1 {
                         line = line.child(el().key(format!("plugin-cell-spacer-{}", pair[0].id)).grow(1.0));
                     }
                     section = section.child(line);
@@ -6977,7 +6993,8 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
         } else {
             let mut section = col().key("skills-section").w_full();
             section = section.child(text("Skills").font(rune::TextStyle::new(15.0, 600.0)).color(k.c.text_base).px(12.0).pb(4.0).pt(8.0));
-            for pair in visible.chunks(2) {
+            let columns = if win_w < 640.0 { 1 } else { 2 };
+            for pair in visible.chunks(columns) {
                 let mut line = row().key(format!("skill-section-row-{}", pair[0].path)).w_full();
                 for item in pair {
                     line = line.child(el().key(format!("skill-cell-{}", item.path)).grow(1.0).min_w(0.0).child(plugin_library_row(
@@ -6989,7 +7006,7 @@ fn plugins_surface(s: &ShellState, k: &Kit) -> El {
                         k,
                     )));
                 }
-                if pair.len() == 1 {
+                if columns == 2 && pair.len() == 1 {
                     line = line.child(el().key(format!("skill-cell-spacer-{}", pair[0].path)).grow(1.0));
                 }
                 section = section.child(line);
@@ -13436,7 +13453,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
             "codereview" => codereview_surface(s, &k),
             "automations" => automations_surface(s, s.dark_theme, &k),
             "hubs" => hubs_surface(s.dark_theme, &k),
-            "plugins" => plugins_surface(s, &k),
+            "plugins" => plugins_surface(s, &k, win_w),
             "design" => design_surface(s, s.dark_theme, &k),
             "synbot" => synbot_surface(s, &k),
             "settings" => settings_surface(s, &k),
