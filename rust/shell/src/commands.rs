@@ -1848,10 +1848,6 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             s.plugin_capabilities.clone(),
             s.plugin_server_cwd.clone(),
         ));
-        if s.plugins_tab != "mods" {
-            s.plugins_loading = true;
-            s.plugins_error.clear();
-        }
     });
     let Ok((selected_provider, preferred_provider, tab, mut cwd, thread_id, disabled, cached_capabilities, plugin_server_cwd)) = rx.recv() else {
         return;
@@ -1973,6 +1969,14 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
         });
         return;
     }
+
+    let loading_tab = tab.clone();
+    handle.update(move |s, _tx| {
+        if loading_tab != "mods" {
+            s.plugins_loading = true;
+            s.plugins_error.clear();
+        }
+    });
 
     let mut payload = json!({
         "provider": effective_provider,

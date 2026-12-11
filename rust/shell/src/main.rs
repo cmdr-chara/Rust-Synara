@@ -14141,6 +14141,9 @@ fn main() {
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
         .on_focus(|s: &mut ShellState, focused, _tx| {
             s.window_focused = focused;
+            if focused && s.surface == "plugins" && s.plugins_tab != "mods" {
+                crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
+            }
         })
         .on_key_capture(app_keys);
     #[cfg(target_os = "windows")]
