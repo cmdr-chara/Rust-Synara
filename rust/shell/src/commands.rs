@@ -2600,19 +2600,144 @@ fn current_terminal_key(handle: &AppHandle<ShellState>) -> (String, String) {
     (tid, "main".to_string())
 }
 
+fn non_empty_path(value: &str) -> Option<String> {
+    if value.is_empty() { None } else { Some(value.to_string()) }
+}
+
+fn is_likely_windows_workspace_root(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\')))
+        || value.starts_with("\\\\")
+        || value.starts_with("//")
+}
+
+fn normalize_workspace_root_for_comparison(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let forward = trimmed.replace('\\', "/");
+    let bytes = forward.as_bytes();
+    let drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2..].iter().all(|byte| *byte == b'/');
+    if drive_root {
+        let root = format!("{}/", &forward[..2]);
+        return if is_likely_windows_workspace_root(trimmed) { root.to_lowercase() } else { root };
+    }
+
+    let prefix_len = if forward.starts_with("//") {
+        2
+    } else if forward.starts_with('/') {
+        1
+    } else {
+        0
+    };
+    let collapsed = forward[prefix_len..]
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut normalized = if prefix_len > 0 {
+        format!("{}{}", &forward[..prefix_len], collapsed)
+    } else {
+        collapsed
+    };
+    if normalized.is_empty() && prefix_len > 0 {
+        normalized = forward[..prefix_len].to_string();
+    }
+    if cfg!(target_os = "macos") {
+        for private_prefix in ["/private/var/", "/private/tmp/"] {
+            if normalized.starts_with(private_prefix) {
+                normalized = normalized["/private".len()..].to_string();
+                break;
+            }
+        }
+    }
+    if is_likely_windows_workspace_root(trimmed) { normalized.to_lowercase() } else { normalized }
+}
+
+fn workspace_root_within(candidate: &str, ancestor_root: &str) -> bool {
+    let candidate = normalize_workspace_root_for_comparison(candidate);
+    let ancestor = normalize_workspace_root_for_comparison(ancestor_root);
+    if candidate.is_empty() || ancestor.is_empty() {
+        return false;
+    }
+    if candidate == ancestor {
+        return true;
+    }
+    let prefix = if ancestor.ends_with('/') { ancestor } else { format!("{ancestor}/") };
+    candidate.starts_with(&prefix)
+}
+
+/// Upstream `resolveThreadWorkspaceCwd`: runtime operations target the materialized
+/// worktree when present, preserving an imported nested cwd only when it remains inside it.
+fn resolve_thread_workspace_cwd(
+    project_cwd: &str,
+    env_mode: &str,
+    worktree_path: &str,
+    working_directory: &str,
+) -> Option<String> {
+    let project_cwd = non_empty_path(project_cwd);
+    let worktree_path = non_empty_path(worktree_path);
+    let working_directory = non_empty_path(working_directory);
+    if worktree_path.is_some() || env_mode == "worktree" {
+        if let (Some(worktree), Some(working)) = (worktree_path.as_ref(), working_directory.as_ref()) {
+            let has_parent_segment = working.replace('\\', "/").split('/').any(|part| part == "..");
+            if !has_parent_segment && workspace_root_within(working, worktree) {
+                return Some(working.clone());
+            }
+        }
+        return worktree_path;
+    }
+    working_directory.or(project_cwd)
+}
+
+fn terminal_workspace_cwd(s: &ShellState) -> Option<String> {
+    if let Some(selected) = s.selected_thread.as_deref() {
+        if let Some(thread) = s.threads.iter().find(|thread| thread.id == selected) {
+            let project_cwd = s
+                .projects
+                .iter()
+                .find(|project| project.id == thread.project_id)
+                .map(|project| project.root.as_str())
+                .unwrap_or("");
+            return resolve_thread_workspace_cwd(
+                project_cwd,
+                &thread.env_mode,
+                &thread.worktree_path,
+                &thread.working_directory,
+            );
+        }
+    }
+    s.projects
+        .first()
+        .and_then(|project| non_empty_path(&project.root))
+        .or_else(|| Some(std::env::temp_dir().to_string_lossy().into_owned()))
+}
+
 fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let (tid, term) = current_terminal_key(handle);
     let cwd = {
         let (tx, rx) = channel();
         handle.update(move |s, _tx| {
-            let cwd = s
-                .projects
-                .first()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "/tmp".to_string());
-            let _ = tx.send(cwd);
+            let _ = tx.send(terminal_workspace_cwd(s));
         });
-        rx.recv().unwrap_or_else(|_| "/tmp".to_string())
+        rx.recv().ok().flatten()
+    };
+    let Some(cwd) = cwd else {
+        handle.update(move |s, _tx| {
+            push_error_toast(
+                s,
+                "Path unavailable",
+                "This thread does not have a workspace path to open.",
+            );
+        });
+        return;
     };
     let result = client.call(
         "terminal.open",
@@ -3704,6 +3829,95 @@ fn pair_flow(client: &Arc<Client>, handle: &AppHandle<ShellState>, cancel_first:
             }
         }
     });
+}
+
+#[cfg(test)]
+mod terminal_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_root_containment_matches_upstream() {
+        assert!(workspace_root_within("/Users/dev/app", "/Users/dev/app"));
+        assert!(workspace_root_within("/Users/dev/app/apps/web/", "/Users/dev/app/"));
+        assert!(!workspace_root_within("/Users/dev/app-extra", "/Users/dev/app"));
+        assert!(!workspace_root_within("/Users/dev", "/Users/dev/app"));
+        assert!(!workspace_root_within("", "/Users/dev/app"));
+        assert!(!workspace_root_within("/Users/dev/app", ""));
+
+        assert_eq!(normalize_workspace_root_for_comparison("C:\\"), "c:/");
+        assert_eq!(normalize_workspace_root_for_comparison("C:"), "c:");
+        assert_ne!(
+            normalize_workspace_root_for_comparison("C:"),
+            normalize_workspace_root_for_comparison("C:\\"),
+        );
+        assert!(workspace_root_within("C:\\repo", "C:\\"));
+    }
+
+    #[test]
+    fn thread_workspace_cwd_matches_upstream_environment_rules() {
+        assert_eq!(
+            resolve_thread_workspace_cwd("/repo", "local", "", "").as_deref(),
+            Some("/repo"),
+        );
+        assert_eq!(
+            resolve_thread_workspace_cwd("/repo", "worktree", "", ""),
+            None,
+        );
+        assert_eq!(
+            resolve_thread_workspace_cwd("/repo", "worktree", "/repo/.worktrees/feature-a", "")
+                .as_deref(),
+            Some("/repo/.worktrees/feature-a"),
+        );
+        assert_eq!(
+            resolve_thread_workspace_cwd(
+                "/repo/apps/api",
+                "worktree",
+                "/worktrees/feature-a",
+                "/worktrees/feature-a/apps/api/src",
+            )
+            .as_deref(),
+            Some("/worktrees/feature-a/apps/api/src"),
+        );
+        assert_eq!(
+            resolve_thread_workspace_cwd(
+                "",
+                "worktree",
+                "C:\\worktrees\\feature-a",
+                "C:\\worktrees\\feature-a\\apps\\api",
+            )
+            .as_deref(),
+            Some("C:\\worktrees\\feature-a\\apps\\api"),
+        );
+    }
+
+    #[test]
+    fn thread_workspace_cwd_rejects_stale_or_escaping_imported_cwd() {
+        for working in [
+            "/repo/apps/api",
+            "/worktrees/feature-ab/apps/api",
+            "/worktrees/feature-a/../other",
+        ] {
+            assert_eq!(
+                resolve_thread_workspace_cwd("", "worktree", "/worktrees/feature-a", working)
+                    .as_deref(),
+                Some("/worktrees/feature-a"),
+                "working directory {working} must not escape the materialized worktree",
+            );
+        }
+        assert_eq!(
+            resolve_thread_workspace_cwd("", "worktree", "", "/previous/worktree/apps/api"),
+            None,
+        );
+    }
+
+    #[test]
+    fn materialized_worktree_path_is_authoritative_over_local_mode() {
+        assert_eq!(
+            resolve_thread_workspace_cwd("/repo", "local", "/repo/.worktrees/feature-a", "")
+                .as_deref(),
+            Some("/repo/.worktrees/feature-a"),
+        );
+    }
 }
 
 #[cfg(test)]
