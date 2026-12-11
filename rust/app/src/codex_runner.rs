@@ -1201,59 +1201,12 @@ pub fn parse_codex_models_response(response: &Value) -> Vec<Value> {
     models
 }
 
-fn codex_app_server_request(
-    cwd: &str,
-    method: &str,
-    params: &Value,
-    instance_id: Option<&str>,
-) -> Result<Value, WsErr> {
-    let (mut child, mut stdin, rx) = spawn_codex_app_server_io(cwd, instance_id)?;
-    if let Err(error) = initialize_discovery_app_server(&mut stdin, &rx) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
-    write_json_line(
-        &mut stdin,
-        &json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
-    )?;
-    let deadline = std::time::Duration::from_secs(20);
-    let started = std::time::Instant::now();
-    let mut response = None;
-    let mut stdout_closed = false;
-    while started.elapsed() < deadline && response.is_none() {
-        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(value) if value.get("id").and_then(Value::as_i64) == Some(2) => {
-                response = Some(value);
-            }
-            Ok(_) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                stdout_closed = true;
-                break;
-            }
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let response = response.ok_or_else(|| {
-        if stdout_closed {
-            err(format!("codex app-server exited before {method} completed"))
-        } else {
-            err(format!("codex {method} timed out"))
-        }
-    })?;
-    if let Some(error) = response.get("error") {
-        return Err(err(format!("codex {method} failed: {error}")));
-    }
-    Ok(response)
-}
-
 /// Discover the account-aware Codex catalog through the official app-server.
-/// The process is temporary and is killed after `model/list`; no credential
-/// file is opened or copied by Synara.
+/// Like upstream, `model/list` uses the warm cwd/account-scoped discovery
+/// session when no active turn session is available; no credential file is
+/// opened or copied by Synara.
 pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
-    let response = codex_app_server_request(cwd, "model/list", &json!({}), None)?;
+    let response = codex_discovery_app_server_request(cwd, "model/list", &json!({}), None)?;
     Ok(parse_codex_models_response(
         response.get("result").unwrap_or(&Value::Null),
     ))
@@ -2879,6 +2832,8 @@ for line in sys.stdin:
     rid = msg.get("id")
     if method == "initialize" and rid is not None:
         emit({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "fake"}})
+    elif method == "model/list" and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"data": []}})
     elif method == "plugin/list" and rid is not None:
         with open(CAPTURE, "w", encoding="utf-8") as fh:
             json.dump(msg.get("params", {}), fh)
@@ -2980,6 +2935,7 @@ for line in sys.stdin:
         unsafe {
             std::env::set_var("SYNARA_CODEX_CLI", &launcher);
         }
+        let models_result = super::discover_models(&work.to_string_lossy());
         let result = super::discover_plugins(&work.to_string_lossy(), None, None, true, true);
         let detail_result = super::read_plugin_detail(
             &work.to_string_lossy(),
@@ -3037,6 +2993,7 @@ for line in sys.stdin:
             .map(str::to_string)
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(pids.len(), 1, "discovery methods reuse one app-server");
+        assert!(models_result.expect("model/list should complete").is_empty());
         assert_eq!(result["source"], "codex-app-server");
         assert_eq!(
             result["marketplaces"][0]["plugins"][0]["interface"]["logo"],
