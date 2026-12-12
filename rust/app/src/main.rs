@@ -307,6 +307,7 @@ async fn main() {
         if let Err(error) = server_keybindings::sync_defaults_on_startup() {
             eprintln!("keybindings startup sync failed: {}", error.0);
         }
+        server_keybindings::start_watcher();
         if let Err(error) = journal_validation::validate_state_journal() {
             eprintln!(
                 "orchestration journal validation failed: {error} — refusing to serve a divergent projection as healthy"

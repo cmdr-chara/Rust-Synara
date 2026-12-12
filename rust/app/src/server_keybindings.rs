@@ -4,9 +4,11 @@
 
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use crate::todo::{WsErr, state_dir};
 use keybindingrules_rs::port as kb;
+use tokio::sync::broadcast;
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("KEYBINDINGS"))
@@ -119,6 +121,43 @@ const STATIC_COMMANDS: &[&str] = &[
 
 const DEFAULT_RULES_JSON: &str = include_str!("default_keybindings.json");
 
+static KEYBINDING_CHANGES: LazyLock<broadcast::Sender<()>> = LazyLock::new(|| {
+    let (tx, _) = broadcast::channel(16);
+    tx
+});
+static KEYBINDING_WATCHER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn subscribe_changes() -> broadcast::Receiver<()> {
+    KEYBINDING_CHANGES.subscribe()
+}
+
+fn notify_changed() {
+    let _ = KEYBINDING_CHANGES.send(());
+}
+
+/// Poll the keybindings file as the native backend's filesystem watcher.
+/// Polling intentionally mirrors the other compatibility streams in this
+/// backend; editors that replace the file atomically are still observed
+/// because content, not metadata, is compared.
+pub fn start_watcher() {
+    if KEYBINDING_WATCHER_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let path = rules_path();
+        let mut last = std::fs::read(&path).ok();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let current = std::fs::read(&path).ok();
+            if current != last {
+                last = current;
+                notify_changed();
+            }
+        }
+    });
+}
+
 fn rules_path() -> PathBuf {
     PathBuf::from(state_dir()).join("keybindings.json")
 }
@@ -144,10 +183,14 @@ fn save_rules(rules: &[Value]) -> Result<(), WsErr> {
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, format!("{text}\n"))
         .map_err(|e| err(format!("cannot write keybindings.json: {e}")))?;
-    std::fs::rename(&temporary, &path).map_err(|e| {
+    let result = std::fs::rename(&temporary, &path).map_err(|e| {
         let _ = std::fs::remove_file(&temporary);
         err(format!("cannot replace keybindings.json: {e}"))
-    })
+    });
+    if result.is_ok() {
+        notify_changed();
+    }
+    result
 }
 
 fn valid_command(command: &str) -> bool {

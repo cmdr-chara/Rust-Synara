@@ -1764,29 +1764,56 @@ async fn intercept_todo(
     }
     if tag == "server.subscribeConfig" {
         let mut rx = crate::server_settings::changes();
+        let mut keybindings_rx = crate::server_keybindings::subscribe_changes();
         let tx = native_tx.clone();
         let rid = request_id.clone();
         let task = tokio::spawn(async move {
+            let send_event = |event: serde_json::Value| -> bool {
+                let chunk =
+                    serde_json::json!({"_tag": "Chunk", "requestId": rid, "values": [event]});
+                tx.send(ClientMessage::Text(chunk.to_string().into()))
+                    .is_ok()
+            };
             let event = serde_json::json!({
                 "type": "snapshot",
                 "config": crate::server_lifecycle::get_config(),
             });
-            let chunk = serde_json::json!({"_tag": "Chunk", "requestId": rid, "values": [event]});
-            if tx
-                .send(ClientMessage::Text(chunk.to_string().into()))
-                .is_err()
-            {
+            if !send_event(event) {
                 return;
             }
-            while let Ok(settings) = rx.recv().await {
-                let event = serde_json::json!({"type": "settingsUpdated", "payload": {"settings": settings}});
-                let chunk =
-                    serde_json::json!({"_tag": "Chunk", "requestId": rid, "values": [event]});
-                if tx
-                    .send(ClientMessage::Text(chunk.to_string().into()))
-                    .is_err()
-                {
-                    return;
+            loop {
+                tokio::select! {
+                    settings = rx.recv() => {
+                        match settings {
+                            Ok(settings) => {
+                                let event = serde_json::json!({"type": "settingsUpdated", "payload": {"settings": settings}});
+                                if !send_event(event) {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
+                    changed = keybindings_rx.recv() => {
+                        match changed {
+                            Ok(()) => {
+                                let state = crate::server_keybindings::config_state();
+                                let issues = state.get("issues").cloned().unwrap_or_else(|| serde_json::json!([]));
+                                // Upstream emits only invalidation metadata here; clients refetch
+                                // server.getConfig rather than trusting a partial keybindings payload.
+                                let event = serde_json::json!({
+                                    "type": "configUpdated",
+                                    "payload": {"issues": issues, "providers": []},
+                                });
+                                if !send_event(event) {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
                 }
             }
         });

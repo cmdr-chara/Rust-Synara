@@ -64,6 +64,24 @@ pub fn start(handle: AppHandle<ShellState>) {
                 });
             }
             {
+                // server.subscribeConfig invalidates the server config when the
+                // keybindings file changes upstream. The command queue owns the
+                // refetch so external edits become active without a restart.
+                let stream_client = client.clone();
+                std::thread::spawn(move || {
+                    stream_client.call_stream("server.subscribeConfig", json!({}), move |values| {
+                        if values.iter().any(|event| {
+                            event.get("type").and_then(serde_json::Value::as_str)
+                                == Some("configUpdated")
+                        }) {
+                            crate::commands::send(
+                                crate::commands::ShellCommand::RefreshKeybindings,
+                            );
+                        }
+                    });
+                });
+            }
+            {
                 // Model catalog for the picker (upstream provider.listModels per driver).
                 let mut options = Vec::new();
                 let mut failed: Vec<&str> = Vec::new();
