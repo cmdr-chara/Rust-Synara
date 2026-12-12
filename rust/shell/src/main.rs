@@ -240,11 +240,7 @@ fn set_backdrop_intensity(s: &mut ShellState, value: f64, persist: bool) {
 }
 
 fn save_appearance_settings(s: &ShellState) {
-    let mut object = std::fs::read_to_string(appearance_settings_path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
+    let mut object = read_settings_file_object();
     object.insert(
         "uiDensity".to_string(),
         serde_json::json!(["compact", "comfortable", "spacious"][s.appearance_density.min(2)]),
@@ -277,18 +273,13 @@ fn save_appearance_settings(s: &ShellState) {
             &s.terminal_font_family_input.text,
         )),
     );
-    let path = appearance_settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) {
-        let _ = std::fs::write(path, format!("{text}\n"));
-    }
+    write_settings_file_object(object);
 }
 
 fn apply_startup_appearance(s: &mut ShellState) {
     let (density, chat_width, backdrop, intensity, terminal_font_size, terminal_font_family) =
         load_appearance_settings();
+    s.settings_toggles = load_settings_toggles();
     s.appearance_density = density;
     s.appearance_chat_width = chat_width;
     s.appearance_bg_style = backdrop;
@@ -386,6 +377,83 @@ fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
     {
         labels.push("Terminal font");
     }
+    let default_toggles = default_layout_toggles();
+    let toggle_changed = |keys: &[&str]| {
+        keys.iter().any(|key| {
+            s.settings_toggles.get(*key).copied().unwrap_or(false)
+                != default_toggles.get(*key).copied().unwrap_or(false)
+        })
+    };
+    for (key, label) in [
+        ("translucent-sidebar", "Translucent sidebar"),
+        ("env-open-default", "Environment panel"),
+        ("env-subagents", "Environment subagents"),
+        ("env-usage", "Environment usage"),
+        ("env-repository", "Environment repository"),
+        ("env-pull-request", "Environment pull request"),
+        ("env-editor", "Environment editor"),
+        ("env-actions", "Environment actions"),
+        ("env-recap", "Environment recap"),
+        ("env-pinned-messages", "Environment pinned messages"),
+        ("env-project-instructions", "Environment project instructions"),
+        ("env-notepad", "Environment notepad"),
+        ("topbar-thread-tabs", "Thread tabs"),
+        ("topbar-handoff", "Header handoff"),
+        ("topbar-project-actions", "Header actions"),
+        ("chats-move-top", "Move sent messages to top"),
+        ("layout-working-top", "Working and unread on top"),
+        ("layout-sect-chats", "Chats section"),
+        ("layout-sect-hubs", "Hubs section"),
+        ("layout-sect-automation", "Automation runs"),
+        ("notif-toast", "Activity toasts"),
+        ("notif-desktop", "Desktop notifications"),
+        ("notif-subagents", "Wait for subagents"),
+        ("chats-stream", "Assistant output"),
+        ("chats-fold", "Fold finished turns"),
+        ("chats-effort-slider", "Effort slider"),
+        ("chats-effort-bars", "Effort display"),
+        ("chats-suggestions", "Show suggestions"),
+        ("usage-rate-warnings", "Rate limit warnings"),
+        ("trail-sound", "Message trail sound"),
+        ("appsnap-sound", "AppSnap capture sound"),
+        ("computer-preview", "Computer preview"),
+        ("chats-diff-wrap", "Diff line wrapping"),
+        ("chats-pr-colors", "Pull request diff colors"),
+        ("chats-fork-upstreams", "Include fork upstreams"),
+        ("chats-confirm-delete", "Delete confirmation"),
+        ("chats-confirm-archive", "Archive confirmation"),
+        ("chats-confirm-terminal", "Terminal close confirmation"),
+        ("models-attribution", "Add Synara attribution"),
+        ("usage-popovers", "Usage popovers"),
+        ("usage-details-default", "Usage details"),
+        ("usage-banked-resets", "Banked reset credits"),
+        ("usage-credits-totals", "Usage credits and totals"),
+        ("usage-sidebar-bottom", "Sidebar usage"),
+        ("wt-delete-on-archive", "Delete worktree on archive"),
+        ("wt-shared-checkout", "Shared local checkout"),
+        ("archive-auto", "Archive completed threads"),
+        ("privacy-error-reports", "Share error reports"),
+        ("privacy-usage-stats", "Share usage statistics"),
+        ("system-ui-font", "Use system UI font"),
+        ("font-smoothing", "Font smoothing"),
+    ] {
+        if toggle_changed(&[key]) {
+            labels.push(label);
+        }
+    }
+    if toggle_changed(&[
+        "usage-side-codex",
+        "usage-side-claude",
+        "usage-side-cursor",
+        "usage-side-antigravity",
+        "usage-side-grok",
+        "usage-side-droid",
+        "usage-side-opencode",
+        "usage-side-pi",
+        "usage-side-devin",
+    ]) {
+        labels.push("Sidebar usage accounts");
+    }
     if !s.disabled_providers.is_empty() {
         labels.push("Provider activity");
     }
@@ -403,6 +471,7 @@ fn apply_default_settings_state(s: &mut ShellState) {
     s.terminal_font_size_input = TextEdit::new(crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE.to_string());
     s.terminal_font_family_input = TextEdit::default();
     s.disabled_providers.clear();
+    s.settings_toggles = default_layout_toggles();
     s.keybindings_file_error.clear();
     s.settings_restore_confirm = false;
     s.settings_restore_focus_pending = false;
@@ -413,6 +482,7 @@ fn restore_default_settings(s: &mut ShellState) {
     apply_default_settings_state(s);
     save_theme_mode("system");
     save_appearance_settings(s);
+    save_settings_toggles(&s.settings_toggles);
     if had_disabled_providers {
         save_disabled_providers(&s.disabled_providers);
     }
@@ -433,6 +503,23 @@ pub(crate) fn save_disabled_providers(list: &[String]) {
     if let Ok(t) = serde_json::to_string(list) {
         let _ = std::fs::write(disabled_providers_path(), t);
     }
+}
+
+fn provider_enabled(s: &ShellState, provider: &str) -> bool {
+    !s.disabled_providers.iter().any(|disabled| disabled == provider)
+}
+
+fn toggle_provider_in_disabled_list(disabled: &mut Vec<String>, provider: &str) {
+    if disabled.iter().any(|entry| entry == provider) {
+        disabled.retain(|entry| entry != provider);
+    } else {
+        disabled.push(provider.to_string());
+    }
+}
+
+fn toggle_provider_enabled(s: &mut ShellState, provider: &str) {
+    toggle_provider_in_disabled_list(&mut s.disabled_providers, provider);
+    save_disabled_providers(&s.disabled_providers);
 }
 
 pub(crate) fn mark_onboarding_seen() {
@@ -8392,29 +8479,292 @@ fn wrap_vibrant_sidebar(key: &str, w: f32, dark: bool, corners: [f32; 4], inner:
 }
 
 fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
-    // upstream defaults visible in the Layout reference capture.
+    // Local UI settings mirror the defaults in apps/web/src/appSettings.ts where
+    // an upstream counterpart exists; a few rows are Rune-only and use the same
+    // persistence path so they stop resetting on every launch.
     let mut m = std::collections::HashMap::new();
     for (k, v) in [
         ("translucent-sidebar", true),
-        ("env-open-default", true),
-        ("env-subagents", true), ("env-usage", true),
-        ("env-repository", true), ("env-pull-request", true),
-        ("env-editor", true), ("env-actions", true),
-        ("env-recap", true), ("env-pinned-messages", true),
-        ("env-project-instructions", true), ("env-notepad", false),
-        ("topbar-thread-tabs", true), ("topbar-handoff", true), ("topbar-project-actions", true),
-        // upstream chats defaults: streaming, effort controls and suggestions ship on.
-        ("chats-effort-slider", true), ("chats-effort-bars", true),
-        ("chats-stream", true), ("chats-suggestions", true),
-        ("chats-fold", false), ("chats-move-top", true),
-        ("chats-confirm-archive", true), ("chats-confirm-delete", true), ("chats-confirm-terminal", true),
-        ("chats-diff-wrap", false), ("chats-pr-colors", true), ("chats-fork-upstreams", true),
-        ("notif-desktop", true), ("notif-toast", true), ("notif-subagents", true),
-        ("notif-appsnap-sound", true),
+        ("env-open-default", false),
+        ("env-subagents", true),
+        ("env-usage", true),
+        ("env-repository", true),
+        ("env-pull-request", true),
+        ("env-editor", true),
+        ("env-actions", true),
+        ("env-recap", true),
+        ("env-pinned-messages", true),
+        ("env-project-instructions", false),
+        ("env-notepad", false),
+        ("topbar-thread-tabs", true),
+        ("topbar-handoff", true),
+        ("topbar-project-actions", true),
+        ("chats-effort-slider", true),
+        ("chats-effort-bars", true),
+        ("chats-stream", true),
+        ("chats-suggestions", true),
+        ("chats-fold", true),
+        ("chats-move-top", true),
+        ("chats-confirm-archive", false),
+        ("chats-confirm-delete", true),
+        ("chats-confirm-terminal", true),
+        ("chats-diff-wrap", false),
+        ("chats-pr-colors", true),
+        ("chats-fork-upstreams", false),
+        ("notif-desktop", true),
+        ("notif-toast", true),
+        ("notif-subagents", true),
+        ("archive-auto", false),
+        ("usage-side-codex", true),
+        ("usage-side-claude", true),
+        ("usage-side-cursor", false),
+        ("usage-side-antigravity", false),
+        ("usage-side-grok", false),
+        ("usage-side-droid", false),
+        ("usage-side-opencode", false),
+        ("usage-side-pi", false),
+        ("usage-side-devin", false),
+        ("usage-popovers", false),
+        ("usage-details-default", false),
+        ("usage-banked-resets", true),
+        ("usage-credits-totals", true),
+        ("usage-sidebar-bottom", false),
+        ("usage-rate-warnings", true),
+        ("layout-working-top", true),
+        ("layout-sect-chats", true),
+        ("layout-sect-hubs", true),
+        ("layout-sect-automation", true),
+        ("computer-preview", true),
+        ("appsnap-sound", true),
+        ("models-attribution", true),
+        ("privacy-error-reports", false),
+        ("privacy-usage-stats", false),
+        ("wt-delete-on-archive", false),
+        ("wt-shared-checkout", false),
+        ("trail-sound", false),
+        ("system-ui-font", false),
+        ("font-smoothing", cfg!(target_os = "macos")),
     ] {
         m.insert(k.to_string(), v);
     }
     m
+}
+
+fn settings_toggle_persisted_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "translucent-sidebar" => "translucentSidebar",
+        "env-open-default" => "environmentPanelDefaultOpen",
+        "env-subagents" => "showEnvironmentSubagents",
+        "env-usage" => "showEnvironmentUsage",
+        "env-repository" => "showEnvironmentRepository",
+        "env-pull-request" => "showEnvironmentPullRequest",
+        "env-editor" => "showEnvironmentEditor",
+        "env-actions" => "showEnvironmentActions",
+        "env-recap" => "showEnvironmentRecap",
+        "env-pinned-messages" => "showEnvironmentPinned",
+        "env-project-instructions" => "showEnvironmentInstructions",
+        "env-notepad" => "showEnvironmentNotepad",
+        "topbar-thread-tabs" => "showOpenThreadTabs",
+        "topbar-handoff" => "showHeaderHandoff",
+        "topbar-project-actions" => "showHeaderActions",
+        "chats-effort-slider" => "composerEffortSlider",
+        "chats-effort-bars" => "composerEffortBars",
+        "chats-stream" => "enableAssistantStreaming",
+        "chats-suggestions" => "showComposerSuggestions",
+        "chats-fold" => "collapseFinishedTurns",
+        "chats-move-top" => "anchorSentMessagesToTop",
+        "chats-confirm-archive" => "confirmThreadArchive",
+        "chats-confirm-delete" => "confirmThreadDelete",
+        "chats-confirm-terminal" => "confirmTerminalTabClose",
+        "chats-diff-wrap" => "diffWordWrap",
+        "chats-pr-colors" => "showPullRequestDiffColors",
+        "chats-fork-upstreams" => "githubInboxIncludeUpstreams",
+        "notif-desktop" => "enableSystemTaskCompletionNotifications",
+        "notif-toast" => "enableTaskCompletionToasts",
+        "notif-subagents" => "notifyAfterSubagentsFinish",
+        "archive-auto" => "archiveCompletedThreads",
+        "usage-side-codex" => "railUsageShowCodex",
+        "usage-side-claude" => "railUsageShowClaude",
+        "usage-side-cursor" => "railUsageShowCursor",
+        "usage-side-antigravity" => "railUsageShowAntigravity",
+        "usage-side-grok" => "railUsageShowGrok",
+        "usage-side-droid" => "railUsageShowDroid",
+        "usage-side-opencode" => "railUsageShowOpenCode",
+        "usage-side-pi" => "railUsageShowPi",
+        "usage-side-devin" => "railUsageShowDevin",
+        "usage-popovers" => "usagePopoversEnabled",
+        "usage-details-default" => "usageDetailsDefaultOpen",
+        "usage-banked-resets" => "usagePopoverShowResetCredits",
+        "usage-credits-totals" => "usagePopoverShowUsageLines",
+        "usage-sidebar-bottom" => "usageSidebarBottom",
+        "usage-rate-warnings" => "showRateLimitWarnings",
+        "layout-working-top" => "sidebarThreadAttentionFirst",
+        "layout-sect-chats" => "showChatsSection",
+        "layout-sect-hubs" => "showGroupsSection",
+        "layout-sect-automation" => "showAutomationRunThreads",
+        "computer-preview" => "autoOpenComputerPane",
+        "appsnap-sound" => "appSnapPlaySound",
+        "models-attribution" => "gitAttributionEnabled",
+        "privacy-error-reports" => "shareErrorReports",
+        "privacy-usage-stats" => "shareUsageStatistics",
+        "wt-delete-on-archive" => "archiveDeletesOrphanedWorktree",
+        "wt-shared-checkout" => "useSharedLocalCheckout",
+        "trail-sound" => "messageTrailSoundEnabled",
+        "system-ui-font" => "systemUiFont",
+        "font-smoothing" => "enableNativeFontSmoothing",
+        _ => return None,
+    })
+}
+
+fn read_settings_file_object() -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(appearance_settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_settings_file_object(object: serde_json::Map<String, serde_json::Value>) {
+    let path = appearance_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(object)) {
+        let _ = std::fs::write(path, format!("{text}\n"));
+    }
+}
+
+fn merge_settings_toggles_from_object(
+    toggles: &mut std::collections::HashMap<String, bool>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) {
+    for key in toggles.clone().keys() {
+        let Some(persisted_key) = settings_toggle_persisted_key(key) else {
+            continue;
+        };
+        if let Some(value) = object.get(persisted_key).and_then(serde_json::Value::as_bool) {
+            toggles.insert(key.clone(), value);
+        }
+    }
+}
+
+fn insert_settings_toggles_into_object(
+    toggles: &std::collections::HashMap<String, bool>,
+    object: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let mut entries = toggles.iter().collect::<Vec<_>>();
+    entries.sort_by_key(|(key, _)| *key);
+    for (key, value) in entries {
+        if let Some(persisted_key) = settings_toggle_persisted_key(key) {
+            object.insert(persisted_key.to_string(), serde_json::json!(value));
+        }
+    }
+}
+
+fn load_settings_toggles() -> std::collections::HashMap<String, bool> {
+    let mut toggles = default_layout_toggles();
+    let object = read_settings_file_object();
+    merge_settings_toggles_from_object(&mut toggles, &object);
+    toggles
+}
+
+fn save_settings_toggles(
+    toggles: &std::collections::HashMap<String, bool>,
+) {
+    let mut object = read_settings_file_object();
+    insert_settings_toggles_into_object(toggles, &mut object);
+    write_settings_file_object(object);
+}
+
+fn toggle_setting_key(s: &mut ShellState, key: &str) {
+    let current = s.settings_toggles.get(key).copied().unwrap_or(false);
+    s.settings_toggles.insert(key.to_string(), !current);
+    save_settings_toggles(&s.settings_toggles);
+}
+
+#[cfg(test)]
+mod settings_toggle_persistence_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_backed_defaults_match_app_settings() {
+        let defaults = default_layout_toggles();
+        assert_eq!(defaults.get("chats-confirm-archive"), Some(&false));
+        assert_eq!(defaults.get("chats-fold"), Some(&true));
+        assert_eq!(defaults.get("env-open-default"), Some(&false));
+        assert_eq!(defaults.get("env-project-instructions"), Some(&false));
+        assert_eq!(defaults.get("chats-fork-upstreams"), Some(&false));
+        assert_eq!(defaults.get("usage-side-codex"), Some(&true));
+        assert_eq!(defaults.get("usage-side-claude"), Some(&true));
+        assert_eq!(defaults.get("usage-side-cursor"), Some(&false));
+        assert_eq!(defaults.get("usage-side-devin"), Some(&false));
+        assert_eq!(defaults.get("usage-banked-resets"), Some(&true));
+        assert_eq!(defaults.get("usage-credits-totals"), Some(&true));
+        assert_eq!(defaults.get("usage-rate-warnings"), Some(&true));
+        assert_eq!(defaults.get("layout-working-top"), Some(&true));
+        assert_eq!(defaults.get("layout-sect-chats"), Some(&true));
+        assert_eq!(defaults.get("layout-sect-hubs"), Some(&true));
+        assert_eq!(defaults.get("layout-sect-automation"), Some(&true));
+    }
+
+    #[test]
+    fn persisted_upstream_keys_override_defaults() {
+        let mut object = serde_json::Map::new();
+        object.insert("confirmThreadArchive".into(), serde_json::json!(true));
+        object.insert("collapseFinishedTurns".into(), serde_json::json!(false));
+        object.insert("environmentPanelDefaultOpen".into(), serde_json::json!(true));
+        object.insert("railUsageShowCodex".into(), serde_json::json!(false));
+        let mut toggles = default_layout_toggles();
+        merge_settings_toggles_from_object(&mut toggles, &object);
+        assert_eq!(toggles.get("chats-confirm-archive"), Some(&true));
+        assert_eq!(toggles.get("chats-fold"), Some(&false));
+        assert_eq!(toggles.get("env-open-default"), Some(&true));
+        assert_eq!(toggles.get("usage-side-codex"), Some(&false));
+        assert_eq!(toggles.get("usage-side-claude"), Some(&true));
+        assert_eq!(toggles.get("chats-confirm-delete"), Some(&true));
+    }
+
+    #[test]
+    fn writing_uses_upstream_keys_and_preserves_unrelated_settings() {
+        let mut toggles = default_layout_toggles();
+        toggles.insert("chats-confirm-archive".into(), true);
+        toggles.insert("chats-fold".into(), false);
+        let mut object = serde_json::Map::new();
+        object.insert("uiDensity".into(), serde_json::json!("compact"));
+        object.insert("unrelatedFutureSetting".into(), serde_json::json!({"keep": true}));
+        insert_settings_toggles_into_object(&toggles, &mut object);
+        assert_eq!(object.get("confirmThreadArchive").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(object.get("collapseFinishedTurns").and_then(serde_json::Value::as_bool), Some(false));
+        assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+        assert!(object.contains_key("unrelatedFutureSetting"));
+        assert!(!object.contains_key("chats-confirm-archive"));
+    }
+
+    #[test]
+    fn provider_switch_toggles_disabled_membership() {
+        let mut disabled = Vec::new();
+        toggle_provider_in_disabled_list(&mut disabled, "codex");
+        assert_eq!(disabled, vec!["codex".to_string()]);
+        toggle_provider_in_disabled_list(&mut disabled, "claudeAgent");
+        assert_eq!(disabled, vec!["codex".to_string(), "claudeAgent".to_string()]);
+        toggle_provider_in_disabled_list(&mut disabled, "codex");
+        assert_eq!(disabled, vec!["claudeAgent".to_string()]);
+    }
+
+    #[test]
+    fn restore_labels_notice_toggle_changes_and_reset_restores_defaults() {
+        let mut s = state::ShellState::default();
+        s.settings_toggles = default_layout_toggles();
+        assert!(!settings_restore_changed_labels(&s).contains(&"Archive confirmation"));
+        assert!(!settings_restore_changed_labels(&s).contains(&"Sidebar usage accounts"));
+        s.settings_toggles.insert("chats-confirm-archive".into(), true);
+        assert!(settings_restore_changed_labels(&s).contains(&"Archive confirmation"));
+        s.settings_toggles.insert("usage-side-codex".into(), false);
+        assert!(settings_restore_changed_labels(&s).contains(&"Sidebar usage accounts"));
+        apply_default_settings_state(&mut s);
+        assert_eq!(s.settings_toggles.get("chats-confirm-archive"), Some(&false));
+        assert_eq!(s.settings_toggles.get("usage-side-codex"), Some(&true));
+    }
 }
 
 fn setting_row_anchor_id(title: &str) -> String {
@@ -9255,8 +9605,7 @@ fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles
         .child(
             rune_kit::Switch::new(on).hide_label()
                 .on_toggle(move |s: &mut ShellState| {
-                    let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
-                    s.settings_toggles.insert(key.to_string(), !cur);
+                    toggle_setting_key(s, key);
                 })
                 .build(k),
         )
@@ -9279,8 +9628,7 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
                 .child(
                     rune_kit::Switch::new(on).hide_label()
                         .on_toggle(move |s: &mut ShellState| {
-                            let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
-                            s.settings_toggles.insert(key.to_string(), !cur);
+                            toggle_setting_key(s, key);
                         })
                         .build(k),
                 ),
@@ -10187,8 +10535,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                             .child(
                                 rune_kit::Switch::new(on).hide_label()
                                     .on_toggle(move |s: &mut ShellState| {
-                                        let cur = s.settings_toggles.get(&kk).copied().unwrap_or(false);
-                                        s.settings_toggles.insert(kk.clone(), !cur);
+                                        toggle_setting_key(s, &kk);
                                     })
                                     .build(k),
                             ),
@@ -10647,18 +10994,18 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
         "providers" => {
             // upstream: all providers listed with icon + name + status caption + toggle + chevron
             let mut listc = col().key("sb-providers").gap(2.0);
-            for (prov, label, key) in [
-                ("codex", "Codex", "prov-tog-codex"),
-                ("claudeAgent", "Claude", "prov-tog-claude"),
-                ("cursor", "Cursor", "prov-tog-cursor"),
-                ("antigravity", "Antigravity", "prov-tog-antigravity"),
-                ("grok", "Grok", "prov-tog-grok"),
-                ("droid", "Droid", "prov-tog-droid"),
-                ("opencode", "OpenCode", "prov-tog-opencode"),
-                ("pi", "Pi", "prov-tog-pi"),
-                ("commandcode", "Command Code", "prov-tog-commandcode"),
-                ("devin", "Devin", "prov-tog-devin"),
-                ("omp", "Oh My Pi", "prov-tog-omp"),
+            for (prov, label) in [
+                ("codex", "Codex"),
+                ("claudeAgent", "Claude"),
+                ("cursor", "Cursor"),
+                ("antigravity", "Antigravity"),
+                ("grok", "Grok"),
+                ("droid", "Droid"),
+                ("opencode", "OpenCode"),
+                ("pi", "Pi"),
+                ("commandcode", "Command Code"),
+                ("devin", "Devin"),
+                ("omp", "Oh My Pi"),
             ] {
                 let failed = s_providers_failed.iter().any(|p| p == prov);
                 let nmodels = s_models.iter().filter(|m| m.provider == prov).count();
@@ -10693,7 +11040,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 } else {
                     "Unavailable".to_string()
                 };
-                let on = prow.map(|r| r.installed || r.update_available).unwrap_or(true) || !failed;
+                let on = provider_enabled(s, prov);
                 listc = listc.child(
                     row().key(setting_row_anchor_id(label))
                         .w_full()
@@ -10728,8 +11075,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .child(
                             rune_kit::Switch::new(on).hide_label()
                                 .on_toggle(move |s: &mut ShellState| {
-                                    let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
-                                    s.settings_toggles.insert(key.to_string(), !cur);
+                                    toggle_provider_enabled(s, prov);
                                 })
                                 .build(k),
                         )
@@ -10828,7 +11174,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             ]))
             .child(set_subhead("Sounds", k))
             .child(set_card("sb-notif-sounds", k, density_scale, vec![
-                set_tog("notif-appsnap-sound", "AppSnap capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
+                set_tog("appsnap-sound", "AppSnap capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
             ]))
             .into(),
         "chats" => col().key("sb-chats")
@@ -11079,8 +11425,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                             .label(label)
                             .hide_label()
                             .on_toggle(move |s: &mut ShellState| {
-                                let cur = s.settings_toggles.get(key).copied().unwrap_or(false);
-                                s.settings_toggles.insert(key.to_string(), !cur);
+                                toggle_setting_key(s, key);
                             })
                             .build(k),
                     )
@@ -11130,8 +11475,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                             .label(*label)
                                             .hide_label()
                                             .on_toggle(move |s: &mut ShellState| {
-                                                let cur = s.settings_toggles.get(kk).copied().unwrap_or(false);
-                                                s.settings_toggles.insert(kk.to_string(), !cur);
+                                                toggle_setting_key(s, kk);
                                             })
                                             .build(k),
                                     ),
