@@ -8361,6 +8361,7 @@ struct SettingsSearchEntry {
     title: &'static str,
     keywords: &'static str,
     description: &'static str,
+    target: Option<&'static str>,
 }
 
 macro_rules! settings_entry {
@@ -8371,6 +8372,20 @@ macro_rules! settings_entry {
             title: $title,
             keywords: $keywords,
             description: $description,
+            target: None,
+        }
+    };
+}
+
+macro_rules! settings_targeted_entry {
+    ($section:literal, $section_label:literal, $title:literal, $keywords:literal, $description:literal, $target:literal) => {
+        SettingsSearchEntry {
+            section: $section,
+            section_label: $section_label,
+            title: $title,
+            keywords: $keywords,
+            description: $description,
+            target: Some($target),
         }
     };
 }
@@ -8416,7 +8431,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("notifications", "Notifications", "Wait for subagents", "background subagents finished alert", "Alert once the agent and all of its background subagents have finished."),
         settings_entry!("notifications", "Notifications", "AppSnap capture sound", "sound shutter appsnap capture", "Play a sound when an AppSnap is captured."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Keyboard shortcuts", "key bindings hotkeys advanced keybindings", "Review keyboard shortcuts."),
-        settings_entry!("shortcuts", "Keyboard shortcuts", "Keybindings", "shortcuts keybindings json file advanced bindings preferred editor", "Open the persisted `keybindings.json` file to edit advanced bindings directly."),
+        settings_targeted_entry!("shortcuts", "Keyboard shortcuts", "Keybindings", "shortcuts keybindings json file advanced bindings preferred editor", "Open the persisted `keybindings.json` file to edit advanced bindings directly.", "setting-keybindings"),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Toggle sidebar", "ctrl b collapse reveal sidebar", "Collapse or reveal the sidebar shell."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Add project", "ctrl shift o open folder project", "Open the Create project dialog to import a local folder."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Search projects and threads", "ctrl k command palette search chats projects", "Open the sidebar search palette from anywhere in the app."),
@@ -8471,6 +8486,13 @@ fn select_settings_section(s: &mut ShellState, section: &str) {
         crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
     } else if s.settings_section == "usage" {
         crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
+    }
+}
+
+fn select_settings_search_result(s: &mut ShellState, tx: &mut rune::Tx, entry: &SettingsSearchEntry) {
+    select_settings_section(s, entry.section);
+    if let Some(target) = entry.target {
+        tx.scroll_key_to(target, 96.0);
     }
 }
 
@@ -8603,14 +8625,12 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                     .color(k.c.text_faint),
             );
         }
-        for (index, entry) in settings_results.iter().enumerate() {
-            let section = entry.section.to_string();
-            let section_for_title = entry.section.to_string();
-            let select_section = move |s: &mut ShellState| {
-                select_settings_section(s, &section);
+        for (index, entry) in settings_results.iter().copied().enumerate() {
+            let select_section = move |s: &mut ShellState, tx: &mut rune::Tx| {
+                select_settings_search_result(s, tx, entry);
             };
-            let select_section_title = move |s: &mut ShellState| {
-                select_settings_section(s, &section_for_title);
+            let select_section_title = move |s: &mut ShellState, tx: &mut rune::Tx| {
+                select_settings_search_result(s, tx, entry);
             };
             nav = nav.child(
                 col().key(format!("settings-search-result-{index}"))
@@ -8628,7 +8648,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                             .hover_fill(k.c.layer_01)
                             .child(rune::icon(settings_section_icon(entry.section), 14.0).color(k.c.text_muted))
                             .child(text(entry.section_label.to_string()).font(type_::LABEL).color(k.c.text_muted))
-                            .on_press(select_section),
+                            .on_press_tx(select_section),
                     )
                     .child(
                         row().key(format!("settings-search-title-{index}"))
@@ -8642,7 +8662,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                             .items_center()
                             .hover_fill(k.c.layer_01)
                             .child(text(entry.title.to_string()).font(type_::LABEL).color(k.c.text_base).truncate())
-                            .on_press(select_section_title),
+                            .on_press_tx(select_section_title),
                     ),
             );
         }
@@ -19484,7 +19504,7 @@ fn main() {
         if s.surface == "settings" && s.settings_search_input.focused {
             if ev.key == rune::Key::Enter {
                 if let Some(entry) = ranked_settings_search_entries(s.settings_search_input.text.trim()).first() {
-                    select_settings_section(s, entry.section);
+                    select_settings_search_result(s, tx, entry);
                 }
                 return true;
             }

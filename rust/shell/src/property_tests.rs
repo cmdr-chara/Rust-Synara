@@ -193,6 +193,55 @@ fn shortcuts_render_keybindings_file_section_with_open_action() {
     );
 }
 
+#[test]
+fn settings_keybindings_search_selection_scrolls_to_upstream_anchor() {
+    let mut baseline_state = crate::state::ShellState::default();
+    baseline_state.dark_theme = true;
+    baseline_state.tour_step = -1;
+    baseline_state.onboarding_step = -1;
+    baseline_state.surface = "settings".into();
+    baseline_state.settings_section = "shortcuts".into();
+    let mut baseline = rune::Runtime::new(baseline_state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    baseline.frame(0.0);
+    let baseline_viewport = baseline.presented("settings-content-scroll").expect("settings viewport").0;
+    let baseline_target = baseline.presented("setting-keybindings").expect("keybindings row").0;
+    assert!(
+        baseline_target[1] > baseline_viewport[1] + baseline_viewport[3],
+        "baseline must begin below the viewport: target {:?}, viewport {:?}",
+        baseline_target,
+        baseline_viewport,
+    );
+
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "settings".into();
+    state.settings_section = "general".into();
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        let entry = crate::settings_search_entries()
+            .iter()
+            .find(|entry| entry.title == "Keybindings")
+            .expect("keybindings search entry");
+        crate::select_settings_search_result(s, tx, entry);
+    });
+    rt.frame(0.0);
+
+    let viewport = rt.presented("settings-content-scroll").expect("settings viewport").0;
+    let target = rt.presented("setting-keybindings").expect("keybindings row").0;
+    let viewport_bottom = viewport[1] + viewport[3];
+    let target_bottom = target[1] + target[3];
+    assert!(
+        target[1] >= viewport[1] && target_bottom <= viewport_bottom,
+        "target must be revealed inside the viewport after the section switch: target {:?}, viewport {:?}",
+        target,
+        viewport,
+    );
+}
+
 /// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
 /// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
 /// mean 127.5 across every 8x8 tile.
