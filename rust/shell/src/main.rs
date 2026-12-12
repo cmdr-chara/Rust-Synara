@@ -623,6 +623,7 @@ mod state {
         pub tasks_view: String,
         pub model_explicit: bool,
         pub settings_section: String,
+        pub settings_search_input: rune::TextEdit,
         pub sidebar_mode: String,
         pub dock_panes: Vec<String>,
         pub dock_active: String,
@@ -1099,6 +1100,7 @@ mod state {
                 tasks_view: "list".to_string(),
                 model_explicit: false,
                 settings_section: "general".into(),
+                settings_search_input: rune::TextEdit::default(),
                 sidebar_mode: "home".into(),
                 dock_panes: Vec::new(),
                 dock_active: String::new(),
@@ -8072,6 +8074,153 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     m
 }
 
+#[derive(Clone, Debug)]
+struct SettingsSearchEntry {
+    section: &'static str,
+    section_label: &'static str,
+    title: &'static str,
+    keywords: &'static str,
+    description: &'static str,
+}
+
+macro_rules! settings_entry {
+    ($section:literal, $section_label:literal, $title:literal, $keywords:literal, $description:literal) => {
+        SettingsSearchEntry {
+            section: $section,
+            section_label: $section_label,
+            title: $title,
+            keywords: $keywords,
+            description: $description,
+        }
+    };
+}
+
+fn settings_search_entries() -> &'static [SettingsSearchEntry] {
+    &[
+        settings_entry!("accounts", "Accounts", "Accounts", "agent sign ins profiles", "Agent sign-ins."),
+        settings_entry!("accounts", "Accounts", "Add account", "sign in agent provider", "Add an agent account."),
+        settings_entry!("general", "General", "Agent and account", "default provider agent codex account", "New chats start on this account until you pick another in the model picker."),
+        settings_entry!("general", "General", "New threads", "default workspace mode draft threads local worktree", "Pick the default workspace mode for newly created draft threads."),
+        settings_entry!("general", "General", "Keep computer awake", "caffeinate sleep prevent sleep power battery agent working", "Keep this computer awake while an agent is working."),
+        settings_entry!("general", "General", "Time format", "clock 12 hour 24 hour system default", "System default follows your browser or OS clock preference."),
+        settings_entry!("general", "General", "Welcome tour", "first run setup feature tour provider selection", "Replay the first-run setup."),
+        settings_entry!("general", "General", "App tour", "activity tasks inbox code review tour", "See where Activity, Tasks, Inbox, and Code review live."),
+        settings_entry!("appearance", "Appearance", "Theme", "dark light system color mode", "Choose the application color theme."),
+        settings_entry!("appearance", "Appearance", "Empty chat background", "ascii background temple gradient off empty chat backdrop", "Choose the artwork behind an empty chat."),
+        settings_entry!("appearance", "Appearance", "Backdrop intensity", "empty chat background opacity strength slider", "Control the strength of the empty-chat backdrop."),
+        settings_entry!("appearance", "Appearance", "UI density", "compact comfortable spacious spacing sidebar composer chat gutters settings", "Control spacing in the sidebar, composer, chat gutters, and settings."),
+        settings_entry!("appearance", "Appearance", "Chat width", "standard wide full chat column tables", "Control how wide the chat column grows."),
+        settings_entry!("appearance", "Appearance", "Base font size", "font size app text ui chat", "Adjust the app text base in pixels."),
+        settings_entry!("appearance", "Appearance", "Terminal font size", "terminal text size monospace", "Set the terminal font size."),
+        settings_entry!("appearance", "Appearance", "Terminal font family", "terminal monospace jetbrains mono font", "Choose the terminal font family."),
+        settings_entry!("appearance", "Appearance", "Font smoothing", "antialiasing crisp text rendering", "Use lighter, crisper text rendering."),
+        settings_entry!("layout", "Layout", "Working and unread on top", "recently active thread order sidebar", "Move working and unread threads above the rest."),
+        settings_entry!("layout", "Layout", "Chats", "standalone chats list sidebar footer", "Show the standalone Chats list in the sidebar footer."),
+        settings_entry!("layout", "Layout", "Hubs", "hubs tab sidebar switcher", "Show the Hubs tab in the sidebar switcher."),
+        settings_entry!("layout", "Layout", "Automation runs", "automation runs threads sidebar", "Show the thread each standalone automation run creates."),
+        settings_entry!("chats", "Chats", "Follow-up behavior", "queue steer active turn ctrl enter", "Choose whether messages sent during an active turn wait in the queue or steer the current run."),
+        settings_entry!("chats", "Chats", "Side chat expiry", "expire side chat idle one hour 24 hours never", "Expire a side chat after it sits idle."),
+        settings_entry!("chats", "Chats", "Max title words", "automatic thread title words rename", "Auto-generated thread titles use at most this many words."),
+        settings_entry!("chats", "Chats", "Enter while dictating", "voice note recording transcribe send enter", "Choose what Enter does while a voice note is recording."),
+        settings_entry!("chats", "Chats", "Assistant output", "token by token streaming output response", "Show token-by-token output while a response is in progress."),
+        settings_entry!("chats", "Chats", "Fold finished turns", "hide finished turn tool calls intermediate messages worked for", "Hide a finished turn's tool calls and intermediate messages."),
+        settings_entry!("chats", "Chats", "Move sent messages to top", "move sent message top conversation follow replies", "Move each sent message to the top of the conversation."),
+        settings_entry!("chats", "Chats", "Show suggestions", "predicted next message composer suggestions tab", "Show a predicted next message in the empty composer."),
+        settings_entry!("chats", "Chats", "Show effort slider in the composer", "reasoning effort slider fast mode model picker", "Show effort as a slider at the bottom of the composer's model picker."),
+        settings_entry!("chats", "Chats", "Show effort bars in the composer", "reasoning effort bars model scroll click", "Show reasoning effort as bars next to the model."),
+        settings_entry!("chats", "Chats", "Confirm thread archive", "ask before archiving thread safety confirmation", "Ask before archiving a thread."),
+        settings_entry!("chats", "Chats", "Confirm thread deletion", "ask before deleting thread chat history safety confirmation", "Ask before deleting a thread and its chat history."),
+        settings_entry!("chats", "Chats", "Confirm terminal tab close", "ask before closing terminal tab clearing history safety confirmation", "Ask before closing a terminal tab and clearing its history."),
+        settings_entry!("notifications", "Notifications", "Activity toasts", "in app toast chat managed terminal agent finishes needs input", "Show an in-app toast when a chat or managed terminal agent finishes or needs input."),
+        settings_entry!("notifications", "Notifications", "Desktop notifications", "os notification background terminal agent finish input", "Show an OS notification when a chat or managed terminal agent finishes or needs input."),
+        settings_entry!("notifications", "Notifications", "Wait for subagents", "background subagents finished alert", "Alert once the agent and all of its background subagents have finished."),
+        settings_entry!("notifications", "Notifications", "AppSnap capture sound", "sound shutter appsnap capture", "Play a sound when an AppSnap is captured."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Keyboard shortcuts", "key bindings hotkeys advanced keybindings", "Review keyboard shortcuts."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Toggle sidebar", "ctrl b collapse reveal sidebar", "Collapse or reveal the sidebar shell."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Add project", "ctrl shift o open folder project", "Open the Create project dialog to import a local folder."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Search projects and threads", "ctrl k command palette search chats projects", "Open the sidebar search palette from anywhere in the app."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "New thread", "ctrl n fresh thread project", "Start a fresh thread in the current project."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "New terminal thread", "ctrl shift t terminal mode", "Create a thread that opens directly into terminal mode."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Close tab", "ctrl w close current thread tab", "Close the current thread tab."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Change model", "ctrl shift m composer model picker", "Open the composer model picker."),
+        settings_entry!("providers", "Providers", "Providers", "coding agents codex claude cursor opencode devin", "Enable and manage coding agents."),
+        settings_entry!("providers", "Providers", "Codex", "openai codex cli agent provider", "Configure Codex."),
+        settings_entry!("providers", "Providers", "Claude", "anthropic claude code cli agent provider", "Configure Claude."),
+        settings_entry!("providers", "Providers", "OpenCode", "opencode cli agent provider", "Configure OpenCode."),
+        settings_entry!("providers", "Providers", "Command Code", "command code cli agent provider", "Configure Command Code."),
+        settings_entry!("models", "Models", "Add Synara attribution", "created with synara pull requests commits attribution", "Add Synara attribution to pull requests and commits."),
+        settings_entry!("usage", "Usage", "Usage popovers", "usage summary provider composer model picker", "Show a usage summary when opening a provider or the composer model picker."),
+        settings_entry!("usage", "Usage", "Show details by default", "usage details default popovers", "Show usage details by default in usage popovers."),
+        settings_entry!("usage", "Usage", "Show banked resets", "banked resets usage quota", "Show banked resets in usage popovers."),
+        settings_entry!("usage", "Usage", "Show credits and token totals", "credits token totals quota usage", "Show credits and token totals in usage popovers."),
+        settings_entry!("usage", "Usage", "Show usage at the bottom of the sidebar", "sidebar bottom quota usage", "Show usage at the bottom of the sidebar."),
+        settings_entry!("usage", "Usage", "Rate limit warnings", "provider close to rate limit warning", "Warn when a provider reports that you are close to a rate limit."),
+        settings_entry!("computer", "Computer use", "Live preview", "desktop control computer preview agent acts", "Show the live preview the first time an agent acts on the desktop."),
+        settings_entry!("appsnap", "AppSnap", "Capture sound", "shutter sound appsnap capture", "Play a sound when an AppSnap is captured."),
+        settings_entry!("worktrees", "Worktrees", "Delete worktree on archive", "archive undo clean worktree delete task stopped", "Remove a clean worktree only if the task has stopped."),
+        settings_entry!("worktrees", "Worktrees", "Use the shared local checkout", "share dependencies build outputs worktrees project", "Share dependencies and build outputs across worktrees of the same project."),
+        settings_entry!("archive", "Archive", "Archive completed threads", "automatically archive threads completed idle week", "Automatically archive threads when their task completes and they have been idle for a week."),
+        settings_entry!("privacy", "Privacy", "Share error reports", "anonymous crash error reports diagnostics", "Send anonymized crash and error reports to help fix bugs."),
+        settings_entry!("privacy", "Privacy", "Share usage statistics", "anonymous product usage statistics analytics", "Send anonymized product usage statistics."),
+    ]
+}
+
+fn ranked_settings_search_entries(query: &str) -> Vec<&'static SettingsSearchEntry> {
+    let normalized = plugin_library_normalize_text(query);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    plugin_library_ranked(settings_search_entries(), &normalized, |entry| {
+        vec![
+            (entry.title, 0),
+            (entry.keywords, 200),
+            (entry.description, 200),
+            (entry.section_label, 400),
+        ]
+    })
+    .into_iter()
+    .take(12)
+    .collect()
+}
+
+fn select_settings_section(s: &mut ShellState, section: &str) {
+    s.settings_section = section.to_string();
+    s.settings_search_input = rune::TextEdit::default();
+    if s.settings_section == "alto" {
+        crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+    } else if s.settings_section == "usage" {
+        crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
+    }
+}
+
+fn settings_section_icon(section: &str) -> &'static rune::Icon {
+    match section {
+        "profile" => &crate::central_icons::CI_USER,
+        "accounts" => &crate::central_icons::CI_PEOPLE_ID_CARD,
+        "alto" | "privacy" => &crate::central_icons::CI_SHIELD,
+        "appearance" => &crate::central_icons::CI_COLOR_PALETTE,
+        "layout" => &crate::central_icons::CI_LAYOUT_SIDEBAR,
+        "chats" => &crate::central_icons::CI_CHAT_BUBBLES,
+        "notifications" => &crate::central_icons::CI_BELL,
+        "shortcuts" => &crate::central_icons::CI_KEYBOARD,
+        "providers" => &crate::central_icons::CI_PUZZLE,
+        "models" => &crate::central_icons::CI_BRAIN,
+        "skills" => &crate::central_icons::CI_BUILDING_BLOCKS,
+        "usage" => &crate::central_icons::CI_GAUGE,
+        "synbot" => &crate::central_icons::CI_ROBOT,
+        "connectors" => &crate::central_icons::CI_CONNECTORS_1,
+        "integrations" => &crate::central_icons::CI_PLUGIN_1,
+        "devices" => &crate::central_icons::CI_GLOBE,
+        "computer" => &crate::central_icons::CI_COMPUTER_USE,
+        "appsnap" => &crate::central_icons::CI_SCREEN_CAPTURE,
+        "worktrees" => &crate::central_icons::CI_BRANCH_SIMPLE,
+        "archive" => &crate::central_icons::CI_ARCHIVE,
+        "advanced" => &crate::central_icons::CI_TOOLBOX,
+        "about" => &crate::central_icons::CI_CIRCLE_INFO,
+        _ => &crate::central_icons::CI_SETTINGS_GEAR_4,
+    }
+}
+
 fn settings_surface(s: &ShellState, k: &Kit) -> El {
     let density_scale = crate::type_scale::ui_density_scale(s.appearance_density);
     // upstream settings: full-screen surface with its own nav sidebar (pinned
@@ -8143,69 +8292,136 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                 .py(4.0)
                 .radius(9999.0)
                 .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
+                .border(1.0, if s.settings_search_input.focused { k.c.border_focus } else { k.c.border_base })
                 .child(
-                    text("Search settings\u{2026}".to_string())
-                        .font(type_::LABEL)
-                        .color(k.c.text_faint),
+                    row().key("settings-search-row")
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
+                        .child(
+                            rune::text_input(&s.settings_search_input, type_::LABEL)
+                                .key("settings-search-input")
+                                .label("Search settings")
+                                .placeholder("Search settings\u{2026}", k.c.text_faint)
+                                .grow(1.0)
+                                .color(k.c.text_base)
+                                .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                                .on_edit(|s: &mut ShellState| &mut s.settings_search_input),
+                        ),
                 ),
         )
         .child(el().key("settings-nav-gap").h(8.0));
-    for (group_label, items) in groups {
-        if !group_label.is_empty() {
-            nav = nav
-                .child(el().key(format!("sg-{group_label}-gap")).h(10.0))
-                .child(
-                    text(group_label.to_string())
-                        .font(type_::SECTION)
-                        .color(k.c.text_faint),
-                )
-                .child(el().key(format!("sg-{group_label}-gap2")).h(2.0));
+    let settings_query = s.settings_search_input.text.trim();
+    let settings_results = ranked_settings_search_entries(settings_query);
+    if !settings_query.is_empty() {
+        if settings_results.is_empty() {
+            nav = nav.child(
+                text("No matching settings".to_string())
+                    .font(type_::UI_XS)
+                    .color(k.c.text_faint),
+            );
         }
-        for (id, label, _desc, icon, beta) in *items {
-            let idstr = id.to_string();
-            let active = s.settings_section == *id;
-            let mut rowel = el().key(format!("settings-nav-{id}"))
-                .role("button")
-                .label(*label)
-                .w_full()
-                .h(28.0 * density_scale)
-                .px(8.0)
-                .radius(6.0)
-                .child(
-                    row().key(format!("settings-navrow-{id}"))
-                        .w_full()
-                        .gap(8.0 * density_scale)
-                        .items_center()
-                        .child(rune::icon(*icon, 14.0).color(if active { k.c.text_base } else { k.c.text_muted }))
-                        .child(
-                            text(label.to_string())
-                                .font(type_::LABEL)
-                                .color(if active { k.c.text_base } else { k.c.text_muted }),
-                        )
-                        .child(el().key(format!("settings-navsp-{id}")).grow(1.0))
-                        .child(if *beta {
-                            el().key(format!("settings-beta-{id}"))
-                                .px(4.0)
-                                .py(1.0)
-                                .radius(4.0)
-                                .fill(k.c.layer_02)
-                                .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
-                        } else {
-                            el().key(format!("settings-beta-none-{id}"))
-                        }),
-                );
-            if active {
-                rowel = rowel.fill(k.c.layer_02);
+        for (index, entry) in settings_results.iter().enumerate() {
+            let section = entry.section.to_string();
+            let section_for_title = entry.section.to_string();
+            let select_section = move |s: &mut ShellState| {
+                select_settings_section(s, &section);
+            };
+            let select_section_title = move |s: &mut ShellState| {
+                select_settings_section(s, &section_for_title);
+            };
+            nav = nav.child(
+                col().key(format!("settings-search-result-{index}"))
+                    .w_full()
+                    .child(
+                        row().key(format!("settings-search-section-{index}"))
+                            .role("button")
+                            .label(entry.section_label)
+                            .w_full()
+                            .h(28.0 * density_scale)
+                            .px(8.0)
+                            .radius(6.0)
+                            .gap(8.0 * density_scale)
+                            .items_center()
+                            .hover_fill(k.c.layer_01)
+                            .child(rune::icon(settings_section_icon(entry.section), 14.0).color(k.c.text_muted))
+                            .child(text(entry.section_label.to_string()).font(type_::LABEL).color(k.c.text_muted))
+                            .on_press(select_section),
+                    )
+                    .child(
+                        row().key(format!("settings-search-title-{index}"))
+                            .role("button")
+                            .label(entry.title)
+                            .w_full()
+                            .h(24.0 * density_scale)
+                            .pl(30.0)
+                            .pr(8.0)
+                            .radius(6.0)
+                            .items_center()
+                            .hover_fill(k.c.layer_01)
+                            .child(text(entry.title.to_string()).font(type_::LABEL).color(k.c.text_base).truncate())
+                            .on_press(select_section_title),
+                    ),
+            );
+        }
+    } else {
+        for (group_label, items) in groups {
+            if !group_label.is_empty() {
+                nav = nav
+                    .child(el().key(format!("sg-{group_label}-gap")).h(10.0))
+                    .child(
+                        text(group_label.to_string())
+                            .font(type_::SECTION)
+                            .color(k.c.text_faint),
+                    )
+                    .child(el().key(format!("sg-{group_label}-gap2")).h(2.0));
             }
-            nav = nav.child(rowel.on_press(move |s: &mut ShellState| {
-                s.settings_section = idstr.clone();
-                if idstr == "alto" {
-                    crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
-                } else if idstr == "usage" {
-                    crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
+            for (id, label, _desc, icon, beta) in *items {
+                let idstr = id.to_string();
+                let active = s.settings_section == *id;
+                let mut rowel = el().key(format!("settings-nav-{id}"))
+                    .role("button")
+                    .label(*label)
+                    .w_full()
+                    .h(28.0 * density_scale)
+                    .px(8.0)
+                    .radius(6.0)
+                    .child(
+                        row().key(format!("settings-navrow-{id}"))
+                            .w_full()
+                            .gap(8.0 * density_scale)
+                            .items_center()
+                            .child(rune::icon(*icon, 14.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+                            .child(
+                                text(label.to_string())
+                                    .font(type_::LABEL)
+                                    .color(if active { k.c.text_base } else { k.c.text_muted }),
+                            )
+                            .child(el().key(format!("settings-navsp-{id}")).grow(1.0))
+                            .child(if *beta {
+                                el().key(format!("settings-beta-{id}"))
+                                    .px(4.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(k.c.layer_02)
+                                    .child(text("Beta".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint))
+                            } else {
+                                el().key(format!("settings-beta-none-{id}"))
+                            }),
+                    );
+                if active {
+                    rowel = rowel.fill(k.c.layer_02);
                 }
-            }));
+                nav = nav.child(rowel.on_press(move |s: &mut ShellState| {
+                    s.settings_section = idstr.clone();
+                    if idstr == "alto" {
+                        crate::commands::send(crate::commands::ShellCommand::FetchBillingStatus);
+                    } else if idstr == "usage" {
+                        crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
+                    }
+                }));
+            }
         }
     }
     // content column: find active item metadata
@@ -14290,6 +14506,42 @@ mod sidebar_palette_tests {
 }
 
 #[cfg(test)]
+mod settings_search_tests {
+    use super::*;
+
+    #[test]
+    fn settings_search_empty_query_returns_no_results() {
+        assert!(ranked_settings_search_entries("").is_empty());
+        assert!(ranked_settings_search_entries("   ").is_empty());
+    }
+
+    #[test]
+    fn settings_search_ranks_exact_titles_before_section_matches() {
+        let rows = ranked_settings_search_entries("desktop notifications");
+        assert_eq!(rows.first().map(|entry| entry.title), Some("Desktop notifications"));
+        assert!(rows.len() <= 12);
+    }
+
+    #[test]
+    fn settings_search_uses_keywords_and_descriptions() {
+        let rows = ranked_settings_search_entries("caffeinate");
+        assert_eq!(rows.first().map(|entry| entry.title), Some("Keep computer awake"));
+        let rows = ranked_settings_search_entries("pull request attribution");
+        assert_eq!(rows.first().map(|entry| entry.title), Some("Add Synara attribution"));
+    }
+
+    #[test]
+    fn selecting_a_settings_result_opens_the_section_and_clears_query() {
+        let mut s = ShellState::default();
+        s.surface = "settings".into();
+        s.settings_search_input = rune::TextEdit::new("dark mode");
+        select_settings_section(&mut s, "appearance");
+        assert_eq!(s.settings_section, "appearance");
+        assert!(s.settings_search_input.text.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod terminal_workspace_state_tests {
     use super::*;
 
@@ -16113,6 +16365,18 @@ fn main() {
                 } else {
                     activate_sidebar_palette_selection(s);
                 }
+                return true;
+            }
+        }
+        if s.surface == "settings" && s.settings_search_input.focused {
+            if ev.key == rune::Key::Enter {
+                if let Some(entry) = ranked_settings_search_entries(s.settings_search_input.text.trim()).first() {
+                    select_settings_section(s, entry.section);
+                }
+                return true;
+            }
+            if ev.key == rune::Key::Escape && !s.settings_search_input.text.is_empty() {
+                s.settings_search_input = rune::TextEdit::default();
                 return true;
             }
         }
