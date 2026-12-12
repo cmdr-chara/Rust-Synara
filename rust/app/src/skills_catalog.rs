@@ -762,7 +762,7 @@ fn list_skills(payload: &Value) -> Result<Value, WsErr> {
     if input.provider.as_deref() == Some("codex") {
         match crate::codex_runner::discover_skills(
             input.cwd.as_deref().unwrap_or(""),
-            payload.get("instanceId").and_then(|v| v.as_str()),
+            payload.get("instanceId").and_then(|v| v.as_str()).filter(|value| !value.is_empty()),
             payload.get("threadId").and_then(|v| v.as_str()),
             payload
                 .get("forceReload")
@@ -821,68 +821,13 @@ fn provider_enabled(payload: &Value) -> Result<bool, WsErr> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| err("provider is required"))?;
     let settings = crate::server_settings::current();
-    if let Some(instance_id) = payload.get("instanceId").and_then(|v| v.as_str()) {
-        let inst = settings
-            .pointer(&format!("/providerInstances/{instance_id}"))
-            .cloned()
-            .or_else(|| {
-                settings
-                    .get("providerInstances")
-                    .and_then(|m| m.get(instance_id))
-                    .cloned()
-            });
-        let Some(inst) = inst else {
-            return Err(err(format!("Unknown provider instance '{instance_id}'.")));
-        };
-        let driver = inst
-            .get("driver")
-            .and_then(|v| v.as_str())
-            .unwrap_or(provider);
-        if driver != provider {
-            return Err(err(format!(
-                "Requested provider '{provider}' does not match provider instance '{instance_id}' driver '{driver}'."
-            )));
-        }
-        let enabled = inst
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
-            && inst
-                .get("config")
-                .and_then(|c| c.get("enabled"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-        return Ok(enabled);
-    }
-    let provider_cfg = settings.get("providers").and_then(|p| p.get(provider));
-    let enabled = provider_cfg
-        .and_then(|c| c.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    // An explicit providerInstances entry keyed by the default instance id
-    // (the provider name) merges over the built-in config for that driver.
-    if let Some(inst) = settings
-        .get("providerInstances")
-        .and_then(|m| m.get(provider))
-    {
-        let driver = inst
-            .get("driver")
-            .and_then(|v| v.as_str())
-            .unwrap_or(provider);
-        if driver == provider {
-            let e = inst
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-                && inst
-                    .get("config")
-                    .and_then(|c| c.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-            return Ok(e);
-        }
-    }
-    Ok(enabled)
+    let instance = crate::provider_instances::resolve_discovery_instance(
+        &settings,
+        provider,
+        payload.get("instanceId").and_then(|v| v.as_str()).filter(|value| !value.is_empty()),
+    )
+    .map_err(err)?;
+    Ok(instance.enabled)
 }
 
 fn composer_capabilities(payload: &Value) -> Result<Value, WsErr> {
@@ -1185,7 +1130,7 @@ fn list_plugins(payload: &Value) -> Result<Value, WsErr> {
     if provider == "codex" {
         return crate::codex_runner::discover_plugins(
             payload.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
-            payload.get("instanceId").and_then(|v| v.as_str()),
+            payload.get("instanceId").and_then(|v| v.as_str()).filter(|value| !value.is_empty()),
             payload.get("threadId").and_then(|v| v.as_str()),
             payload
                 .get("forceReload")
@@ -1234,7 +1179,7 @@ fn read_plugin(payload: &Value) -> Result<Value, WsErr> {
     if provider == "codex" {
         return crate::codex_runner::read_plugin_detail(
             payload.get("cwd").and_then(|v| v.as_str()).unwrap_or(""),
-            payload.get("instanceId").and_then(|v| v.as_str()),
+            payload.get("instanceId").and_then(|v| v.as_str()).filter(|value| !value.is_empty()),
             payload.get("threadId").and_then(|v| v.as_str()),
             marketplace_path,
             plugin_name,

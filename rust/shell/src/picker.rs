@@ -46,6 +46,9 @@ fn star_icon(filled: bool, t: &Synara) -> El {
 pub fn provider_tabs(s: &ShellState) -> Vec<String> {
     let mut tabs = vec!["starred".to_string()];
     for m in &s.models {
+        if !crate::provider_enabled(s, &m.provider) {
+            continue;
+        }
         if !tabs.contains(&m.provider) {
             tabs.push(m.provider.clone());
         }
@@ -53,10 +56,42 @@ pub fn provider_tabs(s: &ShellState) -> Vec<String> {
     tabs
 }
 
+pub fn prepare_open(s: &mut ShellState) {
+    let current_provider = s
+        .models
+        .iter()
+        .find(|model| model.slug == s.model_slug)
+        .map(|model| model.provider.clone())
+        .unwrap_or_default();
+    let starred_usable = s.starred.iter().any(|slug| {
+        s.models
+            .iter()
+            .any(|model| &model.slug == slug && crate::provider_enabled(s, &model.provider))
+    });
+    let tabs = provider_tabs(s);
+    s.picker_tab = if starred_usable {
+        "starred".to_string()
+    } else if !current_provider.is_empty()
+        && crate::provider_enabled(s, &current_provider)
+        && tabs.iter().any(|tab| tab == &current_provider)
+    {
+        current_provider
+    } else {
+        tabs.iter()
+            .find(|tab| tab.as_str() != "starred")
+            .cloned()
+            .unwrap_or_else(|| "starred".to_string())
+    };
+    s.picker_search = rune::TextEdit::default();
+}
+
 pub fn visible_models(s: &ShellState) -> Vec<(String, String)> {
     let query = s.picker_search.text.trim().to_lowercase();
     let mut out = Vec::new();
     for m in &s.models {
+        if !crate::provider_enabled(s, &m.provider) {
+            continue;
+        }
         if s.picker_tab == "starred" {
             if !s.starred.contains(&m.slug) && query.is_empty() {
                 continue;
@@ -141,6 +176,9 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
 
     let mut providers: Vec<String> = Vec::new();
     for m in &s.models {
+        if !crate::provider_enabled(s, &m.provider) {
+            continue;
+        }
         if !providers.contains(&m.provider) {
             providers.push(m.provider.clone());
         }
@@ -238,6 +276,9 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
     let kbd_font = TextStyle::new(10.0, 500.0).lh(12.0);
     let mut idx = 0usize;
     for m in &s.models {
+        if !crate::provider_enabled(s, &m.provider) {
+            continue;
+        }
         if s.picker_tab == "starred" {
             if !s.starred.contains(&m.slug) && query.is_empty() {
                 continue;

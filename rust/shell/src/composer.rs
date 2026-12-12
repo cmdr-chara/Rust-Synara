@@ -206,7 +206,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         "model-label-adaptive".to_string()
     };
     let active_prov_icon = s.models.iter()
-        .find(|m| m.slug == s.model_slug)
+        .find(|m| m.slug == s.model_slug && crate::provider_enabled(s, &m.provider))
         .and_then(|m| crate::provider_icons::named(&m.provider));
     // Electron ComposerModelMenuTrigger.tsx: variant="chrome" size="sm"
     // (borderless h-7 px-2.5 rounded-lg gap-1.5, hover elevated-secondary).
@@ -268,9 +268,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     .on_press(|s: &mut ShellState| {
         s.picker_open = !s.picker_open;
         if s.picker_open {
-            if let Some(m) = s.models.iter().find(|m| m.slug == s.model_slug) {
-                s.picker_tab = m.provider.clone();
-            }
+            crate::picker::prepare_open(s);
         }
     })
 }

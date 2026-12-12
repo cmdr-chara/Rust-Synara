@@ -30,6 +30,8 @@ pub enum ShellCommand {
     TerminalResize(String, u16, u16, u64),
     TerminalAckOutput(String, String, u64),
     UpdateProvider(String),
+    SetProviderEnabled(String, bool),
+    ResetProviderEnablement(Vec<String>, Vec<String>),
     RefreshProviders,
     FetchRecap,
     FetchTodos,
@@ -1258,11 +1260,58 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::ArchiveAutomationRun(run_id) => archive_automation_run(&client, &handle, &run_id),
                 ShellCommand::CreateTodo(title) => create_todo(&client, &handle, &title),
                 ShellCommand::ToggleTodo(id, done) => toggle_todo(&client, &handle, &id, done),
+                ShellCommand::SetProviderEnabled(provider, enabled) => {
+                    let mut providers_patch = Map::new();
+                    providers_patch.insert(provider.clone(), json!({"enabled": enabled}));
+                    let patch = json!({"providers": Value::Object(providers_patch)});
+                    match client.call_result("server.updateSettings", patch) {
+                        Ok(_) => {
+                            let _ = client.call_result("server.refreshProviders", json!({}));
+                            refresh_shell_snapshot(&client, &handle);
+                            crate::bridge::fetch_model_catalog(&client, &handle);
+                        }
+                        Err(error) => handle.update(move |s, _tx| {
+                            // Roll back to the inverse of the rejected target state.
+                            // A blind toggle would race with a second click queued
+                            // while the first settings patch was still in flight.
+                            if enabled {
+                                if !s.disabled_providers.iter().any(|disabled| disabled == &provider) {
+                                    s.disabled_providers.push(provider.clone());
+                                    s.disabled_providers.sort();
+                                }
+                            } else {
+                                s.disabled_providers.retain(|disabled| disabled != &provider);
+                            }
+                            crate::save_disabled_providers(&s.disabled_providers);
+                            push_error_toast(s, "Provider update failed", &error);
+                        }),
+                    }
+                }
+                ShellCommand::ResetProviderEnablement(providers, rollback_disabled) => {
+                    let mut providers_patch = Map::new();
+                    for provider in &providers {
+                        providers_patch.insert(provider.clone(), json!({"enabled": true}));
+                    }
+                    let patch = json!({"providers": Value::Object(providers_patch)});
+                    match client.call_result("server.updateSettings", patch) {
+                        Ok(_) => {
+                            let _ = client.call_result("server.refreshProviders", json!({}));
+                            refresh_shell_snapshot(&client, &handle);
+                            crate::bridge::fetch_model_catalog(&client, &handle);
+                        }
+                        Err(error) => handle.update(move |s, _tx| {
+                            s.disabled_providers = rollback_disabled;
+                            crate::save_disabled_providers(&s.disabled_providers);
+                            push_error_toast(s, "Provider update failed", &error);
+                        }),
+                    }
+                }
                 ShellCommand::RefreshProviders => {
                     match client.call_result("server.refreshProviders", json!({})) {
                         Ok(_) => refresh_shell_snapshot(&client, &handle),
                         Err(error) => handle.update(move |s, _tx| push_error_toast(s, "Provider refresh failed", &error)),
                     }
+                    crate::bridge::fetch_model_catalog(&client, &handle);
                 }
                 ShellCommand::FetchPluginLibrary => fetch_plugin_library(&client, &handle),
             }
@@ -1681,6 +1730,13 @@ fn send_sidechat_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, t
         });
         return;
     }
+    let selection = model_selection_for_thread(handle, Some(tid.clone()));
+    if !model_selection_provider_enabled(handle, &selection) {
+        handle.update(|s, _tx| {
+            push_error_toast(s, "Message not sent", "Provider is disabled in Synara settings.");
+        });
+        return;
+    }
     let cmd = json!({
         "type": "thread.turn.start",
         "commandId": uuid(),
@@ -1693,7 +1749,7 @@ fn send_sidechat_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, t
         },
         "runtimeMode": runtime_mode(handle),
         "interactionMode": "default",
-        "modelSelection": model_selection(handle),
+        "modelSelection": selection,
         "createdAt": now_iso(),
     });
     let optimistic = prompt.to_string();
@@ -1893,21 +1949,109 @@ fn interaction_mode(handle: &AppHandle<ShellState>) -> String {
     rx.recv().unwrap_or_else(|_| "default".into())
 }
 
-fn model_selection(handle: &AppHandle<ShellState>) -> Value {
+pub(crate) fn choose_enabled_model_index(
+    models: &[crate::state::ModelOption],
+    disabled_providers: &[String],
+    current_slug: &str,
+) -> Option<usize> {
+    let enabled = |model: &crate::state::ModelOption| {
+        !disabled_providers
+            .iter()
+            .any(|provider| provider == &model.provider)
+    };
+    models
+        .iter()
+        .position(|m| m.slug == current_slug && enabled(m))
+        .or_else(|| models.iter().position(enabled))
+}
+
+fn locked_disabled_thread_model_selection_for(s: &ShellState, thread_id: &str) -> Option<Value> {
+    let thread = s.threads.iter().find(|thread| thread.id == thread_id)?;
+    let provider_locked = !thread.provider.is_empty()
+        || !thread.session_status.is_empty()
+        || !thread.turn_status.is_empty();
+    if !provider_locked {
+        return None;
+    }
+    let selection_provider = thread
+        .model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty());
+    let provider = if thread.provider.is_empty() {
+        selection_provider?
+    } else {
+        thread.provider.as_str()
+    };
+    if crate::provider_enabled(s, provider) {
+        return None;
+    }
+    let instance_id = thread
+        .model_selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(provider);
+    let model = thread
+        .model_selection
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some(json!({"provider": provider, "instanceId": instance_id, "model": model}))
+}
+
+pub(crate) fn locked_disabled_thread_model_selection(s: &ShellState) -> Option<Value> {
+    locked_disabled_thread_model_selection_for(s, s.selected_thread.as_deref()?)
+}
+
+fn model_selection_provider_enabled(handle: &AppHandle<ShellState>, selection: &Value) -> bool {
+    let provider = selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if provider.is_empty() {
+        return false;
+    }
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        let found = s
-            .models
-            .iter()
-            .find(|m| m.slug == s.model_slug)
-            .or_else(|| s.models.first());
-        let v = match found {
-            Some(m) if !m.slug.is_empty() => json!({"provider": m.provider, "model": m.slug}),
-            _ => json!({"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
+        let _ = tx.send(crate::provider_enabled(s, &provider));
+    });
+    rx.recv().unwrap_or(false)
+}
+
+fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<String>) -> Value {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let locked = match thread_id.as_deref() {
+            Some(thread_id) => locked_disabled_thread_model_selection_for(s, thread_id),
+            None => locked_disabled_thread_model_selection(s),
+        };
+        if let Some(locked) = locked {
+            let _ = tx.send(locked);
+            return;
+        }
+        let found = choose_enabled_model_index(&s.models, &s.disabled_providers, &s.model_slug)
+            .and_then(|index| s.models.get(index));
+        let selected = found.map(|m| (m.provider.clone(), m.slug.clone(), m.name.clone()));
+        let v = match selected {
+            Some((provider, slug, name)) if !slug.is_empty() => {
+                if s.model_slug != slug {
+                    s.model_slug = slug.clone();
+                    s.model_name = name;
+                }
+                json!({"provider": provider.clone(), "instanceId": provider, "model": slug})
+            }
+            _ if s.models.is_empty() => json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
+            _ => json!({"provider": "", "model": ""}),
         };
         let _ = tx.send(v);
     });
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
+}
+
+fn model_selection(handle: &AppHandle<ShellState>) -> Value {
+    model_selection_for_thread(handle, None)
 }
 
 fn refresh_shell_snapshot(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
@@ -2979,6 +3123,17 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             return;
         }
     }
+    let selection = model_selection(handle);
+    if !model_selection_provider_enabled(handle, &selection) {
+        restore_failed_send(
+            handle,
+            text,
+            attachments,
+            "send failed: provider disabled".to_string(),
+            "Provider is disabled in Synara settings.".to_string(),
+        );
+        return;
+    }
     let tid = handle_thread_target(handle);
     let tid = match tid {
         Some(t) => t,
@@ -3021,7 +3176,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
         },
         "runtimeMode": runtime_mode(handle),
         "interactionMode": interaction_mode(handle),
-        "modelSelection": model_selection(handle),
+        "modelSelection": selection,
         "createdAt": now_iso(),
     });
     // optimistic: upstream renders the user bubble immediately on send

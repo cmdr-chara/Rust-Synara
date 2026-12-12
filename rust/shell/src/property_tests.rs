@@ -692,6 +692,117 @@ fn prop_picker_tabs_and_visible_models_invariants() {
 }
 
 #[test]
+fn server_provider_settings_define_disabled_providers() {
+    let settings = serde_json::json!({
+        "providers": {
+            "codex": {"enabled": false},
+            "claudeAgent": {"enabled": true},
+            "opencode": {},
+            "acp": {"enabled": false},
+            "grok": {"enabled": false}
+        }
+    });
+    assert_eq!(
+        crate::bridge::disabled_providers_from_settings(&settings),
+        vec!["codex".to_string(), "grok".to_string()]
+    );
+    assert!(crate::bridge::disabled_providers_from_settings(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn picker_hides_disabled_provider_tabs_and_starred_models() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "claudeAgent".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
+    ];
+    s.starred = vec!["codex/gpt-5.3-codex".into(), "claude/sonnet-4.6".into()];
+    s.model_slug = "codex/gpt-5.3-codex".into();
+    s.disabled_providers = vec!["codex".into()];
+
+    assert_eq!(crate::picker::provider_tabs(&s), vec!["starred", "claudeAgent"]);
+    s.picker_tab = "starred".into();
+    assert_eq!(
+        crate::picker::visible_models(&s),
+        vec![("claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]
+    );
+
+    s.picker_search = rune::TextEdit::new("stale query");
+    crate::picker::prepare_open(&mut s);
+    assert_eq!(s.picker_tab, "starred");
+    assert!(s.picker_search.text.is_empty());
+
+    s.starred.clear();
+    crate::picker::prepare_open(&mut s);
+    assert_eq!(s.picker_tab, "claudeAgent");
+}
+
+#[test]
+fn model_selection_falls_back_to_first_enabled_provider() {
+    let models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "claudeAgent".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
+    ];
+    let disabled = vec!["codex".to_string()];
+    assert_eq!(
+        crate::commands::choose_enabled_model_index(&models, &disabled, "codex/gpt-5.3-codex"),
+        Some(1)
+    );
+    assert_eq!(
+        crate::commands::choose_enabled_model_index(&models, &disabled, "claude/sonnet-4.6"),
+        Some(1)
+    );
+    assert_eq!(
+        crate::commands::choose_enabled_model_index(&models, &["codex".into(), "claudeAgent".into()], "claude/sonnet-4.6"),
+        None
+    );
+}
+
+#[test]
+fn locked_thread_on_disabled_provider_keeps_blocking_selection() {
+    let mut s = crate::state::ShellState::default();
+    s.selected_thread = Some("t1".into());
+    s.disabled_providers = vec!["codex".into()];
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "claudeAgent".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
+    ];
+    s.threads = vec![crate::state::ThreadRow {
+        id: "t1".into(),
+        provider: "codex".into(),
+        session_status: "running".into(),
+        model_selection: serde_json::json!({"provider":"codex","instanceId":"codex","model":"codex/gpt-5.3-codex"}),
+        ..Default::default()
+    }];
+
+    let selection = crate::commands::locked_disabled_thread_model_selection(&s).unwrap();
+    assert_eq!(selection.get("provider").and_then(serde_json::Value::as_str), Some("codex"));
+    assert_eq!(selection.get("instanceId").and_then(serde_json::Value::as_str), Some("codex"));
+
+    s.threads[0].session_status.clear();
+    s.threads[0].turn_status.clear();
+    s.threads[0].provider.clear();
+    assert!(crate::commands::locked_disabled_thread_model_selection(&s).is_none());
+}
+
+#[test]
+fn disabled_providers_do_not_cycle_or_start_provider_threads() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "claudeAgent".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
+    ];
+    s.model_slug = "codex/gpt-5.3-codex".into();
+    s.disabled_providers = vec!["codex".into()];
+
+    assert!(!crate::cycle_model(&mut s, 1));
+    assert_eq!(s.model_slug, "codex/gpt-5.3-codex");
+    assert!(!crate::new_chat_with_provider(&mut s, "codex"));
+    assert!(crate::new_chat_with_provider(&mut s, "claudeAgent"));
+    assert_eq!(s.model_slug, "claude/sonnet-4.6");
+}
+
+#[test]
 fn prop_motion_builders_and_headless_frame_layout() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;

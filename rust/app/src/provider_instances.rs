@@ -212,6 +212,30 @@ pub(crate) fn resolve_instance(
         .cloned()
 }
 
+/// Resolve the discovery target exactly like upstream
+/// `ProviderDiscoveryService.resolveDiscoveryInput`: explicit instance ids are
+/// routing authorities, while an omitted id uses the provider default before
+/// the usual fallback chain.
+pub(crate) fn resolve_discovery_instance(
+    settings: &Value,
+    provider: &str,
+    instance_id: Option<&str>,
+) -> Result<ResolvedInstance, String> {
+    let instance = resolve_instance(settings, instance_id, Some(provider)).ok_or_else(|| {
+        format!(
+            "Unknown provider instance '{}'.",
+            instance_id.unwrap_or(provider)
+        )
+    })?;
+    if instance.driver != provider {
+        return Err(format!(
+            "Requested provider '{provider}' does not match provider instance '{}' driver '{}'.",
+            instance.instance_id, instance.driver
+        ));
+    }
+    Ok(instance)
+}
+
 /// Environment keys a profile directory implies per provider, upstream
 /// `providerProfileDirectoryEnvironment`.
 pub(crate) fn profile_directory_environment(
@@ -332,6 +356,15 @@ mod tests {
                 .iter()
                 .any(|instance| instance.instance_id == "synara_unresolved_automation_codex")
         );
+    }
+
+    #[test]
+    fn discovery_resolution_uses_provider_enablement_and_explicit_ids() {
+        let settings = json!({"providers": {"codex": {"enabled": false}}});
+        let resolved = resolve_discovery_instance(&settings, "codex", None).unwrap();
+        assert_eq!(resolved.instance_id, "codex");
+        assert!(!resolved.enabled);
+        assert!(resolve_discovery_instance(&settings, "codex", Some("missing")).is_err());
     }
 
     #[test]

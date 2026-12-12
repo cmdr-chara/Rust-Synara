@@ -1503,13 +1503,14 @@ struct ThreadRow {
     latest_user_message_at: Option<String>,
     latest_human_message_at: Option<String>,
     updated_at: String,
+    model_selection_json: Option<String>,
 }
 
 fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr> {
     conn.query_row(
         "SELECT project_id, archived_at, deleted_at, interaction_mode, runtime_mode, claude_cache_review_json, \
          parent_thread_id, snoozed_until, snooze_reminder_at, latest_turn_id, \
-         latest_user_message_at, latest_human_message_at, updated_at \
+         latest_user_message_at, latest_human_message_at, updated_at, model_selection_json \
          FROM projection_threads WHERE thread_id = ?1",
         params![thread_id],
         |r| {
@@ -1527,6 +1528,7 @@ fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr
                 latest_user_message_at: r.get(10)?,
                 latest_human_message_at: r.get(11)?,
                 updated_at: r.get(12)?,
+                model_selection_json: r.get(13)?,
             })
         },
     )
@@ -2483,22 +2485,26 @@ fn resolve_workspace_fields(
     )
 }
 
-fn validate_selected_provider_instance(model_selection: &Value) -> Result<(), WsErr> {
-    let Some(instance_id) = model_selection
+fn validate_selected_provider_instance_with_settings(
+    settings: &Value,
+    model_selection: &Value,
+) -> Result<(), WsErr> {
+    let provider = model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("codex");
+    // resolveModelSelectionInstanceId upstream: a missing instance id is the
+    // provider's default instance, not an unvalidated escape hatch.
+    let instance_id = model_selection
         .get("instanceId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    else {
-        return Ok(());
-    };
-    let provider = model_selection
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("codex");
-    let settings = crate::server_settings::current();
+        .unwrap_or(provider);
     let Some(instance) = crate::provider_instances::resolve_instance(
-        &settings,
+        settings,
         Some(instance_id),
         Some(provider),
     ) else {
@@ -2518,6 +2524,29 @@ fn validate_selected_provider_instance(model_selection: &Value) -> Result<(), Ws
         )));
     }
     Ok(())
+}
+
+fn validate_selected_provider_instance(model_selection: &Value) -> Result<(), WsErr> {
+    validate_selected_provider_instance_with_settings(
+        &crate::server_settings::current(),
+        model_selection,
+    )
+}
+
+#[cfg(test)]
+mod selected_provider_validation_tests {
+    use super::*;
+
+    #[test]
+    fn missing_instance_id_still_uses_the_disabled_provider_default() {
+        let settings = json!({"providers": {"codex": {"enabled": false}}});
+        let error = validate_selected_provider_instance_with_settings(
+            &settings,
+            &json!({"provider": "codex", "model": "gpt-5.3-codex"}),
+        )
+        .expect_err("disabled default instance must reject");
+        assert!(error.0.contains("disabled"));
+    }
 }
 
 pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr> {
@@ -2938,6 +2967,15 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let _ = has_precondition;
     if let Some(ms) = command.get("modelSelection").filter(|v| v.is_object()) {
         validate_selected_provider_instance(ms)?;
+    } else if let Some(ms) = row
+        .model_selection_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|value| value.is_object())
+    {
+        // Follow-ups often omit modelSelection. The durable thread selection is
+        // still the provider account being reused and must stop once disabled.
+        validate_selected_provider_instance(&ms)?;
     }
     let active_provider: Option<String> = command
         .get("modelSelection")

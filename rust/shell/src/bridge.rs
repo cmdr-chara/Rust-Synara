@@ -24,6 +24,113 @@ pub(crate) fn trim_terminal_scrollback(buf: &mut String, max_bytes: usize) {
     buf.drain(..cut);
 }
 
+pub(crate) fn disabled_providers_from_settings(settings: &serde_json::Value) -> Vec<String> {
+    // Server settings also contain non-user-selectable templates such as `acp`
+    // (disabled by default). Upstream derives disabledProviders only over the
+    // user-facing provider kinds.
+    let mut disabled = settings
+        .get("providers")
+        .and_then(serde_json::Value::as_object)
+        .map(|providers| {
+            providers
+                .iter()
+                .filter(|(provider, config)| {
+                    crate::USER_PROVIDER_KINDS.contains(&provider.as_str())
+                        && config.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
+                })
+                .map(|(provider, _)| provider.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    disabled.sort();
+    disabled
+}
+
+pub(crate) fn apply_server_provider_settings(
+    settings: &serde_json::Value,
+    handle: &AppHandle<ShellState>,
+) -> bool {
+    let disabled = disabled_providers_from_settings(settings);
+    let changed = crate::load_disabled_providers() != disabled;
+    crate::save_disabled_providers(&disabled);
+    handle.update(move |s, _tx| {
+        s.disabled_providers = disabled;
+    });
+    changed
+}
+
+pub(crate) fn sync_server_provider_settings(client: &Client, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(settings)) = client.call_result("server.getSettings", json!({})) {
+        apply_server_provider_settings(&settings, handle);
+    }
+}
+
+/// Refresh the picker model catalog. Disabled providers are not probed at all,
+/// matching the upstream model catalog's disabled-provider guard.
+pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState>) {
+    let disabled = crate::load_disabled_providers();
+    let mut options = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
+    let mut attempted = 0usize;
+    for prov in ["commandcode", "codex", "devin", "claudeAgent"] {
+        if disabled.iter().any(|provider| provider == prov) {
+            continue;
+        }
+        attempted += 1;
+        let result = client.call(
+            "provider.listModels",
+            json!({"provider": prov, "instanceId": prov, "cwd": null}),
+        );
+        if result.is_none() {
+            failed.push(prov);
+        }
+        if let Some(v) = result {
+            let rows = v
+                .get("models")
+                .or_else(|| v.get("values"))
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for m in rows {
+                let slug = m.get("slug").and_then(serde_json::Value::as_str).unwrap_or("");
+                let name = m.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+                if !slug.is_empty() {
+                    options.push(crate::state::ModelOption {
+                        provider: prov.to_string(),
+                        slug: slug.to_string(),
+                        name: if name.is_empty() { slug.to_string() } else { name.to_string() },
+                    });
+                }
+            }
+        }
+    }
+    let replace_catalog = attempted == 0 || !options.is_empty() || failed.len() < attempted;
+    let failed: Vec<String> = failed.iter().map(|provider| provider.to_string()).collect();
+    handle.update(move |s, _tx| {
+        // upstream never toasts about unavailable CLIs: the state is visible on
+        // the providers settings rows only.
+        s.providers_failed = failed;
+        if replace_catalog {
+            s.models = options;
+        }
+        let current_valid = s
+            .models
+            .iter()
+            .any(|m| m.slug == s.model_slug && crate::provider_enabled(s, &m.provider));
+        if !current_valid {
+            let selected = s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.slug == "deepseek/deepseek-v4.1-flash")
+                .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode" && m.slug.contains("flash")))
+                .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode"))
+                .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).next())
+                .map(|first| (first.slug.clone(), first.name.clone()));
+            if let Some((slug, name)) = selected {
+                s.model_slug = slug;
+                s.model_name = name;
+            }
+        }
+    });
+}
+
 pub fn start(handle: AppHandle<ShellState>) {
     std::thread::spawn(move || {
         let mut reported_unreachable = false;
@@ -129,61 +236,25 @@ pub fn start(handle: AppHandle<ShellState>) {
                 });
             }
             {
-                // Model catalog for the picker (upstream provider.listModels per driver).
-                let mut options = Vec::new();
-                let mut failed: Vec<&str> = Vec::new();
-                for prov in ["commandcode", "codex", "devin", "claudeAgent"] {
-                    let result = client.call(
-                        "provider.listModels",
-                        json!({"provider": prov, "instanceId": prov, "cwd": null}),
-                    );
-                    if result.is_none() {
-                        failed.push(prov);
-                    }
-                    if let Some(v) = result {
-                        let rows = v
-                            .get("models")
-                            .or_else(|| v.get("values"))
-                            .and_then(serde_json::Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        for m in rows {
-                            let slug = m.get("slug").and_then(serde_json::Value::as_str).unwrap_or("");
-                            let name = m.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
-                            if !slug.is_empty() {
-                                options.push(crate::state::ModelOption {
-                                    provider: prov.to_string(),
-                                    slug: slug.to_string(),
-                                    name: if name.is_empty() { slug.to_string() } else { name.to_string() },
-                                });
-                            }
-                        }
-                    }
-                }
-                if !failed.is_empty() {
-                    // upstream never toasts about unavailable CLIs: the state is
-                    // visible on the providers settings rows only.
-                    let names: Vec<String> = failed.iter().map(|p| p.to_string()).collect();
-                    let names2 = names.clone();
-                    handle.update(move |s, _tx| {
-                        s.providers_failed = names2.clone();
-                    });
-                }
-                if !options.is_empty() {
-                    handle.update(move |s, _tx| {
-                        s.models = options;
-                        if s.model_slug.is_empty() {
-                            if let Some(first) = s.models.iter().find(|m| m.slug == "deepseek/deepseek-v4.1-flash")
-                                .or_else(|| s.models.iter().find(|m| m.provider == "commandcode" && m.slug.contains("flash")))
-                                .or_else(|| s.models.iter().find(|m| m.provider == "commandcode"))
-                                .or_else(|| s.models.first()) {
-                                s.model_slug = first.slug.clone();
-                                s.model_name = first.name.clone();
+                // server.subscribeSettings mirrors upstream server-owned provider
+                // enablement into the shell without waiting for a restart.
+                let stream_client = client.clone();
+                let stream_handle = handle.clone();
+                std::thread::spawn(move || {
+                    let refresh_client = stream_client.clone();
+                    stream_client.call_stream("server.subscribeSettings", json!({}), move |values| {
+                        for value in values.iter() {
+                            if let Some(settings) = value.get("settings") {
+                                if apply_server_provider_settings(settings, &stream_handle) {
+                                    fetch_model_catalog(&refresh_client, &stream_handle);
+                                }
                             }
                         }
                     });
-                }
+                });
             }
+            sync_server_provider_settings(&client, &handle);
+            fetch_model_catalog(&client, &handle);
             if let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) {
                 let first_thread = snap
                     .get("threads")

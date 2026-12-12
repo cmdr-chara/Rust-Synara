@@ -479,12 +479,20 @@ fn apply_default_settings_state(s: &mut ShellState) {
 
 fn restore_default_settings(s: &mut ShellState) {
     let had_disabled_providers = !s.disabled_providers.is_empty();
+    let rollback_disabled_providers = s.disabled_providers.clone();
     apply_default_settings_state(s);
     save_theme_mode("system");
     save_appearance_settings(s);
     save_settings_toggles(&s.settings_toggles);
     if had_disabled_providers {
         save_disabled_providers(&s.disabled_providers);
+        crate::commands::send(crate::commands::ShellCommand::ResetProviderEnablement(
+            USER_PROVIDER_KINDS
+                .iter()
+                .map(|provider| provider.to_string())
+                .collect(),
+            rollback_disabled_providers,
+        ));
     }
 }
 
@@ -505,6 +513,20 @@ pub(crate) fn save_disabled_providers(list: &[String]) {
     }
 }
 
+pub(crate) const USER_PROVIDER_KINDS: [&str; 11] = [
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "antigravity",
+    "grok",
+    "droid",
+    "opencode",
+    "pi",
+    "commandcode",
+    "devin",
+    "omp",
+];
+
 fn provider_enabled(s: &ShellState, provider: &str) -> bool {
     !s.disabled_providers.iter().any(|disabled| disabled == provider)
 }
@@ -520,6 +542,10 @@ fn toggle_provider_in_disabled_list(disabled: &mut Vec<String>, provider: &str) 
 fn toggle_provider_enabled(s: &mut ShellState, provider: &str) {
     toggle_provider_in_disabled_list(&mut s.disabled_providers, provider);
     save_disabled_providers(&s.disabled_providers);
+    crate::commands::send(crate::commands::ShellCommand::SetProviderEnabled(
+        provider.to_string(),
+        provider_enabled(s, provider),
+    ));
 }
 
 pub(crate) fn mark_onboarding_seen() {
@@ -3633,6 +3659,9 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                 .radius(6.0)
                 .on_press(|s: &mut ShellState| {
                     s.picker_open = !s.picker_open;
+                    if s.picker_open {
+                        crate::picker::prepare_open(s);
+                    }
                 })
                 .child(
                     row().key("synbot-model-chip-row")
@@ -8898,6 +8927,14 @@ fn settings_search_entry_target(entry: &SettingsSearchEntry) -> String {
         .unwrap_or_else(|| setting_row_anchor_id(entry.title))
 }
 
+fn settings_search_entry_is_visible(s: &ShellState, entry: &SettingsSearchEntry) -> bool {
+    // Provider-scoped optional rows disappear with the provider upstream, so
+    // search must not deep-link to a row that is not rendered.
+    !(entry.section == "usage"
+        && entry.title == "Show banked resets"
+        && !provider_enabled(s, "codex"))
+}
+
 fn ranked_settings_search_entries(query: &str) -> Vec<&'static SettingsSearchEntry> {
     let normalized = plugin_library_normalize_text(query);
     if normalized.is_empty() {
@@ -9065,7 +9102,10 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
         )
         .child(el().key("settings-nav-gap").h(8.0));
     let settings_query = s.settings_search_input.text.trim();
-    let settings_results = ranked_settings_search_entries(settings_query);
+    let settings_results = ranked_settings_search_entries(settings_query)
+        .into_iter()
+        .filter(|entry| settings_search_entry_is_visible(s, entry))
+        .collect::<Vec<_>>();
     if !settings_query.is_empty() {
         if settings_results.is_empty() {
             nav = nav.child(
@@ -11012,7 +11052,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let known = nmodels > 0 || failed || prov == "codex" || prov == "claudeAgent";
                 let prow = s_provider_rows.iter().find(|r| r.provider == prov || (prov == "claudeAgent" && r.provider == "claude"));
                 let has_update = prow.map(|r| r.update_available).unwrap_or(false);
-                let status = if let Some(r) = prow {
+                let on = provider_enabled(s, prov);
+                let status = if !on {
+                    "Provider is disabled in Synara settings.".to_string()
+                } else if let Some(r) = prow {
                     // upstream captions: version state verbatim.
                     if !r.installed {
                         if !r.message.is_empty() {
@@ -11040,7 +11083,6 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 } else {
                     "Unavailable".to_string()
                 };
-                let on = provider_enabled(s, prov);
                 listc = listc.child(
                     row().key(setting_row_anchor_id(label))
                         .w_full()
@@ -11377,24 +11419,32 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     ),
             )
             .child(set_subhead("Sidebar · up to 4 accounts", k))
-            .child(set_card("sb-usage-providers", k, density_scale, vec![
-                set_tog_slim("usage-side-codex", "Codex", "codex", k, toggles),
-                set_tog_slim("usage-side-claude", "Claude", "claude", k, toggles),
-                set_tog_slim("usage-side-cursor", "Cursor", "cursor", k, toggles),
-                set_tog_slim("usage-side-antigravity", "Antigravity", "antigravity", k, toggles),
-                set_tog_slim("usage-side-grok", "Grok", "grok", k, toggles),
-                set_tog_slim("usage-side-droid", "Droid", "droid", k, toggles),
-                set_tog_slim("usage-side-opencode", "OpenCode", "opencode", k, toggles),
-                set_tog_slim("usage-side-pi", "Pi", "pi", k, toggles),
-                set_tog_slim("usage-side-devin", "Devin", "devin", k, toggles),
-            ]))
+            .child(set_card("sb-usage-providers", k, density_scale, [
+                ("usage-side-codex", "Codex", "codex", "codex"),
+                ("usage-side-claude", "Claude", "claude", "claudeAgent"),
+                ("usage-side-cursor", "Cursor", "cursor", "cursor"),
+                ("usage-side-antigravity", "Antigravity", "antigravity", "antigravity"),
+                ("usage-side-grok", "Grok", "grok", "grok"),
+                ("usage-side-droid", "Droid", "droid", "droid"),
+                ("usage-side-opencode", "OpenCode", "opencode", "opencode"),
+                ("usage-side-pi", "Pi", "pi", "pi"),
+                ("usage-side-devin", "Devin", "devin", "devin"),
+            ]
+                .into_iter()
+                .filter(|(_, _, _, provider)| provider_enabled(s, provider))
+                .map(|(key, label, icon, _)| set_tog_slim(key, label, icon, k, toggles))
+                .collect::<Vec<_>>()))
             .child(set_subhead("Usage popovers", k))
-            .child(set_card("sb-usage-popovers", k, density_scale, vec![
-                set_tog("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", k, toggles),
-                set_tog("usage-details-default", "Show details by default", "Show usage details by default in usage popovers.", k, toggles),
-                set_tog("usage-banked-resets", "Show banked resets", "Show banked resets in usage popovers.", k, toggles),
-                set_tog("usage-credits-totals", "Show credits and token totals", "Show credits and token totals in usage popovers.", k, toggles),
-            ]))
+            .child(set_card("sb-usage-popovers", k, density_scale, [
+                ("usage-popovers", "Usage popovers", "Show a usage summary when opening a provider or the composer model picker.", None),
+                ("usage-details-default", "Show details by default", "Show usage details by default in usage popovers.", None),
+                ("usage-banked-resets", "Show banked resets", "Show banked resets in usage popovers.", Some("codex")),
+                ("usage-credits-totals", "Show credits and token totals", "Show credits and token totals in usage popovers.", None),
+            ]
+                .into_iter()
+                .filter(|(_, _, _, provider)| provider.is_none_or(|provider| provider_enabled(s, provider)))
+                .map(|(key, label, caption, _)| set_tog(key, label, caption, k, toggles))
+                .collect::<Vec<_>>()))
             .child(set_subhead("Ring", k))
             .child(set_card("sb-usage-sidebar", k, density_scale, vec![
                 set_row_segmented("Sidebar usage rings", "Show both limits as two rings, or a single ring for one of them.", &["Both", "5h", "Weekly"], 0, k),
@@ -11679,11 +11729,15 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .into(),
         "models" => {
             let mut rows: Vec<El> = Vec::new();
-            for m in s_models.iter().take(20) {
+            for m in s_models
+                .iter()
+                .filter(|model| provider_enabled(s, &model.provider))
+                .take(20)
+            {
                 rows.push(settings_row(&m.slug, &m.provider, k));
             }
-            if s_models.is_empty() {
-                rows.push(settings_row("No models", "Connect a provider", k));
+            if rows.is_empty() {
+                rows.push(settings_row("No models", "Connect or enable a provider", k));
             }
             col().key("sb-models-wrap")
                 .gap(4.0)
@@ -13812,6 +13866,7 @@ fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
         rows.extend(
             ranked_settings_search_entries(&s.sidebar_palette_input.text)
                 .into_iter()
+                .filter(|entry| settings_search_entry_is_visible(s, entry))
                 .map(|entry| SidebarPaletteRow {
                     target: SidebarPaletteTarget::Settings(entry),
                     group: "Settings",
@@ -15133,7 +15188,12 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
             .radius(8.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_base);
-        for m in s.models.iter().take(12) {
+        for m in s
+            .models
+            .iter()
+            .filter(|model| provider_enabled(s, &model.provider))
+            .take(12)
+        {
             let selected = s.automation_model == m.slug;
             let slug = m.slug.clone();
             let label = if m.name.is_empty() { m.slug.clone() } else { m.name.clone() };
@@ -20216,7 +20276,10 @@ fn cycle_model(s: &mut ShellState, direction: isize) -> bool {
     let models: Vec<(String, String)> = s
         .models
         .iter()
-        .filter(|model| current_provider.is_empty() || model.provider == current_provider)
+        .filter(|model| {
+            provider_enabled(s, &model.provider)
+                && (current_provider.is_empty() || model.provider == current_provider)
+        })
         .map(|model| (model.slug.clone(), model.name.clone()))
         .collect();
     if models.is_empty() {
@@ -20243,6 +20306,9 @@ fn open_new_chat_landing(s: &mut ShellState) {
 
 fn new_chat_with_provider(s: &mut ShellState, provider: &str) -> bool {
     if !provider.is_empty() {
+        if !provider_enabled(s, provider) {
+            return false;
+        }
         let Some(model) = s
             .models
             .iter()
@@ -20378,7 +20444,8 @@ fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune:
             true
         }
         "modelPicker.toggle" => {
-            s.picker_open = !s.picker_open;
+            s.picker_open = true;
+            crate::picker::prepare_open(s);
             true
         }
         "model.next" => cycle_model(s, 1),
@@ -21033,8 +21100,11 @@ fn main() {
         }
         if s.surface == "settings" && s.settings_search_input.focused {
             if ev.key == rune::Key::Enter {
-                if let Some(entry) = ranked_settings_search_entries(s.settings_search_input.text.trim()).first() {
-                    select_settings_search_result(s, tx, entry);
+                if let Some(entry) = ranked_settings_search_entries(s.settings_search_input.text.trim())
+                    .into_iter()
+                    .find(|entry| settings_search_entry_is_visible(s, entry))
+                {
+                    select_settings_search_result(s, tx, &entry);
                 }
                 return true;
             }
@@ -21121,6 +21191,7 @@ fn main() {
         }
         if use_fallback_keybindings && !terminal_chord_blocked && primary_chord('m', true, false) {
             s.picker_open = true;
+            crate::picker::prepare_open(s);
             return true;
         }
         if ev.is_command(',') {

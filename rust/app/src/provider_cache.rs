@@ -1700,7 +1700,7 @@ fn dynamic_discovery_result_uncached(
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
             Some(crate::acp_runner::discover_generic_acp_models(
                 cwd,
-                payload.get("instanceId").and_then(Value::as_str),
+                payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
             ))
         }
         "cursor" => {
@@ -1728,6 +1728,17 @@ fn dynamic_discovery_result_uncached(
     }
 }
 
+
+fn discovery_instance(payload: &Value, provider: &str) -> Result<crate::provider_instances::ResolvedInstance, WsErr> {
+    let settings = crate::server_settings::current();
+    crate::provider_instances::resolve_discovery_instance(
+        &settings,
+        provider,
+        payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
+    )
+    .map_err(err)
+}
+
 fn list_models(payload: &Value) -> Result<Value, WsErr> {
     let provider = payload
         .get("provider")
@@ -1742,6 +1753,13 @@ fn list_models(payload: &Value) -> Result<Value, WsErr> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| provider.clone());
+    if !discovery_instance(payload, &provider)?.enabled {
+        return Ok(json!({
+            "models": [],
+            "source": "disabled",
+            "cached": false,
+        }));
+    }
     let path = std::path::PathBuf::from(state_dir())
         .join("provider-models")
         .join("catalogs.json");
@@ -1847,6 +1865,9 @@ fn list_agents(payload: &Value) -> Result<Value, WsErr> {
         .and_then(Value::as_str)
         .ok_or_else(|| err("provider is required"))?;
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+    if !discovery_instance(payload, provider)?.enabled {
+        return Ok(json!({"agents": [], "source": "disabled", "cached": false}));
+    }
     if provider == "opencode" {
         if let Some(thread_id) = payload.get("threadId").and_then(Value::as_str) {
             if let Some(agents) = crate::opencode_runner::discover_agents(thread_id, cwd)? {
@@ -1877,6 +1898,9 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
         .and_then(Value::as_str)
         .ok_or_else(|| err("provider is required"))?;
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+    if !discovery_instance(payload, provider)?.enabled {
+        return Ok(json!({"commands": [], "source": "disabled", "cached": false}));
+    }
     if provider == "pi" {
         return Ok(json!({
             "commands": crate::pi_runner::discover_commands(cwd)?,
