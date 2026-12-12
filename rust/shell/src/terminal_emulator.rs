@@ -675,6 +675,98 @@ pub fn terminal_key_data(ev: &KeyEvent, application_cursor: bool) -> Option<Stri
     Some(data)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalMousePhase {
+    Press,
+    Release,
+    Motion,
+}
+
+fn terminal_mouse_phase_allowed(
+    mode: vt100::MouseProtocolMode,
+    phase: TerminalMousePhase,
+    button: u8,
+) -> bool {
+    match mode {
+        vt100::MouseProtocolMode::None => false,
+        vt100::MouseProtocolMode::Press => phase == TerminalMousePhase::Press,
+        vt100::MouseProtocolMode::PressRelease => {
+            matches!(phase, TerminalMousePhase::Press | TerminalMousePhase::Release)
+        }
+        vt100::MouseProtocolMode::ButtonMotion => {
+            matches!(phase, TerminalMousePhase::Press | TerminalMousePhase::Release)
+                || (phase == TerminalMousePhase::Motion && button != 3)
+        }
+        vt100::MouseProtocolMode::AnyMotion => true,
+    }
+}
+
+fn encode_legacy_mouse_values(values: &[u16], utf8: bool) -> String {
+    if utf8 {
+        values
+            .iter()
+            .filter_map(|value| char::from_u32(u32::from(value.saturating_add(32))))
+            .collect()
+    } else {
+        // The pre-UTF-8 protocol is byte-oriented. Values above ASCII cannot be
+        // represented losslessly in the Unicode RPC payload used for PTY input;
+        // applications needing large grids negotiate UTF-8 or SGR encoding.
+        let bytes: Vec<u8> = values
+            .iter()
+            .map(|value| value.saturating_add(32).min(255) as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Encode a terminal mouse report using the mode and encoding negotiated by the
+/// application. `button` uses the xterm button numbers (0 left, 1 middle,
+/// 2 right, 3 none/release, 64/65 wheel), before motion and modifier bits.
+pub fn terminal_mouse_report(
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+    phase: TerminalMousePhase,
+    button: u8,
+    col: u16,
+    row: u16,
+    modifiers: u8,
+) -> Option<String> {
+    if !terminal_mouse_phase_allowed(mode, phase, button) {
+        return None;
+    }
+    let mut code = if phase == TerminalMousePhase::Release
+        && encoding != vt100::MouseProtocolEncoding::Sgr
+    {
+        3
+    } else {
+        button
+    };
+    if phase == TerminalMousePhase::Motion {
+        code = code.saturating_add(32);
+    }
+    code = code.saturating_add(modifiers & 0x1c);
+    let col = col.max(1);
+    let row = row.max(1);
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            let suffix = if phase == TerminalMousePhase::Release { 'm' } else { 'M' };
+            Some(format!("\x1b[<{code};{col};{row}{suffix}"))
+        }
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let encoded = encode_legacy_mouse_values(&[u16::from(code), col, row], true);
+            Some(format!("\x1b[M{encoded}"))
+        }
+        vt100::MouseProtocolEncoding::Default => {
+            let encoded = encode_legacy_mouse_values(&[u16::from(code), col.min(223), row.min(223)], false);
+            Some(format!("\x1b[M{encoded}"))
+        }
+    }
+}
+
+pub fn terminal_mouse_modifier_bits(ctrl: bool, alt: bool, shift: bool) -> u8 {
+    (if shift { 4 } else { 0 }) | (if alt { 8 } else { 0 }) | (if ctrl { 16 } else { 0 })
+}
+
 pub fn terminal_paste_data(text: &str, bracketed: bool) -> String {
     if bracketed {
         format!("\x1b[200~{text}\x1b[201~")
@@ -703,6 +795,120 @@ mod tests {
             key,
             mods: Mods::default(),
         }
+    }
+
+    #[test]
+    fn parser_tracks_mouse_mode_and_encoding() {
+        let mut terminal = TerminalEmulator::new(24, 80);
+        terminal.process("\x1b[?1000h\x1b[?1006h");
+        assert_eq!(
+            terminal.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert_eq!(
+            terminal.screen().mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+    }
+
+    #[test]
+    fn mouse_report_uses_sgr_release_suffix_and_modifiers() {
+        assert_eq!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMousePhase::Press,
+                0,
+                2,
+                3,
+                16,
+            )
+            .as_deref(),
+            Some("\x1b[<16;2;3M")
+        );
+        assert_eq!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMousePhase::Release,
+                1,
+                2,
+                3,
+                0,
+            )
+            .as_deref(),
+            Some("\x1b[<1;2;3m")
+        );
+    }
+
+    #[test]
+    fn mouse_report_uses_legacy_release_button_and_motion_bit() {
+        assert_eq!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Default,
+                TerminalMousePhase::Release,
+                0,
+                2,
+                3,
+                0,
+            )
+            .as_deref(),
+            Some("\x1b[M#\"#")
+        );
+        assert_eq!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::AnyMotion,
+                vt100::MouseProtocolEncoding::Default,
+                TerminalMousePhase::Motion,
+                3,
+                2,
+                3,
+                0,
+            )
+            .as_deref(),
+            Some("\x1b[MC\"#")
+        );
+    }
+
+    #[test]
+    fn mouse_report_modes_gate_release_and_motion_events() {
+        assert!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::Press,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMousePhase::Release,
+                0,
+                1,
+                1,
+                0,
+            )
+            .is_none()
+        );
+        assert!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::ButtonMotion,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMousePhase::Motion,
+                3,
+                1,
+                1,
+                0,
+            )
+            .is_none()
+        );
+        assert!(
+            terminal_mouse_report(
+                vt100::MouseProtocolMode::AnyMotion,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMousePhase::Motion,
+                3,
+                1,
+                1,
+                0,
+            )
+            .is_some()
+        );
     }
 
     #[test]

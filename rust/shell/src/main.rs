@@ -14591,24 +14591,38 @@ fn apply_terminal_font_metrics(s: &mut ShellState) -> bool {
     changed
 }
 
+fn terminal_mouse_cell(
+    x: f32,
+    y: f32,
+    metrics: crate::terminal_emulator::TerminalMetrics,
+) -> (u16, u16) {
+    (
+        ((x - 10.0).max(0.0) / metrics.cell_width).floor() as u16 + 1,
+        ((y - 8.0).max(0.0) / metrics.cell_height).floor() as u16 + 1,
+    )
+}
+
 fn terminal_mouse_wheel_data(
     x: f32,
     y: f32,
     dy: f32,
+    mode: vt100::MouseProtocolMode,
     encoding: vt100::MouseProtocolEncoding,
     metrics: crate::terminal_emulator::TerminalMetrics,
-) -> String {
-    let col = ((x - 10.0).max(0.0) / metrics.cell_width).floor() as u16 + 1;
-    let row = ((y - 8.0).max(0.0) / metrics.cell_height).floor() as u16 + 1;
+) -> Option<String> {
+    let (col, row) = terminal_mouse_cell(x, y, metrics);
     // Positive Rune wheel deltas move content downward, which is the terminal's
     // wheel-up direction; xterm encodes wheel up as button 64 and down as 65.
     let button = if dy > 0.0 { 64u8 } else { 65u8 };
-    if encoding == vt100::MouseProtocolEncoding::Sgr {
-        format!("\x1b[<{button};{col};{row}M")
-    } else {
-        let encoded = [32 + button, 32 + col.min(223) as u8, 32 + row.min(223) as u8];
-        format!("\x1b[M{}", String::from_utf8_lossy(&encoded))
-    }
+    crate::terminal_emulator::terminal_mouse_report(
+        mode,
+        encoding,
+        crate::terminal_emulator::TerminalMousePhase::Press,
+        button,
+        col,
+        row,
+        0,
+    )
 }
 
 fn dock_terminal(
@@ -14647,7 +14661,9 @@ fn dock_terminal(
         .min_h(0.0)
         .selection_group(true);
     let mut visible_cursor = None;
+    let mut mouse_reporting = false;
     if let Some(emulator) = s.terminal_emulator_for(thread_id, terminal_id) {
+        mouse_reporting = emulator.mouse_reporting();
         let rendered_rows = if emulator.scrollback_offset == 0 {
             visible_cursor = crate::terminal_emulator::visible_terminal_cursor(emulator.screen());
             let cursor_visible = !crate::terminal_emulator::terminal_cursor_blinks(emulator.screen())
@@ -14667,7 +14683,7 @@ fn dock_terminal(
                 .font(font)
                 .color(palette.foreground)
                 .spans(line.spans)
-                .selectable(true)
+                .selectable(!mouse_reporting)
                 .key(format!("{lines_key}-line-{i}"));
             let line_view = line_view.span_family(0..text_len, terminal_family_stack.clone());
             view = view.child(line_view);
@@ -14727,8 +14743,14 @@ fn dock_terminal(
     let paste_thread = thread_id.to_string();
     let paste_terminal = terminal_id.to_string();
     let paste_key = storage_key.clone();
+    let drag_key = storage_key.clone();
+    let drag_thread = thread_id.to_string();
+    let drag_terminal = terminal_id.to_string();
+    let move_key = storage_key.clone();
+    let move_thread = thread_id.to_string();
+    let move_terminal = terminal_id.to_string();
 
-    el().key(input_key)
+    let mut terminal_el = el().key(input_key)
         .role("application")
         .label("Terminal")
         .grow(1.0)
@@ -14803,12 +14825,13 @@ fn dock_terminal(
         .on_wheel(move |s: &mut ShellState, wheel, _tx| {
             let emulator = s.terminal_emulator_mut(&wheel_key);
             if emulator.mouse_reporting() {
+                let mode = emulator.screen().mouse_protocol_mode();
                 let encoding = emulator.screen().mouse_protocol_encoding();
-                send_terminal_target_data(
-                    &wheel_thread,
-                    &wheel_terminal,
-                    terminal_mouse_wheel_data(wheel.x, wheel.y, wheel.dy, encoding, metrics),
-                );
+                if let Some(data) = terminal_mouse_wheel_data(
+                    wheel.x, wheel.y, wheel.dy, mode, encoding, metrics,
+                ) {
+                    send_terminal_target_data(&wheel_thread, &wheel_terminal, data);
+                }
                 return true;
             }
             let lines = if let Some(ticks) = wheel.ticks {
@@ -14818,7 +14841,89 @@ fn dock_terminal(
             };
             emulator.scroll_lines(if wheel.dy > 0.0 { lines } else { -lines });
             true
-        })
+        });
+
+    if mouse_reporting {
+        terminal_el = terminal_el
+            .pointer_buttons([rune::PointerButton::Secondary, rune::PointerButton::Middle])
+            .on_drag(move |s: &mut ShellState, drag, tx| {
+                let Some((mode, encoding)) = s
+                    .terminal_emulators
+                    .get(&drag_key)
+                    .map(|emulator| {
+                        (
+                            emulator.screen().mouse_protocol_mode(),
+                            emulator.screen().mouse_protocol_encoding(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                let phase = match drag.phase {
+                    rune::Phase::Down => crate::terminal_emulator::TerminalMousePhase::Press,
+                    rune::Phase::Move => crate::terminal_emulator::TerminalMousePhase::Motion,
+                    rune::Phase::Up => crate::terminal_emulator::TerminalMousePhase::Release,
+                };
+                let button = match tx.button() {
+                    rune::PointerButton::Primary => 0,
+                    rune::PointerButton::Middle => 1,
+                    rune::PointerButton::Secondary => 2,
+                    _ => return,
+                };
+                let mods = tx.mods();
+                let modifiers = crate::terminal_emulator::terminal_mouse_modifier_bits(
+                    mods.ctrl,
+                    mods.alt,
+                    mods.shift,
+                );
+                let (col, row) = terminal_mouse_cell(drag.x, drag.y, metrics);
+                if let Some(data) = crate::terminal_emulator::terminal_mouse_report(
+                    mode, encoding, phase, button, col, row, modifiers,
+                ) {
+                    send_terminal_target_data(&drag_thread, &drag_terminal, data);
+                }
+            })
+            .on_pointer_move_local(move |s: &mut ShellState, pointer, tx| {
+                if tx.pressing() {
+                    return;
+                }
+                let Some((mode, encoding)) = s
+                    .terminal_emulators
+                    .get(&move_key)
+                    .map(|emulator| {
+                        (
+                            emulator.screen().mouse_protocol_mode(),
+                            emulator.screen().mouse_protocol_encoding(),
+                        )
+                    })
+                else {
+                    return;
+                };
+                if mode != vt100::MouseProtocolMode::AnyMotion {
+                    return;
+                }
+                let (col, row) = terminal_mouse_cell(pointer.x, pointer.y, metrics);
+                let mods = tx.mods();
+                let modifiers = crate::terminal_emulator::terminal_mouse_modifier_bits(
+                    mods.ctrl,
+                    mods.alt,
+                    mods.shift,
+                );
+                if let Some(data) = crate::terminal_emulator::terminal_mouse_report(
+                    mode,
+                    encoding,
+                    crate::terminal_emulator::TerminalMousePhase::Motion,
+                    3,
+                    col,
+                    row,
+                    modifiers,
+                ) {
+                    send_terminal_target_data(&move_thread, &move_terminal, data);
+                }
+            });
+    }
+
+    terminal_el
         .child(
             col().key(shell_key)
                 .grow(1.0)
