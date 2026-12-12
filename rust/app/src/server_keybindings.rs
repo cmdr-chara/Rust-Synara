@@ -166,11 +166,315 @@ fn default_rules() -> Vec<Value> {
     serde_json::from_str(DEFAULT_RULES_JSON).unwrap_or_default()
 }
 
-fn load_rules() -> Vec<Value> {
-    std::fs::read_to_string(rules_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-        .unwrap_or_default()
+#[derive(Default)]
+struct CustomKeybindingsConfig {
+    rules: Vec<Value>,
+    invalid_entries: Vec<(usize, Value)>,
+    malformed: Option<String>,
+    migrated_legacy_count: usize,
+    migrated_default_count: usize,
+    migrated_shape: bool,
+}
+
+fn command_of(entry: &Value) -> Option<&str> {
+    entry.get("command").and_then(Value::as_str)
+}
+
+fn retired_legacy_command(command: &str) -> bool {
+    if command == "chat.newGemini" {
+        return true;
+    }
+    let unprefixed = command.strip_prefix("composer.").unwrap_or(command);
+    unprefixed
+        .strip_prefix("modelPicker.jump.")
+        .is_some_and(|digit| digit.len() == 1 && digit.bytes().all(|b| (b'1'..=b'9').contains(&b)))
+}
+
+fn normalize_legacy_command(entry: &Value) -> (Value, bool) {
+    let Some(command) = command_of(entry) else {
+        return (entry.clone(), false);
+    };
+    let replacement = match command {
+        "commandPalette.toggle" => Some("sidebar.search"),
+        "composer.effortPicker.toggle" | "effortPicker.toggle" | "reasoningPicker.toggle" => {
+            Some("traitsPicker.toggle")
+        }
+        "composer.modelPicker.toggle" => Some("modelPicker.toggle"),
+        "thread.previous" => Some("chat.visible.previous"),
+        "thread.next" => Some("chat.visible.next"),
+        _ => None,
+    };
+    let Some(replacement) = replacement else {
+        return (entry.clone(), false);
+    };
+    let mut migrated = entry.clone();
+    if let Some(object) = migrated.as_object_mut() {
+        object.insert("command".into(), json!(replacement));
+    }
+    (migrated, true)
+}
+
+fn json_shape_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::String(_) => "string",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+    }
+}
+
+/// Tolerated historical top-level shapes are read as their canonical array
+/// contents and marked for a startup rewrite. Other non-array JSON is malformed.
+fn decode_raw_entries(raw: &str) -> Result<(Vec<Value>, bool), String> {
+    if raw.trim().is_empty() {
+        return Ok((Vec::new(), true));
+    }
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|error| format!("expected JSON array ({error})"))?;
+    if let Value::Array(entries) = parsed {
+        return Ok((entries, false));
+    }
+    if parsed.is_null() {
+        return Ok((Vec::new(), true));
+    }
+    if let Some(object) = parsed.as_object() {
+        if let Some(entries) = object.get("keybindings").and_then(Value::as_array) {
+            return Ok((entries.clone(), true));
+        }
+        if object.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        if object.get("key").and_then(Value::as_str).is_some()
+            && object.get("command").and_then(Value::as_str).is_some()
+        {
+            return Ok((vec![parsed.clone()], true));
+        }
+    }
+    Err(format!(
+        "expected JSON array, got {}",
+        json_shape_name(&parsed)
+    ))
+}
+
+fn with_rule_key(rule: &Value, key: &str) -> Value {
+    let mut next = rule.clone();
+    if let Some(object) = next.as_object_mut() {
+        object.insert("key".into(), json!(key));
+    }
+    next
+}
+
+fn with_rule_when(rule: &Value, when: &str) -> Value {
+    let mut next = rule.clone();
+    if let Some(object) = next.as_object_mut() {
+        object.insert("when".into(), json!(when));
+    }
+    next
+}
+
+fn without_rule_when(rule: &Value) -> Value {
+    let mut next = rule.clone();
+    if let Some(object) = next.as_object_mut() {
+        object.remove("when");
+    }
+    next
+}
+
+fn migrate_exact_default_shape(rule: &Value) -> (Value, bool) {
+    let command = command_of(rule).unwrap_or_default();
+    let key = rule.get("key").and_then(Value::as_str).unwrap_or_default();
+    let when = rule.get("when").and_then(Value::as_str);
+    let tab_arrow = match command {
+        "threadTab.next" => Some("arrowright"),
+        "threadTab.previous" => Some("arrowleft"),
+        _ => None,
+    };
+    if let Some(arrow) = tab_arrow {
+        if key == format!("mod+alt+{arrow}") && when == Some("isMac") {
+            return (with_rule_key(rule, &format!("mod+ctrl+{arrow}")), true);
+        }
+    }
+    let recent_key = match command {
+        "view.recent.next" => Some("ctrl+tab"),
+        "view.recent.previous" => Some("ctrl+shift+tab"),
+        _ => None,
+    };
+    if recent_key == Some(key) && when == Some("!terminalFocus") {
+        return (without_rule_when(rule), true);
+    }
+    (rule.clone(), false)
+}
+
+fn sidebar_search_default_rules() -> Vec<Value> {
+    default_rules()
+        .into_iter()
+        .filter(|rule| command_of(rule) == Some("sidebar.search"))
+        .collect()
+}
+
+fn creation_command_with_terminal_escape(command: &str) -> bool {
+    matches!(
+        command,
+        "chat.new"
+            | "chat.newLatestProject"
+            | "chat.newChat"
+            | "chat.newLocal"
+            | "chat.newTerminal"
+            | "chat.newClaude"
+            | "chat.newCodex"
+            | "chat.newCursor"
+            | "chat.split"
+    )
+}
+
+fn dedupe_migrated_rules_keep_later(rules: &[Value]) -> Vec<Value> {
+    let identities: Vec<Option<String>> = rules
+        .iter()
+        .map(|rule| rule_identity(rule).ok().flatten())
+        .collect();
+    let mut out = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let duplicate_later = identities[index].as_ref().is_some_and(|identity| {
+            identities[index + 1..]
+                .iter()
+                .flatten()
+                .any(|later| later == identity)
+        });
+        if !duplicate_later {
+            out.push(rule.clone());
+        }
+    }
+    out
+}
+
+/// Rewrite only exact shapes shipped by older releases. Custom keys and custom
+/// guards deliberately keep their precedence.
+fn migrate_outdated_default_rules(rules: &[Value]) -> (Vec<Value>, usize) {
+    let mut migrated_count = 0;
+    let mut expanded = Vec::new();
+    for original in rules {
+        let (rule, migrated) = migrate_exact_default_shape(original);
+        if migrated {
+            migrated_count += 1;
+        }
+        let is_old_sidebar_search = command_of(&rule) == Some("sidebar.search")
+            && rule.get("key").and_then(Value::as_str) == Some("mod+k")
+            && rule.get("when").is_none();
+        if is_old_sidebar_search {
+            migrated_count += 1;
+            expanded.extend(sidebar_search_default_rules());
+        } else {
+            expanded.push(rule);
+        }
+    }
+
+    let mut relaxed = Vec::new();
+    for rule in expanded {
+        if command_of(&rule).is_some_and(creation_command_with_terminal_escape)
+            && rule.get("when").and_then(Value::as_str) == Some("!terminalFocus")
+        {
+            migrated_count += 1;
+            relaxed.push(with_rule_when(&rule, "!terminalFocus || isMac"));
+        } else {
+            relaxed.push(rule);
+        }
+    }
+
+    let mut numbered = Vec::new();
+    for rule in relaxed {
+        let command = command_of(&rule).unwrap_or_default();
+        let key = rule.get("key").and_then(Value::as_str).unwrap_or_default();
+        let when = rule.get("when").and_then(Value::as_str);
+        if when == Some("terminalWorkspaceOpen") {
+            let replacement = match (command, key) {
+                ("terminal.workspace.terminal", "mod+1") => Some("ctrl+1"),
+                ("terminal.workspace.chat", "mod+2") => Some("ctrl+2"),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                migrated_count += 1;
+                numbered.push(with_rule_key(&rule, replacement));
+                continue;
+            }
+        }
+        if let Some(digit) = command.strip_prefix("thread.jump.") {
+            if digit.len() == 1
+                && digit.bytes().all(|b| (b'1'..=b'9').contains(&b))
+                && key == format!("mod+{digit}")
+                && when == Some("!terminalFocus && !terminalWorkspaceOpen")
+            {
+                migrated_count += 1;
+                numbered.push(with_rule_when(
+                    &rule,
+                    "(!terminalFocus && !terminalWorkspaceOpen) || isMac",
+                ));
+                continue;
+            }
+        }
+        numbered.push(rule);
+    }
+
+    (dedupe_migrated_rules_keep_later(&numbered), migrated_count)
+}
+
+fn load_custom_config() -> CustomKeybindingsConfig {
+    let Ok(raw) = std::fs::read_to_string(rules_path()) else {
+        return CustomKeybindingsConfig::default();
+    };
+    let (entries, migrated_shape) = match decode_raw_entries(&raw) {
+        Ok(decoded) => decoded,
+        Err(detail) => {
+            return CustomKeybindingsConfig {
+                malformed: Some(detail),
+                ..Default::default()
+            };
+        }
+    };
+    let mut config = CustomKeybindingsConfig {
+        migrated_shape,
+        ..Default::default()
+    };
+    for (index, original_entry) in entries.iter().enumerate() {
+        if command_of(original_entry).is_some_and(retired_legacy_command) {
+            config.migrated_legacy_count += 1;
+            continue;
+        }
+        let (entry, migrated_command) = normalize_legacy_command(original_entry);
+        if migrated_command {
+            config.migrated_legacy_count += 1;
+        }
+        if check_rule(&entry).is_err() {
+            config.invalid_entries.push((index, original_entry.clone()));
+        } else {
+            config.rules.push(entry);
+        }
+    }
+    let (rules, migrated_default_count) = migrate_outdated_default_rules(&config.rules);
+    config.rules = rules;
+    config.migrated_default_count = migrated_default_count;
+    config
+}
+
+fn load_writable_custom_config() -> Result<CustomKeybindingsConfig, WsErr> {
+    let config = load_custom_config();
+    if let Some(detail) = config.malformed.as_deref() {
+        Err(err(detail))
+    } else {
+        Ok(config)
+    }
+}
+
+fn persisted_rules_with_invalid(config: &CustomKeybindingsConfig, rules: &[Value]) -> Vec<Value> {
+    let mut persisted = rules.to_vec();
+    persisted.extend(
+        config
+            .invalid_entries
+            .iter()
+            .map(|(_, entry)| entry.clone()),
+    );
+    persisted
 }
 
 fn save_rules(rules: &[Value]) -> Result<(), WsErr> {
@@ -402,34 +706,43 @@ pub fn sync_defaults_on_startup() -> Result<(), WsErr> {
     if !path.exists() {
         return save_rules(&default_rules());
     }
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    let Ok(mut rules) = serde_json::from_str::<Vec<Value>>(&text) else {
-        return Ok(());
-    };
-    if rules.iter().any(|rule| check_rule(rule).is_err()) {
+    let custom = load_custom_config();
+    if custom.malformed.is_some() || !custom.invalid_entries.is_empty() {
         return Ok(());
     }
+    let mut rules = custom.rules.clone();
     let existing_commands: std::collections::HashSet<&str> = rules
         .iter()
         .filter_map(|rule| rule.get("command").and_then(Value::as_str))
         .collect();
     let mut missing = Vec::new();
     for default in default_rules() {
-        let command = default.get("command").and_then(Value::as_str).unwrap_or_default();
+        let command = default
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if existing_commands.contains(command) {
             continue;
         }
         let default_context = shortcut_context(&default);
         if default_context.as_ref().is_some_and(|context| {
-            rules.iter().any(|rule| shortcut_context(rule).as_ref() == Some(context))
+            rules
+                .iter()
+                .any(|rule| shortcut_context(rule).as_ref() == Some(context))
         }) {
             continue;
         }
         missing.push(default);
     }
-    if missing.is_empty() || exceeds_keybinding_limit(rules.len(), rules.len() + missing.len()) {
+    let backfill_exceeds_limit =
+        !missing.is_empty() && exceeds_keybinding_limit(rules.len(), rules.len() + missing.len());
+    if missing.is_empty() || backfill_exceeds_limit {
+        if custom.migrated_legacy_count > 0
+            || custom.migrated_default_count > 0
+            || custom.migrated_shape
+        {
+            save_rules(&rules)?;
+        }
         return Ok(());
     }
     rules.extend(missing);
@@ -443,9 +756,15 @@ fn merge_with_default_keybindings(custom: &[Value]) -> Vec<Value> {
     if custom.is_empty() {
         return default_rules();
     }
-    let overridden: std::collections::HashSet<&str> = custom
+    let active_start = custom.len().saturating_sub(MAX_KEYBINDINGS_COUNT);
+    let active_custom = &custom[active_start..];
+    let overridden: std::collections::HashSet<String> = active_custom
         .iter()
-        .filter_map(|rule| rule.get("command").and_then(Value::as_str))
+        .filter_map(|rule| {
+            rule.get("command")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .collect();
     let mut merged: Vec<Value> = default_rules()
         .into_iter()
@@ -456,44 +775,41 @@ fn merge_with_default_keybindings(custom: &[Value]) -> Vec<Value> {
                 .unwrap_or(true)
         })
         .collect();
-    merged.extend(custom.iter().cloned());
+    merged.extend(active_custom.iter().cloned());
     merged
 }
 
 /// `keybindings.loadConfigState` equivalent: merged resolved rules plus
 /// non-fatal issues (malformed file, or entries that fail to compile).
 pub fn config_state() -> Value {
-    let raw = std::fs::read_to_string(rules_path());
-    match raw {
-        Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
-            Ok(rules) => {
-                let mut valid_rules = Vec::new();
-                let mut issues = Vec::new();
-                for (i, rule) in rules.iter().enumerate() {
-                    let id = rule_identity(rule).ok().flatten();
-                    if check_rule(rule).is_err() || id.is_none() {
-                        issues.push(json!({
-                            "kind": "keybindings.invalid-entry",
-                            "index": i,
-                            "message": "Invalid keybindings configuration."
-                        }));
-                    } else {
-                        valid_rules.push(rule.clone());
-                    }
-                }
-                let merged = merge_with_default_keybindings(&valid_rules);
-                json!({ "keybindings": resolved(&merged), "issues": issues })
-            }
-            Err(_) => json!({
-                "keybindings": resolved(&default_rules()),
-                "issues": [{
-                    "kind": "keybindings.malformed-config",
-                    "message": "Invalid keybindings configuration."
-                }]
-            }),
-        },
-        Err(_) => json!({ "keybindings": resolved(&default_rules()), "issues": [] }),
+    let custom = load_custom_config();
+    if let Some(detail) = custom.malformed.as_deref() {
+        let message = if detail.trim().is_empty() {
+            "Invalid keybindings configuration.".to_string()
+        } else {
+            detail.trim().to_string()
+        };
+        return json!({
+            "keybindings": resolved(&default_rules()),
+            "issues": [{
+                "kind": "keybindings.malformed-config",
+                "message": message
+            }]
+        });
     }
+    let issues: Vec<Value> = custom
+        .invalid_entries
+        .iter()
+        .map(|(index, _)| {
+            json!({
+                "kind": "keybindings.invalid-entry",
+                "index": index,
+                "message": "Invalid keybindings configuration."
+            })
+        })
+        .collect();
+    let merged = merge_with_default_keybindings(&custom.rules);
+    json!({ "keybindings": resolved(&merged), "issues": issues })
 }
 
 fn exceeds_keybinding_limit(previous_count: usize, next_count: usize) -> bool {
@@ -515,11 +831,14 @@ pub fn upsert_keybinding(payload: &Value) -> Result<Value, WsErr> {
         .get("rule")
         .cloned()
         .ok_or_else(|| err("rule is required"))?;
-    let mut rules = load_rules();
+    let custom = load_writable_custom_config()?;
+    let mut rules = custom.rules.clone();
     let previous_count = rules.len();
     apply_set(&mut rules, &rule, payload.get("replacing"))?;
+    let (rules, _) = migrate_outdated_default_rules(&rules);
     validate_write_limit(previous_count, rules.len())?;
-    save_rules(&rules)?;
+    let persisted = persisted_rules_with_invalid(&custom, &rules);
+    save_rules(&persisted)?;
     Ok(json!({ "keybindings": resolved(&merge_with_default_keybindings(&rules)) }))
 }
 
@@ -529,7 +848,8 @@ pub fn edit_keybindings(payload: &Value) -> Result<Value, WsErr> {
         .and_then(|v| v.as_array())
         .filter(|a| !a.is_empty() && a.len() <= MAX_EDITS)
         .ok_or_else(|| err("edits is required"))?;
-    let mut rules = load_rules();
+    let custom = load_writable_custom_config()?;
+    let mut rules = custom.rules.clone();
     let previous_count = rules.len();
     for edit in edits {
         match edit.get("type").and_then(Value::as_str) {
@@ -554,8 +874,10 @@ pub fn edit_keybindings(payload: &Value) -> Result<Value, WsErr> {
             _ => return Err(err("unknown edit type")),
         }
     }
+    let (rules, _) = migrate_outdated_default_rules(&rules);
     validate_write_limit(previous_count, rules.len())?;
-    save_rules(&rules)?;
+    let persisted = persisted_rules_with_invalid(&custom, &rules);
+    save_rules(&persisted)?;
     Ok(json!({ "keybindings": resolved(&merge_with_default_keybindings(&rules)) }))
 }
 
@@ -667,5 +989,126 @@ mod tests {
     fn empty_custom_config_uses_defaults() {
         let merged = merge_with_default_keybindings(&[]);
         assert_eq!(merged.len(), default_rules().len());
+    }
+
+    #[test]
+    fn historical_top_level_shapes_decode_to_canonical_entries() {
+        assert_eq!(decode_raw_entries("  \n").expect("blank").1, true);
+        assert_eq!(decode_raw_entries("null").expect("null").1, true);
+        assert_eq!(decode_raw_entries("{}").expect("empty object").1, true);
+
+        let wrapped =
+            decode_raw_entries(r#"{"keybindings":[{"key":"mod+k","command":"sidebar.search"}]}"#)
+                .expect("wrapped entries");
+        assert!(wrapped.1);
+        assert_eq!(wrapped.0.len(), 1);
+
+        let single = decode_raw_entries(r#"{"key":"mod+j","command":"terminal.toggle"}"#)
+            .expect("single rule object");
+        assert!(single.1);
+        assert_eq!(single.0.len(), 1);
+
+        let array = decode_raw_entries(r#"[{"key":"mod+j","command":"terminal.toggle"}]"#)
+            .expect("canonical array");
+        assert!(!array.1);
+        assert!(decode_raw_entries(r#"{"keybindings":{"key":"mod+j"}}"#).is_err());
+    }
+
+    #[test]
+    fn legacy_commands_are_aliased_or_retired() {
+        let alias = json!({"key":"mod+shift+p","command":"commandPalette.toggle"});
+        let (normalized, migrated) = normalize_legacy_command(&alias);
+        assert!(migrated);
+        assert_eq!(command_of(&normalized), Some("sidebar.search"));
+        assert!(retired_legacy_command("chat.newGemini"));
+        assert!(retired_legacy_command("modelPicker.jump.1"));
+        assert!(retired_legacy_command("composer.modelPicker.jump.9"));
+        assert!(!retired_legacy_command("thread.jump.1"));
+        assert!(!retired_legacy_command("modelPicker.jump.0"));
+    }
+
+    #[test]
+    fn outdated_shipped_defaults_migrate_without_touching_custom_rules() {
+        let rules = vec![
+            json!({"key":"mod+alt+arrowleft","command":"threadTab.previous","when":"isMac"}),
+            json!({"key":"mod+alt+arrowright","command":"threadTab.next","when":"isMac"}),
+            json!({"key":"mod+alt+arrowleft","command":"space.previous","when":"!terminalFocus"}),
+            json!({"key":"ctrl+tab","command":"view.recent.next","when":"!terminalFocus"}),
+            json!({"key":"mod+k","command":"sidebar.search"}),
+            json!({"key":"ctrl+alt+n","command":"chat.new","when":"!terminalFocus"}),
+            json!({"key":"mod+1","command":"terminal.workspace.terminal","when":"terminalWorkspaceOpen"}),
+            json!({"key":"mod+2","command":"terminal.workspace.chat","when":"terminalWorkspaceOpen"}),
+            json!({"key":"mod+1","command":"thread.jump.1","when":"!terminalFocus && !terminalWorkspaceOpen"}),
+            json!({"key":"mod+shift+3","command":"thread.jump.3","when":"!terminalFocus && !terminalWorkspaceOpen"}),
+        ];
+        let (migrated, count) = migrate_outdated_default_rules(&rules);
+        assert_eq!(count, 8);
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("threadTab.previous")
+                && rule.get("key").and_then(Value::as_str) == Some("mod+ctrl+arrowleft")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("space.previous")
+                && rule.get("key").and_then(Value::as_str) == Some("mod+alt+arrowleft")
+                && rule.get("when").and_then(Value::as_str) == Some("!terminalFocus")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("view.recent.next")
+                && rule.get("key").and_then(Value::as_str) == Some("ctrl+tab")
+                && rule.get("when").is_none()
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("sidebar.search")
+                && rule.get("key").and_then(Value::as_str) == Some("cmd+k")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("sidebar.search")
+                && rule.get("key").and_then(Value::as_str) == Some("ctrl+k")
+                && rule.get("when").and_then(Value::as_str) == Some("!isMac")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("chat.new")
+                && rule.get("when").and_then(Value::as_str) == Some("!terminalFocus || isMac")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("terminal.workspace.terminal")
+                && rule.get("key").and_then(Value::as_str) == Some("ctrl+1")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("terminal.workspace.chat")
+                && rule.get("key").and_then(Value::as_str) == Some("ctrl+2")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("thread.jump.1")
+                && rule.get("when").and_then(Value::as_str)
+                    == Some("(!terminalFocus && !terminalWorkspaceOpen) || isMac")
+        }));
+        assert!(migrated.iter().any(|rule| {
+            command_of(rule) == Some("thread.jump.3")
+                && rule.get("when").and_then(Value::as_str)
+                    == Some("!terminalFocus && !terminalWorkspaceOpen")
+        }));
+    }
+
+    #[test]
+    fn runtime_merge_keeps_only_the_newest_custom_rules_at_the_cap() {
+        let custom: Vec<Value> = (0..(MAX_KEYBINDINGS_COUNT + 4))
+            .map(|index| {
+                json!({
+                    "key": format!("ctrl+alt+{index}"),
+                    "command": format!("script.rule-{index}.run")
+                })
+            })
+            .collect();
+        let merged = merge_with_default_keybindings(&custom);
+        let custom_commands: Vec<&str> = merged
+            .iter()
+            .filter_map(|rule| command_of(rule))
+            .filter(|command| command.starts_with("script."))
+            .collect();
+        assert_eq!(custom_commands.len(), MAX_KEYBINDINGS_COUNT);
+        assert!(!custom_commands.contains(&"script.rule-0.run"));
+        let last_command = format!("script.rule-{}.run", MAX_KEYBINDINGS_COUNT + 3);
+        assert!(custom_commands.contains(&last_command.as_str()));
     }
 }
