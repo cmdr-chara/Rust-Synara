@@ -390,6 +390,11 @@ mod state {
         pub sidebar_surface_menu_open: bool,
         pub sidebar_search_open: bool,
         pub sidebar_search_input: rune::TextEdit,
+        pub sidebar_palette_open: bool,
+        pub sidebar_palette_input: rune::TextEdit,
+        pub sidebar_palette_selected: usize,
+        pub sidebar_palette_server_query: String,
+        pub sidebar_palette_server_matches: std::collections::HashMap<String, (String, i64)>,
         pub billing_status: String,
         pub billing_available: bool,
         pub billing_access: String,
@@ -858,6 +863,11 @@ mod state {
                 sidebar_surface_menu_open: false,
                 sidebar_search_open: false,
                 sidebar_search_input: rune::TextEdit::default(),
+                sidebar_palette_open: false,
+                sidebar_palette_input: rune::TextEdit::default(),
+                sidebar_palette_selected: 0,
+                sidebar_palette_server_query: String::new(),
+                sidebar_palette_server_matches: std::collections::HashMap::new(),
                 billing_status: String::new(),
                 billing_available: false,
                 billing_access: "none".into(),
@@ -2350,10 +2360,10 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .hover_fill(k.c.layer_01)
                         .child(
                             rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 14.0)
-                                .color(if s.sidebar_search_open { k.c.text_base } else { sidebar_icon_muted }),
+                                .color(if s.sidebar_palette_open { k.c.text_base } else { sidebar_icon_muted }),
                         )
                         .on_press(|s: &mut ShellState| {
-                            s.sidebar_search_open = !s.sidebar_search_open;
+                            open_sidebar_palette(s);
                         }),
                 )
                 .child(el().key("sh-gap").w(8.0))
@@ -11252,6 +11262,571 @@ fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarPaletteTarget {
+    Action(&'static str),
+    Thread(String),
+    Project(String),
+}
+
+#[derive(Clone, Debug)]
+struct SidebarPaletteRow {
+    target: SidebarPaletteTarget,
+    group: &'static str,
+    title: String,
+    meta: String,
+    snippet: Option<String>,
+    score: i32,
+    recency: String,
+}
+
+fn palette_normalize(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn palette_score_text(label: &str, query: &str, exact: i32, prefix: i32, contains: i32) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let label = palette_normalize(label);
+    if label == query {
+        Some(exact)
+    } else if label.starts_with(query) {
+        Some(prefix)
+    } else if label.contains(query) {
+        Some(contains)
+    } else {
+        None
+    }
+}
+
+fn palette_tokens_match(query: &str, fields: &[String]) -> bool {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    tokens.len() > 1
+        && tokens
+            .iter()
+            .all(|token| fields.iter().any(|field| field.contains(token)))
+}
+
+fn palette_snippet(text: &str, query: &str) -> Option<String> {
+    let display = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if display.is_empty() {
+        return None;
+    }
+    let lower = display.to_ascii_lowercase();
+    let start = lower.find(query).unwrap_or(0);
+    let prefix_chars = display[..start.min(display.len())]
+        .chars()
+        .count()
+        .saturating_sub(28);
+    let byte_start = display
+        .char_indices()
+        .map(|(index, _)| index)
+        .nth(prefix_chars)
+        .unwrap_or(0);
+    let mut snippet: String = display[byte_start..].chars().take(88).collect();
+    if byte_start > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if display[byte_start..].chars().count() > 88 {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+fn sidebar_palette_actions() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        ("new-chat", "New chat", "Open the new chat landing screen", "quick"),
+        ("new-thread", "New thread", "Start a fresh thread in the current project", "quick"),
+        ("add-project", "Add project", "Open a folder as a project", "quick"),
+        ("go-inbox", "Go to Inbox", "Open Inbox", "quick"),
+        ("go-mates", "Go to Mates", "Open Mates", "quick"),
+        ("go-tasks", "Go to Tasks", "Open Tasks", "quick"),
+        ("go-automations", "Go to Automations", "Open Automations", "quick"),
+        ("settings", "Settings", "Open Settings", "settings"),
+        ("usage-settings", "Usage settings", "Open usage, limits, and provider quota", "settings"),
+    ]
+}
+
+fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
+    let query = palette_normalize(&s.sidebar_palette_input.text);
+    let mut rows = Vec::new();
+    let mut thread_candidates = Vec::new();
+    for thread in s.threads.iter().filter(|thread| thread_sidebar_visible(thread)) {
+        let project_name = s
+            .projects
+            .iter()
+            .find(|project| project.id == thread.project_id)
+            .map(|project| project.name.as_str())
+            .unwrap_or("Unknown project");
+        let mut score;
+        let mut snippet = None;
+        if query.is_empty() {
+            score = Some(0);
+        } else {
+            score = palette_score_text(&thread.title, &query, 170, 145, 125);
+            if score.is_none() {
+                let server = s.sidebar_palette_server_matches.get(&thread.id);
+                let message_text = server
+                    .map(|(excerpt, _)| excerpt.as_str())
+                    .unwrap_or(thread.preview.as_str());
+                if let Some(message_score) = palette_score_text(message_text, &query, 165, 155, 145) {
+                    score = Some(message_score);
+                    snippet = palette_snippet(message_text, &query);
+                } else if server.is_some() {
+                    score = Some(132);
+                    snippet = palette_snippet(message_text, &query);
+                } else {
+                    let normalized_message = palette_normalize(&thread.preview);
+                    if palette_tokens_match(&query, &[normalized_message]) {
+                        score = Some(132);
+                        snippet = palette_snippet(&thread.preview, &query);
+                    }
+                }
+            }
+            if score.is_none() {
+                score = palette_score_text(project_name, &query, 90, 80, 65);
+            }
+        }
+        if let Some(score) = score {
+            thread_candidates.push(SidebarPaletteRow {
+                target: SidebarPaletteTarget::Thread(thread.id.clone()),
+                group: if query.is_empty() { "Recent chats" } else { "Threads" },
+                title: if thread.title.trim().is_empty() {
+                    "Untitled thread".into()
+                } else {
+                    thread.title.clone()
+                },
+                meta: project_name.to_string(),
+                snippet,
+                score,
+                recency: if thread.updated_at.is_empty() {
+                    thread.created_at.clone()
+                } else {
+                    thread.updated_at.clone()
+                },
+            });
+        }
+    }
+    thread_candidates.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.recency.cmp(&left.recency))
+            .then_with(|| left.title.len().cmp(&right.title.len()))
+    });
+    rows.extend(
+        thread_candidates
+            .into_iter()
+            .take(if query.is_empty() { 3 } else { 8 }),
+    );
+
+    let mut action_candidates = Vec::new();
+    for (index, (id, label, description, group)) in sidebar_palette_actions().into_iter().enumerate() {
+        if query.is_empty() {
+            action_candidates.push((index, 0, id, label, description, group));
+            continue;
+        }
+        let normalized_label = palette_normalize(label);
+        let normalized_description = palette_normalize(description);
+        let score = palette_score_text(label, &query, 140, 120, 100)
+            .or_else(|| palette_score_text(description, &query, 70, 70, 70))
+            .or_else(|| {
+                if palette_tokens_match(&query, &[normalized_label, normalized_description]) {
+                    Some(60)
+                } else {
+                    None
+                }
+            });
+        if let Some(score) = score {
+            action_candidates.push((index, score, id, label, description, group));
+        }
+    }
+    action_candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    rows.extend(
+        action_candidates
+            .into_iter()
+            .map(|(_, score, id, label, description, group)| SidebarPaletteRow {
+                target: SidebarPaletteTarget::Action(id),
+                group: if query.is_empty() {
+                    if group == "settings" { "Settings" } else { "Quick actions" }
+                } else {
+                    "Actions"
+                },
+                title: label.into(),
+                meta: description.into(),
+                snippet: None,
+                score,
+                recency: String::new(),
+            }),
+    );
+
+    if !query.is_empty() {
+        let mut project_candidates = Vec::new();
+        for project in &s.projects {
+            let folder = std::path::Path::new(&project.root)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(project.root.as_str());
+            let name_score = palette_score_text(&project.name, &query, 150, 130, 105);
+            let folder_score = palette_score_text(folder, &query, 145, 120, 95);
+            let root_score = if palette_normalize(&project.root).contains(&query) {
+                Some(70)
+            } else {
+                None
+            };
+            let score = [name_score, folder_score, root_score]
+                .into_iter()
+                .flatten()
+                .max();
+            if let Some(score) = score {
+                project_candidates.push((project, score));
+            }
+        }
+        project_candidates.sort_by(|left, right| {
+            right
+                .1
+                .cmp(&left.1)
+                .then_with(|| left.0.name.cmp(&right.0.name))
+        });
+        rows.extend(project_candidates.into_iter().take(6).map(|(project, score)| {
+            SidebarPaletteRow {
+                target: SidebarPaletteTarget::Project(project.id.clone()),
+                group: "Projects",
+                title: if project.name.trim().is_empty() {
+                    "Untitled project".into()
+                } else {
+                    project.name.clone()
+                },
+                meta: project.root.clone(),
+                snippet: None,
+                score,
+                recency: String::new(),
+            }
+        }));
+    }
+    rows
+}
+
+fn close_sidebar_palette(s: &mut ShellState) {
+    s.sidebar_palette_open = false;
+    s.sidebar_palette_input = rune::TextEdit::default();
+    s.sidebar_palette_selected = 0;
+    s.sidebar_palette_server_query.clear();
+    s.sidebar_palette_server_matches.clear();
+}
+
+fn open_sidebar_palette(s: &mut ShellState) {
+    s.sidebar_hidden = false;
+    s.sidebar_palette_open = true;
+    s.sidebar_palette_input = rune::TextEdit::default();
+    s.sidebar_palette_selected = 0;
+    s.sidebar_palette_server_query.clear();
+    s.sidebar_palette_server_matches.clear();
+}
+
+fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTarget) {
+    close_sidebar_palette(s);
+    match target {
+        SidebarPaletteTarget::Thread(thread_id) => {
+            crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id));
+        }
+        SidebarPaletteTarget::Project(project_id) => {
+            let thread_id = s
+                .threads
+                .iter()
+                .filter(|thread| thread.project_id == project_id && thread_sidebar_visible(thread))
+                .max_by(|left, right| {
+                    let left_time = if left.updated_at.is_empty() {
+                        &left.created_at
+                    } else {
+                        &left.updated_at
+                    };
+                    let right_time = if right.updated_at.is_empty() {
+                        &right.created_at
+                    } else {
+                        &right.updated_at
+                    };
+                    left_time.cmp(right_time)
+                })
+                .map(|thread| thread.id.clone());
+            if let Some(thread_id) = thread_id {
+                crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id));
+            } else {
+                s.surface = "chat".into();
+                s.selected_thread = None;
+                s.messages.clear();
+                s.transcript_visible_limit = 80;
+            }
+        }
+        SidebarPaletteTarget::Action(action) => match action {
+            "new-chat" | "new-thread" => {
+                s.surface = "chat".into();
+                crate::commands::send(crate::commands::ShellCommand::NewThread);
+            }
+            "add-project" => {
+                crate::commands::send(crate::commands::ShellCommand::OpenProjectDialog);
+            }
+            "settings" => {
+                s.surface = "settings".into();
+                s.settings_section = "general".into();
+            }
+            "usage-settings" => {
+                s.surface = "settings".into();
+                s.settings_section = "usage".into();
+            }
+            "go-inbox" => {
+                s.surface = "inbox".into();
+                crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+            }
+            "go-mates" => {
+                s.surface = "mates".into();
+            }
+            "go-tasks" => {
+                s.surface = "tasks".into();
+                crate::commands::send(crate::commands::ShellCommand::FetchTodos);
+            }
+            "go-automations" => {
+                s.surface = "automations".into();
+                crate::commands::send(crate::commands::ShellCommand::FetchAutomations);
+            }
+            _ => {}
+        },
+    }
+}
+
+fn activate_sidebar_palette_selection(s: &mut ShellState) {
+    let rows = sidebar_palette_rows(s);
+    if rows.is_empty() {
+        return;
+    }
+    let index = s.sidebar_palette_selected.min(rows.len() - 1);
+    let target = rows[index].target.clone();
+    activate_sidebar_palette_target(s, target);
+}
+
+fn sidebar_palette_row_icon(
+    target: &SidebarPaletteTarget,
+    s: &ShellState,
+    k: &Kit,
+) -> El {
+    match target {
+        SidebarPaletteTarget::Thread(thread_id) => {
+            let provider = s
+                .threads
+                .iter()
+                .find(|thread| &thread.id == thread_id)
+                .map(|thread| thread.provider.as_str())
+                .unwrap_or("");
+            rune::icon(provider_glyph(provider), 14.0)
+                .color(k.c.text_muted)
+                .into()
+        }
+        SidebarPaletteTarget::Project(_) => rune::icon(&rune_theme_opencode::icons::FOLDER, 14.0)
+            .color(k.c.text_muted)
+            .into(),
+        SidebarPaletteTarget::Action(action) => {
+            let glyph = match *action {
+                "settings" | "usage-settings" => &rune_theme_opencode::icons::SETTINGS_GEAR,
+                "add-project" => &rune_theme_opencode::icons::FOLDER,
+                "new-chat" | "new-thread" => &rune_theme_opencode::icons::PLUS,
+                _ => &rune_theme_opencode::icons::CHEVRON_RIGHT,
+            };
+            rune::icon(glyph, 14.0).color(k.c.text_muted).into()
+        }
+    }
+}
+
+fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    if !s.sidebar_palette_open {
+        return el().key("sidebar-palette-none").w(0.0).h(0.0).into();
+    }
+    let rows = sidebar_palette_rows(s);
+    let selected = if rows.is_empty() {
+        0
+    } else {
+        s.sidebar_palette_selected.min(rows.len() - 1)
+    };
+    let width = (win_w - 32.0).min(576.0).max(320.0);
+    let mut group_count = 0usize;
+    let mut previous_group = "";
+    let mut content_height = 0.0f32;
+    for row in &rows {
+        if row.group != previous_group {
+            group_count += 1;
+            previous_group = row.group;
+        }
+        content_height += if row.snippet.is_some() { 46.0 } else { 30.0 };
+    }
+    content_height += group_count as f32 * 24.0 + 12.0;
+    let list_height = if rows.is_empty() {
+        36.0
+    } else {
+        content_height.clamp(0.0, 420.0)
+    };
+
+    let mut list = col().key("sidebar-palette-list")
+        .w_full()
+        .h(list_height)
+        .scroll(rune::ScrollSpec::default())
+        .px(6.0)
+        .pb(8.0);
+    let mut last_group = "";
+    for (index, palette_row) in rows.iter().enumerate() {
+        if palette_row.group != last_group {
+            last_group = palette_row.group;
+            list = list.child(
+                row().key(format!("palette-group-{index}"))
+                    .w_full()
+                    .px(10.0)
+                    .pt(8.0)
+                    .pb(4.0)
+                    .child(
+                        text(palette_row.group.to_string())
+                            .font(type_::UI_XS)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        let target = palette_row.target.clone();
+        let title = palette_row.title.clone();
+        let meta = palette_row.meta.clone();
+        let snippet = palette_row.snippet.clone();
+        let is_selected = index == selected;
+        let text_color = if is_selected { k.c.text_base } else { k.c.text_base };
+        let row_content = col().key(format!("palette-row-content-{index}"))
+            .min_w(0.0)
+            .grow(1.0)
+            .child(
+                row().key(format!("palette-row-main-{index}"))
+                    .w_full()
+                    .items_center()
+                    .gap(12.0)
+                    .child(
+                        el().key(format!("palette-title-wrap-{index}"))
+                            .min_w(0.0)
+                            .shrink()
+                            .child(
+                                text(title.clone())
+                                    .font(type_::LABEL)
+                                    .color(text_color)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(el().key(format!("palette-main-spacer-{index}")).grow(1.0))
+                    .child(
+                        text(meta)
+                            .font(type_::UI_XS)
+                            .color(k.c.text_faint)
+                            .truncate(),
+                    ),
+            )
+            .child(if let Some(snippet) = snippet {
+                text(snippet)
+                    .font(type_::UI_XS)
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .into()
+            } else {
+                el().key(format!("palette-no-snippet-{index}")).h(0.0).into()
+            });
+        list = list.child(
+            row().key(format!("palette-row-{index}"))
+                .role("button")
+                .label(title)
+                .w_full()
+                .min_h(if palette_row.snippet.is_some() { 46.0 } else { 30.0 })
+                .px(10.0)
+                .py(if palette_row.snippet.is_some() { 4.0 } else { 0.0 })
+                .gap(12.0)
+                .items_center()
+                .radius(20.0)
+                .fill(if is_selected {
+                    if s.ui_dark_theme() {
+                        crate::theme::c("#ffffff").alpha(0.10)
+                    } else {
+                        crate::theme::c("#000000").alpha(0.08)
+                    }
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if s.ui_dark_theme() {
+                    crate::theme::c("#ffffff").alpha(0.06)
+                } else {
+                    crate::theme::c("#000000").alpha(0.05)
+                })
+                .child(sidebar_palette_row_icon(&palette_row.target, s, k))
+                .child(row_content)
+                .on_press(move |s: &mut ShellState| {
+                    activate_sidebar_palette_target(s, target.clone());
+                }),
+        );
+    }
+    if rows.is_empty() {
+        list = list.child(
+            row().key("palette-no-results")
+                .w_full()
+                .px(10.0)
+                .py(10.0)
+                .child(
+                    text("No results")
+                        .font(type_::LABEL)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    let input = rune::text_input(&s.sidebar_palette_input, rune::TextStyle::new(14.0, 400.0).lh(20.0))
+        .key("sidebar-palette-input")
+        .label("Search chats or run a command")
+        .placeholder("Search chats or run a command…", k.c.text_faint)
+        .grow(1.0)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+        .autofocus()
+        .on_edit(|s: &mut ShellState| {
+            s.sidebar_palette_selected = 0;
+            &mut s.sidebar_palette_input
+        });
+    let card = motion::dialog_pop_motion(
+        col().key("sidebar-palette-card")
+            .w(width)
+            .radius(16.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .shadow(8.0, 24.0, Color::BLACK.alpha(if s.ui_dark_theme() { 0.32 } else { 0.12 })),
+    )
+        .child(
+            row().key("sidebar-palette-input-row")
+                .w_full()
+                .h(44.0)
+                .px(14.0)
+                .items_center()
+                .child(input),
+        )
+        .child(list);
+    let x = ((win_w - width) * 0.5).max(16.0);
+    let y = (win_h * 0.15).clamp(40.0, 140.0);
+    el().key("sidebar-palette-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(
+            el().key("sidebar-palette-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK.alpha(if s.ui_dark_theme() { 0.60 } else { 0.38 }))
+                .on_press(|s: &mut ShellState| close_sidebar_palette(s)),
+        )
+        .child(
+            el().key("sidebar-palette-position")
+                .pin(Some(x), Some(y), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     if !s.automation_dialog_open {
         return el().key("automation-dialog-none").w(0.0).h(0.0).into();
@@ -12440,6 +13015,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.rename_thread.is_some() {
         overlays.push(rename_overlay(s, &k));
     }
+    if s.sidebar_palette_open {
+        overlays.push(sidebar_palette_overlay(s, &k, win_w, win_h));
+    }
     let base = app_shell(s, &k, win_w, win_h, cx.env().scale, caption_trailing);
     return frame_root_for_platform(rune_kit::root(base, overlays), k.c.text_base, window_maximized, cx.env().scale);
 }
@@ -13391,6 +13969,80 @@ fn close_terminal_workspace_view(s: &mut ShellState) {
         return;
     }
     request_close_active_terminal(s);
+}
+
+#[cfg(test)]
+mod sidebar_palette_tests {
+    use super::*;
+
+    fn palette_fixture() -> state::ShellState {
+        let mut s = state::ShellState::default();
+        s.projects = vec![state::ProjectRow {
+            id: "project-1".into(),
+            name: "Notification Workspace".into(),
+            root: r"C:\work\notification-workspace".into(),
+            ..Default::default()
+        }];
+        s.threads = vec![
+            state::ThreadRow {
+                id: "old".into(),
+                title: "Old chat".into(),
+                project_id: "project-1".into(),
+                preview: "nothing relevant".into(),
+                provider: "codex".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                ..Default::default()
+            },
+            state::ThreadRow {
+                id: "new".into(),
+                title: "refund".into(),
+                project_id: "project-1".into(),
+                preview: "deploy finished".into(),
+                provider: "claude".into(),
+                created_at: "2026-01-02T00:00:00Z".into(),
+                updated_at: "2026-01-02T00:00:00Z".into(),
+                ..Default::default()
+            },
+        ];
+        s
+    }
+
+    #[test]
+    fn empty_palette_shows_recent_threads_before_actions() {
+        let s = palette_fixture();
+        let rows = sidebar_palette_rows(&s);
+        assert_eq!(rows[0].group, "Recent chats");
+        assert_eq!(rows[0].target, SidebarPaletteTarget::Thread("new".into()));
+        assert!(rows.iter().any(|row| row.group == "Quick actions"));
+        assert!(rows.iter().any(|row| row.group == "Settings"));
+        assert!(!rows.iter().any(|row| row.group == "Projects"));
+    }
+
+    #[test]
+    fn title_matches_outrank_message_and_project_matches() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_input = rune::TextEdit::new("refund");
+        s.sidebar_palette_server_matches.insert(
+            "old".into(),
+            ("refund webhook failed".into(), 2),
+        );
+        let rows = sidebar_palette_rows(&s);
+        assert_eq!(rows[0].target, SidebarPaletteTarget::Thread("new".into()));
+        assert!(rows.iter().any(|row| row.target == SidebarPaletteTarget::Thread("old".into())));
+    }
+
+    #[test]
+    fn project_and_action_matches_use_upstream_groups() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_input = rune::TextEdit::new("notification");
+        let rows = sidebar_palette_rows(&s);
+        assert!(rows.iter().any(|row| row.group == "Projects" && row.target == SidebarPaletteTarget::Project("project-1".into())));
+
+        s.sidebar_palette_input = rune::TextEdit::new("usage");
+        let rows = sidebar_palette_rows(&s);
+        assert!(rows.iter().any(|row| row.group == "Actions" && row.target == SidebarPaletteTarget::Action("usage-settings")));
+    }
 }
 
 #[cfg(test)]
@@ -15168,9 +15820,12 @@ fn main() {
                 return true;
             }
             if primary_chord('k', false, false) {
-                s.sidebar_hidden = false;
-                s.sidebar_search_open = true;
-                tx.focus("sidebar-search-input", true);
+                if s.sidebar_palette_open {
+                    close_sidebar_palette(s);
+                } else {
+                    open_sidebar_palette(s);
+                    tx.focus("sidebar-palette-input", false);
+                }
                 return true;
             }
             if primary_chord('u', false, true) {
@@ -15183,6 +15838,22 @@ fn main() {
                 return true;
             }
         }
+        if s.sidebar_palette_open {
+            let row_count = sidebar_palette_rows(s).len();
+            if ev.key == rune::Key::Down && row_count > 0 {
+                s.sidebar_palette_selected = (s.sidebar_palette_selected + 1) % row_count;
+                return true;
+            }
+            if ev.key == rune::Key::Up && row_count > 0 {
+                s.sidebar_palette_selected =
+                    (s.sidebar_palette_selected + row_count - 1) % row_count;
+                return true;
+            }
+            if ev.key == rune::Key::Enter {
+                activate_sidebar_palette_selection(s);
+                return true;
+            }
+        }
         if s.onboarding_step >= 0 && ev.key == rune::Key::Enter {
             crate::onboarding::primary_advance(s);
             return true;
@@ -15192,6 +15863,7 @@ fn main() {
             if s.picker_open { s.picker_open = false; closed = true; }
             if s.more_menu_open { s.more_menu_open = false; closed = true; }
             if s.sidebar_surface_menu_open { s.sidebar_surface_menu_open = false; closed = true; }
+            if s.sidebar_palette_open { close_sidebar_palette(s); closed = true; }
             if s.sidebar_search_open { s.sidebar_search_open = false; closed = true; }
             if s.runtime_menu_open { s.runtime_menu_open = false; closed = true; }
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }

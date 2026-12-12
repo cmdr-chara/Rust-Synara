@@ -61,6 +61,7 @@ pub enum ShellCommand {
     PairNewCode,
     ImportScan,
     ImportRun(Vec<String>),
+    OpenProjectDialog,
     CreateProjectAtPath(String),
 
     CanvasList,
@@ -820,7 +821,78 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     mods_refresh(client, handle);
 }
 
+fn start_sidebar_palette_search_watcher(handle: AppHandle<ShellState>) {
+    std::thread::spawn(move || {
+        let mut in_flight_or_completed_query = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(180));
+            let (tx, rx) = channel();
+            handle.update(move |s, _tx| {
+                let _ = tx.send((
+                    s.sidebar_palette_open,
+                    s.sidebar_palette_input.text.trim().to_string(),
+                    s.sidebar_palette_server_query.clone(),
+                ));
+            });
+            let Ok((open, query, server_query)) = rx.recv() else {
+                continue;
+            };
+            if !open || query.chars().count() < 2 {
+                in_flight_or_completed_query.clear();
+                if !server_query.is_empty() {
+                    handle.update(|s, _tx| {
+                        s.sidebar_palette_server_query.clear();
+                        s.sidebar_palette_server_matches.clear();
+                    });
+                }
+                continue;
+            }
+            if query == in_flight_or_completed_query && query == server_query {
+                continue;
+            }
+            in_flight_or_completed_query = query.clone();
+            let Some(client) = shared_client() else {
+                continue;
+            };
+            let result = client.call_result(
+                "orchestration.searchThreads",
+                json!({ "query": query, "limit": 20 }),
+            );
+            handle.update(move |s, _tx| {
+                if !s.sidebar_palette_open || s.sidebar_palette_input.text.trim() != query {
+                    return;
+                }
+                s.sidebar_palette_server_query = query.clone();
+                s.sidebar_palette_server_matches.clear();
+                if let Ok(Some(value)) = result {
+                    if let Some(matches) = value.get("matches").and_then(Value::as_array) {
+                        for row in matches {
+                            let Some(thread_id) = row.get("threadId").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let excerpt = row
+                                .get("excerpt")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let count = row
+                                .get("matchCount")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(1);
+                            s.sidebar_palette_server_matches.insert(
+                                thread_id.to_string(),
+                                (excerpt, count),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub fn start_executor(handle: AppHandle<ShellState>) {
+    start_sidebar_palette_search_watcher(handle.clone());
     let (tx, rx) = channel::<ShellCommand>();
     let _ = CMD_TX.set(tx);
     std::thread::spawn(move || {
@@ -839,6 +911,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 }
                 ShellCommand::NewTerminalThread(project_id) => {
                     create_terminal_thread(&client, &handle, &project_id);
+                }
+                ShellCommand::OpenProjectDialog => {
+                    handle.update(|_s, tx| open_project_folder_dialog(tx));
                 }
                 ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
                 ShellCommand::CreateSidechat => create_sidechat(&client, &handle),
