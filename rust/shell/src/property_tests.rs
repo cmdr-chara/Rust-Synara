@@ -8,7 +8,7 @@ use crate::bridge::trim_terminal_scrollback;
 use crate::composer::display_name;
 use crate::hero_scene::{bayer, blur_luma, build_hero_scene, QuietZone};
 use crate::visuals::{path_links, render_block};
-use crate::{ansi_segments, ansi_segments_cached, parse_iso, truncate_chars, MAX_TERM_COLS};
+use crate::{parse_iso, truncate_chars};
 use serde_json::json;
 
 struct Rng(u64);
@@ -184,12 +184,12 @@ fn regression_shell_text_inputs_wire_on_edit() {
     );
     let main_src = include_str!("main.rs");
     let term_idx = main_src
-        .find("\"terminal-input\"")
-        .expect("terminal-input key");
-    let window = &main_src[term_idx..term_idx + 2600];
+        .find("el().key(input_key)")
+        .expect("terminal input custom surface");
+    let window = &main_src[term_idx..term_idx + 12_000];
     assert!(
-        window.contains(".on_edit("),
-        "terminal-input must wire .on_edit()"
+        window.contains(".on_key("),
+        "terminal-input custom surface must wire .on_key()"
     );
 }
 
@@ -223,43 +223,23 @@ fn prop_trim_terminal_scrollback_utf8_safe_and_suffix_preserving() {
     }
 }
 
-/// Counterexample 2 (FIXED in main.rs):
-/// Previously `\x1b[999999999C x` caused `ansi_segments` to allocate a 1-billion-element
-/// vector (instant OOM crash).
-/// Property proof: for all adversarial & random ANSI/CSI/OSC/UTF-8 inputs:
-///   1. Never panics or OOMs,
-///   2. Every line width is bounded by `MAX_TERM_COLS + 1`,
-///   3. `ansi_segments_cached` matches the last 200 lines of `ansi_segments`.
+/// Counterexample 2 (FIXED by terminal_emulator.rs):
+/// Previously `\x1b[999999999C x` caused the line-oriented ANSI renderer to allocate
+/// an unbounded vector. vt100 grid emulation keeps every write inside the fixed
+/// terminal grid and accepts arbitrary UTF-8/control input without panicking.
 #[test]
-fn prop_ansi_segments_bounded_and_cache_coherent() {
-    // Explicit adversarial OOM counterexample:
-    let oom_attack = "\x1b[999999999Chello\x1b[2147483647Cworld";
-    let parsed = ansi_segments(oom_attack);
-    let total_chars: usize = parsed[0].iter().map(|(s, _, _)| s.chars().count()).sum();
-    assert!(total_chars <= MAX_TERM_COLS + 1);
+fn prop_terminal_emulator_bounded_and_utf8_safe() {
+    let mut terminal = crate::terminal_emulator::TerminalEmulator::new(24, 80);
+    terminal.process("\x1b[999999999Chello\x1b[2147483647Cworld");
+    terminal.process("\x1b🚀\x1b[38;2;255;0;128mhi\x1b]0;title\x07\r\x08ok");
+    assert_eq!(terminal.size(), (24, 80));
 
-    // Explicit UTF-8 ESC boundary counterexample:
-    let esc_utf8 = "\x1b🚀\x1b[38;2;255;0;128mhi\x1b]0;title\x07\r\x08ok";
-    let _ = ansi_segments(esc_utf8);
-
-    // Random fuzzing + cache coherence
     let mut rng = Rng::new(0x1337_c0de);
-    for rev in 1u64..=250 {
-        let s = rng.gen_utf8_string(300);
-        let direct = ansi_segments(&s);
-        let expected_tail = if direct.len() > 200 {
-            &direct[direct.len() - 200..]
-        } else {
-            &direct[..]
-        };
-        let cached1 = ansi_segments_cached(rev, &s);
-        let cached2 = ansi_segments_cached(rev, &s);
-        assert_eq!(cached1.as_slice(), expected_tail);
-        assert_eq!(cached2.as_slice(), expected_tail);
-        for line in &direct {
-            let line_chars: usize = line.iter().map(|(seg, _, _)| seg.chars().count()).sum();
-            assert!(line_chars <= MAX_TERM_COLS + 1);
-        }
+    for _ in 0..250 {
+        terminal.process(&rng.gen_utf8_string(300));
+        assert_eq!(terminal.size(), (24, 80));
+        let (rows, cols) = terminal.screen().size();
+        assert_eq!((rows.get(), cols.get()), (24, 80));
     }
 }
 
@@ -354,36 +334,20 @@ fn prop_truncate_chars_utf8_safe_and_bounded() {
     }
 }
 
-/// Microbenchmark comparing cold vs warm cached `ansi_segments_cached` on a 200 KB terminal log.
+/// Smoke benchmark for feeding a realistic 200 KB terminal log through vt100.
 #[test]
-fn bench_ansi_segments_200kb() {
+fn bench_terminal_emulator_process_200kb() {
     let line = "\x1b[32mPASS\x1b[0m \x1b[1msrc/worker.rs\x1b[22m — 128 tests in 0.42s \x1b[38;5;244m(cached)\x1b[0m\n";
     let mut buf = String::with_capacity(200_000);
     while buf.len() < 200_000 {
         buf.push_str(line);
     }
-    let rev = 999_999u64;
-    let t_cold = std::time::Instant::now();
-    let r1 = ansi_segments_cached(rev, &buf);
-    let dt_cold = t_cold.elapsed();
-
-    let iters = 10_000u32;
-    let t_warm = std::time::Instant::now();
-    let mut r2 = ansi_segments_cached(rev, &buf);
-    for _ in 1..iters {
-        r2 = std::hint::black_box(ansi_segments_cached(rev, std::hint::black_box(&buf)));
-    }
-    let dt_warm = t_warm.elapsed() / iters;
-
-    eprintln!(
-        "BENCH ansi_segments_cached 200KB: cold={:?}, warm={:?}/call ({} iters), lines={}",
-        dt_cold,
-        dt_warm,
-        iters,
-        r1.len()
-    );
-    assert_eq!(r1.len(), 200);
-    assert_eq!(r1.as_slice(), r2.as_slice());
+    let mut terminal = crate::terminal_emulator::TerminalEmulator::new(30, 100);
+    let started = std::time::Instant::now();
+    terminal.process(std::hint::black_box(&buf));
+    eprintln!("BENCH vt100 terminal process 200KB: {:?}", started.elapsed());
+    assert_eq!(terminal.size(), (30, 100));
+    assert!(terminal.screen().scrollback_len() > 0);
 }
 
 #[test]
@@ -1092,55 +1056,33 @@ fn prop_invariant_hero_sat_stray_dot_cleanup_matches_naive_exhaustively() {
 }
 
 #[test]
-fn prop_hist_253f698d5_ansi_sgr_prefix_inheritance_and_fast_slow_equiv() {
-    // Counterexample guard #1: ansi_segments_cached skips prefix lines before the 200-line
-    // tail window, so it MUST preserve inherited SGR color/bold from discarded prefix lines.
+fn prop_hist_253f698d5_terminal_sgr_state_survives_scrollback() {
+    // SGR state is part of terminal emulation, not of a discarded line prefix: colors
+    // and bold started hundreds of lines ago must still apply to visible scrollback.
     let mut long_red = String::from("\x1b[1;31m");
     for i in 0..260 {
         long_red.push_str(&format!("line {i}\n"));
     }
-    let cached = crate::ansi_segments_cached(77_001, &long_red);
-    let full = crate::ansi_segments(&long_red);
-    let full_tail = &full[full.len() - 200..];
-    assert_eq!(
-        cached.as_slice(),
-        full_tail,
-        "ansi_segments_cached must preserve SGR fg+bold inherited before the 200-line tail window"
-    );
-    // Verify the inherited red + bold actually survived
-    let first_non_empty = cached.iter().find(|l| !l.is_empty()).unwrap();
-    assert!(first_non_empty[0].2, "inherited bold must survive tail-windowing");
-    assert_ne!(first_non_empty[0].1, [229, 229, 229], "inherited red fg must survive tail-windowing");
-
-    // Fast-path vs slow-path equivalence across 100 random inputs (SGR 8/16/256/24-bit, OSC, UTF-8)
-    let mut rng = Rng(0xA115_1001);
-    let tokens = [
-        "hello ",
-        "café ",
-        "日本語",
-        "\n",
-        "\x1b[0m",
-        "\x1b[1;32m",
-        "\x1b[38;5;208m",
-        "\x1b[38;2;242;97;45m",
-        "\x1b[22m",
-        "\x1b[39m",
-        "\x1b]0;title\x07",
-        "🦀",
-    ];
-    for trial in 0..100 {
-        let mut s = String::new();
-        for _ in 0..30 {
-            s.push_str(tokens[rng.range(tokens.len())]);
+    let mut terminal = crate::terminal_emulator::TerminalEmulator::new(24, 80);
+    terminal.process(&long_red);
+    let screen = terminal.screen();
+    let (rows, cols) = screen.size();
+    let mut saw_text = false;
+    for row in 0..rows.get() {
+        for col in 0..cols.get() {
+            if screen.cell(row, col).is_some_and(|cell| cell.has_contents()) {
+                let cell = screen.cell(row, col).unwrap();
+                assert!(cell.bold(), "inherited bold must survive scrollback");
+                assert_eq!(cell.fgcolor(), vt100::Color::Idx(1), "inherited red fg must survive scrollback");
+                saw_text = true;
+                break;
+            }
         }
-        // Force slow path by appending a harmless trailing '\r' on a new empty line, then drop that line
-        let fast = crate::ansi_segments(&s);
-        let mut with_cr = s.clone();
-        with_cr.push_str("\n\r");
-        let mut slow = crate::ansi_segments(&with_cr);
-        slow.pop();
-        assert_eq!(fast, slow, "fast-path diverged from slow-path on trial {trial}: {s:?}");
+        if saw_text {
+            break;
+        }
     }
+    assert!(saw_text);
 }
 
 #[test]

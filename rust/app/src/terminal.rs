@@ -26,6 +26,9 @@ const WRITE_MAX: usize = 65_536;
 const HISTORY_MAX: usize = 1_048_576;
 const EVENT_BUFFER: usize = 256;
 const ACK_MAX: u64 = 8_388_608;
+const OUTPUT_ACK_HIGH_WATERMARK: u64 = 100_000;
+const OUTPUT_ACK_LOW_WATERMARK: u64 = 5_000;
+const OUTPUT_ACK_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Lifecycle cleanup: close every terminal session a thread owns. Deletion
 /// never leaves the shell processes behind; history cleanup follows the same
@@ -91,6 +94,10 @@ pub struct Session {
     exit: Mutex<(Option<i64>, Option<i64>)>,
     stream_output: AtomicBool,
     retired: AtomicBool,
+    output_unacked_bytes: AtomicU64,
+    output_ack_paused: AtomicBool,
+    output_ack_sync: (Mutex<()>, Condvar),
+    terminal_mirror: Mutex<vt100::Parser>,
     has_running_subprocess: AtomicBool,
     last_input_ms: AtomicU64,
     updated_at: Mutex<String>,
@@ -664,6 +671,89 @@ fn ensure_activity_polling() {
     });
 }
 
+
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        let mut input = std::mem::take(&mut self.pending);
+        input.extend_from_slice(bytes);
+        let mut output = String::new();
+        let mut offset = 0usize;
+        while offset < input.len() {
+            match std::str::from_utf8(&input[offset..]) {
+                Ok(valid) => {
+                    output.push_str(valid);
+                    offset = input.len();
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        output.push_str(std::str::from_utf8(&input[offset..offset + valid]).unwrap_or(""));
+                        offset += valid;
+                    }
+                    if let Some(invalid_len) = error.error_len() {
+                        output.push('\u{fffd}');
+                        offset += invalid_len;
+                    } else {
+                        self.pending.extend_from_slice(&input[offset..]);
+                        break;
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+fn contains_cursor_position_query(tail: &[u8], bytes: &[u8]) -> bool {
+    let mut combined = Vec::with_capacity(tail.len() + bytes.len());
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(bytes);
+    combined.windows(4).any(|window| window == b"\x1b[6n")
+}
+
+fn query_tail(tail: &[u8], bytes: &[u8]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(tail.len() + bytes.len());
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(bytes);
+    let start = combined.len().saturating_sub(3);
+    combined[start..].to_vec()
+}
+
+fn wait_for_output_ack(session: &Session) {
+    if !session.output_ack_paused.load(Ordering::Relaxed) {
+        return;
+    }
+    let (lock, cvar) = &session.output_ack_sync;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while session.output_ack_paused.load(Ordering::Relaxed) && !session.retired.load(Ordering::Relaxed) {
+        let (next, timeout) = cvar
+            .wait_timeout(guard, OUTPUT_ACK_RESUME_TIMEOUT)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if timeout.timed_out() {
+            // Match the upstream watchdog: a dead renderer must not leave the
+            // PTY paused forever, even though this loses ACK backpressure.
+            session.output_unacked_bytes.store(0, Ordering::Relaxed);
+            session.output_ack_paused.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+fn note_streamed_output(session: &Session, bytes: usize) {
+    let unacked = session
+        .output_unacked_bytes
+        .fetch_add(bytes as u64, Ordering::Relaxed)
+        + bytes as u64;
+    if unacked >= OUTPUT_ACK_HIGH_WATERMARK {
+        session.output_ack_paused.store(true, Ordering::Relaxed);
+    }
+}
+
 fn spawn(
     thread_id: &str,
     terminal_id: &str,
@@ -737,6 +827,14 @@ fn spawn(
         exit: Mutex::new((None, None)),
         stream_output: AtomicBool::new(stream_output),
         retired: AtomicBool::new(false),
+        output_unacked_bytes: AtomicU64::new(0),
+        output_ack_paused: AtomicBool::new(false),
+        output_ack_sync: (Mutex::new(()), Condvar::new()),
+        terminal_mirror: Mutex::new(vt100::Parser::new(
+            std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN),
+            std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN),
+            5_000,
+        )),
         has_running_subprocess: AtomicBool::new(false),
         last_input_ms: AtomicU64::new(0),
         updated_at: Mutex::new(now_iso()),
@@ -745,21 +843,39 @@ fn spawn(
     let drain = Arc::clone(&session);
     std::thread::spawn(move || {
         let mut buf = [0u8; 16_384];
+        let mut decoder = Utf8StreamDecoder::default();
+        let mut cpr_tail = Vec::new();
         loop {
+            wait_for_output_ack(&drain);
+            if drain.retired.load(Ordering::Relaxed) {
+                break;
+            }
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let data = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let bytes = &buf[..n];
+                    if let Ok(mut mirror) = drain.terminal_mirror.lock() {
+                        mirror.process(bytes);
+                    }
                     // Interactive PowerShell/PSReadLine asks for the cursor position
-                    // before printing its first prompt. xterm.js answers this in the
-                    // upstream app; without at least a valid CPR the shell waits
-                    // forever and terminal input never executes. This lightweight
-                    // terminal has no cursor model yet, so report the home position.
-                    if data.contains("\u{1b}[6n") {
+                    // before printing its first prompt. Answer from the mirrored
+                    // terminal screen, as xterm.js does upstream.
+                    if contains_cursor_position_query(&cpr_tail, bytes) {
+                        let (row, col) = drain
+                            .terminal_mirror
+                            .lock()
+                            .map(|mirror| mirror.screen().cursor_position())
+                            .unwrap_or((0, 0));
                         if let Ok(mut writer) = drain.writer.lock() {
-                            let _ = writer.write_all(b"\x1b[1;1R");
+                            let response = format!("\x1b[{};{}R", row + 1, col + 1);
+                            let _ = writer.write_all(response.as_bytes());
                             let _ = writer.flush();
                         }
+                    }
+                    cpr_tail = query_tail(&cpr_tail, bytes);
+                    let data = decoder.push(bytes);
+                    if data.is_empty() {
+                        continue;
                     }
                     {
                         let mut history = drain.history.lock().unwrap_or_else(|e| e.into_inner());
@@ -773,6 +889,7 @@ fn spawn(
                     if drain.stream_output.load(Ordering::Relaxed)
                         && !drain.retired.load(Ordering::Relaxed)
                     {
+                        note_streamed_output(&drain, n);
                         drain.emit(json!({"type": "output", "data": data, "byteLength": n}));
                     }
                 }
@@ -849,6 +966,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     // streaming/ack ownership, and only resizes when dimensions changed.
                     if payload.get("streamOutput").is_some() {
                         existing.stream_output.store(stream, Ordering::Relaxed);
+                        existing.output_unacked_bytes.store(0, Ordering::Relaxed);
+                        existing.output_ack_paused.store(false, Ordering::Relaxed);
+                        existing.output_ack_sync.1.notify_all();
                     }
                     let target_cols = if payload.get("cols").is_some() {
                         cols
@@ -878,6 +998,12 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                             .map_err(|_| terminal_error())?;
                         *existing.cols.lock().unwrap_or_else(|e| e.into_inner()) = target_cols;
                         *existing.rows.lock().unwrap_or_else(|e| e.into_inner()) = target_rows;
+                        if let Ok(mut mirror) = existing.terminal_mirror.lock() {
+                            mirror.set_size(
+                                std::num::NonZeroU16::new(target_rows).unwrap_or(std::num::NonZeroU16::MIN),
+                                std::num::NonZeroU16::new(target_cols).unwrap_or(std::num::NonZeroU16::MIN),
+                            );
+                        }
                     }
                     *existing.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
                     return Ok(Some(existing.snapshot()));
@@ -956,8 +1082,8 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             Ok(None)
         }
         "terminal.ackOutput" => {
-            let _session = find_session(payload)?;
-            payload
+            let session = find_session(payload)?;
+            let bytes = payload
                 .get("bytes")
                 .and_then(|v| v.as_u64())
                 .filter(|b| *b >= 1 && *b <= ACK_MAX)
@@ -967,6 +1093,25 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         Some("VALIDATION"),
                     )
                 })?;
+            let mut current = session.output_unacked_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = current.saturating_sub(bytes);
+                match session.output_unacked_bytes.compare_exchange(
+                    current,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if next <= OUTPUT_ACK_LOW_WATERMARK {
+                            session.output_ack_paused.store(false, Ordering::Relaxed);
+                            session.output_ack_sync.1.notify_all();
+                        }
+                        break;
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
             Ok(None)
         }
         "terminal.resize" => {
@@ -986,6 +1131,12 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .map_err(|_| terminal_error())?;
             *session.cols.lock().unwrap_or_else(|e| e.into_inner()) = cols;
             *session.rows.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+            if let Ok(mut mirror) = session.terminal_mirror.lock() {
+                mirror.set_size(
+                    std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN),
+                    std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN),
+                );
+            }
             Ok(None)
         }
         "terminal.clear" => {
@@ -995,6 +1146,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            if let Ok(mut mirror) = session.terminal_mirror.lock() {
+                mirror.process(b"[H[2J[3J");
+            }
             session.emit(json!({"type": "cleared"}));
             Ok(None)
         }
@@ -1027,6 +1181,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     .insert(key, Arc::clone(&session));
                 return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
             }
+            session.retired.store(true, Ordering::Relaxed);
+            session.output_ack_paused.store(false, Ordering::Relaxed);
+            session.output_ack_sync.1.notify_all();
             terminate_process_tree(&session);
             if payload
                 .get("deleteHistory")
@@ -1151,6 +1308,23 @@ mod tests {
         let activity = inspect_subprocess_activity(10, &children);
         assert!(activity.has_running_subprocess);
         assert_eq!(activity.cli_kind, Some("codex"));
+    }
+
+
+    #[test]
+    fn utf8_stream_decoder_preserves_split_multibyte_characters() {
+        let mut decoder = Utf8StreamDecoder::default();
+        let euro = "€".as_bytes();
+        assert_eq!(decoder.push(&euro[..1]), "");
+        assert_eq!(decoder.push(&euro[1..]), "€");
+        assert_eq!(decoder.push(&[0xff]), "�");
+    }
+
+    #[test]
+    fn cursor_position_query_is_detected_across_read_boundaries() {
+        assert!(contains_cursor_position_query(b"ab[", b"6nrest"));
+        assert!(!contains_cursor_position_query(b"ab", b"cd"));
+        assert_eq!(query_tail(b"ab[", b"6nrest"), b"est");
     }
 
     #[test]

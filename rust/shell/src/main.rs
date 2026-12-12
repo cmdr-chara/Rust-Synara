@@ -22,6 +22,7 @@ mod hero_scene;
 mod visuals;
 mod commands;
 mod keybindings;
+mod terminal_emulator;
 mod notifications;
 mod backend;
 mod bridge;
@@ -581,6 +582,7 @@ mod state {
         pub terminal_output: String,
         pub terminal_output_rev: u64,
         pub terminal_outputs: std::collections::HashMap<String, String>,
+        pub terminal_emulators: std::collections::HashMap<String, crate::terminal_emulator::TerminalEmulator>,
         pub terminal_running: std::collections::HashSet<String>,
         pub terminal_activity_running: std::collections::HashSet<String>,
         pub terminal_close_confirm: Option<(String, String)>,
@@ -1081,6 +1083,7 @@ mod state {
             terminal_output: String::new(),
             terminal_output_rev: 1,
             terminal_outputs: std::collections::HashMap::new(),
+            terminal_emulators: std::collections::HashMap::new(),
             terminal_running: std::collections::HashSet::new(),
             terminal_activity_running: std::collections::HashSet::new(),
             terminal_close_confirm: None,
@@ -1402,14 +1405,35 @@ mod state {
                 .contains(&Self::terminal_storage_key(thread_id, terminal_id))
         }
 
+        pub fn terminal_emulator_mut(&mut self, key: &str) -> &mut crate::terminal_emulator::TerminalEmulator {
+            self.terminal_emulators.entry(key.to_string()).or_insert_with(|| {
+                crate::terminal_emulator::TerminalEmulator::new(
+                    crate::terminal_emulator::TERMINAL_DEFAULT_ROWS,
+                    crate::terminal_emulator::TERMINAL_DEFAULT_COLS,
+                )
+            })
+        }
+
+        pub fn terminal_emulator_for(&self, thread_id: &str, terminal_id: &str) -> Option<&crate::terminal_emulator::TerminalEmulator> {
+            self.terminal_emulators.get(&Self::terminal_storage_key(thread_id, terminal_id))
+        }
+
+        pub fn remove_terminal_emulator(&mut self, thread_id: &str, terminal_id: &str) {
+            self.terminal_emulators.remove(&Self::terminal_storage_key(thread_id, terminal_id));
+        }
+
         pub fn set_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str, next: String) {
-            self.terminal_outputs
-                .insert(Self::terminal_storage_key(thread_id, terminal_id), next);
+            let key = Self::terminal_storage_key(thread_id, terminal_id);
+            let emulator = self.terminal_emulator_mut(&key);
+            emulator.reset();
+            emulator.process(&next);
+            self.terminal_outputs.insert(key, next);
             self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
         }
 
         pub fn append_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str, data: &str) {
             let key = Self::terminal_storage_key(thread_id, terminal_id);
+            self.terminal_emulator_mut(&key).process(data);
             let output = self.terminal_outputs.entry(key).or_default();
             output.push_str(data);
             crate::bridge::trim_terminal_scrollback(output, 200_000);
@@ -1417,8 +1441,9 @@ mod state {
         }
 
         pub fn clear_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str) {
-            self.terminal_outputs
-                .insert(Self::terminal_storage_key(thread_id, terminal_id), String::new());
+            let key = Self::terminal_storage_key(thread_id, terminal_id);
+            self.terminal_emulator_mut(&key).reset();
+            self.terminal_outputs.insert(key, String::new());
             self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
         }
 
@@ -13638,608 +13663,213 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         .fill(dock_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
-        .child(dock_pane_body(&s.dock_active, k, dock_terminal_running, dock_output, s))
+        .child(dock_pane_body(&s.dock_active, k, dock_terminal_running, dock_output, s, &dock_thread, &dock_terminal))
         .into()
 }
 
-// Minimal SGR parser: sequential ANSI color/state parsing for line-oriented
-// terminal output. Handles the common cases (color/bold/reset, 256-color, rgb)
-// that shell tools emit; full-screen cursor-addressed apps still degrade to
-// plain order, which is correct for scrollback-style output.
-/// Upper bound on terminal column cursor to prevent untrusted CSI `C` sequences
-/// (e.g. `\x1b[999999999C`) from causing unbounded memory allocation / OOM.
-const MAX_TERM_COLS: usize = 4096;
-
-fn ansi_idx_color(i: u8) -> [u8; 3] {
-    const BASIC: [[u8; 3]; 16] = [
-        [0, 0, 0], [205, 49, 49], [13, 188, 121], [229, 229, 16],
-        [36, 114, 200], [188, 63, 188], [17, 168, 205], [229, 229, 229],
-        [102, 102, 102], [241, 76, 76], [35, 209, 139], [245, 245, 67],
-        [59, 142, 234], [214, 112, 214], [41, 184, 219], [255, 255, 255],
-    ];
-    if i < 16 {
-        BASIC[i as usize]
-    } else if i >= 232 {
-        let v = 8 + (i - 232) * 10;
-        [v, v, v]
-    } else {
-        let c = i - 16;
-        let r = c / 36;
-        let g = (c % 36) / 6;
-        let b = c % 6;
-        let lv = |x: u8| if x == 0 { 0 } else { 55 + x * 40 };
-        [lv(r), lv(g), lv(b)]
-    }
+fn send_terminal_target_data(thread_id: &str, terminal_id: &str, data: String) {
+    crate::commands::send(crate::commands::ShellCommand::TerminalWriteTarget(
+        thread_id.to_string(),
+        terminal_id.to_string(),
+        data,
+    ));
 }
 
-fn apply_sgr_codes(codes: &[u32], fg: &mut Option<[u8; 3]>, bold: &mut bool) {
-    if codes.is_empty() {
-        *fg = None;
-        *bold = false;
-        return;
-    }
-    let mut k = 0usize;
-    while k < codes.len() {
-        match codes[k] {
-            0 => {
-                *fg = None;
-                *bold = false;
-            }
-            1 => *bold = true,
-            22 => *bold = false,
-            30..=37 => *fg = Some(ansi_idx_color((codes[k] - 30) as u8)),
-            90..=97 => *fg = Some(ansi_idx_color((codes[k] - 90 + 8) as u8)),
-            39 => *fg = None,
-            38 if k + 2 < codes.len() && codes[k + 1] == 5 => {
-                *fg = Some(ansi_idx_color(codes[k + 2].min(255) as u8));
-                k += 2;
-            }
-            38 if k + 4 < codes.len() && codes[k + 1] == 2 => {
-                *fg = Some([
-                    codes[k + 2].min(255) as u8,
-                    codes[k + 3].min(255) as u8,
-                    codes[k + 4].min(255) as u8,
-                ]);
-                k += 4;
-            }
-            _ => {}
+fn schedule_terminal_backend_resize(s: &mut ShellState, key: &str, cols: u16, rows: u16) {
+    let generation = {
+        let emulator = s.terminal_emulator_mut(key);
+        if emulator.pending_backend_size == Some((cols, rows))
+            || emulator.sent_backend_size == Some((cols, rows))
+        {
+            return;
         }
-        k += 1;
-    }
-}
-
-/// Scan only `ESC[...m` sequences in `prefix` to recover inherited `(fg, bold)` state
-/// when `ansi_segments_cached` skips prefix lines before the 200-line tail window.
-fn scan_sgr_state(prefix: &[u8]) -> (Option<[u8; 3]>, bool) {
-    let mut fg: Option<[u8; 3]> = None;
-    let mut bold = false;
-    let len = prefix.len();
-    let mut i = 0usize;
-    let mut codes = [0u32; 16];
-    while i + 2 < len {
-        if prefix[i] != 0x1b || prefix[i + 1] != b'[' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 2;
-        let mut ncodes = 0usize;
-        let mut cur = 0u32;
-        let mut has_digit = false;
-        while j < len {
-            let fb = prefix[j];
-            if fb.is_ascii_alphabetic() || fb == b'@' || fb == b'`' {
-                break;
-            }
-            if fb.is_ascii_digit() {
-                cur = cur.saturating_mul(10).saturating_add((fb - b'0') as u32);
-                has_digit = true;
-            } else if fb == b';' {
-                if has_digit && ncodes < codes.len() {
-                    codes[ncodes] = cur;
-                    ncodes += 1;
-                }
-                cur = 0;
-                has_digit = false;
-            }
-            j += 1;
-        }
-        if has_digit && ncodes < codes.len() {
-            codes[ncodes] = cur;
-            ncodes += 1;
-        }
-        if j < len && prefix[j] == b'm' {
-            apply_sgr_codes(&codes[..ncodes], &mut fg, &mut bold);
-        }
-        i = (j + 1).min(len);
-    }
-    (fg, bold)
-}
-
-fn ansi_segments(input: &str) -> Vec<Vec<(String, [u8; 3], bool)>> {
-    ansi_segments_with_init(input, None, false)
-}
-
-fn ansi_segments_with_init(
-    input: &str,
-    init_fg: Option<[u8; 3]>,
-    init_bold: bool,
-) -> Vec<Vec<(String, [u8; 3], bool)>> {
-    const DEFAULT_COLOR: [u8; 3] = [229, 229, 229];
-    // Fast path: when input has no cursor-editing controls (\r, \x08, CSI K, CSI C),
-    // stream slices directly into line segments with zero intermediate cell grid.
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let has_cursor_edit = bytes.iter().any(|&b| b == b'\r' || b == 0x08)
-        || (bytes.windows(2).any(|w| w[0] == 0x1b && w[1] == b'[')
-            && bytes.iter().any(|&b| b == b'K' || b == b'C'));
-
-    if !has_cursor_edit {
-        let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = vec![Vec::new()];
-        let mut line_cols = 0usize;
-        let mut fg: Option<[u8; 3]> = init_fg;
-        let mut bold = init_bold;
-        let mut i = 0usize;
-        let mut codes = [0u32; 16];
-        while i < len {
-            // Bulk-scan printable ASCII + valid UTF-8 runs until next control byte (< 0x20)
-            let start = i;
-            while i < len && bytes[i] >= 0x20 {
-                i += 1;
-            }
-            if i > start {
-                let mut slice = &input[start..i];
-                let remaining = MAX_TERM_COLS.saturating_sub(line_cols);
-                if remaining > 0 {
-                    // Fast path when byte count <= remaining (implies char count <= remaining)
-                    if slice.len() > remaining {
-                        let mut chars = 0usize;
-                        let mut cut = slice.len();
-                        for (byte_idx, _) in slice.char_indices() {
-                            if chars == remaining {
-                                cut = byte_idx;
-                                break;
-                            }
-                            chars += 1;
-                        }
-                        slice = &slice[..cut];
-                        line_cols = MAX_TERM_COLS;
-                    } else if slice.is_ascii() {
-                        line_cols += slice.len();
-                    } else {
-                        line_cols += slice.chars().count();
-                    }
-                    if !slice.is_empty() {
-                        let color = fg.unwrap_or(DEFAULT_COLOR);
-                        let segs = lines.last_mut().unwrap();
-                        if let Some(last) = segs.last_mut() {
-                            if last.1 == color && last.2 == bold {
-                                last.0.push_str(slice);
-                            } else {
-                                segs.push((slice.to_owned(), color, bold));
-                            }
-                        } else {
-                            segs.push((slice.to_owned(), color, bold));
-                        }
-                    }
-                }
-                if i >= len {
-                    break;
-                }
-            }
-            let b = bytes[i];
-            if b == b'\n' {
-                lines.push(Vec::new());
-                line_cols = 0;
-                i += 1;
-                continue;
-            }
-            if b == 0x1b {
-                if i + 1 < len && bytes[i + 1] == b'[' {
-                    let mut j = i + 2;
-                    let mut ncodes = 0usize;
-                    let mut cur: u32 = 0;
-                    let mut has_digit = false;
-                    while j < len {
-                        let fb = bytes[j];
-                        if fb.is_ascii_alphabetic() || fb == b'@' || fb == b'`' {
-                            break;
-                        }
-                        if fb.is_ascii_digit() {
-                            cur = cur.saturating_mul(10).saturating_add((fb - b'0') as u32);
-                            has_digit = true;
-                        } else if fb == b';' {
-                            if has_digit && ncodes < codes.len() {
-                                codes[ncodes] = cur;
-                                ncodes += 1;
-                            }
-                            cur = 0;
-                            has_digit = false;
-                        }
-                        j += 1;
-                    }
-                    if has_digit && ncodes < codes.len() {
-                        codes[ncodes] = cur;
-                        ncodes += 1;
-                    }
-                    if bytes.get(j).copied() == Some(b'm') {
-                        if ncodes == 0 {
-                            fg = None;
-                            bold = false;
-                        }
-                        let mut k = 0usize;
-                        while k < ncodes {
-                            match codes[k] {
-                                0 => { fg = None; bold = false; }
-                                1 => bold = true,
-                                22 => bold = false,
-                                30..=37 => fg = Some(ansi_idx_color((codes[k] - 30) as u8)),
-                                90..=97 => fg = Some(ansi_idx_color((codes[k] - 90 + 8) as u8)),
-                                39 => fg = None,
-                                38 => {
-                                    if k + 2 < ncodes && codes[k + 1] == 5 {
-                                        fg = Some(ansi_idx_color(codes[k + 2] as u8));
-                                        k += 2;
-                                    } else if k + 4 < ncodes && codes[k + 1] == 2 {
-                                        fg = Some([codes[k + 2] as u8, codes[k + 3] as u8, codes[k + 4] as u8]);
-                                        k += 4;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            k += 1;
-                        }
-                    }
-                    i = (j + 1).min(len);
-                    continue;
-                }
-                if i + 1 < len && bytes[i + 1] == b']' {
-                    let mut j = i + 2;
-                    while j < len {
-                        if bytes[j] == 0x07 {
-                            j += 1;
-                            break;
-                        }
-                        if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                            j += 2;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                    continue;
-                }
-                i = (i + 2).min(len);
-                while i < len && !input.is_char_boundary(i) {
-                    i += 1;
-                }
-                continue;
-            }
-            i += 1;
-        }
-        return lines;
-    }
-
-    let mut grid: Vec<Vec<(char, [u8; 3], bool)>> = vec![Vec::new()];
-    let mut colpos = 0usize;
-    let mut fg: Option<[u8; 3]> = init_fg;
-    let mut bold = init_bold;
-    let mut i = 0usize;
-    let mut codes = [0u32; 16];
-    while i < len {
-        let b = bytes[i];
-        if b == 0x1b {
-            if i + 1 < len && bytes[i + 1] == b'[' {
-                let mut j = i + 2;
-                let mut ncodes = 0usize;
-                let mut cur: u32 = 0;
-                let mut has_digit = false;
-                while j < len {
-                    let fb = bytes[j];
-                    if fb.is_ascii_alphabetic() || fb == b'@' || fb == b'`' {
-                        break;
-                    }
-                    if fb.is_ascii_digit() {
-                        cur = cur.saturating_mul(10).saturating_add((fb - b'0') as u32);
-                        has_digit = true;
-                    } else if fb == b';' {
-                        if has_digit && ncodes < codes.len() {
-                            codes[ncodes] = cur;
-                            ncodes += 1;
-                        }
-                        cur = 0;
-                        has_digit = false;
-                    }
-                    j += 1;
-                }
-                if has_digit && ncodes < codes.len() {
-                    codes[ncodes] = cur;
-                    ncodes += 1;
-                }
-                let fin = bytes.get(j).copied().unwrap_or(b' ');
-                if fin == b'm' {
-                    if ncodes == 0 {
-                        fg = None;
-                        bold = false;
-                    }
-                    let mut k = 0usize;
-                    while k < ncodes {
-                        match codes[k] {
-                            0 => { fg = None; bold = false; }
-                            1 => bold = true,
-                            22 => bold = false,
-                            30..=37 => fg = Some(ansi_idx_color((codes[k] - 30) as u8)),
-                            90..=97 => fg = Some(ansi_idx_color((codes[k] - 90 + 8) as u8)),
-                            39 => fg = None,
-                            38 => {
-                                if k + 2 < ncodes && codes[k + 1] == 5 {
-                                    fg = Some(ansi_idx_color(codes[k + 2] as u8));
-                                    k += 2;
-                                } else if k + 4 < ncodes && codes[k + 1] == 2 {
-                                    fg = Some([codes[k + 2] as u8, codes[k + 3] as u8, codes[k + 4] as u8]);
-                                    k += 4;
-                                }
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                } else if fin == b'K' {
-                    grid.last_mut().unwrap().truncate(colpos);
-                } else if fin == b'C' {
-                    let n = if ncodes > 0 { codes[0] as usize } else { 1 };
-                    colpos = colpos.saturating_add(n.max(1)).min(MAX_TERM_COLS);
-                }
-                i = (j + 1).min(len);
-                continue;
-            }
-            if i + 1 < len && bytes[i + 1] == b']' {
-                let mut j = i + 2;
-                while j < len {
-                    if bytes[j] == 0x07 {
-                        j += 1;
-                        break;
-                    }
-                    if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-                        j += 2;
-                        break;
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-            i = (i + 2).min(len);
-            while i < len && !input.is_char_boundary(i) {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\n' {
-            grid.push(Vec::new());
-            colpos = 0;
-            i += 1;
-            continue;
-        }
-        if b == b'\r' {
-            colpos = 0;
-            i += 1;
-            continue;
-        }
-        if b == 0x07 || b == 0x08 {
-            if b == 0x08 {
-                colpos = colpos.saturating_sub(1);
-            }
-            i += 1;
-            continue;
-        }
-        if b < 0x20 {
-            i += 1;
-            continue;
-        }
-        let c = if b < 0x80 {
-            i += 1;
-            b as char
-        } else {
-            let ch = input[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-            ch
-        };
-        let color = fg.unwrap_or(DEFAULT_COLOR);
-        let line = grid.last_mut().unwrap();
-        if colpos < line.len() {
-            line[colpos] = (c, color, bold);
-        } else {
-            if line.len() < colpos {
-                line.resize(colpos, (' ', color, false));
-            }
-            line.push((c, color, bold));
-        }
-        colpos = (colpos + 1).min(MAX_TERM_COLS);
-    }
-    let mut lines: Vec<Vec<(String, [u8; 3], bool)>> = Vec::with_capacity(grid.len());
-    for cells in grid {
-        let mut segs: Vec<(String, [u8; 3], bool)> = Vec::new();
-        for (ch, color, b) in cells {
-            if let Some(last) = segs.last_mut() {
-                if last.1 == color && last.2 == b {
-                    last.0.push(ch);
-                    continue;
-                }
-            }
-            let mut s = String::with_capacity(16);
-            s.push(ch);
-            segs.push((s, color, b));
-        }
-        lines.push(segs);
-    }
-    lines
-}
-
-type CachedTermLines = std::sync::Arc<Vec<Vec<(String, [u8; 3], bool)>>>;
-
-#[inline]
-fn fast_content_fingerprint(bytes: &[u8]) -> u64 {
-    // O(1) 3-word sampled fingerprint (head + mid + tail + len): ~10ns, prevents
-    // stale-cache hits when two inputs share the same (rev, len).
-    let n = bytes.len();
-    let read8 = |off: usize| -> u64 {
-        u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap())
+        emulator.resize_generation = emulator.resize_generation.wrapping_add(1).max(1);
+        emulator.pending_backend_size = Some((cols, rows));
+        emulator.resize_generation
     };
-    let mut h = (n as u64).wrapping_mul(0x9e3779b97f4a7c15);
-    if n >= 24 {
-        h ^= read8(0).rotate_left(7);
-        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
-        h ^= read8((n / 2) - 4).rotate_left(13);
-        h = h.wrapping_mul(0x94d049bb133111eb);
-        h ^= read8(n - 8);
-    } else {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h ^ (h >> 31)
+    let key = key.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(
+            crate::terminal_emulator::TERMINAL_RESIZE_DEBOUNCE_MS,
+        ));
+        crate::commands::send(crate::commands::ShellCommand::TerminalResize(
+            key, cols, rows, generation,
+        ));
+    });
 }
 
-fn ansi_segments_cached(rev: u64, input: &str) -> CachedTermLines {
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(u64, usize, u64, CachedTermLines)>> = OnceLock::new();
-    let bytes = input.as_bytes();
-    let fp = fast_content_fingerprint(bytes);
-    let cell = CACHE.get_or_init(|| Mutex::new((0, 0, 0, Arc::new(Vec::new()))));
-    if let Ok(guard) = cell.lock() {
-        if guard.0 == rev && guard.1 == bytes.len() && guard.2 == fp {
-            return Arc::clone(&guard.3);
-        }
-    }
-    // Only the last 200 lines are ever returned: scan backwards for the 200th '\n'
-    // so multi-hundred-KB scrollbacks skip parsing discarded prefix lines completely.
-    let mut tail_start = 0usize;
-    let mut nl_seen = 0usize;
-    let mut pos = bytes.len();
-    while pos > 0 {
-        pos -= 1;
-        if bytes[pos] == b'\n' {
-            nl_seen += 1;
-            if nl_seen == 200 {
-                tail_start = pos + 1;
-                break;
-            }
-        }
-    }
-    let (init_fg, init_bold) = if tail_start > 0 {
-        scan_sgr_state(&bytes[..tail_start])
+fn terminal_mouse_wheel_data(
+    x: f32,
+    y: f32,
+    dy: f32,
+    encoding: vt100::MouseProtocolEncoding,
+) -> String {
+    let col = ((x - 10.0).max(0.0) / crate::terminal_emulator::TERMINAL_CELL_WIDTH).floor() as u16 + 1;
+    let row = ((y - 8.0).max(0.0) / crate::terminal_emulator::TERMINAL_CELL_HEIGHT).floor() as u16 + 1;
+    // Positive Rune wheel deltas move content downward, which is the terminal's
+    // wheel-up direction; xterm encodes wheel up as button 64 and down as 65.
+    let button = if dy > 0.0 { 64u8 } else { 65u8 };
+    if encoding == vt100::MouseProtocolEncoding::Sgr {
+        format!("\x1b[<{button};{col};{row}M")
     } else {
-        (None, false)
-    };
-    let parsed = ansi_segments_with_init(&input[tail_start..], init_fg, init_bold);
-    let tail = if parsed.len() > 200 {
-        parsed[parsed.len() - 200..].to_vec()
-    } else {
-        parsed
-    };
-    let arc = Arc::new(tail);
-    if let Ok(mut guard) = cell.lock() {
-        *guard = (rev, bytes.len(), fp, Arc::clone(&arc));
+        let encoded = [32 + button, 32 + col.min(223) as u8, 32 + row.min(223) as u8];
+        format!("\x1b[M{}", String::from_utf8_lossy(&encoded))
     }
-    arc
 }
 
-#[inline]
-fn rgb_to_color(rgb: [u8; 3]) -> Color {
-    #[inline]
-    fn lin(v: u8) -> f32 {
-        let s = v as f32 * (1.0 / 255.0);
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-    }
-    Color { r: lin(rgb[0]), g: lin(rgb[1]), b: lin(rgb[2]), a: 1.0 }
-}
-
-fn dock_terminal(output: &str, k: &Kit, s: &ShellState, workspace: bool) -> El {
+fn dock_terminal(
+    output: &str,
+    k: &Kit,
+    s: &ShellState,
+    workspace: bool,
+    thread_id: &str,
+    terminal_id: &str,
+) -> El {
     let input_key = if workspace { "workspace-terminal-input" } else { "terminal-input" };
-    let row_key = if workspace { "workspace-terminal-input-row" } else { "dock-terminal-input-row" };
     let shell_key = if workspace { "workspace-terminal" } else { "dock-terminal" };
     let lines_key = if workspace { "workspace-terminal-lines" } else { "dock-terminal-lines" };
-    let mut view = col().key(lines_key).px(10.0).py(8.0).grow(1.0);
-    if output.is_empty() {
-        view = view.child(text("$ ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
-    } else {
-        let parsed = ansi_segments_cached(s.terminal_output_rev, output);
-        const DEFAULT_RGB: [u8; 3] = [229, 229, 229];
-        for (i, line) in parsed.iter().enumerate() {
-            let mut joined = String::new();
-            let mut spans: Vec<rune::Span> = Vec::new();
-            for (seg, rgb, bold) in line.iter() {
-                let start = joined.len();
-                joined.push_str(seg);
-                let end = joined.len();
-                if end == start {
-                    continue;
-                }
-                let mut sp = rune::Span::new(start, end);
-                if *rgb != DEFAULT_RGB {
-                    sp = sp.color(rgb_to_color(*rgb));
-                }
-                if *bold {
-                    sp = sp.bold();
-                }
-                if sp.color.is_some() || sp.weight.is_some() {
-                    spans.push(sp);
-                }
-            }
-            if joined.is_empty() {
-                joined.push(' ');
-            }
+    let palette = crate::terminal_emulator::terminal_palette(s.ui_dark_theme());
+    let font = rune::TextStyle::new(
+        crate::terminal_emulator::TERMINAL_FONT_SIZE,
+        crate::terminal_emulator::TERMINAL_FONT_WEIGHT,
+    )
+    .family(rune::Family::SystemMono)
+    .lh(crate::terminal_emulator::TERMINAL_CELL_HEIGHT);
+    let mut view = col().key(lines_key)
+        .px(10.0)
+        .py(8.0)
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .selection_group(true);
+    if let Some(emulator) = s.terminal_emulator_for(thread_id, terminal_id) {
+        let rendered_rows = if emulator.scrollback_offset == 0 {
+            crate::terminal_emulator::render_terminal_rows(emulator.screen(), &palette)
+        } else {
+            let screen = emulator.screen_at_scrollback();
+            crate::terminal_emulator::render_terminal_rows(&screen, &palette)
+        };
+        for (i, line) in rendered_rows.into_iter().enumerate() {
             view = view.child(
-                text(joined)
-                    .font(type_::MONO_CAPTION)
-                    .color(k.c.text_base)
-                    .spans(spans)
+                text(line.text)
+                    .font(font)
+                    .color(palette.foreground)
+                    .spans(line.spans)
+                    .selectable(true)
                     .key(format!("{lines_key}-line-{i}")),
             );
         }
+    } else if output.is_empty() {
+        view = view.child(text("$ ".to_string()).font(font).color(k.c.text_muted));
     }
-    col().key(shell_key)
+
+    let storage_key = ShellState::terminal_storage_key(thread_id, terminal_id);
+    let layout_key = storage_key.clone();
+    let key_thread = thread_id.to_string();
+    let key_terminal = terminal_id.to_string();
+    let wheel_thread = thread_id.to_string();
+    let wheel_terminal = terminal_id.to_string();
+    let wheel_key = storage_key.clone();
+    let paste_thread = thread_id.to_string();
+    let paste_terminal = terminal_id.to_string();
+    let paste_key = storage_key.clone();
+
+    el().key(input_key)
+        .role("application")
+        .label("Terminal")
         .grow(1.0)
-        .fill(crate::theme::c("#0d0d0d"))
-        .child(view)
+        .w_full()
+        .min_h(0.0)
+        .focusable(true)
+        .focus_on_press()
+        .on_focus_change(move |s: &mut ShellState, focused, _tx| {
+            if workspace {
+                s.workspace_terminal_input.focused = focused;
+            } else {
+                s.terminal_input.focused = focused;
+            }
+        })
+        .on_layout_tx(move |s: &mut ShellState, rect, _tx| {
+            let width = (rect[2] - 20.0).max(0.0);
+            let height = (rect[3] - 16.0).max(0.0);
+            let fitted = s.terminal_emulator_mut(&layout_key).note_layout(width, height);
+            if let Some((cols, rows)) = fitted {
+                schedule_terminal_backend_resize(s, &layout_key, cols, rows);
+            }
+        })
+        .on_key(move |s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            let key = paste_key.clone();
+            if (ev.is_command('v') || (ev.key == rune::Key::Insert && ev.mods.shift))
+                && !ev.mods.alt
+            {
+                let thread = paste_thread.clone();
+                let terminal = paste_terminal.clone();
+                let key_for_mode = key.clone();
+                tx.read_clipboard(move |s: &mut ShellState, content, _tx| {
+                    let pasted = content.text();
+                    if pasted.is_empty() {
+                        return;
+                    }
+                    let bracketed = s
+                        .terminal_emulators
+                        .get(&key_for_mode)
+                        .map(|emulator| emulator.bracketed_paste())
+                        .unwrap_or(false);
+                    send_terminal_target_data(
+                        &thread,
+                        &terminal,
+                        crate::terminal_emulator::terminal_paste_data(pasted, bracketed),
+                    );
+                });
+                return true;
+            }
+            if ev.mods.shift && (ev.key == rune::Key::PageUp || ev.key == rune::Key::PageDown) {
+                let emulator = s.terminal_emulator_mut(&key);
+                let (rows, _) = emulator.size();
+                let amount = rows.saturating_sub(1).max(1) as isize;
+                emulator.scroll_lines(if ev.key == rune::Key::PageUp { amount } else { -amount });
+                return true;
+            }
+            let application_cursor = s
+                .terminal_emulators
+                .get(&key)
+                .map(|emulator| emulator.application_cursor())
+                .unwrap_or(false);
+            if let Some(data) = crate::terminal_emulator::terminal_key_data(ev, application_cursor) {
+                if let Some(emulator) = s.terminal_emulators.get_mut(&key) {
+                    emulator.scrollback_offset = 0;
+                }
+                send_terminal_target_data(&key_thread, &key_terminal, data);
+                return true;
+            }
+            false
+        })
+        .on_wheel(move |s: &mut ShellState, wheel, _tx| {
+            let emulator = s.terminal_emulator_mut(&wheel_key);
+            if emulator.mouse_reporting() {
+                let encoding = emulator.screen().mouse_protocol_encoding();
+                send_terminal_target_data(
+                    &wheel_thread,
+                    &wheel_terminal,
+                    terminal_mouse_wheel_data(wheel.x, wheel.y, wheel.dy, encoding),
+                );
+                return true;
+            }
+            let lines = if let Some(ticks) = wheel.ticks {
+                (ticks.abs().ceil() as isize).max(1) * 3
+            } else {
+                (wheel.dy.abs() / crate::terminal_emulator::TERMINAL_CELL_HEIGHT).ceil() as isize
+            };
+            emulator.scroll_lines(if wheel.dy > 0.0 { lines } else { -lines });
+            true
+        })
         .child(
-            row().key(row_key)
-                .px(10.0)
-                .py(6.0)
-                .items_center()
-                .child(
-                    rune::text_input(
-                        if workspace { &s.workspace_terminal_input } else { &s.terminal_input },
-                        type_::MONO_CAPTION,
-                    )
-                        .key(input_key)
-                        .grow(1.0)
-                        .label("Terminal input")
-                        .placeholder("type a command and press enter".to_string(), k.c.text_faint)
-                        .on_edit(move |s: &mut ShellState| {
-                            if workspace { &mut s.workspace_terminal_input } else { &mut s.terminal_input }
-                        })
-                        .on_submit(move |s: &mut ShellState, _tx| {
-                            let cmdline = if workspace {
-                                s.workspace_terminal_input.text.clone()
-                            } else {
-                                s.terminal_input.text.clone()
-                            };
-                            if !cmdline.is_empty() {
-                                if workspace {
-                                    s.workspace_terminal_input = TextEdit::new("");
-                                } else {
-                                    s.terminal_input = TextEdit::new("");
-                                }
-                                crate::commands::send(crate::commands::ShellCommand::TerminalWrite(
-                                    format!("{cmdline}\r"),
-                                    workspace,
-                                ));
-                            }
-                        }),
-                )
-                .into(),
+            col().key(shell_key)
+                .grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .fill(palette.background)
+                .child(view),
         )
         .into()
 }
@@ -14250,7 +13880,7 @@ fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
     col().key("terminal-workspace-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(crate::theme::c("#0d0d0d"))
-        .child(dock_terminal(output, k, s, true))
+        .child(dock_terminal(output, k, s, true, &thread_id, &terminal_id))
         .into()
 }
 
@@ -15149,7 +14779,7 @@ fn dock_sidechat(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
-fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellState) -> El {
+fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellState, thread_id: &str, terminal_id: &str) -> El {
     match kind {
         "mods" => crate::mods_ui::render_mods_dock_pane(s, k),
         "canvas" => col().key("dock-canvas")
@@ -15196,7 +14826,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
             if !active {
                 dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k)
             } else {
-                dock_terminal(output, k, s, false)
+                crate::dock_terminal(output, k, s, false, thread_id, terminal_id)
             }
         }
         "browser" => dock_browser(s, k),

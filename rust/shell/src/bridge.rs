@@ -184,16 +184,32 @@ pub fn start(handle: AppHandle<ShellState>) {
                                 if data.is_empty() {
                                     continue;
                                 }
+                                let ack_bytes = ev
+                                    .get("byteLength")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(data.len() as u64);
+                                let state_thread = thread_id.clone();
+                                let state_terminal = terminal_id.clone();
+                                let (written_tx, written_rx) = channel();
                                 term_handle.update(move |s, _tx| {
                                     s.terminal_running.insert(crate::state::ShellState::terminal_storage_key(
-                                        &thread_id,
-                                        &terminal_id,
+                                        &state_thread,
+                                        &state_terminal,
                                     ));
-                                    if terminal_id == "dock-terminal" {
+                                    if state_terminal == "dock-terminal" {
                                         s.terminal_active = true;
                                     }
-                                    s.append_terminal_output_for(&thread_id, &terminal_id, &data);
+                                    s.append_terminal_output_for(&state_thread, &state_terminal, &data);
+                                    let _ = written_tx.send(());
                                 });
+                                // Match upstream xterm write acknowledgements: the backend may
+                                // only resume after the renderer has consumed this chunk.
+                                let _ = written_rx.recv();
+                                crate::commands::send(crate::commands::ShellCommand::TerminalAckOutput(
+                                    thread_id,
+                                    terminal_id,
+                                    ack_bytes,
+                                ));
                             } else if kind == "started" || kind == "restarted" {
                                 let history = ev
                                     .get("snapshot")
@@ -244,6 +260,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     );
                                     s.terminal_running.remove(&exited_key);
                                     s.terminal_activity_running.remove(&exited_key);
+                                    s.remove_terminal_emulator(&thread_id, &terminal_id);
                                     if s
                                         .terminal_close_confirm
                                         .as_ref()

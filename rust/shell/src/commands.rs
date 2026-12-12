@@ -26,7 +26,9 @@ pub enum ShellCommand {
     TerminalClose(bool),
     TerminalCloseTarget(bool, String, String),
     CaptureWindow,
-    TerminalWrite(String, bool),
+    TerminalWriteTarget(String, String, String),
+    TerminalResize(String, u16, u16, u64),
+    TerminalAckOutput(String, String, u64),
     UpdateProvider(String),
     RefreshProviders,
     FetchRecap,
@@ -1124,11 +1126,50 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     Some((thread_id, terminal_id)),
                 ),
                 ShellCommand::CaptureWindow => capture_window(&handle),
-                ShellCommand::TerminalWrite(data, workspace) => {
-                    let (tid, term) = current_terminal_key(&handle, workspace, None);
+                ShellCommand::TerminalWriteTarget(thread_id, terminal_id, data) => {
                     client.call(
                         "terminal.write",
-                        json!({"threadId": tid, "terminalId": term, "data": data}),
+                        json!({"threadId": thread_id, "terminalId": terminal_id, "data": data}),
+                    );
+                }
+                ShellCommand::TerminalResize(key, cols, rows, generation) => {
+                    let current = {
+                        let (tx, rx) = channel();
+                        let key_for_read = key.clone();
+                        handle.update(move |s, _tx| {
+                            let current = s
+                                .terminal_emulators
+                                .get(&key_for_read)
+                                .map(|emulator| (emulator.resize_generation, emulator.pending_backend_size));
+                            let _ = tx.send(current);
+                        });
+                        rx.recv().ok().flatten()
+                    };
+                    if current != Some((generation, Some((cols, rows)))) {
+                        continue;
+                    }
+                    let Some((thread_id, terminal_id)) = key.split_once(':') else {
+                        continue;
+                    };
+                    if client.call_result(
+                        "terminal.resize",
+                        json!({"threadId": thread_id, "terminalId": terminal_id, "cols": cols, "rows": rows}),
+                    ).is_ok() {
+                        let key_for_update = key.clone();
+                        handle.update(move |s, _tx| {
+                            if let Some(emulator) = s.terminal_emulators.get_mut(&key_for_update) {
+                                if emulator.resize_generation == generation {
+                                    emulator.sent_backend_size = Some((cols, rows));
+                                    emulator.pending_backend_size = None;
+                                }
+                            }
+                        });
+                    }
+                }
+                ShellCommand::TerminalAckOutput(thread_id, terminal_id, bytes) => {
+                    client.call(
+                        "terminal.ackOutput",
+                        json!({"threadId": thread_id, "terminalId": terminal_id, "bytes": bytes}),
                     );
                 }
                 ShellCommand::UpdateProvider(provider) => {
@@ -3059,14 +3100,31 @@ fn terminal_open(
         });
         return;
     };
+    let key = ShellState::terminal_storage_key(&tid, &term);
+    let initial_size = {
+        let (tx, rx) = channel();
+        let key_for_read = key.clone();
+        handle.update(move |s, _tx| {
+            let size = s
+                .terminal_emulators
+                .get(&key_for_read)
+                .and_then(|emulator| emulator.layout_size);
+            let _ = tx.send(size);
+        });
+        rx.recv().ok().flatten()
+    };
+    let (cols, rows) = initial_size.unwrap_or((
+        crate::terminal_emulator::TERMINAL_DEFAULT_COLS,
+        crate::terminal_emulator::TERMINAL_DEFAULT_ROWS,
+    ));
     let result = client.call(
         "terminal.open",
         json!({
             "threadId": tid,
             "terminalId": term,
             "cwd": cwd,
-            "cols": 100,
-            "rows": 30,
+            "cols": cols,
+            "rows": rows,
             "streamOutput": true,
         }),
     );
@@ -3080,7 +3138,7 @@ fn terminal_open(
         let state_terminal = term.clone();
         handle.update(move |s, _tx| {
             let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
-            s.terminal_running.insert(key);
+            s.terminal_running.insert(key.clone());
             if workspace {
                 let workspace_state = s.terminal_workspace_mut(&state_thread);
                 workspace_state.has_session = true;
@@ -3093,6 +3151,12 @@ fn terminal_open(
                 s.terminal_active = true;
             }
             crate::persist_terminal_workspaces(s);
+            if let Some(emulator) = s.terminal_emulators.get_mut(&key) {
+                emulator.sent_backend_size = Some((cols, rows));
+                if emulator.pending_backend_size == Some((cols, rows)) {
+                    emulator.pending_backend_size = None;
+                }
+            }
             s.set_terminal_output_for(&state_thread, &state_terminal, history.clone());
         });
     } else {
