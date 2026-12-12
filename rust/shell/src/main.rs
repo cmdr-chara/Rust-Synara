@@ -21,6 +21,7 @@ mod inbox_slots;
 mod hero_scene;
 mod visuals;
 mod commands;
+mod keybindings;
 mod notifications;
 mod backend;
 mod bridge;
@@ -624,6 +625,10 @@ mod state {
         pub model_explicit: bool,
         pub settings_section: String,
         pub settings_search_input: rune::TextEdit,
+        pub keybindings: Vec<serde_json::Value>,
+        pub default_keybindings: Vec<serde_json::Value>,
+        pub keybindings_loaded: bool,
+        pub shortcuts_search_input: rune::TextEdit,
         pub sidebar_mode: String,
         pub dock_panes: Vec<String>,
         pub dock_active: String,
@@ -1101,6 +1106,10 @@ mod state {
                 model_explicit: false,
                 settings_section: "general".into(),
                 settings_search_input: rune::TextEdit::default(),
+                keybindings: Vec::new(),
+                default_keybindings: Vec::new(),
+                keybindings_loaded: false,
+                shortcuts_search_input: rune::TextEdit::default(),
                 sidebar_mode: "home".into(),
                 dock_panes: Vec::new(),
                 dock_active: String::new(),
@@ -8515,7 +8524,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 } else if s.settings_section == "archive" {
                                     settings_archive_panel(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.appearance_bg_intensity, s.ui_dark_theme(), &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count)
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.appearance_bg_intensity, s.ui_dark_theme(), &s.theme_mode, &s.provider_rows, &s.browser_engine, s.plugins_installed_count + s.skills_enabled_count, s)
                                 }),
                         ),
                 ),
@@ -9113,7 +9122,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_appearance_bg_intensity: u8, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_appearance_bg_intensity: u8, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize, s: &ShellState) -> El {
     let density_scale = crate::type_scale::ui_density_scale(s_appearance_density);
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
@@ -9693,42 +9702,91 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 set_tog("chats-confirm-terminal", "Confirm terminal tab close", "Ask before closing a terminal tab and clearing its history.", k, toggles),
             ]))
             .into(),
-        "shortcuts" => col().key("sb-keyboard")
-            .gap(4.0)
-            .child(
-                row().key("sb-kb-search")
-                    .w_full()
-                    .mb(8.0)
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(8.0)
-                    .border(1.0, k.c.border_base)
-                    .fill(k.c.layer_01)
-                    .gap(8.0)
-                    .items_center()
-                    .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
-                    .child(text("Search shortcuts".to_string()).font(type_::LABEL).color(k.c.text_faint)),
-            )
-            .child(set_card("sb-kb-main", k, density_scale, vec![
-                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", platform_shortcut_label("\u{2318}B", "Ctrl+B"), k),
-                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", platform_shortcut_label("\u{21e7}\u{2318}O", "Ctrl+Shift+O"), k),
-                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", platform_shortcut_label("\u{2318}K", "Ctrl+K"), k),
-                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", platform_shortcut_label("\u{2325}\u{2318}U", "Ctrl+Alt+U"), k),
-                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", platform_shortcut_label("\u{2318}I", "Ctrl+I"), k),
-                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}Left", "Ctrl+Alt+Left"), k),
-                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}Right", "Ctrl+Alt+Right"), k),
-                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", platform_shortcut_label("\u{2318}N", "Ctrl+N"), k),
-                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", platform_shortcut_label("\u{21e7}\u{2318}N", "Ctrl+Shift+N"), k),
-                set_row_shortcut("New chat", "Open the empty chat landing view.", platform_shortcut_label("\u{2325}\u{2318}N", "Ctrl+Alt+N"), k),
-                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", platform_shortcut_label("\u{21e7}\u{2318}T", "Ctrl+Shift+T"), k),
-                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", platform_shortcut_label("\u{2325}\u{2318}C", "Ctrl+Alt+C"), k),
-                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", platform_shortcut_label("\u{2325}\u{2318}X", "Ctrl+Alt+X"), k),
-                set_row_shortcut("Close tab", "Close the current thread tab.", platform_shortcut_label("\u{2318}W", "Ctrl+W"), k),
-                set_row_shortcut("Change model", "Open the composer model picker.", platform_shortcut_label("\u{21e7}\u{2318}M", "Ctrl+Shift+M"), k),
-                set_row_shortcut("Send message", "Send the composer contents.", "\u{23ce}", k),
-                set_row_shortcut("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
-            ]))
-            .into(),
+        "shortcuts" => {
+            let shortcut_rows: &[(&str, &str, &str, &str)] = &[
+                ("sidebar.toggle", "Toggle sidebar", "Collapse or reveal the sidebar shell.", platform_shortcut_label("\u{2318}B", "Ctrl+B")),
+                ("sidebar.addProject", "Add project", "Open the Create project dialog to import a local folder.", platform_shortcut_label("\u{21e7}\u{2318}O", "Ctrl+Shift+O")),
+                ("sidebar.search", "Search projects and threads", "Open the sidebar search palette from anywhere in the app.", platform_shortcut_label("\u{2318}K", "Ctrl+K")),
+                ("sidebar.activity", "Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", platform_shortcut_label("\u{2325}\u{2318}U", "Ctrl+Alt+U")),
+                ("sidebar.importThread", "Import thread", "Bring an existing conversation into the current workspace.", platform_shortcut_label("\u{2318}I", "Ctrl+I")),
+                ("space.previous", "Previous space", "Switch to the previous project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}Left", "Ctrl+Alt+Left")),
+                ("space.next", "Next space", "Switch to the next project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}Right", "Ctrl+Alt+Right")),
+                ("terminal.toggle", "Toggle terminal", "Show or hide the terminal for the current thread.", platform_shortcut_label("\u{2318}J", "Ctrl+J")),
+                ("terminal.workspace.newFullWidth", "New full-width terminal", "Open a terminal workspace using the full chat width.", platform_shortcut_label("\u{21e7}\u{2318}J", "Ctrl+Shift+J")),
+                ("terminal.close", "Close terminal", "Close the active terminal session.", platform_shortcut_label("\u{2318}W", "Ctrl+W")),
+                ("browser.toggle", "Toggle browser", "Show or hide the embedded browser dock.", platform_shortcut_label("\u{21e7}\u{2318}B", "Ctrl+Shift+B")),
+                ("sidechat.toggle", "Toggle side chat", "Show or hide the side chat dock.", platform_shortcut_label("\u{2325}\u{2318}S", "Ctrl+Alt+S")),
+                ("chat.new", "New thread", "Start a fresh thread in the current project, or the most recent one.", platform_shortcut_label("\u{2318}N", "Ctrl+N")),
+                ("chat.newLatestProject", "New thread in latest project", "Jump back into the most recently used project with a new thread.", platform_shortcut_label("\u{21e7}\u{2318}N", "Ctrl+Shift+N")),
+                ("chat.newChat", "New chat", "Open the empty chat landing view.", platform_shortcut_label("\u{2325}\u{2318}N", "Ctrl+Alt+N")),
+                ("chat.newTerminal", "New terminal thread", "Create a thread that opens directly into terminal mode.", platform_shortcut_label("\u{21e7}\u{2318}T", "Ctrl+Shift+T")),
+                ("chat.newClaude", "New Claude thread", "Start a fresh thread with Claude selected.", platform_shortcut_label("\u{2325}\u{2318}C", "Ctrl+Alt+C")),
+                ("chat.newCodex", "New Codex thread", "Start a fresh thread with Codex selected.", platform_shortcut_label("\u{2325}\u{2318}X", "Ctrl+Alt+X")),
+                ("threadTab.close", "Close tab", "Close the current thread tab.", platform_shortcut_label("\u{2318}W", "Ctrl+W")),
+                ("modelPicker.toggle", "Model picker", "Open the composer provider and model picker.", platform_shortcut_label("\u{21e7}\u{2318}M", "Ctrl+Shift+M")),
+                ("model.next", "Next model", "Cycle to the next model for the active provider.", platform_shortcut_label("\u{2325}]", "Alt+]")),
+                ("model.previous", "Previous model", "Cycle to the previous model for the active provider.", platform_shortcut_label("\u{2325}[", "Alt+[")),
+                ("composer.focus.toggle", "Focus composer", "Move keyboard focus to the composer.", platform_shortcut_label("\u{2318}L", "Ctrl+L")),
+                ("chat.find", "Find in chat", "Search within the current conversation.", platform_shortcut_label("\u{2318}F", "Ctrl+F")),
+                ("settings.usage", "Usage settings", "Open Usage in Settings.", platform_shortcut_label("\u{21e7}\u{2318}U", "Ctrl+Shift+U")),
+                ("thread.copyId", "Copy thread ID", "Copy the current thread's identifier.", platform_shortcut_label("\u{21e7}\u{2318}C", "Ctrl+Shift+C")),
+                ("thread.archive", "Archive thread", "Archive the current thread.", platform_shortcut_label("\u{2325}\u{21e7}\u{2318}A", "Ctrl+Alt+Shift+A")),
+                ("chat.visible.next", "Next visible chat", "Move to the next visible chat.", platform_shortcut_label("\u{21e7}\u{2318}]", "Ctrl+Shift+]")),
+                ("chat.visible.previous", "Previous visible chat", "Move to the previous visible chat.", platform_shortcut_label("\u{21e7}\u{2318}[", "Ctrl+Shift+[")),
+                ("chat.attention.next", "Next chat needing attention", "Open the next chat that needs input or review.", platform_shortcut_label("\u{2325}\u{2318}A", "Ctrl+Alt+A")),
+                ("editor.file.save", "Save file", "Save the file open in the editor.", platform_shortcut_label("\u{2318}S", "Ctrl+S")),
+            ];
+            let query = s.shortcuts_search_input.text.trim().to_lowercase();
+            let mut rows = Vec::new();
+            for (command, label, caption, fallback) in shortcut_rows {
+                let keys = if s.keybindings_loaded {
+                    crate::keybindings::label_for_command(&s.keybindings, command, &|name| keybinding_context(s, name))
+                        .unwrap_or_else(|| "Unassigned".to_string())
+                } else {
+                    fallback.to_string()
+                };
+                let haystack = format!("{label} {caption} {keys} {command}").to_lowercase();
+                if !query.is_empty() && !haystack.contains(&query) {
+                    continue;
+                }
+                rows.push(set_row_shortcut(label, caption, &keys, k));
+            }
+            let mut panel = col().key("sb-keyboard")
+                .gap(4.0)
+                .child(
+                    row().key("sb-kb-search")
+                        .w_full()
+                        .mb(8.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .border(1.0, if s.shortcuts_search_input.focused { k.c.border_focus } else { k.c.border_base })
+                        .fill(k.c.layer_01)
+                        .gap(8.0)
+                        .items_center()
+                        .child(rune::icon(&rune_theme_opencode::icons::MAGNIFYING_GLASS, 11.0).color(k.c.text_faint))
+                        .child(
+                            rune::text_input(&s.shortcuts_search_input, type_::LABEL)
+                                .key("shortcuts-search-input")
+                                .label("Search shortcuts")
+                                .placeholder("Search shortcuts", k.c.text_faint)
+                                .grow(1.0)
+                                .color(k.c.text_base)
+                                .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                                .on_edit(|s: &mut ShellState| &mut s.shortcuts_search_input),
+                        ),
+                );
+            if rows.is_empty() {
+                panel = panel.child(
+                    text(format!("No shortcuts match \"{query}\""))
+                        .font(type_::LABEL)
+                        .color(k.c.text_faint),
+                );
+            } else {
+                panel = panel.child(set_card("sb-kb-main", k, density_scale, rows));
+            }
+            panel.into()
+        }
         "usage" => col().key("sb-usage")
             .gap(4.0)
             .child(
@@ -15952,6 +16010,335 @@ pub(crate) fn bundled_fonts() -> &'static [&'static [u8]] {
     FONTS
 }
 
+fn keybinding_context(s: &ShellState, name: &str) -> bool {
+    match name {
+        "true" => true,
+        "false" => false,
+        "isMac" => cfg!(target_os = "macos"),
+        "terminalFocus" => s.terminal_input.focused || s.workspace_terminal_input.focused,
+        "terminalOpen" => s.terminal_active || terminal_workspace_open(s),
+        "terminalWorkspaceOpen" => terminal_workspace_open(s),
+        "composerFocus" => s.prompt.focused,
+        _ => false,
+    }
+}
+
+fn request_close_dock_terminal(s: &mut ShellState) {
+    let (thread_id, terminal_id) = s.dock_terminal_key();
+    if should_prompt_for_terminal_close(s, &thread_id, &terminal_id) {
+        s.terminal_close_confirm = Some((thread_id, terminal_id));
+        return;
+    }
+    crate::commands::send(crate::commands::ShellCommand::TerminalClose(false));
+    if let Some(at) = s.dock_panes.iter().position(|pane| pane == "terminal") {
+        s.dock_panes.remove(at);
+    }
+    if s.dock_active == "terminal" {
+        s.dock_active = s.dock_panes.last().cloned().unwrap_or_default();
+    }
+}
+
+fn visible_thread_indices(s: &ShellState) -> Vec<usize> {
+    s.threads
+        .iter()
+        .enumerate()
+        .filter(|(_, thread)| {
+            thread.archived_at.is_empty()
+                && thread.deleted_at.is_empty()
+                && thread.sidechat_source_thread_id.is_empty()
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn select_thread_by_index(s: &mut ShellState, index: usize) -> bool {
+    let visible = visible_thread_indices(s);
+    let Some(thread_index) = visible.get(index).copied() else {
+        return false;
+    };
+    let thread_id = s.threads[thread_index].id.clone();
+    s.surface = "chat".into();
+    crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id));
+    true
+}
+
+fn cycle_visible_thread(s: &mut ShellState, direction: isize) -> bool {
+    let visible = visible_thread_indices(s);
+    if visible.is_empty() {
+        return false;
+    }
+    let current_visible = s
+        .selected_thread
+        .as_deref()
+        .and_then(|selected| {
+            visible.iter().position(|thread_index| s.threads[*thread_index].id == selected)
+        })
+        .unwrap_or(0);
+    let len = visible.len() as isize;
+    let next = (current_visible as isize + direction).rem_euclid(len) as usize;
+    select_thread_by_index(s, next)
+}
+
+fn cycle_model(s: &mut ShellState, direction: isize) -> bool {
+    if s.models.is_empty() {
+        return false;
+    }
+    let current_provider = s
+        .models
+        .iter()
+        .find(|model| model.slug == s.model_slug)
+        .map(|model| model.provider.clone())
+        .unwrap_or_default();
+    let models: Vec<(String, String)> = s
+        .models
+        .iter()
+        .filter(|model| current_provider.is_empty() || model.provider == current_provider)
+        .map(|model| (model.slug.clone(), model.name.clone()))
+        .collect();
+    if models.is_empty() {
+        return false;
+    }
+    let current = models
+        .iter()
+        .position(|(slug, _)| slug == &s.model_slug)
+        .unwrap_or(0);
+    let len = models.len() as isize;
+    let (slug, name) = &models[(current as isize + direction).rem_euclid(len) as usize];
+    s.model_explicit = true;
+    s.model_slug = slug.clone();
+    s.model_name = name.clone();
+    true
+}
+
+fn new_chat_with_provider(s: &mut ShellState, provider: &str) -> bool {
+    if !provider.is_empty() {
+        let Some(model) = s
+            .models
+            .iter()
+            .find(|model| model.provider == provider)
+            .map(|model| (model.slug.clone(), model.name.clone()))
+        else {
+            return false;
+        };
+        s.model_explicit = true;
+        s.model_slug = model.0;
+        s.model_name = model.1;
+    }
+    crate::commands::send(crate::commands::ShellCommand::NewThread);
+    true
+}
+
+fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune::Tx) -> bool {
+    match command {
+        "sidebar.toggle" => {
+            s.sidebar_hidden = !s.sidebar_hidden;
+            true
+        }
+        "sidebar.search" => {
+            if s.sidebar_palette_open {
+                close_sidebar_palette(s);
+            } else {
+                open_sidebar_palette(s);
+                tx.focus("sidebar-palette-input", false);
+            }
+            true
+        }
+        "sidebar.activity" => {
+            if s.surface == "inbox" {
+                s.surface = "chat".into();
+            } else {
+                s.surface = "inbox".into();
+                crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+            }
+            true
+        }
+        "sidebar.addProject" => {
+            crate::commands::open_project_folder_dialog(tx);
+            true
+        }
+        "terminal.toggle" => {
+            toggle_dock_pane(s, "terminal");
+            if s.dock_active == "terminal" {
+                tx.focus("terminal-input", false);
+            }
+            true
+        }
+        "terminal.new" => {
+            if !terminal_workspace_open(s) {
+                open_terminal_workspace(s, false);
+            }
+            set_terminal_workspace_tab(s, "terminal");
+            tx.focus("workspace-terminal-input", false);
+            true
+        }
+        "terminal.close" => {
+            if s.terminal_input.focused || s.dock_active == "terminal" {
+                request_close_dock_terminal(s);
+                true
+            } else {
+                false
+            }
+        }
+        "terminal.workspace.newFullWidth" => {
+            open_terminal_workspace(s, true);
+            tx.focus("workspace-terminal-input", false);
+            true
+        }
+        "terminal.workspace.closeActive" => {
+            if terminal_workspace_open(s) {
+                close_terminal_workspace_view(s);
+                true
+            } else {
+                false
+            }
+        }
+        "terminal.workspace.terminal" => {
+            if terminal_workspace_open(s) {
+                set_terminal_workspace_tab(s, "terminal");
+                tx.focus("workspace-terminal-input", false);
+                true
+            } else {
+                false
+            }
+        }
+        "terminal.workspace.chat" => {
+            if terminal_workspace_open(s) {
+                set_terminal_workspace_tab(s, "chat");
+                tx.focus("prompt", false);
+                true
+            } else {
+                false
+            }
+        }
+        "browser.toggle" => {
+            toggle_dock_pane(s, "browser");
+            true
+        }
+        "sidechat.toggle" => {
+            toggle_dock_pane(s, "sidechat");
+            true
+        }
+        "device.toggle" => {
+            toggle_dock_pane(s, "device");
+            true
+        }
+        "settings.usage" => {
+            s.surface = "settings".into();
+            s.settings_section = "usage".into();
+            crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
+            true
+        }
+        "chat.new" | "chat.newLatestProject" | "chat.newChat" | "chat.newLocal" => {
+            crate::commands::send(crate::commands::ShellCommand::NewThread);
+            true
+        }
+        "chat.newClaude" => new_chat_with_provider(s, "claudeAgent"),
+        "chat.newCodex" => new_chat_with_provider(s, "codex"),
+        "chat.newCursor" => new_chat_with_provider(s, "cursor"),
+        "chat.newTerminal" => {
+            if let Some(project_id) = terminal_thread_target_project(s) {
+                s.surface = "chat".into();
+                crate::commands::send(crate::commands::ShellCommand::NewTerminalThread(project_id));
+            }
+            true
+        }
+        "modelPicker.toggle" => {
+            s.picker_open = !s.picker_open;
+            true
+        }
+        "model.next" => cycle_model(s, 1),
+        "model.previous" => cycle_model(s, -1),
+        "composer.focus.toggle" => {
+            // Rune has no explicit blur primitive; the reversible approximation is
+            // to make the composer the deterministic focus target.
+            tx.focus("prompt", false);
+            true
+        }
+        "editor.file.save" => {
+            if !s.explorer_file_path.is_empty()
+                && s.explorer_file_input.text != s.explorer_file_original
+                && !s.explorer_file_saving
+                && !s.explorer_file_truncated
+            {
+                crate::commands::send(crate::commands::ShellCommand::SaveExplorerFile);
+                true
+            } else {
+                false
+            }
+        }
+        "thread.copyId" => {
+            if let Some(thread_id) = s.selected_thread.clone() {
+                tx.copy(thread_id);
+                true
+            } else {
+                false
+            }
+        }
+        "thread.archive" => {
+            if let Some(thread_id) = s.selected_thread.clone() {
+                crate::commands::send(crate::commands::ShellCommand::ArchiveThread(thread_id));
+                true
+            } else {
+                false
+            }
+        }
+        "threadTab.close" => {
+            if terminal_workspace_open(s) {
+                close_terminal_workspace_view(s);
+                return true;
+            }
+            if s.selected_thread.is_some() {
+                s.selected_thread = None;
+                s.messages.clear();
+                true
+            } else {
+                false
+            }
+        }
+        "chat.visible.next" => cycle_visible_thread(s, 1),
+        "chat.visible.previous" => cycle_visible_thread(s, -1),
+        "chat.attention.next" => {
+            if let Some(visible_index) = visible_thread_indices(s)
+                .iter()
+                .position(|thread_index| s.threads[*thread_index].needs_you)
+            {
+                select_thread_by_index(s, visible_index)
+            } else {
+                false
+            }
+        }
+        _ => {
+            if let Some(number) = command.strip_prefix("thread.jump.") {
+                number
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .map(|index| select_thread_by_index(s, index))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn dispatch_dynamic_keybinding(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if !s.keybindings_loaded || s.keybindings.is_empty() {
+        return false;
+    }
+    let Some(command) = crate::keybindings::resolve_command(&s.keybindings, ev, &|name| {
+        keybinding_context(s, name)
+    }) else {
+        return false;
+    };
+    // Once a server-resolved binding matches, the chord is owned by the app
+    // even when Rune cannot yet perform that command. This mirrors upstream's
+    // preventDefault behavior and keeps unimplemented chords from leaking into
+    // composers or terminal input.
+    let _ = dispatch_keybinding_command(s, &command, tx);
+    true
+}
+
 fn main() {
     if let Some(pos) = std::env::args().position(|a| a == "--snap") {
         let out_dir = std::env::args().nth(pos + 1).unwrap_or_else(|| "/tmp/synara-snap".to_string());
@@ -16269,29 +16656,33 @@ fn main() {
             key_matches && ev.mods.shift == shift && ev.mods.alt == alt
         };
         let terminal_chord_blocked = s.terminal_input.focused || s.workspace_terminal_input.focused;
-        if primary_chord('j', false, false) {
+        let use_fallback_keybindings = !s.keybindings_loaded;
+        if dispatch_dynamic_keybinding(s, ev, tx) {
+            return true;
+        }
+        if use_fallback_keybindings && primary_chord('j', false, false) {
             toggle_terminal_workspace(s);
             if terminal_workspace_terminal_tab_active(s) {
                 tx.focus("workspace-terminal-input", false);
             }
             return true;
         }
-        if primary_chord('j', true, false) {
+        if use_fallback_keybindings && primary_chord('j', true, false) {
             open_terminal_workspace(s, true);
             tx.focus("workspace-terminal-input", false);
             return true;
         }
-        if primary_chord('1', false, false) && terminal_workspace_open(s) {
+        if use_fallback_keybindings && primary_chord('1', false, false) && terminal_workspace_open(s) {
             set_terminal_workspace_tab(s, "terminal");
             tx.focus("workspace-terminal-input", false);
             return true;
         }
-        if primary_chord('2', false, false) && terminal_workspace_open(s) {
+        if use_fallback_keybindings && primary_chord('2', false, false) && terminal_workspace_open(s) {
             set_terminal_workspace_tab(s, "chat");
             tx.focus("prompt", false);
             return true;
         }
-        if !terminal_chord_blocked {
+        if use_fallback_keybindings && !terminal_chord_blocked {
             if primary_chord('b', false, false) {
                 s.sidebar_hidden = !s.sidebar_hidden;
                 return true;
@@ -16325,8 +16716,12 @@ fn main() {
                 return true;
             }
             if primary_chord('u', false, true) {
-                s.surface = "inbox".into();
-                crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+                if s.surface == "inbox" {
+                    s.surface = "chat".into();
+                } else {
+                    s.surface = "inbox".into();
+                    crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+                }
                 return true;
             }
             if primary_chord('n', false, true) {
@@ -16365,6 +16760,12 @@ fn main() {
                 } else {
                     activate_sidebar_palette_selection(s);
                 }
+                return true;
+            }
+        }
+        if s.surface == "settings" && s.settings_section == "shortcuts" && s.shortcuts_search_input.focused {
+            if ev.key == rune::Key::Escape {
+                s.shortcuts_search_input = rune::TextEdit::default();
                 return true;
             }
         }
@@ -16439,11 +16840,11 @@ fn main() {
             crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
             return false;
         }
-        if ev.is_command('n') {
+        if use_fallback_keybindings && ev.is_command('n') {
             crate::commands::send(crate::commands::ShellCommand::NewThread);
             return true;
         }
-        if ev.is_command('w') {
+        if use_fallback_keybindings && ev.is_command('w') {
             if terminal_workspace_open(s) {
                 close_terminal_workspace_view(s);
                 return true;
@@ -16454,7 +16855,7 @@ fn main() {
                 return true;
             }
         }
-        if !terminal_chord_blocked && primary_chord('m', true, false) {
+        if use_fallback_keybindings && !terminal_chord_blocked && primary_chord('m', true, false) {
             s.picker_open = true;
             return true;
         }

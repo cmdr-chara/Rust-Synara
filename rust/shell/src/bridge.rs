@@ -46,6 +46,23 @@ pub fn start(handle: AppHandle<ShellState>) {
             handle.update(|s, _tx| {
                 s.status = "connected".into();
             });
+            if let Ok(Some(config)) = client.call_result("server.getConfig", json!({})) {
+                let keybindings = config
+                    .get("keybindings")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let default_keybindings = config
+                    .get("defaultKeybindings")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                handle.update(move |s, _tx| {
+                    s.keybindings = keybindings;
+                    s.default_keybindings = default_keybindings;
+                    s.keybindings_loaded = true;
+                });
+            }
             {
                 // Model catalog for the picker (upstream provider.listModels per driver).
                 let mut options = Vec::new();

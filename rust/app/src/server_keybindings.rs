@@ -246,6 +246,30 @@ pub fn default_resolved() -> Vec<Value> {
     resolved(&default_rules())
 }
 
+/// Match upstream `mergeWithDefaultKeybindings`: any valid custom entry for a
+/// command replaces every shipped binding for that command, while commands the
+/// user never touched keep their defaults.
+fn merge_with_default_keybindings(custom: &[Value]) -> Vec<Value> {
+    if custom.is_empty() {
+        return default_rules();
+    }
+    let overridden: std::collections::HashSet<&str> = custom
+        .iter()
+        .filter_map(|rule| rule.get("command").and_then(Value::as_str))
+        .collect();
+    let mut merged: Vec<Value> = default_rules()
+        .into_iter()
+        .filter(|rule| {
+            rule.get("command")
+                .and_then(Value::as_str)
+                .map(|command| !overridden.contains(command))
+                .unwrap_or(true)
+        })
+        .collect();
+    merged.extend(custom.iter().cloned());
+    merged
+}
+
 /// `keybindings.loadConfigState` equivalent: merged resolved rules plus
 /// non-fatal issues (malformed file, or entries that fail to compile).
 pub fn config_state() -> Value {
@@ -253,7 +277,7 @@ pub fn config_state() -> Value {
     match raw {
         Ok(text) => match serde_json::from_str::<Vec<Value>>(&text) {
             Ok(rules) => {
-                let mut merged = default_rules();
+                let mut valid_rules = Vec::new();
                 let mut issues = Vec::new();
                 for (i, rule) in rules.iter().enumerate() {
                     let id = rule_identity(rule).ok().flatten();
@@ -264,17 +288,10 @@ pub fn config_state() -> Value {
                             "message": "Invalid keybindings configuration."
                         }));
                     } else {
-                        let id = id.unwrap();
-                        merged.retain(|d| {
-                            rule_identity(d)
-                                .ok()
-                                .flatten()
-                                .map(|x| x != id)
-                                .unwrap_or(true)
-                        });
-                        merged.push(rule.clone());
+                        valid_rules.push(rule.clone());
                     }
                 }
+                let merged = merge_with_default_keybindings(&valid_rules);
                 json!({ "keybindings": resolved(&merged), "issues": issues })
             }
             Err(_) => json!({
@@ -297,7 +314,7 @@ pub fn upsert_keybinding(payload: &Value) -> Result<Value, WsErr> {
     let mut rules = load_rules();
     apply_set(&mut rules, &rule, payload.get("replacing"))?;
     save_rules(&rules)?;
-    Ok(json!({ "keybindings": resolved(&rules) }))
+    Ok(json!({ "keybindings": resolved(&merge_with_default_keybindings(&rules)) }))
 }
 
 pub fn edit_keybindings(payload: &Value) -> Result<Value, WsErr> {
@@ -331,5 +348,33 @@ pub fn edit_keybindings(payload: &Value) -> Result<Value, WsErr> {
         }
     }
     save_rules(&rules)?;
-    Ok(json!({ "keybindings": resolved(&rules) }))
+    Ok(json!({ "keybindings": resolved(&merge_with_default_keybindings(&rules)) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_command_replaces_all_default_rules_for_that_command() {
+        let custom = vec![json!({
+            "key": "ctrl+alt+y",
+            "command": "sidebar.toggle",
+            "when": "!terminalFocus"
+        })];
+        let merged = merge_with_default_keybindings(&custom);
+        let sidebar: Vec<&Value> = merged
+            .iter()
+            .filter(|rule| rule.get("command").and_then(Value::as_str) == Some("sidebar.toggle"))
+            .collect();
+        assert_eq!(sidebar.len(), 1);
+        assert_eq!(sidebar[0].get("key").and_then(Value::as_str), Some("ctrl+alt+y"));
+        assert!(merged.iter().any(|rule| rule.get("command").and_then(Value::as_str) == Some("terminal.toggle")));
+    }
+
+    #[test]
+    fn empty_custom_config_uses_defaults() {
+        let merged = merge_with_default_keybindings(&[]);
+        assert_eq!(merged.len(), default_rules().len());
+    }
 }
