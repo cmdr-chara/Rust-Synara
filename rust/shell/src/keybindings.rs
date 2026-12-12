@@ -1,6 +1,6 @@
 //! Server-provided keybinding resolution, mirroring apps/web/src/keybindings.ts.
 
-use rune::{Key, KeyEvent};
+use rune::{Key, KeyEvent, PhysicalKeyCode};
 use serde_json::Value;
 
 fn bool_field(value: &Value, name: &str) -> bool {
@@ -78,14 +78,92 @@ fn shortcut_value<'a>(rule: &'a Value) -> Option<&'a Value> {
     rule.get("shortcut").filter(|shortcut| shortcut.is_object())
 }
 
-pub fn matches_shortcut(rule: &Value, ev: &KeyEvent) -> bool {
+pub fn shortcut_key_from_physical_key(key: PhysicalKeyCode) -> Option<&'static str> {
+    use PhysicalKeyCode::*;
+    match key {
+        Space => Some(" "),
+        BracketLeft => Some("["),
+        BracketRight => Some("]"),
+        Digit0 => Some("0"),
+        Digit1 => Some("1"),
+        Digit2 => Some("2"),
+        Digit3 => Some("3"),
+        Digit4 => Some("4"),
+        Digit5 => Some("5"),
+        Digit6 => Some("6"),
+        Digit7 => Some("7"),
+        Digit8 => Some("8"),
+        Digit9 => Some("9"),
+        KeyA => Some("a"),
+        KeyB => Some("b"),
+        KeyC => Some("c"),
+        KeyD => Some("d"),
+        KeyE => Some("e"),
+        KeyF => Some("f"),
+        KeyG => Some("g"),
+        KeyH => Some("h"),
+        KeyI => Some("i"),
+        KeyJ => Some("j"),
+        KeyK => Some("k"),
+        KeyL => Some("l"),
+        KeyM => Some("m"),
+        KeyN => Some("n"),
+        KeyO => Some("o"),
+        KeyP => Some("p"),
+        KeyQ => Some("q"),
+        KeyR => Some("r"),
+        KeyS => Some("s"),
+        KeyT => Some("t"),
+        KeyU => Some("u"),
+        KeyV => Some("v"),
+        KeyW => Some("w"),
+        KeyX => Some("x"),
+        KeyY => Some("y"),
+        KeyZ => Some("z"),
+        _ => None,
+    }
+}
+
+fn plain_ascii_key(key: &str) -> bool {
+    key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+/// Every key token a press can match as. Typed ASCII letters/digits stand
+/// alone so layouts that move letters do not fire two bindings; punctuation
+/// and modified characters also carry their physical-key alias.
+fn resolved_event_keys(ev: &KeyEvent, physical: Option<PhysicalKeyCode>) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(typed) = normalized_event_key(ev) {
+        let plain = plain_ascii_key(&typed);
+        keys.push(typed);
+        if plain {
+            return keys;
+        }
+    }
+    if let Some(alias) = physical.and_then(shortcut_key_from_physical_key) {
+        if !keys.iter().any(|key| key == alias) {
+            keys.push(alias.to_string());
+        }
+    }
+    keys
+}
+
+pub fn matches_shortcut_with_physical(
+    rule: &Value,
+    ev: &KeyEvent,
+    physical: Option<PhysicalKeyCode>,
+) -> bool {
     let Some(shortcut) = shortcut_value(rule) else {
         return false;
     };
     let Some(key) = shortcut.get("key").and_then(Value::as_str) else {
         return false;
     };
-    if key == "unassigned" || normalized_event_key(ev).as_deref() != Some(key) {
+    if key == "unassigned"
+        || !resolved_event_keys(ev, physical)
+            .iter()
+            .any(|pressed| pressed == key)
+    {
         return false;
     }
     let is_mac = cfg!(target_os = "macos");
@@ -102,9 +180,10 @@ pub fn matches_shortcut(rule: &Value, ev: &KeyEvent) -> bool {
 /// Resolves the last matching binding, exactly like the web resolver. Rules
 /// later in the server config win; unassigned and retired split rules only
 /// shadow older defaults and never dispatch themselves.
-pub fn resolve_command(
+pub fn resolve_command_with_physical(
     bindings: &[Value],
     ev: &KeyEvent,
+    physical: Option<PhysicalKeyCode>,
     context: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     for rule in bindings.iter().rev() {
@@ -112,11 +191,20 @@ pub fn resolve_command(
         if command.is_empty() || command.starts_with("terminal.split") || is_unassigned(rule) {
             continue;
         }
-        if matches_when(rule, context) && matches_shortcut(rule, ev) {
+        if matches_when(rule, context) && matches_shortcut_with_physical(rule, ev, physical) {
             return Some(command.to_string());
         }
     }
     None
+}
+
+#[cfg(test)]
+pub fn resolve_command(
+    bindings: &[Value],
+    ev: &KeyEvent,
+    context: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    resolve_command_with_physical(bindings, ev, None, context)
 }
 
 fn collect_when_identifiers(node: &Value, names: &mut Vec<String>) {
@@ -258,11 +346,25 @@ pub fn shortcut_conflict_key(shortcut: &Value) -> String {
     )
 }
 
-pub fn shortcut_from_event(ev: &KeyEvent) -> Option<Value> {
+pub fn shortcut_from_event_with_physical(
+    ev: &KeyEvent,
+    physical: Option<PhysicalKeyCode>,
+) -> Option<Value> {
     if matches!(ev.key, Key::Modifier { .. } | Key::Media(_)) {
         return None;
     }
-    let key = normalized_event_key(ev)?;
+    let typed = normalized_event_key(ev)?;
+    // Plain letters and digits are the characters the user's layout prints.
+    // Shifted punctuation, dead-key output and non-ASCII text instead fall back
+    // to the physical key when Rune reports one, matching browser `code`.
+    let key = if plain_ascii_key(&typed) {
+        typed
+    } else {
+        physical
+            .and_then(shortcut_key_from_physical_key)
+            .map(str::to_string)
+            .unwrap_or(typed)
+    };
     let is_mac = cfg!(target_os = "macos");
     Some(serde_json::json!({
         "key": key,
@@ -272,6 +374,11 @@ pub fn shortcut_from_event(ev: &KeyEvent) -> Option<Value> {
         "altKey": ev.mods.alt,
         "shiftKey": ev.mods.shift,
     }))
+}
+
+#[cfg(test)]
+pub fn shortcut_from_event(ev: &KeyEvent) -> Option<Value> {
+    shortcut_from_event_with_physical(ev, None)
 }
 
 pub fn shortcut_has_command_modifier(shortcut: &Value) -> bool {
@@ -1115,6 +1222,46 @@ mod tests {
         let shortcut = json!({"key":"a","metaKey":false,"ctrlKey":false,"shiftKey":false,"altKey":false,"modKey":true});
         let assessment = evaluate_numbered_recorder_shortcut(&[], &[], &shortcut, &commands, None, &[]);
         assert_eq!(assessment.problem.as_deref(), Some("Hold the modifiers and press a number key."));
+    }
+
+    #[test]
+    fn physical_digit_aliases_shifted_number_for_recorder_and_dispatch() {
+        let ev = key_event('#', true, true, false);
+        let shortcut = shortcut_from_event_with_physical(&ev, Some(PhysicalKeyCode::Digit3))
+            .expect("physical digit shortcut");
+        assert_eq!(shortcut.get("key").and_then(Value::as_str), Some("3"));
+        assert_eq!(shortcut.get("shiftKey").and_then(Value::as_bool), Some(true));
+
+        let rule = json!({
+            "command":"threadTab.jump.3",
+            "shortcut":{"key":"3","metaKey":false,"ctrlKey":true,"shiftKey":true,"altKey":false,"modKey":false},
+        });
+        assert_eq!(
+            resolve_command_with_physical(&[rule.clone()], &ev, Some(PhysicalKeyCode::Digit3), &|_| false).as_deref(),
+            Some("threadTab.jump.3")
+        );
+        assert_eq!(resolve_command_with_physical(&[rule], &ev, None, &|_| false), None);
+    }
+
+    #[test]
+    fn typed_ascii_letter_wins_over_physical_position() {
+        let ev = key_event('a', true, false, false);
+        let shortcut = shortcut_from_event_with_physical(&ev, Some(PhysicalKeyCode::KeyQ))
+            .expect("typed letter shortcut");
+        assert_eq!(shortcut.get("key").and_then(Value::as_str), Some("a"));
+        let q_rule = json!({"command":"physical.q","shortcut":{"key":"q","metaKey":false,"ctrlKey":true,"shiftKey":false,"altKey":false,"modKey":false}});
+        let a_rule = json!({"command":"typed.a","shortcut":{"key":"a","metaKey":false,"ctrlKey":true,"shiftKey":false,"altKey":false,"modKey":false}});
+        assert_eq!(
+            resolve_command_with_physical(&[a_rule, q_rule], &ev, Some(PhysicalKeyCode::KeyQ), &|_| false).as_deref(),
+            Some("typed.a")
+        );
+    }
+
+    #[test]
+    fn shifted_punctuation_remains_matchable_alongside_physical_alias() {
+        let ev = key_event('#', true, true, false);
+        let rule = json!({"command":"literal.hash","shortcut":{"key":"#","metaKey":false,"ctrlKey":true,"shiftKey":true,"altKey":false,"modKey":false}});
+        assert!(matches_shortcut_with_physical(&rule, &ev, Some(PhysicalKeyCode::Digit3)));
     }
 
 }

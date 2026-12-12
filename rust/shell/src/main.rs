@@ -18150,9 +18150,12 @@ fn dispatch_dynamic_keybinding(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut
     if !s.keybindings_loaded || s.keybindings.is_empty() {
         return false;
     }
-    let Some(command) = crate::keybindings::resolve_command(&s.keybindings, ev, &|name| {
-        keybinding_context(s, name)
-    }) else {
+    let Some(command) = crate::keybindings::resolve_command_with_physical(
+        &s.keybindings,
+        ev,
+        tx.physical_key(),
+        &|name| keybinding_context(s, name),
+    ) else {
         return false;
     };
     // Once a server-resolved binding matches, the chord is owned by the app
@@ -18491,7 +18494,9 @@ fn main() {
             if ev.key == rune::Key::Tab {
                 return false;
             }
-            if let Some(shortcut) = crate::keybindings::shortcut_from_event(ev) {
+            if let Some(shortcut) =
+                crate::keybindings::shortcut_from_event_with_physical(ev, tx.physical_key())
+            {
                 if let Some(recorder) = &mut s.shortcut_recorder {
                     recorder.recorded = Some(shortcut);
                     recorder.error.clear();
