@@ -71,6 +71,85 @@ fn system_theme_resolves_runtime_appearance_and_explicit_overrides() {
     assert!(state.ui_dark_theme());
 }
 
+#[test]
+fn settings_restore_reports_only_supported_dirty_settings_in_upstream_order() {
+    let mut state = crate::state::ShellState::default();
+    state.disabled_providers.clear();
+    assert!(crate::settings_restore_changed_labels(&state).is_empty());
+
+    state.theme_mode = "dark".into();
+    state.appearance_bg_style = 1;
+    state.appearance_bg_intensity = 55;
+    state.appearance_density = 0;
+    state.appearance_chat_width = 2;
+    state.terminal_font_size_px = crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE + 2;
+    state.terminal_font_family_input = rune::TextEdit::new("Cascadia Mono");
+    state.disabled_providers.push("claude".into());
+
+    assert_eq!(
+        crate::settings_restore_changed_labels(&state),
+        vec![
+            "Theme",
+            "Empty chat background",
+            "Backdrop intensity",
+            "UI density",
+            "Chat width",
+            "Terminal font size",
+            "Terminal font",
+            "Provider activity",
+        ],
+    );
+}
+
+#[test]
+fn settings_restore_state_reset_returns_supported_values_to_defaults() {
+    let mut state = crate::state::ShellState::default();
+    state.theme_mode = "light".into();
+    state.appearance_bg_style = 2;
+    state.appearance_bg_intensity = 20;
+    state.appearance_density = 2;
+    state.appearance_chat_width = 1;
+    state.terminal_font_size_px = crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE + 4;
+    state.terminal_font_family_input = rune::TextEdit::new("Cascadia Mono");
+    state.disabled_providers = vec!["codex".into(), "claude".into()];
+    state.settings_restore_confirm = true;
+    state.settings_restore_focus_pending = true;
+
+    crate::apply_default_settings_state(&mut state);
+
+    assert_eq!(state.theme_mode, "system");
+    assert_eq!(state.appearance_bg_style, 0);
+    assert_eq!(state.appearance_bg_intensity, 100);
+    assert_eq!(state.appearance_density, 1);
+    assert_eq!(state.appearance_chat_width, 0);
+    assert_eq!(state.terminal_font_size_px, crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE);
+    assert!(state.terminal_font_family_input.text.is_empty());
+    assert!(state.disabled_providers.is_empty());
+    assert!(!state.settings_restore_confirm);
+    assert!(!state.settings_restore_focus_pending);
+    assert!(crate::settings_restore_changed_labels(&state).is_empty());
+}
+
+#[test]
+fn settings_restore_confirmation_overlay_renders_changed_setting_names() {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "settings".into();
+    state.settings_section = "appearance".into();
+    state.appearance_density = 2;
+    state.settings_restore_confirm = true;
+    state.disabled_providers.clear();
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("settings-restore-overlay").is_some());
+    assert!(rt.presented("settings-restore-card").is_some());
+    assert!(rt.presented("settings-restore-cancel").is_some());
+    assert!(rt.presented("settings-restore-confirm").is_some());
+}
+
 /// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
 /// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
 /// mean 127.5 across every 8x8 tile.
