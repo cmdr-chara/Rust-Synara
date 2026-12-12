@@ -8384,6 +8384,23 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     m
 }
 
+fn setting_row_anchor_id(title: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.push(ch.to_ascii_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    format!("setting-{slug}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SettingsSearchEntry {
     section: &'static str,
@@ -8491,6 +8508,13 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
     ]
 }
 
+fn settings_search_entry_target(entry: &SettingsSearchEntry) -> String {
+    entry
+        .target
+        .map(str::to_string)
+        .unwrap_or_else(|| setting_row_anchor_id(entry.title))
+}
+
 fn ranked_settings_search_entries(query: &str) -> Vec<&'static SettingsSearchEntry> {
     let normalized = plugin_library_normalize_text(query);
     if normalized.is_empty() {
@@ -8535,9 +8559,7 @@ fn is_settings_menu_accelerator(ev: &rune::KeyEvent) -> bool {
 
 fn select_settings_search_result(s: &mut ShellState, tx: &mut rune::Tx, entry: &SettingsSearchEntry) {
     select_settings_section(s, entry.section);
-    if let Some(target) = entry.target {
-        tx.scroll_key_to(target, 96.0);
-    }
+    tx.scroll_key_to(settings_search_entry_target(entry), 96.0);
 }
 
 fn settings_section_icon(section: &str) -> &'static rune::Icon {
@@ -9184,7 +9206,7 @@ fn set_subhead(label: &str, k: &Kit) -> El {
 
 fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
     let on = toggles.get(key).copied().unwrap_or(false);
-    let mut r = row().key(format!("sts-{key}"))
+    let mut r = row().key(setting_row_anchor_id(label))
         .w_full()
         .py(5.0)
         .gap(8.0)
@@ -9210,7 +9232,7 @@ fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles
 
 fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
     let on = toggles.get(key).copied().unwrap_or(false);
-    col().key(format!("st-{key}"))
+    col().key(setting_row_anchor_id(label))
         .w_full()
         .py(6.0)
         .gap(4.0)
@@ -9702,7 +9724,7 @@ fn set_row_shortcut(
         }
     }
 
-    row().key(format!("skc-{row_key}"))
+    row().key(setting_row_anchor_id(label))
         .w_full()
         .py(8.0)
         .gap(12.0)
@@ -9799,7 +9821,7 @@ fn keybindings_file_row(s: &ShellState, k: &Kit) -> El {
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
     // h-8 (30px) px-3 (12px) rounded-lg (8px) border-border bg-background.
-    row().key(format!("src-{label}"))
+    row().key(setting_row_anchor_id(label))
         .w_full()
         .gap(16.0)
         .items_center()
@@ -9826,7 +9848,7 @@ fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
 }
 
 fn set_row_action(label: &str, caption: &str, control: &str, k: &Kit, action: fn(&mut ShellState)) -> El {
-    row().key(format!("src-{label}"))
+    row().key(setting_row_anchor_id(label))
         .w_full()
         .gap(16.0)
         .items_center()
@@ -9901,7 +9923,7 @@ fn set_row_segmented_with_status(
             ),
         );
     }
-    row().key(format!("srs-{label}"))
+    row().key(setting_row_anchor_id(label))
         .w_full()
         .gap(16.0)
         .items_center()
@@ -10099,7 +10121,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     );
                     let _ = kk;
                 }
-                col().key(key.to_string())
+                col().key(setting_row_anchor_id(label))
                     .w_full()
                     .py(6.0 * density_scale)
                     .gap(4.0)
@@ -10118,7 +10140,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let tog = |key: &str, label: &str, caption: &str| -> El {
                 let on = toggles.get(key).copied().unwrap_or(false);
                 let kk = key.to_string();
-                col().key(format!("at-{key}"))
+                col().key(setting_row_anchor_id(label))
                     .w_full()
                     .py(6.0 * density_scale)
                     .gap(4.0)
@@ -10148,7 +10170,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let ratio = (value as f32 - 10.0) / 90.0;
                 let fill_w = track_w * ratio;
                 let thumb_x = ((track_w - 20.0) * ratio).round();
-                col().key(key.to_string())
+                col().key(setting_row_anchor_id(label))
                     .w_full()
                     .py(6.0 * density_scale)
                     .gap(4.0)
@@ -10234,7 +10256,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .into()
             };
             let terminal_row = |key: &str, label: &str, caption: &str, control: El, modified: bool, group: &str| -> El {
-                col().key(key.to_string())
+                col().key(setting_row_anchor_id(label))
                     .w_full()
                     .py(6.0 * density_scale)
                     .gap(4.0)
@@ -10441,7 +10463,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         .child(rune::icon(&rune_theme_opencode::icons::RESET, 11.0).color(k.c.text_muted)),
                 )
                 .child(
-                    row().key("sr-theme-row")
+                    row().key(setting_row_anchor_id("Theme"))
                         .w_full()
                         .pb(6.0)
                         .child(
@@ -10640,7 +10662,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 };
                 let on = prow.map(|r| r.installed || r.update_available).unwrap_or(true) || !failed;
                 listc = listc.child(
-                    row().key(format!("prov-{prov}"))
+                    row().key(setting_row_anchor_id(label))
                         .w_full()
                         .py(8.0)
                         .gap(8.0)
@@ -11011,7 +11033,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             let get = |key: &str| toggles.get(key).copied().unwrap_or(false);
             let trow = |key: &'static str, label: &'static str| -> El {
                 let on = get(key);
-                row().key(format!("lt-{key}"))
+                row().key(setting_row_anchor_id(label))
                     .w_full()
                     .py(5.0)
                     .items_center()
@@ -11520,7 +11542,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
 }
 
 fn settings_row(label: &str, value: &str, k: &Kit) -> El {
-    row().key(format!("sr-{label}"))
+    row().key(setting_row_anchor_id(label))
         .w_full()
         .py(8.0)
         .items_center()
@@ -13338,7 +13360,7 @@ fn activate_sidebar_palette_target_tx(
     target: SidebarPaletteTarget,
 ) {
     let settings_target = match &target {
-        SidebarPaletteTarget::Settings(entry) => entry.target,
+        SidebarPaletteTarget::Settings(entry) => Some(settings_search_entry_target(entry)),
         _ => None,
     };
     let theme_scheme = match &target {

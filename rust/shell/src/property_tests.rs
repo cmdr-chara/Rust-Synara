@@ -281,6 +281,71 @@ fn settings_keybindings_search_selection_scrolls_to_upstream_anchor() {
 }
 
 #[test]
+fn setting_row_anchor_ids_match_upstream_slug_rules() {
+    assert_eq!(
+        crate::setting_row_anchor_id("Empty chat background"),
+        "setting-empty-chat-background",
+    );
+    assert_eq!(
+        crate::setting_row_anchor_id("Show effort slider in the composer"),
+        "setting-show-effort-slider-in-the-composer",
+    );
+    assert_eq!(
+        crate::setting_row_anchor_id("  Font smoothing!!  "),
+        "setting-font-smoothing",
+    );
+}
+
+#[test]
+fn settings_terminal_font_search_selection_scrolls_to_generated_anchor() {
+    let mut baseline_state = crate::state::ShellState::default();
+    baseline_state.dark_theme = true;
+    baseline_state.tour_step = -1;
+    baseline_state.onboarding_step = -1;
+    baseline_state.surface = "settings".into();
+    baseline_state.settings_section = "appearance".into();
+    let mut baseline = rune::Runtime::new(baseline_state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    baseline.frame(0.0);
+    let baseline_viewport = baseline.presented("settings-content-scroll").expect("settings viewport").0;
+    let baseline_target = baseline.presented("setting-terminal-font").expect("terminal font row").0;
+    assert!(
+        baseline_target[1] > baseline_viewport[1] + baseline_viewport[3],
+        "baseline terminal font row must begin below the viewport: target {:?}, viewport {:?}",
+        baseline_target,
+        baseline_viewport,
+    );
+
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "settings".into();
+    state.settings_section = "general".into();
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        let entry = crate::settings_search_entries()
+            .iter()
+            .find(|entry| entry.title == "Terminal font")
+            .expect("terminal font search entry");
+        crate::select_settings_search_result(s, tx, entry);
+    });
+    rt.frame(0.0);
+
+    let viewport = rt.presented("settings-content-scroll").expect("settings viewport").0;
+    let target = rt.presented("setting-terminal-font").expect("terminal font row").0;
+    let viewport_bottom = viewport[1] + viewport[3];
+    let target_bottom = target[1] + target[3];
+    assert!(
+        target[1] >= viewport[1] && target_bottom <= viewport_bottom,
+        "terminal font target must be revealed by its generated anchor: target {:?}, viewport {:?}",
+        target,
+        viewport,
+    );
+}
+
+#[test]
 fn palette_settings_activation_reveals_deep_link_target() {
     let mut state = crate::state::ShellState::default();
     state.dark_theme = true;
@@ -1014,7 +1079,7 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     s_set.settings_section = "appearance".into();
     let mut rt_set = rune::Runtime::new(s_set, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt_set.frame(0.0);
-    assert!(rt_set.presented("at-translucent-sidebar").is_some());
+    assert!(rt_set.presented("setting-translucent-sidebar").is_some());
     assert!(!rt_set.system_materials().is_empty());
 
     let mut s_off = crate::state::ShellState::default();
