@@ -2,16 +2,20 @@
 //! treating PTY output as an append-only text log.
 
 #[cfg(test)]
-use rune::Mods;
-use rune::{Color, Key, KeyEvent, Span};
+use rune::{Family, Mods};
+use rune::{Color, Key, KeyEvent, Span, TextStyle};
 use std::num::NonZeroU16;
 
 pub const TERMINAL_SCROLLBACK_LINES: usize = 5_000;
-pub const TERMINAL_FONT_SIZE: f32 = 12.0;
 pub const TERMINAL_FONT_WEIGHT: f32 = 300.0;
 pub const TERMINAL_BOLD_FONT_WEIGHT: f32 = 500.0;
 pub const TERMINAL_CELL_WIDTH: f32 = 7.2;
 pub const TERMINAL_CELL_HEIGHT: f32 = 15.0;
+pub const TERMINAL_MIN_FONT_SIZE: u16 = 10;
+pub const TERMINAL_MAX_FONT_SIZE: u16 = 22;
+pub const TERMINAL_DEFAULT_FONT_SIZE: u16 = 12;
+pub const TERMINAL_DEFAULT_FAMILY_STACK: &str =
+    "\"JetBrainsMono NFM\", \"JetBrainsMono NF\", \"JetBrains Mono\", ui-monospace, monospace";
 pub const TERMINAL_MIN_COLS: u16 = 20;
 pub const TERMINAL_MAX_COLS: u16 = 2000;
 pub const TERMINAL_MIN_ROWS: u16 = 5;
@@ -24,18 +28,142 @@ fn nz(value: u16) -> NonZeroU16 {
     NonZeroU16::new(value.max(1)).unwrap_or(NonZeroU16::MIN)
 }
 
-pub fn terminal_grid_size(width: f32, height: f32) -> (u16, u16) {
-    let cols = (width / TERMINAL_CELL_WIDTH).floor() as i32;
-    let rows = (height / TERMINAL_CELL_HEIGHT).floor() as i32;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerminalMetrics {
+    pub cell_width: f32,
+    pub cell_height: f32,
+}
+
+impl Default for TerminalMetrics {
+    fn default() -> Self {
+        Self {
+            cell_width: TERMINAL_CELL_WIDTH,
+            cell_height: TERMINAL_CELL_HEIGHT,
+        }
+    }
+}
+
+/// Measure the grid from the font Rune will shape, as xterm does with its
+/// font measurement. xterm's default `lineHeight` is 1, so height comes from
+/// the resolved font metrics rather than Rune's proportional-text 1.25 floor.
+/// A zero-width measurement only means the platform font is unavailable, so
+/// the compiled default remains as a safe fallback.
+pub fn measure_terminal_metrics(
+    style: TextStyle,
+    family_stack: Option<&str>,
+) -> TerminalMetrics {
+    // xterm.js measures the advance of one representative "W" and rounds the
+    // font metrics up to a whole-pixel row height at the default `lineHeight` of 1.
+    let options = rune::text::RichLayoutOptions::new()
+        .line_height_mode(rune::text::LineHeightMode::FontMetrics);
+    let measure = |text: &str| {
+        if let Some(family) = family_stack {
+            let family_override = rune::SpanStyle::new(0, text.len()).family(family);
+            rune::text::measure_styled(text, &[], &[family_override], style, None, options)
+        } else {
+            rune::text::measure_with(text, &[], style, None, options)
+        }
+    };
+    let (width, height) = measure("W");
+    let fallback = TerminalMetrics::default();
+    TerminalMetrics {
+        cell_width: if width.is_finite() && width > 0.0 {
+            width.clamp(4.0, 24.0)
+        } else {
+            fallback.cell_width
+        },
+        cell_height: if height.is_finite() && height > 0.0 {
+            height.ceil().clamp(10.0, 36.0)
+        } else {
+            fallback.cell_height
+        },
+    }
+}
+
+pub fn terminal_grid_size(width: f32, height: f32, metrics: TerminalMetrics) -> (u16, u16) {
+    let cols = (width / metrics.cell_width).floor() as i32;
+    let rows = (height / metrics.cell_height).floor() as i32;
     (
         cols.clamp(TERMINAL_MIN_COLS as i32, TERMINAL_MAX_COLS as i32) as u16,
         rows.clamp(TERMINAL_MIN_ROWS as i32, TERMINAL_MAX_ROWS as i32) as u16,
     )
 }
 
+pub fn normalize_terminal_font_family(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !matches!(ch, ';' | '{' | '}' | '<' | '>' | '\n' | '\r'))
+        .take(256)
+        .collect()
+}
+
+/// Build the terminal CSS family stack, following upstream normalization and
+/// adding the generic fallback Rune can actually resolve. Returning an owned
+/// string lets Rune's per-span family overrides carry the
+/// user-configured value without leaking dynamically typed names into the
+/// static `Family::Named` lifetime.
+pub fn terminal_family_stack(value: &str) -> Option<String> {
+    let normalized = normalize_terminal_font_family(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token_is = |wanted: &str| {
+        trimmed
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+            .any(|part| part.eq_ignore_ascii_case(wanted))
+    };
+    // Rune expands `ui-monospace` to the platform monospace family only in a
+    // comma-separated CSS list. Keep upstream's standard `monospace` fallback,
+    // but put the Rune-resolved generic before it; otherwise a missing custom
+    // family falls through to a proportional face and corrupts the cell grid.
+    let with_fallback = |family: String| {
+        let mut out = family;
+        if !token_is("ui-monospace") {
+            out.push_str(", ui-monospace");
+        }
+        if !token_is("monospace") {
+            out.push_str(", monospace");
+        }
+        out
+    };
+    if trimmed.contains(',') {
+        return Some(with_fallback(trimmed.to_string()));
+    }
+    let bytes = trimmed.as_bytes();
+    let quoted = bytes.len() >= 2
+        && matches!(bytes[0], b'\'' | b'"')
+        && bytes[bytes.len() - 1] == bytes[0];
+    let family = if !quoted && trimmed.chars().any(char::is_whitespace) {
+        format!("\"{trimmed}\"")
+    } else {
+        trimmed.to_string()
+    };
+    Some(with_fallback(family))
+}
+
+/// The Rune equivalent of the stack xterm receives when the terminal font
+/// setting is empty. Rune applies it as a span override because its base
+/// `SystemMono` slot follows the platform rather than upstream's JetBrains-first
+/// CSS default; `ui-monospace` is the explicitly resolvable generic in Rune.
+pub fn effective_terminal_family_stack(value: &str) -> String {
+    terminal_family_stack(value).unwrap_or_else(|| TERMINAL_DEFAULT_FAMILY_STACK.to_string())
+}
+
+pub fn normalize_terminal_font_size(value: Option<u16>) -> u16 {
+    value
+        .unwrap_or(TERMINAL_DEFAULT_FONT_SIZE)
+        .clamp(TERMINAL_MIN_FONT_SIZE, TERMINAL_MAX_FONT_SIZE)
+}
+
 pub struct TerminalEmulator {
     parser: vt100::Parser,
     pub layout_size: Option<(u16, u16)>,
+    pub layout_pixels: Option<(f32, f32)>,
+    pub layout_metrics: Option<(f32, f32)>,
     pub pending_backend_size: Option<(u16, u16)>,
     pub sent_backend_size: Option<(u16, u16)>,
     pub resize_generation: u64,
@@ -47,6 +175,8 @@ impl TerminalEmulator {
         Self {
             parser: vt100::Parser::new(nz(rows), nz(cols), TERMINAL_SCROLLBACK_LINES),
             layout_size: None,
+            layout_pixels: None,
+            layout_metrics: None,
             pending_backend_size: None,
             sent_backend_size: None,
             resize_generation: 0,
@@ -77,15 +207,23 @@ impl TerminalEmulator {
 
     /// Fit the local grid immediately like xterm.js; backend dispatch is
     /// debounced separately by the shell.
-    pub fn note_layout(&mut self, width: f32, height: f32) -> Option<(u16, u16)> {
+    pub fn note_layout(
+        &mut self,
+        width: f32,
+        height: f32,
+        metrics: TerminalMetrics,
+    ) -> Option<(u16, u16)> {
         if width <= 1.0 || height <= 1.0 {
             return None;
         }
-        let size = terminal_grid_size(width, height);
-        if self.layout_size == Some(size) {
+        let size = terminal_grid_size(width, height, metrics);
+        self.layout_pixels = Some((width, height));
+        let metric_key = (metrics.cell_width, metrics.cell_height);
+        if self.layout_size == Some(size) && self.layout_metrics == Some(metric_key) {
             return None;
         }
         self.layout_size = Some(size);
+        self.layout_metrics = Some(metric_key);
         self.resize(size.1, size.0);
         Some(size)
     }
@@ -652,6 +790,78 @@ mod tests {
         let palette = terminal_palette(true);
         let rows = render_terminal_rows(terminal.screen(), &palette);
         assert_eq!(rows[0].text, "ab  cd");
+    }
+
+    #[test]
+    fn terminal_font_settings_follow_upstream_bounds_and_sanitization() {
+        assert_eq!(normalize_terminal_font_size(None), TERMINAL_DEFAULT_FONT_SIZE);
+        assert_eq!(normalize_terminal_font_size(Some(2)), TERMINAL_MIN_FONT_SIZE);
+        assert_eq!(normalize_terminal_font_size(Some(99)), TERMINAL_MAX_FONT_SIZE);
+        assert_eq!(normalize_terminal_font_family(concat!("Fira Code;{}<>", "\n", "\r")), "Fira Code");
+    }
+
+    #[test]
+    fn custom_terminal_family_gets_monospace_fallback() {
+        assert_eq!(
+            terminal_family_stack("Cascadia Code").as_deref(),
+            Some("\"Cascadia Code\", ui-monospace, monospace")
+        );
+        assert_eq!(
+            terminal_family_stack("ui-monospace").as_deref(),
+            Some("ui-monospace, monospace")
+        );
+        assert_eq!(
+            terminal_family_stack("Fira Code, Menlo").as_deref(),
+            Some("Fira Code, Menlo, ui-monospace, monospace")
+        );
+        assert_eq!(
+            terminal_family_stack("  Fira   Code  ").as_deref(),
+            Some("\"Fira Code\", ui-monospace, monospace")
+        );
+        assert_eq!(
+            terminal_family_stack("'Cascadia Code'").as_deref(),
+            Some("'Cascadia Code', ui-monospace, monospace")
+        );
+        assert_eq!(terminal_family_stack(""), None);
+        assert_eq!(
+            effective_terminal_family_stack(""),
+            TERMINAL_DEFAULT_FAMILY_STACK
+        );
+    }
+
+    #[test]
+    fn terminal_metrics_measure_the_active_font_size() {
+        let small = measure_terminal_metrics(
+            TextStyle::new(10.0, TERMINAL_FONT_WEIGHT).family(Family::SystemMono),
+            None,
+        );
+        let large = measure_terminal_metrics(
+            TextStyle::new(22.0, TERMINAL_FONT_WEIGHT).family(Family::SystemMono),
+            None,
+        );
+        assert!(small.cell_width > 0.0 && small.cell_height > 0.0);
+        assert!(large.cell_width > small.cell_width);
+        assert!(large.cell_height > small.cell_height);
+    }
+
+    #[test]
+    fn terminal_metrics_accept_a_custom_family_override() {
+        let family = terminal_family_stack("Cascadia Code");
+        let metrics = measure_terminal_metrics(
+            TextStyle::new(12.0, TERMINAL_FONT_WEIGHT).family(Family::SystemMono),
+            family.as_deref(),
+        );
+        assert!(metrics.cell_width >= 4.0);
+        assert!(metrics.cell_height >= 10.0);
+    }
+
+    #[test]
+    fn terminal_grid_uses_measured_cell_metrics() {
+        let metrics = TerminalMetrics {
+            cell_width: 10.0,
+            cell_height: 20.0,
+        };
+        assert_eq!(terminal_grid_size(205.0, 85.0, metrics), (20, 5));
     }
 
     #[test]

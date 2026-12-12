@@ -1155,20 +1155,21 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     let Some((thread_id, terminal_id)) = key.split_once(':') else {
                         continue;
                     };
-                    if client.call_result(
+                    let resize_result = client.call_result(
                         "terminal.resize",
                         json!({"threadId": thread_id, "terminalId": terminal_id, "cols": cols, "rows": rows}),
-                    ).is_ok() {
-                        let key_for_update = key.clone();
-                        handle.update(move |s, _tx| {
-                            if let Some(emulator) = s.terminal_emulators.get_mut(&key_for_update) {
-                                if emulator.resize_generation == generation {
+                    );
+                    let key_for_update = key.clone();
+                    handle.update(move |s, _tx| {
+                        if let Some(emulator) = s.terminal_emulators.get_mut(&key_for_update) {
+                            if emulator.resize_generation == generation {
+                                if resize_result.is_ok() {
                                     emulator.sent_backend_size = Some((cols, rows));
-                                    emulator.pending_backend_size = None;
                                 }
+                                emulator.pending_backend_size = None;
                             }
-                        });
-                    }
+                        }
+                    });
                 }
                 ShellCommand::TerminalAckOutput(thread_id, terminal_id, bytes) => {
                     client.call(

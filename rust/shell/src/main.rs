@@ -179,12 +179,12 @@ fn appearance_choice_index(value: Option<&str>, options: &[&str], fallback: usiz
         .unwrap_or(fallback)
 }
 
-fn load_appearance_settings() -> (usize, usize, usize, u8) {
+fn load_appearance_settings() -> (usize, usize, usize, u8, u16, String) {
     let Ok(text) = std::fs::read_to_string(appearance_settings_path()) else {
-        return (1, 0, 0, 100);
+        return (1, 0, 0, 100, crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE, String::new());
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return (1, 0, 0, 100);
+        return (1, 0, 0, 100, crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE, String::new());
     };
     let density = appearance_choice_index(
         value.get("uiDensity").and_then(serde_json::Value::as_str),
@@ -214,7 +214,18 @@ fn load_appearance_settings() -> (usize, usize, usize, u8) {
         .and_then(serde_json::Value::as_f64)
         .map(|number| number.round().clamp(10.0, 100.0) as u8)
         .unwrap_or(100);
-    (density, chat_width, backdrop, intensity)
+    let terminal_font_size = value
+        .get("terminalFontSizePx")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|number| u16::try_from(number).ok())
+        .map(|number| crate::terminal_emulator::normalize_terminal_font_size(Some(number)))
+        .unwrap_or(crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE);
+    let terminal_font_family = value
+        .get("terminalFontFamily")
+        .and_then(serde_json::Value::as_str)
+        .map(crate::terminal_emulator::normalize_terminal_font_family)
+        .unwrap_or_default();
+    (density, chat_width, backdrop, intensity, terminal_font_size, terminal_font_family)
 }
 
 fn set_backdrop_intensity(s: &mut ShellState, value: f64, persist: bool) {
@@ -254,6 +265,18 @@ fn save_appearance_settings(s: &ShellState) {
         "emptyChatBackdropIntensity".to_string(),
         serde_json::json!(s.appearance_bg_intensity),
     );
+    object.insert(
+        "terminalFontSizePx".to_string(),
+        serde_json::json!(crate::terminal_emulator::normalize_terminal_font_size(Some(
+            s.terminal_font_size_px,
+        ))),
+    );
+    object.insert(
+        "terminalFontFamily".to_string(),
+        serde_json::json!(crate::terminal_emulator::normalize_terminal_font_family(
+            &s.terminal_font_family_input.text,
+        )),
+    );
     let path = appearance_settings_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -264,11 +287,15 @@ fn save_appearance_settings(s: &ShellState) {
 }
 
 fn apply_startup_appearance(s: &mut ShellState) {
-    let (density, chat_width, backdrop, intensity) = load_appearance_settings();
+    let (density, chat_width, backdrop, intensity, terminal_font_size, terminal_font_family) =
+        load_appearance_settings();
     s.appearance_density = density;
     s.appearance_chat_width = chat_width;
     s.appearance_bg_style = backdrop;
     s.appearance_bg_intensity = intensity;
+    s.terminal_font_size_px = terminal_font_size;
+    s.terminal_font_size_input = TextEdit::new(terminal_font_size.to_string());
+    s.terminal_font_family_input = TextEdit::new(terminal_font_family);
 }
 
 fn startup_theme_mode() -> String {
@@ -516,6 +543,9 @@ mod state {
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
         pub appearance_bg_intensity: u8,
+        pub terminal_font_size_px: u16,
+        pub terminal_font_size_input: TextEdit,
+        pub terminal_font_family_input: TextEdit,
         pub attachments: Vec<String>,
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
@@ -1021,6 +1051,9 @@ mod state {
             appearance_chat_width: 0,
             appearance_bg_style: 0,
             appearance_bg_intensity: 100,
+            terminal_font_size_px: crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE,
+            terminal_font_size_input: TextEdit::new(crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE.to_string()),
+            terminal_font_family_input: TextEdit::new(""),
             attachments: Vec::new(),
             todos: Vec::new(),
             automations: Vec::new(),
@@ -8212,7 +8245,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("appearance", "Appearance", "Chat width", "standard wide full chat column tables", "Control how wide the chat column grows."),
         settings_entry!("appearance", "Appearance", "Base font size", "font size app text ui chat", "Adjust the app text base in pixels."),
         settings_entry!("appearance", "Appearance", "Terminal font size", "terminal text size monospace", "Set the terminal font size."),
-        settings_entry!("appearance", "Appearance", "Terminal font family", "terminal monospace jetbrains mono font", "Choose the terminal font family."),
+        settings_entry!("appearance", "Appearance", "Terminal font", "terminal monospace jetbrains mono font", "Choose the terminal font family."),
         settings_entry!("appearance", "Appearance", "Font smoothing", "antialiasing crisp text rendering", "Use lighter, crisper text rendering."),
         settings_entry!("layout", "Layout", "Working and unread on top", "recently active thread order sidebar", "Move working and unread threads above the rest."),
         settings_entry!("layout", "Layout", "Chats", "standalone chats list sidebar footer", "Show the standalone Chats list in the sidebar footer."),
@@ -9474,9 +9507,21 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 "chatwidth" => s.appearance_chat_width = 0,
                                 "bgstyle" => s.appearance_bg_style = 0,
                                 "bgintensity" => s.appearance_bg_intensity = 100,
+                                "termfontsize" => {
+                                    s.terminal_font_size_px = crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE;
+                                    s.terminal_font_size_input = TextEdit::new(
+                                        crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE.to_string(),
+                                    );
+                                }
+                                "termfont" => {
+                                    s.terminal_font_family_input = TextEdit::new("");
+                                }
                                 _ => {}
                             }
                             save_appearance_settings(s);
+                            if matches!(action.as_str(), "termfontsize" | "termfont") {
+                                apply_terminal_font_metrics(s);
+                            }
                         })
                 } else {
                     base
@@ -9648,6 +9693,194 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
                     .into()
             };
+            let terminal_row = |key: &str, label: &str, caption: &str, control: El, modified: bool, group: &str| -> El {
+                col().key(key.to_string())
+                    .w_full()
+                    .py(6.0 * density_scale)
+                    .gap(4.0)
+                    .child(
+                        row().key(format!("{key}-row"))
+                            .w_full()
+                            .items_center()
+                            .child(el().key(format!("{key}-l")).grow(1.0).child(
+                                title_with_reset(key, label, modified, group),
+                            ))
+                            .child(control),
+                    )
+                    .child(text(caption.to_string()).w(480.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted))
+                    .into()
+            };
+            let terminal_font_size_control = row().key("terminal-font-size-control")
+                .gap(6.0)
+                .items_center()
+                .child(
+                    el().key("terminal-font-size-input-shell")
+                        .w(72.0)
+                        .h(30.0)
+                        .px(8.0)
+                        .radius(7.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_base)
+                        .on_focus_within_change(|s: &mut ShellState, focused, _tx| {
+                            if focused {
+                                return;
+                            }
+                            let current = crate::terminal_emulator::normalize_terminal_font_size(Some(
+                                s.terminal_font_size_px,
+                            ));
+                            s.terminal_font_size_input.amend_text(current.to_string());
+                        })
+                        .child(
+                            rune::text_input(&s.terminal_font_size_input, type_::LABEL)
+                                .key("terminal-font-size-input")
+                                .single_line()
+                                .w_full()
+                                .label("Terminal font size in pixels")
+                                .color(k.c.text_base)
+                                .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                                .on_edit(|s: &mut ShellState| &mut s.terminal_font_size_input)
+                                .on_input_change(|s: &mut ShellState, _tx| {
+                                    let digits: String = s
+                                        .terminal_font_size_input
+                                        .text
+                                        .chars()
+                                        .filter(|ch| ch.is_ascii_digit())
+                                        .take(4)
+                                        .collect();
+                                    if digits != s.terminal_font_size_input.text {
+                                        s.terminal_font_size_input.amend_text(digits.clone());
+                                    }
+                                    let Ok(parsed) = digits.parse::<u32>() else {
+                                        return;
+                                    };
+                                    let normalized = if parsed < crate::terminal_emulator::TERMINAL_MIN_FONT_SIZE as u32 {
+                                        crate::terminal_emulator::TERMINAL_MIN_FONT_SIZE
+                                    } else if parsed > crate::terminal_emulator::TERMINAL_MAX_FONT_SIZE as u32 {
+                                        crate::terminal_emulator::TERMINAL_MAX_FONT_SIZE
+                                    } else {
+                                        parsed as u16
+                                    };
+                                    if normalized.to_string() != s.terminal_font_size_input.text {
+                                        s.terminal_font_size_input.amend_text(normalized.to_string());
+                                    }
+                                    if s.terminal_font_size_px != normalized {
+                                        s.terminal_font_size_px = normalized;
+                                        save_appearance_settings(s);
+                                        apply_terminal_font_metrics(s);
+                                    }
+                                })
+                                .on_submit(|s: &mut ShellState, _tx| {
+                                    let normalized = crate::terminal_emulator::normalize_terminal_font_size(
+                                        s.terminal_font_size_input.text.parse::<u16>().ok(),
+                                    );
+                                    s.terminal_font_size_input.amend_text(normalized.to_string());
+                                    if s.terminal_font_size_px != normalized {
+                                        s.terminal_font_size_px = normalized;
+                                        save_appearance_settings(s);
+                                        apply_terminal_font_metrics(s);
+                                    }
+                                }),
+                        ),
+                )
+                .child(text("px".to_string()).font(type_::LABEL).color(k.c.text_muted));
+            let font_query = s.terminal_font_family_input.text.trim().to_ascii_lowercase();
+            let font_suggestions: Vec<&'static str> = [
+                "JetBrains Mono",
+                "Fira Code",
+                "Cascadia Code",
+                "SF Mono",
+                "Menlo",
+                "Source Code Pro",
+                "IBM Plex Mono",
+                "Hack",
+                "Roboto Mono",
+                "Ubuntu Mono",
+                "Consolas",
+            ]
+            .into_iter()
+            .filter(|name| font_query.is_empty() || name.to_ascii_lowercase().contains(&font_query))
+            .collect();
+            let mut suggestion_list = col().key("terminal-font-suggestion-list")
+                .w(224.0)
+                .max_h(176.0)
+                .scroll(rune::ScrollSpec::default())
+                .py(4.0)
+                .gap(1.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base);
+            if font_suggestions.is_empty() {
+                suggestion_list = suggestion_list.child(
+                    el().key("terminal-font-suggestion-empty")
+                        .px(10.0)
+                        .py(6.0)
+                        .child(
+                            text("No matching suggested fonts.".to_string())
+                                .font(type_::MONO_CAPTION)
+                                .color(k.c.text_muted),
+                        ),
+                );
+            } else {
+                for suggestion in font_suggestions {
+                    suggestion_list = suggestion_list.child(
+                        el().key(format!("terminal-font-suggestion-{suggestion}"))
+                            .role("button")
+                            .label(format!("Use terminal font {suggestion}"))
+                            .w_full()
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .hover_fill(k.c.layer_02)
+                            .child(text(suggestion.to_string()).font(type_::LABEL).color(k.c.text_base))
+                            .on_press(move |s: &mut ShellState| {
+                                s.terminal_font_family_input = TextEdit::new(suggestion);
+                                save_appearance_settings(s);
+                                apply_terminal_font_metrics(s);
+                            }),
+                    );
+                }
+            }
+            let terminal_font_control = col().key("terminal-font-control")
+                .gap(4.0)
+                .child(
+                    el().key("terminal-font-input-shell")
+                        .w(224.0)
+                        .h(30.0)
+                        .px(8.0)
+                        .radius(7.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_base)
+                        .child(
+                            rune::text_input(&s.terminal_font_family_input, type_::LABEL)
+                                .key("terminal-font-family-input")
+                                .single_line()
+                                .w_full()
+                                .label("Terminal font family")
+                                .placeholder("Default (JetBrains Mono)", k.c.text_muted)
+                                .color(k.c.text_base)
+                                .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+                                .on_edit(|s: &mut ShellState| &mut s.terminal_font_family_input)
+                                .on_input_change(|s: &mut ShellState, _tx| {
+                                    let normalized = crate::terminal_emulator::normalize_terminal_font_family(
+                                        &s.terminal_font_family_input.text,
+                                    );
+                                    if normalized != s.terminal_font_family_input.text {
+                                        s.terminal_font_family_input.amend_text(normalized);
+                                    }
+                                    save_appearance_settings(s);
+                                    apply_terminal_font_metrics(s);
+                                }),
+                        ),
+                )
+                .child(if s.terminal_font_family_input.focused {
+                    row().key("terminal-font-suggestions-row")
+                        .w_full()
+                        .child(el().key("terminal-font-suggestions-spacer").grow(1.0))
+                        .child(suggestion_list)
+                        .into()
+                } else {
+                    el().key("terminal-font-suggestions-hidden").h(0.0)
+                });
             let mode_lc = s_theme_mode.to_ascii_lowercase();
             let active_slot = if s_dark_theme { "Dark theme" } else { "Light theme" };
             let sep_color = if s_dark_theme { crate::theme::c("#222222") } else { k.c.border_base };
@@ -9796,8 +10029,22 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     seg("sb-density", "UI density", "Control spacing in the sidebar, composer, chat gutters and lists.", &["Compact", "Comfortable", "Spacious"], s_appearance_density, "density", 1),
                     seg("sb-chatwidth", "Chat width", "Control how wide the chat column grows. Wide and full give tables more room.", &["Standard", "Wide", "Full"], s_appearance_chat_width, "chatwidth", 0),
                     settings_row("Base font size", "13 px", k),
-                    settings_row("Terminal font size", "12 px", k),
-                    settings_row("Terminal font family", "Default (JetBrains Mono)", k),
+                    terminal_row(
+                        "sb-terminal-font-size",
+                        "Terminal font size",
+                        "Adjust terminal text independently from the app and chat font size.",
+                        terminal_font_size_control,
+                        s.terminal_font_size_px != crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE,
+                        "termfontsize",
+                    ),
+                    terminal_row(
+                        "sb-terminal-font",
+                        "Terminal font",
+                        "Type any monospace font installed on this device (e.g. Fira Code). Leave empty for the default. Fonts that aren't installed fall back to the system monospace.",
+                        terminal_font_control,
+                        !s.terminal_font_family_input.text.trim().is_empty(),
+                        "termfont",
+                    ),
                     tog("font-smoothing", "Font smoothing", "Use macOS-style antialiasing for lighter, crisper text rendering."),
                 ]))
                 .into()
@@ -14305,14 +14552,54 @@ fn schedule_terminal_backend_resize(s: &mut ShellState, key: &str, cols: u16, ro
     });
 }
 
+fn apply_terminal_font_metrics(s: &mut ShellState) -> bool {
+    if !s
+        .terminal_emulators
+        .values()
+        .any(|emulator| emulator.layout_pixels.is_some())
+    {
+        return false;
+    }
+    let family_stack = crate::terminal_emulator::effective_terminal_family_stack(
+        &s.terminal_font_family_input.text,
+    );
+    let font = rune::TextStyle::new(
+        crate::terminal_emulator::normalize_terminal_font_size(Some(s.terminal_font_size_px)) as f32,
+        crate::terminal_emulator::TERMINAL_FONT_WEIGHT,
+    )
+    .family(rune::Family::SystemMono);
+    let metrics = crate::terminal_emulator::measure_terminal_metrics(font, Some(&family_stack));
+    let running_keys = &s.terminal_running;
+    let mut resized = Vec::new();
+    for (key, emulator) in s.terminal_emulators.iter_mut() {
+        let Some((width, height)) = emulator.layout_pixels else {
+            continue;
+        };
+        let fitted = emulator.note_layout(width, height, metrics);
+        let reconcile_running = running_keys.contains(key)
+            && emulator.sent_backend_size != emulator.layout_size;
+        if fitted.is_some() || reconcile_running {
+            if let Some((cols, rows)) = emulator.layout_size {
+                resized.push((key.clone(), cols, rows));
+            }
+        }
+    }
+    let changed = !resized.is_empty();
+    for (key, cols, rows) in resized {
+        schedule_terminal_backend_resize(s, &key, cols, rows);
+    }
+    changed
+}
+
 fn terminal_mouse_wheel_data(
     x: f32,
     y: f32,
     dy: f32,
     encoding: vt100::MouseProtocolEncoding,
+    metrics: crate::terminal_emulator::TerminalMetrics,
 ) -> String {
-    let col = ((x - 10.0).max(0.0) / crate::terminal_emulator::TERMINAL_CELL_WIDTH).floor() as u16 + 1;
-    let row = ((y - 8.0).max(0.0) / crate::terminal_emulator::TERMINAL_CELL_HEIGHT).floor() as u16 + 1;
+    let col = ((x - 10.0).max(0.0) / metrics.cell_width).floor() as u16 + 1;
+    let row = ((y - 8.0).max(0.0) / metrics.cell_height).floor() as u16 + 1;
     // Positive Rune wheel deltas move content downward, which is the terminal's
     // wheel-up direction; xterm encodes wheel up as button 64 and down as 65.
     let button = if dy > 0.0 { 64u8 } else { 65u8 };
@@ -14336,12 +14623,22 @@ fn dock_terminal(
     let shell_key = if workspace { "workspace-terminal" } else { "dock-terminal" };
     let lines_key = if workspace { "workspace-terminal-lines" } else { "dock-terminal-lines" };
     let palette = crate::terminal_emulator::terminal_palette(s.ui_dark_theme());
-    let font = rune::TextStyle::new(
-        crate::terminal_emulator::TERMINAL_FONT_SIZE,
+    let terminal_family_stack = crate::terminal_emulator::effective_terminal_family_stack(
+        &s.terminal_font_family_input.text,
+    );
+    let terminal_font_size = crate::terminal_emulator::normalize_terminal_font_size(Some(
+        s.terminal_font_size_px,
+    )) as f32;
+    let measured_font = rune::TextStyle::new(
+        terminal_font_size,
         crate::terminal_emulator::TERMINAL_FONT_WEIGHT,
     )
-    .family(rune::Family::SystemMono)
-    .lh(crate::terminal_emulator::TERMINAL_CELL_HEIGHT);
+    .family(rune::Family::SystemMono);
+    let metrics = crate::terminal_emulator::measure_terminal_metrics(
+        measured_font,
+        Some(&terminal_family_stack),
+    );
+    let font = measured_font.lh(metrics.cell_height);
     let mut view = col().key(lines_key)
         .px(10.0)
         .py(8.0)
@@ -14365,17 +14662,20 @@ fn dock_terminal(
             crate::terminal_emulator::render_terminal_rows(&screen, &palette)
         };
         for (i, line) in rendered_rows.into_iter().enumerate() {
-            view = view.child(
-                text(line.text)
-                    .font(font)
-                    .color(palette.foreground)
-                    .spans(line.spans)
-                    .selectable(true)
-                    .key(format!("{lines_key}-line-{i}")),
-            );
+            let text_len = line.text.len();
+            let line_view = text(line.text)
+                .font(font)
+                .color(palette.foreground)
+                .spans(line.spans)
+                .selectable(true)
+                .key(format!("{lines_key}-line-{i}"));
+            let line_view = line_view.span_family(0..text_len, terminal_family_stack.clone());
+            view = view.child(line_view);
         }
     } else if output.is_empty() {
-        view = view.child(text("$ ".to_string()).font(font).color(k.c.text_muted));
+        let placeholder = text("$ ".to_string()).font(font).color(k.c.text_muted);
+        let placeholder = placeholder.span_family(0..2, terminal_family_stack.clone());
+        view = view.child(placeholder);
     }
 
     let cursor_layer = visible_cursor
@@ -14389,24 +14689,24 @@ fn dock_terminal(
                 .unwrap_or(false)
         })
         .map(|(row, col, shape)| {
-            let cell_x = 10.0 + col as f32 * crate::terminal_emulator::TERMINAL_CELL_WIDTH;
-            let cell_y = 8.0 + row as f32 * crate::terminal_emulator::TERMINAL_CELL_HEIGHT;
+            let cell_x = 10.0 + col as f32 * metrics.cell_width;
+            let cell_y = 8.0 + row as f32 * metrics.cell_height;
             match shape {
                 crate::terminal_emulator::TerminalCursorShape::Bar => el()
                     .key(format!("{input_key}-cursor-bar"))
                     .pin(Some(cell_x), Some(cell_y), None, None)
                     .w(1.0)
-                    .h(crate::terminal_emulator::TERMINAL_CELL_HEIGHT)
+                    .h(metrics.cell_height)
                     .fill(palette.cursor),
                 crate::terminal_emulator::TerminalCursorShape::Underline => el()
                     .key(format!("{input_key}-cursor-underline"))
                     .pin(
                         Some(cell_x),
-                        Some(cell_y + crate::terminal_emulator::TERMINAL_CELL_HEIGHT - 2.0),
+                        Some(cell_y + metrics.cell_height - 2.0),
                         None,
                         None,
                     )
-                    .w(crate::terminal_emulator::TERMINAL_CELL_WIDTH)
+                    .w(metrics.cell_width)
                     .h(2.0)
                     .fill(palette.cursor),
                 crate::terminal_emulator::TerminalCursorShape::Block => el()
@@ -14446,7 +14746,9 @@ fn dock_terminal(
         .on_layout_tx(move |s: &mut ShellState, rect, _tx| {
             let width = (rect[2] - 20.0).max(0.0);
             let height = (rect[3] - 16.0).max(0.0);
-            let fitted = s.terminal_emulator_mut(&layout_key).note_layout(width, height);
+            let fitted = s
+                .terminal_emulator_mut(&layout_key)
+                .note_layout(width, height, metrics);
             if let Some((cols, rows)) = fitted {
                 schedule_terminal_backend_resize(s, &layout_key, cols, rows);
             }
@@ -14505,14 +14807,14 @@ fn dock_terminal(
                 send_terminal_target_data(
                     &wheel_thread,
                     &wheel_terminal,
-                    terminal_mouse_wheel_data(wheel.x, wheel.y, wheel.dy, encoding),
+                    terminal_mouse_wheel_data(wheel.x, wheel.y, wheel.dy, encoding, metrics),
                 );
                 return true;
             }
             let lines = if let Some(ticks) = wheel.ticks {
                 (ticks.abs().ceil() as isize).max(1) * 3
             } else {
-                (wheel.dy.abs() / crate::terminal_emulator::TERMINAL_CELL_HEIGHT).ceil() as isize
+                (wheel.dy.abs() / metrics.cell_height).ceil() as isize
             };
             emulator.scroll_lines(if wheel.dy > 0.0 { lines } else { -lines });
             true
@@ -14588,6 +14890,19 @@ fn terminal_cursor_visible_surface(s: &ShellState) -> bool {
     s.window_focused
         && (terminal_workspace_terminal_tab_active(s)
             || (s.terminal_active && s.dock_active == "terminal"))
+}
+
+fn start_terminal_font_metric_watch(handle: rune::AppHandle<ShellState>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // Installed families named only by a terminal span can finish loading
+            // after the first grid measurement. `font_epoch` does not cover every
+            // asynchronous system-font arrival, so remeasure periodically; the
+            // update is cheap and redraws only when the measured metrics changed.
+            handle.update_if(|s, _tx| apply_terminal_font_metrics(s));
+        }
+    });
 }
 
 fn start_terminal_cursor_blink(handle: rune::AppHandle<ShellState>) {
@@ -17339,6 +17654,7 @@ fn main() {
         }
         commands::start_executor(handle.clone());
         start_terminal_cursor_blink(handle.clone());
+        start_terminal_font_metric_watch(handle.clone());
         init_state()
     });
     rune::set_app_id("dev.synara.shell");
