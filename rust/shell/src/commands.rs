@@ -2642,6 +2642,9 @@ fn keybinding_rows(value: &Value) -> Vec<Value> {
 }
 
 fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<Value>) {
+    let is_reset_all = edits
+        .iter()
+        .any(|edit| edit.get("type").and_then(Value::as_str) == Some("reset"));
     match client.call_result("server.editKeybindings", json!({ "edits": edits })) {
         Ok(Some(result)) => {
             let keybindings = keybinding_rows(&result);
@@ -2650,14 +2653,16 @@ fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<
                 s.keybindings_loaded = true;
                 s.shortcut_recorder = None;
                 s.shortcut_reset_all_confirm = false;
-                let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
-                s.toasts.push(crate::state::ToastRow {
-                    id,
-                    title: "Shortcuts updated".into(),
-                    body: "Keyboard shortcut changes are active now.".into(),
-                    provider_actions: false,
-                    ..Default::default()
-                });
+                s.shortcut_reset_focus_pending = false;
+                if is_reset_all {
+                    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+                    s.toasts.push(crate::state::ToastRow {
+                        id,
+                        title: "Shortcuts reset to defaults".into(),
+                        provider_actions: false,
+                        ..Default::default()
+                    });
+                }
             });
         }
         Ok(None) => {
@@ -2668,7 +2673,8 @@ fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<
                     recorder.frozen_keybindings = None;
                     recorder.frozen_default_keybindings = None;
                 }
-                push_error_toast(s, "Shortcut not saved", "The backend returned an empty reply.");
+                s.shortcut_reset_focus_pending = false;
+                push_error_toast(s, "Could not change shortcuts", "Try again");
             });
         }
         Err(error) => {
@@ -2679,7 +2685,8 @@ fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<
                     recorder.frozen_keybindings = None;
                     recorder.frozen_default_keybindings = None;
                 }
-                push_error_toast(s, "Shortcut not saved", &error);
+                s.shortcut_reset_focus_pending = false;
+                push_error_toast(s, "Could not change shortcuts", &error);
             });
         }
     }

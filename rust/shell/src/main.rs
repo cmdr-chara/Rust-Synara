@@ -766,6 +766,7 @@ mod state {
         pub keybindings_config_path: String,
         pub shortcut_recorder: Option<ShortcutRecorderState>,
         pub shortcut_reset_all_confirm: bool,
+        pub shortcut_reset_focus_pending: bool,
         pub settings_restore_confirm: bool,
         pub settings_restore_focus_pending: bool,
         pub shortcuts_search_input: rune::TextEdit,
@@ -1310,6 +1311,7 @@ mod state {
                 keybindings_config_path: String::new(),
                 shortcut_recorder: None,
                 shortcut_reset_all_confirm: false,
+                shortcut_reset_focus_pending: false,
                 settings_restore_confirm: false,
                 settings_restore_focus_pending: false,
                 shortcuts_search_input: rune::TextEdit::default(),
@@ -8715,7 +8717,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
     };
     let shortcuts_section = s.settings_section == "shortcuts";
     let header_action_label = if shortcuts_section {
-        if s.shortcut_reset_all_confirm { "Confirm reset all" } else { "Reset all to defaults" }
+        "Reset all to defaults"
     } else {
         "Restore defaults"
     };
@@ -8782,13 +8784,9 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                                 .disabled(header_action_disabled)
                                                 .on_press(|s: &mut ShellState| {
                                                     if s.settings_section == "shortcuts" {
-                                                        if s.shortcut_reset_all_confirm {
-                                                            s.shortcut_reset_all_confirm = false;
-                                                            crate::commands::send(crate::commands::ShellCommand::EditKeybindings(vec![
-                                                                serde_json::json!({ "type": "reset" }),
-                                                            ]));
-                                                        } else if shortcut_any_customized(s) {
+                                                        if shortcut_any_customized(s) {
                                                             s.shortcut_reset_all_confirm = true;
+                                                            s.shortcut_reset_focus_pending = true;
                                                         }
                                                     } else if !settings_restore_changed_labels(s).is_empty() {
                                                         s.settings_restore_confirm = true;
@@ -9377,6 +9375,7 @@ fn open_shortcut_recorder_with_when(
         .or(inherited_when)
         .or_else(|| shortcut_rule_when(fallback_when));
     s.shortcut_reset_all_confirm = false;
+    s.shortcut_reset_focus_pending = false;
     let initial_recorded = replacing_rule
         .as_ref()
         .and_then(|rule| rule.get("shortcut"))
@@ -9424,6 +9423,7 @@ fn open_numbered_shortcut_recorder_with_when(
         .or(inherited_when)
         .or_else(|| shortcut_rule_when(fallback_when));
     s.shortcut_reset_all_confirm = false;
+    s.shortcut_reset_focus_pending = false;
     let initial_recorded = lead_replacing
         .as_ref()
         .and_then(|rule| rule.get("shortcut"))
@@ -14853,6 +14853,92 @@ fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
         .into()
 }
 
+fn shortcut_reset_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    if !s.shortcut_reset_all_confirm {
+        return el().key("shortcut-reset-none").w(0.0).h(0.0).into();
+    }
+    let dark = s.ui_dark_theme();
+    let card = motion::dialog_pop_motion(
+        col().key("shortcut-reset-card")
+            .w(440.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(20.0)
+            .py(16.0)
+            .gap(12.0),
+    )
+        .child(text("Reset all shortcuts to their defaults?".to_string()).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
+        .child(
+            text("Every shortcut you changed, added, or removed goes back to what Synara ships with. Project script shortcuts are kept.".to_string())
+                .wrap()
+                .font(type_::LABEL)
+                .color(k.c.text_muted),
+        )
+        .child(
+            row().key("shortcut-reset-actions")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().key("shortcut-reset-spacer").grow(1.0))
+                .child(
+                    el().key("shortcut-reset-cancel")
+                        .role("button")
+                        .label("No")
+                        .focusable(true)
+                        .press_on_return()
+                        .tab_always(true)
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .child(text("No".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.shortcut_reset_all_confirm = false;
+                            s.shortcut_reset_focus_pending = false;
+                        }),
+                )
+                .child(
+                    el().key("shortcut-reset-confirm")
+                        .role("button")
+                        .label("Yes")
+                        .focusable(true)
+                        .press_on_return()
+                        .tab_always(true)
+                        .default_button()
+                        .on_layout_tx(|s: &mut ShellState, _rect, tx: &mut rune::Tx| {
+                            if s.shortcut_reset_focus_pending {
+                                s.shortcut_reset_focus_pending = false;
+                                tx.focus_when_shown("shortcut-reset-confirm", false);
+                            }
+                        })
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(k.c.text_accent)
+                        .child(text("Yes".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .on_press(|s: &mut ShellState| {
+                            s.shortcut_reset_all_confirm = false;
+                            s.shortcut_reset_focus_pending = false;
+                            crate::commands::send(crate::commands::ShellCommand::EditKeybindings(vec![
+                                serde_json::json!({ "type": "reset" }),
+                            ]));
+                        }),
+                ),
+        );
+    let x = ((win_w - 440.0) * 0.5).max(24.0);
+    let y = ((win_h - 220.0) * 0.38).max(48.0);
+    el().key("shortcut-reset-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .modal_trap()
+        .child(
+            el().key("shortcut-reset-pos")
+                .pin(Some(x), Some(y), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn settings_restore_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     if !s.settings_restore_confirm {
         return el().key("settings-restore-none").w(0.0).h(0.0).into();
@@ -14874,7 +14960,7 @@ fn settings_restore_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> 
             .gap(12.0),
     )
         .child(text("Restore default settings?".to_string()).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
-        .child(text(body).font(type_::LABEL).color(k.c.text_muted))
+        .child(text(body).wrap().font(type_::LABEL).color(k.c.text_muted))
         .child(
             row().key("settings-restore-actions")
                 .w_full()
@@ -15275,6 +15361,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.settings_restore_confirm {
         overlays.push(settings_restore_overlay(s, &k, win_w, win_h));
+    }
+    if s.shortcut_reset_all_confirm {
+        overlays.push(shortcut_reset_overlay(s, &k, win_w, win_h));
     }
     if s.shortcut_recorder.is_some() {
         overlays.push(shortcut_recorder_overlay(s, &k, win_w, win_h));
@@ -19084,6 +19173,34 @@ fn main() {
                 tx.set_color_scheme(rune::ColorScheme::System);
                 return true;
             }
+            return true;
+        }
+        if s.shortcut_reset_all_confirm {
+            let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
+            if ev.key == rune::Key::Escape && bare && !ev.mods.shift {
+                s.shortcut_reset_all_confirm = false;
+                s.shortcut_reset_focus_pending = false;
+                return true;
+            }
+            if ev.key == rune::Key::Tab && bare {
+                return false;
+            }
+            let focused_key = tx.focused().unwrap_or("");
+            let on_button = matches!(focused_key, "shortcut-reset-cancel" | "shortcut-reset-confirm");
+            let activates = ev.key == rune::Key::Enter
+                || matches!(&ev.key, rune::Key::Text(text) if text == " ");
+            if bare && !ev.mods.shift && activates && on_button {
+                return false;
+            }
+            if ev.key == rune::Key::Enter && bare && !ev.mods.shift {
+                s.shortcut_reset_all_confirm = false;
+                s.shortcut_reset_focus_pending = false;
+                crate::commands::send(crate::commands::ShellCommand::EditKeybindings(vec![
+                    serde_json::json!({ "type": "reset" }),
+                ]));
+                return true;
+            }
+            return true;
         }
         if s.shortcut_recorder.is_some() {
             let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
@@ -19307,7 +19424,7 @@ fn main() {
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
             if s.terminal_close_confirm.is_some() { s.terminal_close_confirm = None; closed = true; }
             if s.settings_restore_confirm { s.settings_restore_confirm = false; s.settings_restore_focus_pending = false; closed = true; }
-            if s.shortcut_reset_all_confirm { s.shortcut_reset_all_confirm = false; closed = true; }
+            if s.shortcut_reset_all_confirm { s.shortcut_reset_all_confirm = false; s.shortcut_reset_focus_pending = false; closed = true; }
             if s.cr_sort_menu_open { s.cr_sort_menu_open = false; closed = true; }
             if s.cr_filter_menu_open { s.cr_filter_menu_open = false; closed = true; }
             if s.cr_merge_menu_open { s.cr_merge_menu_open = false; closed = true; }

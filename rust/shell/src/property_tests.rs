@@ -150,6 +150,26 @@ fn settings_restore_confirmation_overlay_renders_changed_setting_names() {
     assert!(rt.presented("settings-restore-confirm").is_some());
 }
 
+#[test]
+fn shortcut_reset_confirmation_overlay_renders_upstream_actions() {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "settings".into();
+    state.settings_section = "shortcuts".into();
+    state.shortcut_reset_all_confirm = true;
+    state.shortcut_reset_focus_pending = true;
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("shortcut-reset-overlay").is_some());
+    let card = rt.presented("shortcut-reset-card").expect("reset card").0;
+    assert!(card[3] > 123.0, "long upstream confirmation copy must wrap inside the card");
+    assert!(rt.presented("shortcut-reset-cancel").is_some());
+    assert!(rt.presented("shortcut-reset-confirm").is_some());
+}
+
 /// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
 /// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
 /// mean 127.5 across every 8x8 tile.
