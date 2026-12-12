@@ -19,9 +19,10 @@ pub enum ShellCommand {
     OpenExplorerFile(String),
     SaveExplorerFile,
     NewThread,
-    TerminalOpen,
+    TerminalOpen(bool),
+    TerminalClose(bool),
     CaptureWindow,
-    TerminalWrite(String),
+    TerminalWrite(String, bool),
     UpdateProvider(String),
     RefreshProviders,
     FetchRecap,
@@ -908,10 +909,11 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         }
                     }
                 }
-                ShellCommand::TerminalOpen => terminal_open(&client, &handle),
+                ShellCommand::TerminalOpen(workspace) => terminal_open(&client, &handle, workspace),
+                ShellCommand::TerminalClose(workspace) => terminal_close(&client, &handle, workspace),
                 ShellCommand::CaptureWindow => capture_window(&handle),
-                ShellCommand::TerminalWrite(data) => {
-                    let (tid, term) = current_terminal_key(&handle);
+                ShellCommand::TerminalWrite(data, workspace) => {
+                    let (tid, term) = current_terminal_key(&handle, workspace);
                     client.call(
                         "terminal.write",
                         json!({"threadId": tid, "terminalId": term, "data": data}),
@@ -2590,14 +2592,18 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
     }
 }
 
-fn current_terminal_key(handle: &AppHandle<ShellState>) -> (String, String) {
+fn current_terminal_key(handle: &AppHandle<ShellState>, workspace: bool) -> (String, String) {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
-        let tid = s.selected_thread.clone().unwrap_or_else(|| "shell".to_string());
-        let _ = tx.send(tid);
+        let key = if workspace {
+            s.workspace_terminal_key()
+        } else {
+            s.dock_terminal_key()
+        };
+        let _ = tx.send(key);
     });
-    let tid = rx.recv().unwrap_or_else(|_| "shell".to_string());
-    (tid, "main".to_string())
+    rx.recv()
+        .unwrap_or_else(|_| ("shell".to_string(), if workspace { "default" } else { "dock-terminal" }.to_string()))
 }
 
 fn non_empty_path(value: &str) -> Option<String> {
@@ -2729,8 +2735,8 @@ fn terminal_workspace_cwd(s: &ShellState) -> Option<String> {
         .or_else(|| Some(std::env::temp_dir().to_string_lossy().into_owned()))
 }
 
-fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
-    let (tid, term) = current_terminal_key(handle);
+fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace: bool) {
+    let (tid, term) = current_terminal_key(handle, workspace);
     let cwd = {
         let (tx, rx) = channel();
         handle.update(move |s, _tx| {
@@ -2765,15 +2771,67 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let state_thread = tid.clone();
+        let state_terminal = term.clone();
         handle.update(move |s, _tx| {
-            s.terminal_active = true;
-            s.set_terminal_output(history.clone());
+            let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
+            s.terminal_running.insert(key);
+            if workspace {
+                let workspace_state = s.terminal_workspace_mut(&state_thread);
+                workspace_state.has_session = true;
+                workspace_state.terminal_open = true;
+                if !workspace_state.terminal_ids.iter().any(|id| id == &state_terminal) {
+                    workspace_state.terminal_ids.push(state_terminal.clone());
+                }
+                workspace_state.active_terminal_id = state_terminal.clone();
+            } else {
+                s.terminal_active = true;
+            }
+            s.set_terminal_output_for(&state_thread, &state_terminal, history.clone());
         });
     } else {
-        // already open or error: mark active anyway so output events render.
         handle.update(move |s, _tx| {
-            s.terminal_active = true;
+            push_error_toast(
+                s,
+                "Terminal failed to open",
+                "The backend could not start or reattach the terminal session.",
+            );
         });
+    }
+}
+
+fn terminal_close(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace: bool) {
+    let (tid, term) = current_terminal_key(handle, workspace);
+    let result = client.call_result(
+        "terminal.close",
+        json!({
+            "threadId": tid,
+            "terminalId": term,
+            "deleteHistory": true,
+        }),
+    );
+    match result {
+        Ok(_) => {
+            let state_thread = tid.clone();
+            let state_terminal = term.clone();
+            handle.update(move |s, _tx| {
+                let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
+                s.terminal_running.remove(&key);
+                s.terminal_outputs.remove(&key);
+                if workspace {
+                    let workspace_state = s.terminal_workspace_mut(&state_thread);
+                    crate::close_terminal_in_workspace_state(workspace_state, &state_terminal);
+                } else {
+                    s.terminal_active = false;
+                }
+                s.terminal_output_rev = s.terminal_output_rev.wrapping_add(1).max(1);
+            });
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| {
+                push_error_toast(s, "Unable to close terminal", &error);
+            });
+        }
     }
 }
 

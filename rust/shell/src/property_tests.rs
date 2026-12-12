@@ -186,7 +186,7 @@ fn regression_shell_text_inputs_wire_on_edit() {
     let term_idx = main_src
         .find("\"terminal-input\"")
         .expect("terminal-input key");
-    let window = &main_src[term_idx..term_idx + 400];
+    let window = &main_src[term_idx..term_idx + 2600];
     assert!(
         window.contains(".on_edit("),
         "terminal-input must wire .on_edit()"

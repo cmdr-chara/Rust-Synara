@@ -279,6 +279,34 @@ mod state {
         pub currency: String,
     }
 
+    #[derive(Clone, Debug)]
+    pub struct TerminalWorkspaceState {
+        pub terminal_open: bool,
+        pub has_session: bool,
+        pub workspace_layout: String,
+        pub workspace_active_tab: String,
+        pub terminal_ids: Vec<String>,
+        pub terminal_labels_by_id: std::collections::HashMap<String, String>,
+        pub active_terminal_id: String,
+    }
+
+    impl Default for TerminalWorkspaceState {
+        fn default() -> Self {
+            Self {
+                terminal_open: false,
+                has_session: false,
+                workspace_layout: "both".into(),
+                workspace_active_tab: "terminal".into(),
+                terminal_ids: vec!["default".into()],
+                terminal_labels_by_id: std::collections::HashMap::from([(
+                    "default".into(),
+                    "Terminal 1".into(),
+                )]),
+                active_terminal_id: "default".into(),
+            }
+        }
+    }
+
     pub struct ShellState {
         pub status: String,
         pub threads: Vec<ThreadRow>,
@@ -468,8 +496,12 @@ mod state {
         pub recap_yesterday_tokens: i64,
         pub terminal_output: String,
         pub terminal_output_rev: u64,
+        pub terminal_outputs: std::collections::HashMap<String, String>,
+        pub terminal_running: std::collections::HashSet<String>,
+        pub terminal_workspaces: std::collections::HashMap<String, TerminalWorkspaceState>,
         pub terminal_active: bool,
         pub terminal_input: TextEdit,
+        pub workspace_terminal_input: TextEdit,
         pub selected_thread: Option<String>,
         pub sidechat_thread_id: String,
         pub sidechat_input: TextEdit,
@@ -930,8 +962,12 @@ mod state {
             recap_yesterday_tokens: 0,
             terminal_output: String::new(),
             terminal_output_rev: 1,
+            terminal_outputs: std::collections::HashMap::new(),
+            terminal_running: std::collections::HashSet::new(),
+            terminal_workspaces: std::collections::HashMap::new(),
             terminal_active: false,
             terminal_input: TextEdit::new(""),
+            workspace_terminal_input: TextEdit::new(""),
                 selected_thread: None,
                 sidechat_thread_id: String::new(),
                 sidechat_input: TextEdit::new(""),
@@ -1189,6 +1225,74 @@ mod state {
     }
 
     impl ShellState {
+        pub fn terminal_storage_key(thread_id: &str, terminal_id: &str) -> String {
+            format!("{thread_id}:{terminal_id}")
+        }
+
+        pub fn terminal_thread_key(&self) -> String {
+            self.selected_thread.clone().unwrap_or_else(|| "shell".to_string())
+        }
+
+        pub fn terminal_workspace_for(&self, thread_id: &str) -> TerminalWorkspaceState {
+            self.terminal_workspaces
+                .get(thread_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        pub fn terminal_workspace_mut(&mut self, thread_id: &str) -> &mut TerminalWorkspaceState {
+            self.terminal_workspaces
+                .entry(thread_id.to_string())
+                .or_default()
+        }
+
+        pub fn workspace_terminal_key(&self) -> (String, String) {
+            let thread_id = self.terminal_thread_key();
+            let terminal_id = self
+                .terminal_workspaces
+                .get(&thread_id)
+                .map(|state| state.active_terminal_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            (thread_id, terminal_id)
+        }
+
+        pub fn dock_terminal_key(&self) -> (String, String) {
+            (self.terminal_thread_key(), "dock-terminal".to_string())
+        }
+
+        pub fn terminal_output_for(&self, thread_id: &str, terminal_id: &str) -> &str {
+            self.terminal_outputs
+                .get(&Self::terminal_storage_key(thread_id, terminal_id))
+                .map(String::as_str)
+                .unwrap_or("")
+        }
+
+        pub fn terminal_key_running(&self, thread_id: &str, terminal_id: &str) -> bool {
+            self.terminal_running
+                .contains(&Self::terminal_storage_key(thread_id, terminal_id))
+        }
+
+        pub fn set_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str, next: String) {
+            self.terminal_outputs
+                .insert(Self::terminal_storage_key(thread_id, terminal_id), next);
+            self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+        }
+
+        pub fn append_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str, data: &str) {
+            let key = Self::terminal_storage_key(thread_id, terminal_id);
+            let output = self.terminal_outputs.entry(key).or_default();
+            output.push_str(data);
+            crate::bridge::trim_terminal_scrollback(output, 200_000);
+            self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+        }
+
+        pub fn clear_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str) {
+            self.terminal_outputs
+                .insert(Self::terminal_storage_key(thread_id, terminal_id), String::new());
+            self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+        }
+
         pub fn set_terminal_output(&mut self, next: String) {
             self.terminal_output = next;
             self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
@@ -1959,7 +2063,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                                     s.dock_panes.push("terminal".into());
                                 }
                                 s.dock_active = "terminal".into();
-                                crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                                crate::commands::send(crate::commands::ShellCommand::TerminalOpen(false));
                             }),
                     )
                     .child(
@@ -12157,6 +12261,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
     // upstream right dock: a tab strip of open panes over the active pane body.
+    let (dock_thread, dock_terminal) = s.dock_terminal_key();
+    let dock_output = s.terminal_output_for(&dock_thread, &dock_terminal);
+    let dock_terminal_running = s.terminal_key_running(&dock_thread, &dock_terminal);
     let mut tabs = row().key("dock-tabs")
         .w_full()
         .px(8.0)
@@ -12177,7 +12284,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
             .items_center()
             .justify_center()
             .radius(6.0);
-        if pane == "terminal" && s.terminal_active {
+        if pane == "terminal" && dock_terminal_running {
             tab_row = tab_row.child(motion::terminal_pulse(
                 el().key("dock-term-running-dot")
                     .size(6.0, 6.0)
@@ -12198,8 +12305,11 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         }
         tabs = tabs.child(tab.on_press(move |s: &mut ShellState| {
             s.dock_active = pname.clone();
-            if pname == "terminal" && !s.terminal_active {
-                crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+            if pname == "terminal" {
+                let (thread_id, terminal_id) = s.dock_terminal_key();
+                if !s.terminal_key_running(&thread_id, &terminal_id) {
+                    crate::commands::send(crate::commands::ShellCommand::TerminalOpen(false));
+                }
             }
             if pname == "sidechat" {
                 open_latest_sidechat_for_thread(s);
@@ -12220,8 +12330,11 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
                     if !s.dock_panes.iter().any(|p| p == cand) {
                         s.dock_panes.push(cand.to_string());
                         s.dock_active = cand.to_string();
-                        if cand == "terminal" && !s.terminal_active {
-                            crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                        if cand == "terminal" {
+                            let (thread_id, terminal_id) = s.dock_terminal_key();
+                            if !s.terminal_key_running(&thread_id, &terminal_id) {
+                                crate::commands::send(crate::commands::ShellCommand::TerminalOpen(false));
+                            }
                         }
                         if cand == "sidechat" {
                             open_latest_sidechat_for_thread(s);
@@ -12252,7 +12365,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         .fill(dock_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
         .child(tabs)
-        .child(dock_pane_body(&s.dock_active, k, s.terminal_active, &s.terminal_output, s))
+        .child(dock_pane_body(&s.dock_active, k, dock_terminal_running, dock_output, s))
         .into()
 }
 
@@ -12769,8 +12882,12 @@ fn rgb_to_color(rgb: [u8; 3]) -> Color {
     Color { r: lin(rgb[0]), g: lin(rgb[1]), b: lin(rgb[2]), a: 1.0 }
 }
 
-fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
-    let mut view = col().key("dock-terminal-lines").px(10.0).py(8.0).grow(1.0);
+fn dock_terminal(output: &str, k: &Kit, s: &ShellState, workspace: bool) -> El {
+    let input_key = if workspace { "workspace-terminal-input" } else { "terminal-input" };
+    let row_key = if workspace { "workspace-terminal-input-row" } else { "dock-terminal-input-row" };
+    let shell_key = if workspace { "workspace-terminal" } else { "dock-terminal" };
+    let lines_key = if workspace { "workspace-terminal-lines" } else { "dock-terminal-lines" };
+    let mut view = col().key(lines_key).px(10.0).py(8.0).grow(1.0);
     if output.is_empty() {
         view = view.child(text("$ ".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted));
     } else {
@@ -12805,36 +12922,62 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
                     .font(type_::MONO_CAPTION)
                     .color(k.c.text_base)
                     .spans(spans)
-                    .key(format!("term-line-{i}")),
+                    .key(format!("{lines_key}-line-{i}")),
             );
         }
     }
-    col().key("dock-terminal")
+    col().key(shell_key)
         .grow(1.0)
         .fill(crate::theme::c("#0d0d0d"))
         .child(view)
         .child(
-            row().key("dock-terminal-input-row")
+            row().key(row_key)
                 .px(10.0)
                 .py(6.0)
                 .items_center()
                 .child(
-                    rune::text_input(&s.terminal_input, type_::MONO_CAPTION)
-                        .key("terminal-input")
+                    rune::text_input(
+                        if workspace { &s.workspace_terminal_input } else { &s.terminal_input },
+                        type_::MONO_CAPTION,
+                    )
+                        .key(input_key)
                         .grow(1.0)
                         .label("Terminal input")
                         .placeholder("type a command and press enter".to_string(), k.c.text_faint)
-                        .on_edit(|s: &mut ShellState| &mut s.terminal_input)
-                        .on_submit(|s: &mut ShellState, _tx| {
-                            let cmdline = s.terminal_input.text.clone();
+                        .on_edit(move |s: &mut ShellState| {
+                            if workspace { &mut s.workspace_terminal_input } else { &mut s.terminal_input }
+                        })
+                        .on_submit(move |s: &mut ShellState, _tx| {
+                            let cmdline = if workspace {
+                                s.workspace_terminal_input.text.clone()
+                            } else {
+                                s.terminal_input.text.clone()
+                            };
                             if !cmdline.is_empty() {
-                                s.terminal_input = TextEdit::new("");
-                                crate::commands::send(crate::commands::ShellCommand::TerminalWrite(format!("{cmdline}\r")));
+                                if workspace {
+                                    s.workspace_terminal_input = TextEdit::new("");
+                                } else {
+                                    s.terminal_input = TextEdit::new("");
+                                }
+                                crate::commands::send(crate::commands::ShellCommand::TerminalWrite(
+                                    format!("{cmdline}\r"),
+                                    workspace,
+                                ));
                             }
                         }),
                 )
                 .into(),
         )
+        .into()
+}
+
+fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
+    let (thread_id, terminal_id) = s.workspace_terminal_key();
+    let output = s.terminal_output_for(&thread_id, &terminal_id);
+    col().key("terminal-workspace-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c("#0d0d0d"))
+        .child(dock_terminal(output, k, s, true))
         .into()
 }
 
@@ -12878,6 +13021,166 @@ fn open_latest_sidechat_for_thread(s: &mut ShellState) {
     }
 }
 
+fn selected_terminal_workspace(s: &ShellState) -> state::TerminalWorkspaceState {
+    let thread_id = s.terminal_thread_key();
+    s.terminal_workspace_for(&thread_id)
+}
+
+fn terminal_workspace_open(s: &ShellState) -> bool {
+    selected_terminal_workspace(s).terminal_open
+}
+
+fn terminal_workspace_terminal_tab_active(s: &ShellState) -> bool {
+    let workspace = selected_terminal_workspace(s);
+    workspace.terminal_open
+        && (workspace.workspace_layout == "terminal-only" || workspace.workspace_active_tab == "terminal")
+}
+
+fn terminal_workspace_chat_tab_active(s: &ShellState) -> bool {
+    let workspace = selected_terminal_workspace(s);
+    workspace.terminal_open && workspace.workspace_layout == "both" && workspace.workspace_active_tab == "chat"
+}
+
+fn open_terminal_workspace(s: &mut ShellState, terminal_only: bool) {
+    let thread_id = s.terminal_thread_key();
+    {
+        let workspace = s.terminal_workspace_mut(&thread_id);
+        workspace.terminal_open = true;
+        workspace.has_session = true;
+        if terminal_only {
+            workspace.workspace_layout = "terminal-only".into();
+        }
+        workspace.workspace_active_tab = "terminal".into();
+    }
+    crate::commands::send(crate::commands::ShellCommand::TerminalOpen(true));
+}
+
+fn toggle_terminal_workspace(s: &mut ShellState) {
+    if terminal_workspace_terminal_tab_active(s) {
+        let thread_id = s.terminal_thread_key();
+        s.terminal_workspace_mut(&thread_id).terminal_open = false;
+        return;
+    }
+    open_terminal_workspace(s, false);
+}
+
+fn set_terminal_workspace_tab(s: &mut ShellState, tab: &str) {
+    if !terminal_workspace_open(s) {
+        return;
+    }
+    let thread_id = s.terminal_thread_key();
+    let workspace = s.terminal_workspace_mut(&thread_id);
+    if tab == "chat" {
+        workspace.workspace_layout = "both".into();
+        workspace.workspace_active_tab = "chat".into();
+    } else {
+        workspace.workspace_active_tab = "terminal".into();
+    }
+}
+
+pub(crate) fn close_terminal_in_workspace_state(
+    workspace: &mut state::TerminalWorkspaceState,
+    terminal_id: &str,
+) {
+    if !workspace.terminal_ids.iter().any(|id| id == terminal_id) {
+        return;
+    }
+    if workspace.terminal_ids.len() > 1 {
+        workspace.terminal_ids.retain(|id| id != terminal_id);
+        workspace.terminal_labels_by_id.remove(terminal_id);
+        if workspace.active_terminal_id == terminal_id {
+            workspace.active_terminal_id = workspace
+                .terminal_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default".into());
+        }
+        return;
+    }
+
+    // Late close/output events still belong to the retired PTY, including across
+    // renderer reconnects; upstream therefore replaces the final id instead of reusing it.
+    let replacement = format!("terminal-{}", uuid::Uuid::new_v4());
+    let layout = workspace.workspace_layout.clone();
+    *workspace = state::TerminalWorkspaceState {
+        terminal_open: false,
+        has_session: false,
+        workspace_layout: layout,
+        workspace_active_tab: "terminal".into(),
+        terminal_ids: vec![replacement.clone()],
+        terminal_labels_by_id: std::collections::HashMap::from([(
+            replacement.clone(),
+            "Terminal 1".into(),
+        )]),
+        active_terminal_id: replacement,
+    };
+}
+
+fn close_terminal_workspace_view(s: &mut ShellState) {
+    if !terminal_workspace_open(s) {
+        return;
+    }
+    if terminal_workspace_chat_tab_active(s) {
+        let thread_id = s.terminal_thread_key();
+        s.terminal_workspace_mut(&thread_id).terminal_open = false;
+        return;
+    }
+    crate::commands::send(crate::commands::ShellCommand::TerminalClose(true));
+}
+
+#[cfg(test)]
+mod terminal_workspace_state_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_scrollback_is_scoped_by_thread_and_terminal() {
+        let mut s = ShellState::default();
+        s.append_terminal_output_for("thread-a", "default", "alpha");
+        s.append_terminal_output_for("thread-a", "dock-terminal", "dock");
+        s.append_terminal_output_for("thread-b", "default", "beta");
+        assert_eq!(s.terminal_output_for("thread-a", "default"), "alpha");
+        assert_eq!(s.terminal_output_for("thread-a", "dock-terminal"), "dock");
+        assert_eq!(s.terminal_output_for("thread-b", "default"), "beta");
+    }
+
+    #[test]
+    fn closing_final_terminal_replaces_id_and_hides_workspace() {
+        let mut workspace = state::TerminalWorkspaceState::default();
+        workspace.terminal_open = true;
+        workspace.has_session = true;
+        workspace.workspace_layout = "terminal-only".into();
+        close_terminal_in_workspace_state(&mut workspace, "default");
+        assert!(!workspace.terminal_open);
+        assert!(!workspace.has_session);
+        assert_eq!(workspace.workspace_layout, "terminal-only");
+        assert_eq!(workspace.terminal_ids.len(), 1);
+        assert_ne!(workspace.active_terminal_id, "default");
+        assert!(workspace.active_terminal_id.starts_with("terminal-"));
+        assert_eq!(workspace.terminal_labels_by_id[&workspace.active_terminal_id], "Terminal 1");
+    }
+
+    #[test]
+    fn closing_nonfinal_terminal_removes_only_that_terminal() {
+        let mut workspace = state::TerminalWorkspaceState {
+            terminal_open: true,
+            has_session: true,
+            workspace_layout: "both".into(),
+            workspace_active_tab: "terminal".into(),
+            terminal_ids: vec!["one".into(), "two".into()],
+            terminal_labels_by_id: std::collections::HashMap::from([
+                ("one".into(), "Terminal 1".into()),
+                ("two".into(), "Terminal 2".into()),
+            ]),
+            active_terminal_id: "one".into(),
+        };
+        close_terminal_in_workspace_state(&mut workspace, "one");
+        assert!(workspace.terminal_open);
+        assert_eq!(workspace.terminal_ids, vec!["two".to_string()]);
+        assert_eq!(workspace.active_terminal_id, "two");
+        assert!(!workspace.terminal_labels_by_id.contains_key("one"));
+    }
+}
+
 fn toggle_dock_pane(s: &mut ShellState, pane: &str) {
     if let Some(at) = s.dock_panes.iter().position(|open| open == pane) {
         s.dock_panes.remove(at);
@@ -12888,8 +13191,11 @@ fn toggle_dock_pane(s: &mut ShellState, pane: &str) {
     }
     s.dock_panes.push(pane.to_string());
     s.dock_active = pane.to_string();
-    if pane == "terminal" && !s.terminal_active {
-        crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+    if pane == "terminal" {
+        let (thread_id, terminal_id) = s.dock_terminal_key();
+        if !s.terminal_key_running(&thread_id, &terminal_id) {
+            crate::commands::send(crate::commands::ShellCommand::TerminalOpen(false));
+        }
     }
     if pane == "sidechat" {
         open_latest_sidechat_for_thread(s);
@@ -13247,7 +13553,7 @@ fn dock_pane_body(kind: &str, k: &Kit, active: bool, output: &str, s: &ShellStat
             if !active {
                 dock_empty("terminal", "No terminal yet", "Start a terminal from a thread to see it here.", k)
             } else {
-                dock_terminal(output, k, s)
+                dock_terminal(output, k, s, false)
             }
         }
         "browser" => dock_browser(s, k),
@@ -13991,6 +14297,11 @@ fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32, env_scale: f32, ca
                         } else {
                             el().key("composer-in-hero").h(0.0).into()
                         })
+                        .child(if terminal_workspace_terminal_tab_active(s) {
+                            terminal_workspace_overlay(s, &k)
+                        } else {
+                            el().key("terminal-workspace-closed").h(0.0).into()
+                        })
                         .into()
                 };
     col().key("root")
@@ -14444,9 +14755,27 @@ fn main() {
             };
             key_matches && ev.mods.shift == shift && ev.mods.alt == alt
         };
-        let terminal_chord_blocked = s.terminal_input.focused;
+        let terminal_chord_blocked = s.terminal_input.focused || s.workspace_terminal_input.focused;
         if primary_chord('j', false, false) {
-            toggle_dock_pane(s, "terminal");
+            toggle_terminal_workspace(s);
+            if terminal_workspace_terminal_tab_active(s) {
+                tx.focus("workspace-terminal-input", false);
+            }
+            return true;
+        }
+        if primary_chord('j', true, false) {
+            open_terminal_workspace(s, true);
+            tx.focus("workspace-terminal-input", false);
+            return true;
+        }
+        if primary_chord('1', false, false) && terminal_workspace_open(s) {
+            set_terminal_workspace_tab(s, "terminal");
+            tx.focus("workspace-terminal-input", false);
+            return true;
+        }
+        if primary_chord('2', false, false) && terminal_workspace_open(s) {
+            set_terminal_workspace_tab(s, "chat");
+            tx.focus("prompt", false);
             return true;
         }
         if !terminal_chord_blocked {
@@ -14529,6 +14858,10 @@ fn main() {
             return true;
         }
         if ev.is_command('w') {
+            if terminal_workspace_open(s) {
+                close_terminal_workspace_view(s);
+                return true;
+            }
             if s.selected_thread.is_some() {
                 s.selected_thread = None;
                 s.messages.clear();

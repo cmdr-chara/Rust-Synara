@@ -145,6 +145,19 @@ pub fn start(handle: AppHandle<ShellState>) {
                     term_streamer.call_stream("terminal.subscribeEvents", json!({}), move |values| {
                         for ev in &values {
                             let kind = ev.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                            let thread_id = ev
+                                .get("threadId")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let terminal_id = ev
+                                .get("terminalId")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if thread_id.is_empty() || terminal_id.is_empty() {
+                                continue;
+                            }
                             if kind == "output" {
                                 let data = ev
                                     .get("data")
@@ -155,7 +168,14 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     continue;
                                 }
                                 term_handle.update(move |s, _tx| {
-                                    s.append_terminal_output(&data);
+                                    s.terminal_running.insert(crate::state::ShellState::terminal_storage_key(
+                                        &thread_id,
+                                        &terminal_id,
+                                    ));
+                                    if terminal_id == "dock-terminal" {
+                                        s.terminal_active = true;
+                                    }
+                                    s.append_terminal_output_for(&thread_id, &terminal_id, &data);
                                 });
                             } else if kind == "started" || kind == "restarted" {
                                 let history = ev
@@ -165,11 +185,39 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .unwrap_or("")
                                     .to_string();
                                 term_handle.update(move |s, _tx| {
-                                    s.set_terminal_output(history.clone());
+                                    s.terminal_running.insert(crate::state::ShellState::terminal_storage_key(
+                                        &thread_id,
+                                        &terminal_id,
+                                    ));
+                                    if terminal_id == "dock-terminal" {
+                                        s.terminal_active = true;
+                                    } else {
+                                        s.terminal_workspace_mut(&thread_id).has_session = true;
+                                    }
+                                    s.set_terminal_output_for(&thread_id, &terminal_id, history.clone());
                                 });
                             } else if kind == "cleared" {
-                                term_handle.update(|s, _tx| {
-                                    s.clear_terminal_output();
+                                term_handle.update(move |s, _tx| {
+                                    s.clear_terminal_output_for(&thread_id, &terminal_id);
+                                });
+                            } else if kind == "exited" {
+                                term_handle.update(move |s, _tx| {
+                                    s.terminal_running.remove(&crate::state::ShellState::terminal_storage_key(
+                                        &thread_id,
+                                        &terminal_id,
+                                    ));
+                                    if terminal_id == "dock-terminal" {
+                                        s.terminal_active = false;
+                                    } else {
+                                        let key = crate::state::ShellState::terminal_storage_key(
+                                            &thread_id,
+                                            &terminal_id,
+                                        );
+                                        s.terminal_outputs.remove(&key);
+                                        if let Some(workspace) = s.terminal_workspaces.get_mut(&thread_id) {
+                                            crate::close_terminal_in_workspace_state(workspace, &terminal_id);
+                                        }
+                                    }
                                 });
                             }
                         }
