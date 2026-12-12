@@ -591,6 +591,7 @@ mod state {
         pub browser_engine: String,
         pub browser_frame: Option<rune::Pixels>,
         pub browser_viewport_size: [f32; 2],
+        pub window_viewport_size: [f32; 2],
         pub collapsed_projects: Vec<String>,
         pub projects_sort_alpha: bool,
         pub composer_thread_mode: String,
@@ -805,6 +806,12 @@ mod state {
         pub shortcut_reset_focus_pending: bool,
         pub settings_restore_confirm: bool,
         pub settings_restore_focus_pending: bool,
+        pub feedback_open: bool,
+        pub feedback_category: Option<String>,
+        pub feedback_input: rune::TextEdit,
+        pub feedback_details_height: f32,
+        pub feedback_sending: bool,
+        pub feedback_focus_pending: bool,
         pub shortcuts_search_input: rune::TextEdit,
         pub sidebar_mode: String,
         pub dock_panes: Vec<String>,
@@ -939,6 +946,10 @@ mod state {
         pub needs_you: bool,
         pub needs_reason: String,
         pub turn_status: String,
+        pub session_status: String,
+        pub has_pending_approval: bool,
+        pub has_pending_user_input: bool,
+        pub has_thread_error: bool,
         pub time_display: String,
         pub provider: String,
         pub pinned: bool,
@@ -955,6 +966,7 @@ mod state {
         pub parent_thread_id: String,
         pub subagent_agent_id: String,
         pub env_mode: String,
+        pub interaction_mode: String,
         pub branch: String,
         pub worktree_path: String,
         pub working_directory: String,
@@ -1141,6 +1153,7 @@ mod state {
                 browser_engine: "ego-lite".into(),
                 browser_frame: None,
                 browser_viewport_size: [0.0, 0.0],
+                window_viewport_size: [0.0, 0.0],
                 collapsed_projects: Vec::new(),
                 projects_sort_alpha: false,
                 composer_thread_mode: "worktree".into(),
@@ -1352,6 +1365,12 @@ mod state {
                 shortcut_reset_focus_pending: false,
                 settings_restore_confirm: false,
                 settings_restore_focus_pending: false,
+                feedback_open: false,
+                feedback_category: None,
+                feedback_input: rune::TextEdit::default(),
+                feedback_details_height: 112.0,
+                feedback_sending: false,
+                feedback_focus_pending: false,
                 shortcuts_search_input: rune::TextEdit::default(),
                 sidebar_mode: "home".into(),
                 dock_panes: Vec::new(),
@@ -1917,6 +1936,14 @@ mod state {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
+                            session_status: r.get("session")
+                                .and_then(|se| se.get("status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            has_pending_approval: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false),
+                            has_pending_user_input: r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false),
+                            has_thread_error: r.get("error").map(|value| !value.is_null()).unwrap_or(false),
                             provider: r.get("session")
                                 .and_then(|se| se.get("providerName").or_else(|| se.get("provider_name")))
                                 .and_then(Value::as_str)
@@ -1937,6 +1964,7 @@ mod state {
                             parent_thread_id: r.get("parentThreadId").and_then(Value::as_str).unwrap_or("").to_string(),
                             subagent_agent_id: r.get("subagentAgentId").and_then(Value::as_str).unwrap_or("").to_string(),
                             env_mode: r.get("envMode").and_then(Value::as_str).unwrap_or("local").to_string(),
+                            interaction_mode: r.get("interactionMode").and_then(Value::as_str).unwrap_or("").to_string(),
                             branch: r.get("branch").and_then(Value::as_str).unwrap_or("").to_string(),
                             worktree_path: r.get("worktreePath").and_then(Value::as_str).unwrap_or("").to_string(),
                             working_directory: r.get("workingDirectory").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -3307,6 +3335,11 @@ fn windows_frame_root(root: El, symbol: rune::Color, maximized: bool, scale: f32
 }
 
 fn frame_root_for_platform(root: El, symbol: rune::Color, maximized: bool, scale: f32) -> El {
+    let root = root.chain_on_layout_tx(|s: &mut ShellState, [_, _, w, h], _tx: &mut rune::Tx| {
+        if (s.window_viewport_size[0] - w).abs() > 0.5 || (s.window_viewport_size[1] - h).abs() > 0.5 {
+            s.window_viewport_size = [w, h];
+        }
+    });
     if cfg!(target_os = "windows") {
         windows_frame_root(root, symbol, maximized, scale)
     } else {
@@ -13016,6 +13049,14 @@ fn sidebar_palette_actions() -> &'static [SidebarPaletteActionDef] {
             group: "quick",
         },
         SidebarPaletteActionDef {
+            id: "feedback",
+            label: "Feedback Synara",
+            description: "Send feedback or report an issue to the Synara team.",
+            keywords: &["feedback", "bug", "issue", "problem", "report", "support", "synara"],
+            shortcut_command: None,
+            group: "settings",
+        },
+        SidebarPaletteActionDef {
             id: "settings",
             label: "Settings",
             description: "Open app settings.",
@@ -13074,6 +13115,229 @@ fn sidebar_palette_shortcut_label(s: &ShellState, command: Option<&str>) -> Stri
     crate::keybindings::label_for_command(&s.keybindings, command, &|_| true)
         .or_else(|| crate::keybindings::label_for_command(&s.default_keybindings, command, &|_| true))
         .unwrap_or_default()
+}
+
+fn feedback_categories() -> &'static [(&'static str, &'static str, &'static str)] {
+    &[
+        ("bug", "Bug", "I ran into a bug"),
+        ("session", "Session", "I hit a session problem"),
+        ("ui", "UI", "Something looked wrong"),
+        ("performance", "Performance", "Synara felt slow"),
+        ("idea", "Idea", "I have an idea"),
+        ("other", "Other", "I have some feedback"),
+    ]
+}
+
+fn open_feedback_dialog(s: &mut ShellState) {
+    s.feedback_open = true;
+    s.feedback_category = None;
+    s.feedback_input = rune::TextEdit::default();
+    s.feedback_details_height = 112.0;
+    s.feedback_sending = false;
+    s.feedback_focus_pending = true;
+}
+
+fn close_feedback_dialog(s: &mut ShellState) {
+    if s.feedback_sending {
+        return;
+    }
+    s.feedback_open = false;
+    s.feedback_focus_pending = false;
+}
+
+fn cap_feedback_details(s: &mut ShellState) {
+    if s.feedback_input.text.encode_utf16().count() <= 5_000 {
+        return;
+    }
+    // Browser maxLength counts UTF-16 code units, so a surrogate pair consumes two.
+    let mut units = 0usize;
+    let capped: String = s
+        .feedback_input
+        .text
+        .chars()
+        .scan((), |_, ch| {
+            let len = ch.len_utf16();
+            if units + len <= 5_000 {
+                units += len;
+                Some(ch)
+            } else {
+                None
+            }
+        })
+        .collect();
+    s.feedback_input.amend_text(capped);
+}
+
+fn feedback_string(value: &str) -> serde_json::Value {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(trimmed)
+    }
+}
+
+fn feedback_model_value(model_selection: &serde_json::Value, key: &str) -> serde_json::Value {
+    model_selection
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(feedback_string)
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn build_feedback_diagnostics(s: &ShellState) -> serde_json::Value {
+    let thread = s
+        .selected_thread
+        .as_deref()
+        .and_then(|id| s.threads.iter().find(|thread| thread.id == id));
+    let project = thread.and_then(|thread| {
+        s.projects
+            .iter()
+            .find(|project| project.id == thread.project_id)
+    });
+    let model_selection = thread
+        .map(|thread| &thread.model_selection)
+        .unwrap_or(&serde_json::Value::Null);
+    let provider = feedback_model_value(model_selection, "provider");
+    let provider = if provider.is_null() {
+        thread
+            .map(|thread| feedback_string(&thread.provider))
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        provider
+    };
+    let turn_status = thread
+        .map(|thread| thread.turn_status.as_str())
+        .unwrap_or("");
+    let mut diagnostics = serde_json::json!({
+        "provider": provider,
+        "model": feedback_model_value(model_selection, "model"),
+        "projectKind": project.map(|project| feedback_string(&project.kind)).unwrap_or(serde_json::Value::Null),
+        "environmentMode": thread.map(|thread| feedback_string(&thread.env_mode)).unwrap_or(serde_json::Value::Null),
+        "runtimeMode": feedback_model_value(model_selection, "runtimeMode"),
+        "interactionMode": thread.map(|thread| feedback_string(&thread.interaction_mode)).unwrap_or(serde_json::Value::Null),
+        "sessionStatus": thread.map(|thread| feedback_string(&thread.session_status)).unwrap_or(serde_json::Value::Null),
+        "latestTurnState": feedback_string(turn_status),
+        "messageCount": s.messages.len(),
+        "activityCount": s.tools.len(),
+        "hasPendingApproval": thread.map(|thread| thread.has_pending_approval).unwrap_or(false),
+        "hasPendingUserInput": thread.map(|thread| thread.has_pending_user_input).unwrap_or(false),
+        "hasThreadError": thread.map(|thread| thread.has_thread_error).unwrap_or(false),
+        "appVersion": concat!(env!("CARGO_PKG_VERSION"), "+rune"),
+        "submittedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "userAgent": concat!("SynaraRune/", env!("CARGO_PKG_VERSION")),
+        "platform": std::env::consts::OS,
+        "language": "en-US",
+        "viewport": if s.window_viewport_size[0] > 0.0 && s.window_viewport_size[1] > 0.0 {
+            format!("{}x{}", s.window_viewport_size[0].round() as u32, s.window_viewport_size[1].round() as u32)
+        } else {
+            "unknown".to_string()
+        },
+    });
+    if diagnostics["runtimeMode"].is_null() {
+        diagnostics["runtimeMode"] = thread
+            .map(|thread| feedback_string(&thread.runtime_mode))
+            .unwrap_or(serde_json::Value::Null);
+    }
+    diagnostics
+}
+
+fn feedback_diagnostic_string(diagnostics: &serde_json::Value, key: &str) -> Option<String> {
+    diagnostics
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .filter(|value| !value.is_empty())
+}
+
+fn format_feedback_summary(category: Option<&str>, diagnostics: &serde_json::Value) -> String {
+    let category_row = category.and_then(|value| {
+        feedback_categories()
+            .iter()
+            .find(|(candidate, _, _)| *candidate == value)
+    });
+    let lead = category_row
+        .map(|(_, _, lead)| *lead)
+        .unwrap_or("I have some feedback");
+    let app_version = feedback_diagnostic_string(diagnostics, "appVersion").unwrap_or_default();
+    let provider = feedback_diagnostic_string(diagnostics, "provider");
+    let model = feedback_diagnostic_string(diagnostics, "model");
+    let usage_context = match (provider, model) {
+        (Some(provider), Some(model)) => format!(", using {provider} with {model}"),
+        (Some(provider), None) => format!(", using {provider}"),
+        _ => " outside an active chat".to_string(),
+    };
+    let mut flags = Vec::new();
+    if diagnostics["hasThreadError"].as_bool().unwrap_or(false) {
+        flags.push("the thread was in an error state");
+    }
+    if diagnostics["hasPendingApproval"].as_bool().unwrap_or(false) {
+        flags.push("an approval was pending");
+    }
+    if diagnostics["hasPendingUserInput"].as_bool().unwrap_or(false) {
+        flags.push("the agent was waiting for input");
+    }
+    let at_submission = if flags.is_empty() {
+        "nothing pending.".to_string()
+    } else {
+        format!("{}.", flags.join(", "))
+    };
+    let message_count = diagnostics["messageCount"].as_i64().unwrap_or(0);
+    let activity_count = diagnostics["activityCount"].as_i64().unwrap_or(0);
+    let platform = feedback_diagnostic_string(diagnostics, "platform").unwrap_or_default();
+    let viewport = feedback_diagnostic_string(diagnostics, "viewport").unwrap_or_default();
+    let rows: Vec<(&str, Option<String>)> = vec![
+        ("Report type", category_row.map(|(_, label, _)| (*label).to_string()).or_else(|| Some("Unspecified".to_string()))),
+        ("App version", feedback_diagnostic_string(diagnostics, "appVersion")),
+        ("Provider", feedback_diagnostic_string(diagnostics, "provider")),
+        ("Model", feedback_diagnostic_string(diagnostics, "model")),
+        ("Project kind", feedback_diagnostic_string(diagnostics, "projectKind")),
+        ("Environment mode", feedback_diagnostic_string(diagnostics, "environmentMode")),
+        ("Runtime mode", feedback_diagnostic_string(diagnostics, "runtimeMode")),
+        ("Interaction mode", feedback_diagnostic_string(diagnostics, "interactionMode")),
+        ("Session status", feedback_diagnostic_string(diagnostics, "sessionStatus")),
+        ("Latest turn state", feedback_diagnostic_string(diagnostics, "latestTurnState")),
+        ("Thread size", Some(format!("{message_count} messages, {activity_count} activities"))),
+        ("At submission", Some(at_submission)),
+        ("Platform", Some(format!("{platform}, viewport {viewport}"))),
+        ("Language", feedback_diagnostic_string(diagnostics, "language")),
+        ("User agent", feedback_diagnostic_string(diagnostics, "userAgent")),
+        ("Submitted at", feedback_diagnostic_string(diagnostics, "submittedAt")),
+    ];
+    let mut lines = vec![format!("{lead} in Synara {app_version}{usage_context}."), String::new()];
+    for (label, value) in rows {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            lines.push(format!("{label}: {value}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn build_feedback_submission(s: &ShellState) -> Option<serde_json::Value> {
+    let details = s.feedback_input.text.trim();
+    if details.is_empty() {
+        return None;
+    }
+    let category = s.feedback_category.clone();
+    let diagnostics = build_feedback_diagnostics(s);
+    let summary = format_feedback_summary(category.as_deref(), &diagnostics);
+    Some(serde_json::json!({
+        "category": category,
+        "details": details,
+        "summary": summary,
+        "diagnostics": diagnostics,
+    }))
+}
+
+fn submit_feedback_dialog(s: &mut ShellState) {
+    if s.feedback_sending {
+        return;
+    }
+    let Some(submission) = build_feedback_submission(s) else {
+        return;
+    };
+    s.feedback_sending = true;
+    crate::commands::send(crate::commands::ShellCommand::SubmitFeedback(submission));
 }
 
 fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
@@ -13427,6 +13691,9 @@ fn activate_sidebar_palette_target_inner(
             }
             "add-project" => {
                 crate::commands::send(crate::commands::ShellCommand::OpenProjectDialog);
+            }
+            "feedback" => {
+                open_feedback_dialog(s);
             }
             "settings" => {
                 s.surface = "settings".into();
@@ -15286,6 +15553,212 @@ fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
         .into()
 }
 
+fn feedback_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    if !s.feedback_open {
+        return el().key("feedback-none").w(0.0).h(0.0).into();
+    }
+    let dark = s.ui_dark_theme();
+    let details_empty = s.feedback_input.text.trim().is_empty();
+    let can_submit = !details_empty && !s.feedback_sending;
+    let sending = s.feedback_sending;
+    let close_label = if sending { "Close unavailable while sending" } else { "Close feedback" };
+
+    let mut categories = row().key("feedback-categories")
+        .label("Feedback category")
+        .w_full()
+        .gap(6.0)
+        .items_center();
+    for &(value, label, _) in feedback_categories() {
+        let selected = s.feedback_category.as_deref() == Some(value);
+        let pill_text_color = if selected { k.c.text_base } else { k.c.text_muted };
+        categories = categories.child(
+            el().key(format!("feedback-category-{value}"))
+                .role("button")
+                .label(format!("{}{label}", if selected { "Remove category " } else { "Choose category " }))
+                .focusable(true)
+                .press_on_return()
+                .tab_always(true)
+                .checked(selected)
+                .px(12.0)
+                .py(5.0)
+                .radius(999.0)
+                .border(1.0, if selected { k.c.border_strong } else { k.c.border_base })
+                .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                .disabled(sending)
+                .opacity(if sending { 0.45 } else { 1.0 })
+                .child(
+                    row().key(format!("feedback-category-{value}-inner"))
+                        .gap(5.0)
+                        .items_center()
+                        .child(text(if selected { "−" } else { "+" }).font(type_::LABEL).color(pill_text_color))
+                        .child(text(label).font(type_::LABEL).color(pill_text_color)),
+                )
+                .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                    if s.feedback_sending {
+                        return;
+                    }
+                    if s.feedback_category.as_deref() == Some(value) {
+                        s.feedback_category = None;
+                    } else {
+                        s.feedback_category = Some(value.to_string());
+                    }
+                    // upstream prevents the mouse-down default so the caret stays in the
+                    // details textarea; Rune focuses the pill first, so pointer activations
+                    // immediately return focus here. Keyboard activation keeps its focus.
+                    if tx.press_point().is_some() {
+                        tx.focus("feedback-details-input", false);
+                    }
+                }),
+        );
+    }
+
+    let details_input = rune::text_input(&s.feedback_input, type_::LABEL)
+        .key("feedback-details-input")
+        .w_full()
+        .h(s.feedback_details_height)
+        .label("Feedback details")
+        .placeholder("Share details (required)", k.c.text_faint)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+        .disabled(sending)
+        .on_edit(|s: &mut ShellState| &mut s.feedback_input)
+        .on_input_change(|s: &mut ShellState, _tx: &mut rune::Tx| {
+            cap_feedback_details(s);
+        })
+        .on_input_key(|s: &mut ShellState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+            if ev.key == rune::Key::Escape {
+                close_feedback_dialog(s);
+                return true;
+            }
+            false
+        });
+
+    let submit_label = if sending { "Sending…" } else { "Submit" };
+    let close_button: El = if sending {
+        el().key("feedback-close-hidden").w(0.0).h(0.0)
+    } else {
+        el().key("feedback-close")
+            .role("button")
+            .label(close_label)
+            .focusable(true)
+            .press_on_return()
+            .tab_always(true)
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .items_center()
+            .justify_center()
+            .child(text("×").font(rune::TextStyle::new(17.0, 400.0)).color(k.c.text_muted))
+            .on_press(|s: &mut ShellState| close_feedback_dialog(s))
+    };
+    let submit_content: El = if sending {
+        row().key("feedback-submit-content")
+            .gap(6.0)
+            .items_center()
+            .child(motion::spin_stepped(
+                rune::icon(&crate::central_icons::CI_LOADING_CIRCLE, 12.0)
+                    .color(crate::theme::c("#ffffff")),
+            ))
+            .child(text(submit_label).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+            .into()
+    } else {
+        text(submit_label).font(type_::LABEL).color(crate::theme::c("#ffffff")).into()
+    };
+    let card = motion::dialog_pop_motion(
+        col().key("feedback-card")
+            .w(576.0)
+            .radius(16.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(24.0)
+            .py(20.0)
+            .gap(14.0),
+    )
+        .modal(true, |s: &mut ShellState| close_feedback_dialog(s))
+        .child(
+            row().key("feedback-header")
+                .w_full()
+                .items_center()
+                .child(
+                    text("Share feedback".to_string())
+                        .font(rune::TextStyle::new(20.0, 500.0))
+                        .color(k.c.text_base),
+                )
+                .child(el().key("feedback-header-spacer").grow(1.0))
+                .child(close_button),
+        )
+        .child(categories)
+        .child(
+            el().key("feedback-details-shell")
+                .w_full()
+                .radius(10.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_02)
+                .px(10.0)
+                .py(8.0)
+                .on_layout_tx(|s: &mut ShellState, _rect, tx: &mut rune::Tx| {
+                    if s.feedback_focus_pending {
+                        s.feedback_focus_pending = false;
+                        tx.focus_when_shown("feedback-details-input", false);
+                    }
+                })
+                .child(details_input)
+                .child(
+                    el().key("feedback-details-resize")
+                        .pin(None, None, Some(0.0), Some(0.0))
+                        .size(16.0, 16.0)
+                        .cursor(rune::Cursor::ResizeNwse)
+                        .on_drag(|s: &mut ShellState, drag: &mut rune::Drag, _tx| {
+                            if drag.phase == rune::Phase::Down {
+                                drag.data = s.feedback_details_height;
+                            }
+                            let start = if drag.phase == rune::Phase::Down {
+                                s.feedback_details_height
+                            } else {
+                                drag.data
+                            };
+                            s.feedback_details_height = (start + drag.dy).clamp(64.0, 360.0);
+                        }),
+                ),
+        )
+        .child(
+            text("Diagnostics include app version, OS, provider/model, modes, and session state — never prompts, messages, paths, or logs.".to_string())
+                .font(type_::LABEL)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            el().key("feedback-submit")
+                .role("button")
+                .label(submit_label)
+                .focusable(can_submit)
+                .press_on_return()
+                .tab_always(true)
+                .w_full()
+                .h(36.0)
+                .radius(8.0)
+                .fill(k.c.text_accent)
+                .items_center()
+                .justify_center()
+                .disabled(!can_submit)
+                .opacity(if can_submit { 1.0 } else { 0.45 })
+                .child(submit_content)
+                .on_press(|s: &mut ShellState| submit_feedback_dialog(s)),
+        );
+
+    let x = ((win_w - 576.0) * 0.5).max(16.0);
+    let y = ((win_h - 430.0) * 0.32).max(40.0);
+    el().key("feedback-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .child(
+            el().key("feedback-pos")
+                .pin(Some(x), Some(y), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn shortcut_reset_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     if !s.shortcut_reset_all_confirm {
         return el().key("shortcut-reset-none").w(0.0).h(0.0).into();
@@ -15756,9 +16229,6 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
         overlays.push(composer::slash_overlay(s, &th, &k));
     }
-    if !s.toasts.is_empty() {
-        overlays.push(toast_overlay(s, &k));
-    }
     if s.more_menu_open {
         overlays.push(more_menu_overlay(s, &k));
     }
@@ -15795,6 +16265,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.settings_restore_confirm {
         overlays.push(settings_restore_overlay(s, &k, win_w, win_h));
     }
+    if s.feedback_open {
+        overlays.push(feedback_dialog_overlay(s, &k, win_w, win_h));
+    }
     if s.shortcut_reset_all_confirm {
         overlays.push(shortcut_reset_overlay(s, &k, win_w, win_h));
     }
@@ -15824,6 +16297,10 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.sidebar_palette_open {
         overlays.push(sidebar_palette_overlay(s, &k, win_w, win_h));
+    }
+    // upstream toast viewport z-index is intentionally above dialogs/menus.
+    if !s.toasts.is_empty() {
+        overlays.push(toast_overlay(s, &k));
     }
     let base = app_shell(s, &k, win_w, win_h, cx.env().scale, caption_trailing);
     return frame_root_for_platform(rune_kit::root(base, overlays), k.c.text_base, window_maximized, cx.env().scale);
@@ -17612,6 +18089,193 @@ mod sidebar_palette_tests {
         assert!(!s.sidebar_palette_open);
         assert_eq!(s.theme_mode, "light");
         assert!(!s.dark_theme);
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_action_is_a_settings_palette_action() {
+        let s = crate::state::ShellState::default();
+        let rows = sidebar_palette_rows(&s);
+        let settings_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.group == "Settings")
+            .map(|row| row.title.clone())
+            .collect();
+        assert_eq!(settings_rows, vec!["Feedback Synara", "Settings", "Usage settings"]);
+
+        let mut s = crate::state::ShellState::default();
+        s.sidebar_palette_input = rune::TextEdit::new("report issue");
+        let rows = sidebar_palette_rows(&s);
+        let feedback = rows
+            .iter()
+            .find(|row| matches!(&row.target, SidebarPaletteTarget::Action(action) if *action == "feedback"))
+            .expect("feedback action row");
+        assert_eq!(feedback.title, "Feedback Synara");
+    }
+
+    #[test]
+    fn feedback_activation_opens_a_fresh_dialog() {
+        let mut s = crate::state::ShellState::default();
+        s.sidebar_palette_open = true;
+        s.feedback_category = Some("bug".into());
+        s.feedback_input = rune::TextEdit::new("old details");
+        activate_sidebar_palette_target_inner(&mut s, SidebarPaletteTarget::Action("feedback"), false);
+        assert!(!s.sidebar_palette_open);
+        assert!(s.feedback_open);
+        assert_eq!(s.feedback_category, None);
+        assert!(s.feedback_input.text.is_empty());
+        assert!(s.feedback_focus_pending);
+    }
+
+    #[test]
+    fn feedback_details_are_capped_at_upstream_limit() {
+        let mut s = crate::state::ShellState::default();
+        s.feedback_input = rune::TextEdit::new(&"x".repeat(5_010));
+        cap_feedback_details(&mut s);
+        assert_eq!(s.feedback_input.text.encode_utf16().count(), 5_000);
+
+        s.feedback_input = rune::TextEdit::new(&"🙂".repeat(2_501));
+        cap_feedback_details(&mut s);
+        assert_eq!(s.feedback_input.text.chars().count(), 2_500);
+        assert_eq!(s.feedback_input.text.encode_utf16().count(), 5_000);
+    }
+
+    #[test]
+    fn feedback_submission_uses_upstream_shape_and_privacy_safe_diagnostics() {
+        let mut s = crate::state::ShellState::default();
+        s.selected_thread = Some("thread-private-id".into());
+        s.projects.push(state::ProjectRow {
+            id: "project-private".into(),
+            name: "Secret project".into(),
+            root: "C:/secret/path".into(),
+            kind: "project".into(),
+            ..Default::default()
+        });
+        s.threads.push(state::ThreadRow {
+            id: "thread-private-id".into(),
+            title: "Secret thread".into(),
+            project_id: "project-private".into(),
+            provider: "codex".into(),
+            turn_status: "error".into(),
+            has_pending_approval: true,
+            has_thread_error: true,
+            model_selection: serde_json::json!({"provider":"codex","model":"gpt-test","runtimeMode":"full-access"}),
+            ..Default::default()
+        });
+        s.messages.push(state::MessageRow {
+            role: "user".into(),
+            body: "secret prompt".into(),
+            created_at: "now".into(),
+        });
+        s.feedback_category = Some("session".into());
+        s.feedback_input = rune::TextEdit::new("  The session disconnected twice.  ");
+
+        let submission = build_feedback_submission(&s).expect("valid submission");
+        assert_eq!(submission["category"], "session");
+        assert_eq!(submission["details"], "The session disconnected twice.");
+        assert!(submission["summary"].as_str().unwrap().contains("I hit a session problem"));
+        assert!(submission["summary"].as_str().unwrap().contains("Provider: codex"));
+        assert!(submission["summary"].as_str().unwrap().contains("the thread was in an error state"));
+        assert_eq!(submission["diagnostics"]["messageCount"], 1);
+        assert_eq!(submission["diagnostics"]["hasPendingApproval"], true);
+        assert_eq!(submission["diagnostics"]["hasThreadError"], true);
+
+        let serialized = submission.to_string();
+        assert!(!serialized.contains("Secret project"));
+        assert!(!serialized.contains("Secret thread"));
+        assert!(!serialized.contains("C:/secret/path"));
+        assert!(!serialized.contains("secret prompt"));
+        assert!(!serialized.contains("thread-private-id"));
+        assert!(!serialized.contains("project-private"));
+    }
+
+    #[test]
+    fn feedback_dialog_renders_categories_details_and_submit() {
+        let mut s = crate::state::ShellState::default();
+        open_feedback_dialog(&mut s);
+        s.feedback_input = rune::TextEdit::new("A useful detail");
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented("feedback-overlay").is_some());
+        assert!(rt.presented("feedback-card").is_some());
+        assert!(rt.presented("feedback-category-bug").is_some());
+        assert!(rt.presented("feedback-category-other").is_some());
+        assert!(rt.presented("feedback-details-input").is_some());
+        assert!(rt.presented("feedback-submit").is_some());
+        assert!(rt.state.window_viewport_size[0] > 0.0);
+        assert!(rt.state.window_viewport_size[1] > 0.0);
+    }
+
+    #[test]
+    fn pointer_category_toggle_returns_focus_to_details() {
+        let mut s = crate::state::ShellState::default();
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        open_feedback_dialog(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.state.feedback_input.focused);
+        let (x, y) = rt.find("feedback-category-bug").expect("bug category position");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.032);
+        assert_eq!(rt.state.feedback_category.as_deref(), Some("bug"));
+        assert!(rt.state.feedback_input.focused);
+    }
+
+    #[test]
+    fn feedback_click_outside_dismisses_unless_sending() {
+        let mut s = crate::state::ShellState::default();
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        open_feedback_dialog(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        rt.pointer_down(4.0, 4.0);
+        rt.pointer_up(4.0, 4.0);
+        rt.frame(0.032);
+        assert!(!rt.state.feedback_open);
+
+        open_feedback_dialog(&mut rt.state);
+        rt.state.feedback_sending = true;
+        rt.frame(0.048);
+        rt.pointer_down(4.0, 4.0);
+        rt.pointer_up(4.0, 4.0);
+        rt.frame(0.064);
+        assert!(rt.state.feedback_open);
+    }
+
+    #[test]
+    fn sending_feedback_hides_close_and_renders_spinner_content() {
+        let mut s = crate::state::ShellState::default();
+        s.tour_step = -1;
+        s.onboarding_step = -1;
+        open_feedback_dialog(&mut s);
+        s.feedback_input = rune::TextEdit::new("A useful detail");
+        s.feedback_sending = true;
+        let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.presented("feedback-close").is_none());
+        assert!(rt.presented("feedback-submit-content").is_some());
+        assert!(rt.presented("feedback-submit").is_some());
+    }
+
+    #[test]
+    fn empty_feedback_details_do_not_submit() {
+        let mut s = crate::state::ShellState::default();
+        s.feedback_input = rune::TextEdit::new("   ");
+        assert!(build_feedback_submission(&s).is_none());
+        submit_feedback_dialog(&mut s);
+        assert!(!s.feedback_sending);
     }
 }
 
@@ -19770,6 +20434,14 @@ fn main() {
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        if s.feedback_open {
+            let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
+            if ev.key == rune::Key::Escape && bare && !ev.mods.shift {
+                close_feedback_dialog(s);
+                return true;
+            }
+            return false;
+        }
         if s.settings_restore_confirm {
             let bare = !ev.mods.logo && !ev.mods.ctrl && !ev.mods.alt;
             if ev.key == rune::Key::Escape && bare && !ev.mods.shift {

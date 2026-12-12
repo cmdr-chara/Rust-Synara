@@ -68,6 +68,7 @@ pub enum ShellCommand {
     CreateProjectAtPath(String),
     OpenPathInEditor(String),
     OpenKeybindingsFile(String),
+    SubmitFeedback(Value),
 
     CanvasList,
     CanvasGet(String),
@@ -1025,6 +1026,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
     let _ = CMD_TX.set(tx);
     std::thread::spawn(move || {
         for cmd in rx {
+            if let ShellCommand::SubmitFeedback(submission) = cmd {
+                submit_feedback(&handle, submission);
+                continue;
+            }
             let Some(client) = shared_client() else {
                 continue;
             };
@@ -1086,6 +1091,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CreateProjectAtPath(path) => create_project_at_path(&client, &handle, path),
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
                 ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
+                ShellCommand::SubmitFeedback(submission) => submit_feedback(&handle, submission),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -2822,6 +2828,58 @@ fn open_keybindings_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, t
         match result {
             Ok(()) => s.keybindings_file_error.clear(),
             Err(error) => s.keybindings_file_error = error,
+        }
+    });
+}
+
+fn submit_feedback(handle: &AppHandle<ShellState>, submission: Value) {
+    let endpoint = std::env::var("SYNARA_FEEDBACK_ENDPOINT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "https://www.trysynara.com/api/feedback".to_string());
+    let result = ureq::post(&endpoint)
+        .set("x-synara-feedback", "1")
+        .timeout(Duration::from_secs(20))
+        .send_json(submission);
+    handle.update(move |s, _tx| {
+        s.feedback_sending = false;
+        match result {
+            Ok(_) => {
+                s.feedback_open = false;
+                s.feedback_focus_pending = false;
+                s.feedback_category = None;
+                s.feedback_input = rune::TextEdit::default();
+                s.toasts.push(crate::state::ToastRow {
+                    id: s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1,
+                    title: "Feedback sent".into(),
+                    body: "Thanks for helping make Synara better.".into(),
+                    provider_actions: false,
+                    ..Default::default()
+                });
+            }
+            Err(error) => {
+                let body = match error {
+                    ureq::Error::Status(status, response) => response
+                        .into_json::<Value>()
+                        .ok()
+                        .and_then(|payload| {
+                            payload
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or_else(|| format!("Feedback could not be sent ({status}).")),
+                    ureq::Error::Transport(transport) => {
+                        if transport.message().map(|message| message.contains("timed out")).unwrap_or(false) {
+                            "Feedback delivery timed out. Please try again.".to_string()
+                        } else {
+                            "Could not send feedback. Check your connection and try again.".to_string()
+                        }
+                    }
+                };
+                push_error_toast(s, "Could not send feedback", &body);
+            }
         }
     });
 }
