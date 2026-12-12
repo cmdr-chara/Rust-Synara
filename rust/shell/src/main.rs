@@ -1754,7 +1754,7 @@ fn provider_glyph(provider: &str) -> &'static rune::Icon {
     }
 }
 
-fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize) -> El {
+fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool) -> El {
     // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
     // leading glyph gutter, truncate-fade title, then the trailing cluster:
     // status slot (w-[15px]) with a 7px accent dot for a completed unread
@@ -1775,10 +1775,15 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .items_center()
             .radius(8.0)
             .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
-            .child(
+            .child(if terminal_entry {
+                rune::icon(&rune_theme_opencode::icons::TERMINAL, 12.0)
+                    .color(k.c.text_muted)
+                    .into()
+            } else {
                 rune::icon(provider_glyph(&t.provider), 12.0)
-                    .color(k.c.text_muted),
-            )
+                    .color(k.c.text_muted)
+                    .into()
+            })
             .child(
                 el().key(format!("tt-{}", t.id)).min_w(0.0).shrink().child(
                     text(t.title.clone())
@@ -1891,7 +1896,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
             sub = sub.child(
                 el().key(format!("space-thread-pad-{tid}"))
                     .pl(14.0)
-                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density)),
+                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal")),
             );
             let _ = pid.clone();
         }
@@ -2181,7 +2186,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     row().key(format!("pnest-{}", t.id))
                         .w_full()
                         .pl(18.0)
-                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density)),
+                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal")),
                 );
             }
         }
@@ -2216,7 +2221,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .find(|p| p.id == t.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density));
+            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal"));
         }
     }
     let chats_open = s.sidebar_chats_open;
@@ -2275,7 +2280,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             kbd_index += 1;
-            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density));
+            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal"));
         }
     }
     let sidebar_border = crate::theme::c(if s.ui_dark_theme() { "#2a2a2a" } else { "#e0e0e0" });
@@ -13363,6 +13368,37 @@ mod terminal_workspace_state_tests {
         assert!(json.get("workspaceLayout").is_some());
         assert!(json.get("activeTerminalId").is_some());
     }
+
+    #[test]
+    fn terminal_shortcut_prefers_the_selected_thread_project() {
+        let mut s = state::ShellState::default();
+        s.projects.push(state::ProjectRow {
+            id: "first".into(),
+            ..Default::default()
+        });
+        s.projects.push(state::ProjectRow {
+            id: "current".into(),
+            ..Default::default()
+        });
+        s.threads.push(state::ThreadRow {
+            id: "thread".into(),
+            project_id: "current".into(),
+            ..Default::default()
+        });
+        s.selected_thread = Some("thread".into());
+        assert_eq!(terminal_thread_target_project(&s).as_deref(), Some("current"));
+        s.selected_thread = None;
+        assert_eq!(terminal_thread_target_project(&s).as_deref(), Some("first"));
+    }
+}
+
+fn terminal_thread_target_project(s: &ShellState) -> Option<String> {
+    s.selected_thread
+        .as_deref()
+        .and_then(|selected| s.threads.iter().find(|thread| thread.id == selected))
+        .map(|thread| thread.project_id.clone())
+        .filter(|project_id| s.projects.iter().any(|project| &project.id == project_id))
+        .or_else(|| s.projects.first().map(|project| project.id.clone()))
 }
 
 fn toggle_dock_pane(s: &mut ShellState, pane: &str) {
@@ -14978,6 +15014,28 @@ fn main() {
             }
             if primary_chord('s', false, true) {
                 toggle_dock_pane(s, "sidechat");
+                return true;
+            }
+            if primary_chord('t', true, false) {
+                if let Some(project_id) = terminal_thread_target_project(s) {
+                    s.surface = "chat".into();
+                    crate::commands::send(crate::commands::ShellCommand::NewTerminalThread(project_id));
+                }
+                return true;
+            }
+            if primary_chord('k', false, false) {
+                s.sidebar_hidden = false;
+                s.sidebar_search_open = true;
+                tx.focus("sidebar-search-input", true);
+                return true;
+            }
+            if primary_chord('u', false, true) {
+                s.surface = "inbox".into();
+                crate::commands::send(crate::commands::ShellCommand::FetchRecap);
+                return true;
+            }
+            if primary_chord('n', false, true) {
+                crate::commands::send(crate::commands::ShellCommand::NewThread);
                 return true;
             }
         }
