@@ -824,19 +824,91 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 fn start_sidebar_palette_search_watcher(handle: AppHandle<ShellState>) {
     std::thread::spawn(move || {
         let mut in_flight_or_completed_query = String::new();
+        let mut browse_in_flight_or_completed_query = String::new();
         loop {
             std::thread::sleep(Duration::from_millis(180));
             let (tx, rx) = channel();
             handle.update(move |s, _tx| {
+                let cwd = s
+                    .selected_thread
+                    .as_ref()
+                    .and_then(|thread_id| {
+                        s.threads
+                            .iter()
+                            .find(|thread| thread.id == *thread_id)
+                            .and_then(|thread| {
+                                s.projects
+                                    .iter()
+                                    .find(|project| project.id == thread.project_id)
+                                    .map(|project| project.root.clone())
+                            })
+                    })
+                    .or_else(|| s.projects.first().map(|project| project.root.clone()));
                 let _ = tx.send((
                     s.sidebar_palette_open,
                     s.sidebar_palette_input.text.trim().to_string(),
                     s.sidebar_palette_server_query.clone(),
+                    s.sidebar_palette_browse_query.clone(),
+                    cwd,
                 ));
             });
-            let Ok((open, query, server_query)) = rx.recv() else {
+            let Ok((open, query, server_query, browse_server_query, browse_cwd)) = rx.recv() else {
                 continue;
             };
+            let browsing = open
+                && !query.is_empty()
+                && crate::sidebar_palette_is_browse_query(&query);
+            if browsing {
+                if query == browse_in_flight_or_completed_query && query == browse_server_query {
+                    continue;
+                }
+                browse_in_flight_or_completed_query = query.clone();
+                let Some(client) = shared_client() else {
+                    continue;
+                };
+                let mut payload = json!({ "partialPath": query });
+                if let Some(cwd) = browse_cwd {
+                    payload["cwd"] = Value::String(cwd);
+                }
+                let result = client.call_result("filesystem.browse", payload);
+                handle.update(move |s, _tx| {
+                    if !s.sidebar_palette_open || s.sidebar_palette_input.text.trim() != query {
+                        return;
+                    }
+                    s.sidebar_palette_browse_query = query.clone();
+                    s.sidebar_palette_browse_entries.clear();
+                    if let Ok(Some(value)) = result {
+                        s.sidebar_palette_browse_parent = value
+                            .get("parentPath")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+                            for entry in entries {
+                                let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                let Some(full_path) = entry.get("fullPath").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                s.sidebar_palette_browse_entries.push((
+                                    name.to_string(),
+                                    full_path.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                });
+                continue;
+            }
+            browse_in_flight_or_completed_query.clear();
+            if !browse_server_query.is_empty() {
+                handle.update(|s, _tx| {
+                    s.sidebar_palette_browse_query.clear();
+                    s.sidebar_palette_browse_parent.clear();
+                    s.sidebar_palette_browse_entries.clear();
+                });
+            }
             if !open || query.chars().count() < 2 {
                 in_flight_or_completed_query.clear();
                 if !server_query.is_empty() {

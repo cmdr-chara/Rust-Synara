@@ -395,6 +395,9 @@ mod state {
         pub sidebar_palette_selected: usize,
         pub sidebar_palette_server_query: String,
         pub sidebar_palette_server_matches: std::collections::HashMap<String, (String, i64)>,
+        pub sidebar_palette_browse_query: String,
+        pub sidebar_palette_browse_parent: String,
+        pub sidebar_palette_browse_entries: Vec<(String, String)>,
         pub billing_status: String,
         pub billing_available: bool,
         pub billing_access: String,
@@ -868,6 +871,9 @@ mod state {
                 sidebar_palette_selected: 0,
                 sidebar_palette_server_query: String::new(),
                 sidebar_palette_server_matches: std::collections::HashMap::new(),
+                sidebar_palette_browse_query: String::new(),
+                sidebar_palette_browse_parent: String::new(),
+                sidebar_palette_browse_entries: Vec::new(),
                 billing_status: String::new(),
                 billing_available: false,
                 billing_access: "none".into(),
@@ -11262,8 +11268,91 @@ fn runtime_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+pub(crate) fn sidebar_palette_is_browse_query(value: &str) -> bool {
+    let value = value.trim_start();
+    let windows_drive = value.len() >= 3
+        && value.as_bytes()[0].is_ascii_alphabetic()
+        && value.as_bytes()[1] == b':'
+        && matches!(value.as_bytes()[2], b'/' | b'\\');
+    let windows_unc = value.starts_with("\\\\");
+    value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with(".\\")
+        || value.starts_with("..\\")
+        || value.starts_with('/')
+        || value.starts_with("~/")
+        || (cfg!(target_os = "windows") && (value.starts_with("~\\") || windows_drive || windows_unc))
+}
+
+fn palette_preferred_separator(value: &str) -> char {
+    if value.starts_with('/') && !value.contains('\\') {
+        '/'
+    } else {
+        '\\'
+    }
+}
+
+fn palette_last_separator(value: &str) -> Option<usize> {
+    value
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| *ch == '/' || *ch == '\\')
+        .map(|(index, _)| index)
+}
+
+fn palette_has_trailing_separator(value: &str) -> bool {
+    value.ends_with('/') || value.ends_with('\\')
+}
+
+fn palette_trim_trailing_separators(value: &str) -> String {
+    let trimmed = value.trim_end_matches(['/', '\\']);
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return format!("{trimmed}\\");
+    }
+    if trimmed.is_empty() {
+        value.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sidebar_palette_browse_leaf(value: &str) -> String {
+    if palette_has_trailing_separator(value) {
+        return String::new();
+    }
+    match palette_last_separator(value) {
+        Some(index) => value[index + 1..].to_string(),
+        None => value.to_string(),
+    }
+}
+
+fn sidebar_palette_browse_parent(value: &str) -> Option<String> {
+    let trimmed = palette_trim_trailing_separators(value.trim());
+    if trimmed == "/" || trimmed == "\\" || (trimmed.len() == 3 && trimmed.as_bytes()[1] == b':') {
+        return None;
+    }
+    let index = palette_last_separator(&trimmed)?;
+    if index == 2 && trimmed.as_bytes()[1] == b':' {
+        return Some(format!("{}\\", &trimmed[..2]));
+    }
+    if index == 0 {
+        return Some(trimmed[..1].to_string());
+    }
+    Some(trimmed[..=index].to_string())
+}
+
+fn sidebar_palette_can_browse_up(value: &str) -> bool {
+    palette_has_trailing_separator(value.trim()) && sidebar_palette_browse_parent(value.trim()).is_some()
+}
+
+fn sidebar_palette_normalize_project_path(value: &str) -> String {
+    palette_trim_trailing_separators(value.trim())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarPaletteTarget {
+    BrowseUp,
+    Folder(String),
     Action(&'static str),
     Thread(String),
     Project(String),
@@ -11353,8 +11442,34 @@ fn sidebar_palette_actions() -> Vec<(&'static str, &'static str, &'static str, &
 }
 
 fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
+    let raw_query = s.sidebar_palette_input.text.trim();
     let query = palette_normalize(&s.sidebar_palette_input.text);
     let mut rows = Vec::new();
+    if !raw_query.is_empty() && sidebar_palette_is_browse_query(raw_query) {
+        if sidebar_palette_can_browse_up(raw_query) {
+            rows.push(SidebarPaletteRow {
+                target: SidebarPaletteTarget::BrowseUp,
+                group: "Folders",
+                title: "..".into(),
+                meta: String::new(),
+                snippet: None,
+                score: 1_000,
+                recency: String::new(),
+            });
+        }
+        for (name, full_path) in s.sidebar_palette_browse_entries.iter().take(12) {
+            rows.push(SidebarPaletteRow {
+                target: SidebarPaletteTarget::Folder(full_path.clone()),
+                group: "Folders",
+                title: name.clone(),
+                meta: String::new(),
+                snippet: None,
+                score: 100,
+                recency: String::new(),
+            });
+        }
+        return rows;
+    }
     let mut thread_candidates = Vec::new();
     for thread in s.threads.iter().filter(|thread| thread_sidebar_visible(thread)) {
         let project_name = s
@@ -11518,6 +11633,9 @@ fn close_sidebar_palette(s: &mut ShellState) {
     s.sidebar_palette_selected = 0;
     s.sidebar_palette_server_query.clear();
     s.sidebar_palette_server_matches.clear();
+    s.sidebar_palette_browse_query.clear();
+    s.sidebar_palette_browse_parent.clear();
+    s.sidebar_palette_browse_entries.clear();
 }
 
 fn open_sidebar_palette(s: &mut ShellState) {
@@ -11527,11 +11645,69 @@ fn open_sidebar_palette(s: &mut ShellState) {
     s.sidebar_palette_selected = 0;
     s.sidebar_palette_server_query.clear();
     s.sidebar_palette_server_matches.clear();
+    s.sidebar_palette_browse_query.clear();
+    s.sidebar_palette_browse_parent.clear();
+    s.sidebar_palette_browse_entries.clear();
+}
+
+fn sidebar_palette_expand_home(value: &str) -> String {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    if home.is_empty() {
+        return value.to_string();
+    }
+    if value == "~" {
+        return home;
+    }
+    if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
+        return std::path::Path::new(&home).join(rest).to_string_lossy().to_string();
+    }
+    value.to_string()
+}
+
+fn submit_sidebar_palette_browse_project(s: &mut ShellState) {
+    let rows = sidebar_palette_rows(s);
+    let highlighted = rows.get(s.sidebar_palette_selected.min(rows.len().saturating_sub(1)));
+    let path = match highlighted.map(|row| &row.target) {
+        Some(SidebarPaletteTarget::Folder(path)) => sidebar_palette_normalize_project_path(path),
+        _ => sidebar_palette_expand_home(&sidebar_palette_normalize_project_path(
+            &s.sidebar_palette_input.text,
+        )),
+    };
+    if path.is_empty() || sidebar_palette_is_browse_query(&path) && !std::path::Path::new(&path).is_absolute() && !path.starts_with('~') {
+        return;
+    }
+    if !std::path::Path::new(&path).exists() {
+        let _ = std::fs::create_dir(&path);
+    }
+    close_sidebar_palette(s);
+    crate::commands::send(crate::commands::ShellCommand::CreateProjectAtPath(path));
 }
 
 fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTarget) {
+    match target {
+        SidebarPaletteTarget::BrowseUp => {
+            if let Some(parent) = sidebar_palette_browse_parent(&s.sidebar_palette_input.text) {
+                s.sidebar_palette_input = rune::TextEdit::new(&parent);
+                s.sidebar_palette_selected = 0;
+            }
+            return;
+        }
+        SidebarPaletteTarget::Folder(path) => {
+            let separator = palette_preferred_separator(&path);
+            s.sidebar_palette_input = rune::TextEdit::new(&format!(
+                "{}{separator}",
+                sidebar_palette_normalize_project_path(&path)
+            ));
+            s.sidebar_palette_selected = 0;
+            return;
+        }
+        _ => {}
+    }
     close_sidebar_palette(s);
     match target {
+        SidebarPaletteTarget::BrowseUp | SidebarPaletteTarget::Folder(_) => {}
         SidebarPaletteTarget::Thread(thread_id) => {
             crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id));
         }
@@ -11626,9 +11802,11 @@ fn sidebar_palette_row_icon(
                 .color(k.c.text_muted)
                 .into()
         }
-        SidebarPaletteTarget::Project(_) => rune::icon(&rune_theme_opencode::icons::FOLDER, 14.0)
-            .color(k.c.text_muted)
-            .into(),
+        SidebarPaletteTarget::Project(_) | SidebarPaletteTarget::Folder(_) | SidebarPaletteTarget::BrowseUp => {
+            rune::icon(&rune_theme_opencode::icons::FOLDER, 14.0)
+                .color(k.c.text_muted)
+                .into()
+        }
         SidebarPaletteTarget::Action(action) => {
             let glyph = match *action {
                 "settings" | "usage-settings" => &rune_theme_opencode::icons::SETTINGS_GEAR,
@@ -11646,6 +11824,17 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
         return el().key("sidebar-palette-none").w(0.0).h(0.0).into();
     }
     let rows = sidebar_palette_rows(s);
+    let browsing = sidebar_palette_is_browse_query(s.sidebar_palette_input.text.trim());
+    let browse_leaf = sidebar_palette_browse_leaf(s.sidebar_palette_input.text.trim());
+    let exact_browse_entry = !browse_leaf.is_empty()
+        && s
+            .sidebar_palette_browse_entries
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(&browse_leaf));
+    let will_create_folder = browsing
+        && !browse_leaf.is_empty()
+        && !exact_browse_entry
+        && !palette_has_trailing_separator(s.sidebar_palette_input.text.trim());
     let selected = if rows.is_empty() {
         0
     } else {
@@ -11792,6 +11981,31 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
             s.sidebar_palette_selected = 0;
             &mut s.sidebar_palette_input
         });
+    let add_button: El = if browsing {
+        let has_highlighted_folder = rows
+            .get(selected.min(rows.len().saturating_sub(1)))
+            .map(|row| matches!(row.target, SidebarPaletteTarget::Folder(_)))
+            .unwrap_or(false);
+        let label = if will_create_folder { "Create & add" } else { "Add" };
+        let shortcut = if has_highlighted_folder { "Ctrl+Enter" } else { "Enter" };
+        el().key("sidebar-palette-add-project")
+            .role("button")
+            .label("Add project folder")
+            .px(8.0)
+            .py(3.0)
+            .radius(7.0)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_02)
+            .child(
+                text(format!("{label}  {shortcut}"))
+                    .font(type_::UI_XS)
+                    .color(k.c.text_base),
+            )
+            .on_press(|s: &mut ShellState| submit_sidebar_palette_browse_project(s))
+            .into()
+    } else {
+        el().key("sidebar-palette-no-add").w(0.0).h(0.0).into()
+    };
     let card = motion::dialog_pop_motion(
         col().key("sidebar-palette-card")
             .w(width)
@@ -11805,8 +12019,10 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
                 .w_full()
                 .h(44.0)
                 .px(14.0)
+                .gap(8.0)
                 .items_center()
-                .child(input),
+                .child(input)
+                .child(add_button),
         )
         .child(list);
     let x = ((win_w - width) * 0.5).max(16.0);
@@ -14033,6 +14249,34 @@ mod sidebar_palette_tests {
     }
 
     #[test]
+    fn windows_path_query_switches_palette_to_folder_rows() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_open = true;
+        s.sidebar_palette_input = rune::TextEdit::new(r"C:\Users\");
+        s.sidebar_palette_browse_entries = vec![
+            ("Administrator".into(), r"C:\Users\Administrator".into()),
+            ("Public".into(), r"C:\Users\Public".into()),
+        ];
+        let rows = sidebar_palette_rows(&s);
+        assert_eq!(rows[0].target, SidebarPaletteTarget::BrowseUp);
+        assert_eq!(rows[1].target, SidebarPaletteTarget::Folder(r"C:\Users\Administrator".into()));
+        assert!(rows.iter().all(|row| row.group == "Folders"));
+    }
+
+    #[test]
+    fn folder_activation_navigates_without_closing_palette() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_open = true;
+        s.sidebar_palette_input = rune::TextEdit::new(r"C:\Users\");
+        activate_sidebar_palette_target(
+            &mut s,
+            SidebarPaletteTarget::Folder(r"C:\Users\Administrator".into()),
+        );
+        assert!(s.sidebar_palette_open);
+        assert_eq!(s.sidebar_palette_input.text, r"C:\Users\Administrator\");
+    }
+
+    #[test]
     fn project_and_action_matches_use_upstream_groups() {
         let mut s = palette_fixture();
         s.sidebar_palette_input = rune::TextEdit::new("notification");
@@ -15850,7 +16094,25 @@ fn main() {
                 return true;
             }
             if ev.key == rune::Key::Enter {
-                activate_sidebar_palette_selection(s);
+                let browsing = sidebar_palette_is_browse_query(s.sidebar_palette_input.text.trim());
+                if browsing {
+                    let rows = sidebar_palette_rows(s);
+                    let highlighted_is_browse = rows
+                        .get(s.sidebar_palette_selected.min(rows.len().saturating_sub(1)))
+                        .map(|row| matches!(row.target, SidebarPaletteTarget::BrowseUp | SidebarPaletteTarget::Folder(_)))
+                        .unwrap_or(false);
+                    let highlighted_is_folder = rows
+                        .get(s.sidebar_palette_selected.min(rows.len().saturating_sub(1)))
+                        .map(|row| matches!(row.target, SidebarPaletteTarget::Folder(_)))
+                        .unwrap_or(false);
+                    if ((ev.mods.cmd || ev.mods.ctrl) && highlighted_is_folder) || !highlighted_is_browse {
+                        submit_sidebar_palette_browse_project(s);
+                    } else {
+                        activate_sidebar_palette_selection(s);
+                    }
+                } else {
+                    activate_sidebar_palette_selection(s);
+                }
                 return true;
             }
         }
