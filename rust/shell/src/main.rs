@@ -446,6 +446,7 @@ mod state {
         pub skills_search_input: rune::TextEdit,
         pub plugin_capabilities: Vec<ProviderCapabilityRow>,
         pub plugin_library_cache: std::collections::HashMap<String, PluginLibraryCacheEntry>,
+        pub plugin_library_active_cache_key: String,
         pub plugin_server_cwd: String,
         pub plugin_rows: Vec<PluginCatalogRow>,
         pub plugin_logo_cache: std::collections::HashMap<String, Option<rune::Pixels>>,
@@ -699,6 +700,7 @@ mod state {
     #[derive(Clone, Default)]
     pub struct PluginLibraryCacheEntry {
         pub fetched_ms: u64,
+        pub last_used_ms: u64,
         pub plugin_rows: Vec<PluginCatalogRow>,
         pub skill_rows: Vec<SkillCatalogRow>,
         pub warnings: Vec<String>,
@@ -706,6 +708,23 @@ mod state {
         pub plugins_installed_count: usize,
         pub skills_enabled_count: usize,
         pub installed_plugins: Vec<String>,
+    }
+
+    /// React Query's default `gcTime`; plugin and skill discovery queries do
+    /// not override it upstream. Model catalogs use a different cache path.
+    pub(crate) const PLUGIN_DISCOVERY_GC_TIME_MS: u64 = 5 * 60_000;
+
+    pub(crate) fn collect_plugin_library_cache_garbage(
+        cache: &mut std::collections::HashMap<String, PluginLibraryCacheEntry>,
+        active_key: Option<&str>,
+        now_ms: u64,
+    ) -> usize {
+        let before = cache.len();
+        cache.retain(|key, entry| {
+            active_key == Some(key.as_str())
+                || now_ms.saturating_sub(entry.last_used_ms) < PLUGIN_DISCOVERY_GC_TIME_MS
+        });
+        before - cache.len()
     }
 
     pub struct ProviderRow {
@@ -927,6 +946,7 @@ mod state {
                 skills_search_input: rune::TextEdit::new(""),
                 plugin_capabilities: Vec::new(),
                 plugin_library_cache: std::collections::HashMap::new(),
+                plugin_library_active_cache_key: String::new(),
                 plugin_server_cwd: String::new(),
                 plugin_rows: Vec::new(),
                 plugin_logo_cache: std::collections::HashMap::new(),
@@ -14560,6 +14580,59 @@ mod sidebar_palette_tests {
         s.sidebar_palette_input = rune::TextEdit::new("usage");
         let rows = sidebar_palette_rows(&s);
         assert!(rows.iter().any(|row| row.group == "Actions" && row.target == SidebarPaletteTarget::Action("usage-settings")));
+    }
+}
+
+#[cfg(test)]
+mod plugin_library_cache_tests {
+    use super::*;
+
+    fn cache_entry(last_used_ms: u64) -> state::PluginLibraryCacheEntry {
+        state::PluginLibraryCacheEntry {
+            fetched_ms: last_used_ms,
+            last_used_ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn discovery_cache_gc_removes_only_unused_expired_entries() {
+        let now_ms = 1_000_000;
+        let gc_ms = state::PLUGIN_DISCOVERY_GC_TIME_MS;
+        let mut cache = std::collections::HashMap::from([
+            ("expired".to_string(), cache_entry(now_ms - gc_ms)),
+            ("fresh".to_string(), cache_entry(now_ms - gc_ms + 1)),
+            ("active".to_string(), cache_entry(now_ms - gc_ms - 60_000)),
+        ]);
+
+        let removed = state::collect_plugin_library_cache_garbage(
+            &mut cache,
+            Some("active"),
+            now_ms,
+        );
+
+        assert_eq!(removed, 1);
+        assert!(!cache.contains_key("expired"));
+        assert!(cache.contains_key("fresh"));
+        assert!(cache.contains_key("active"));
+    }
+
+    #[test]
+    fn discovery_cache_gc_uses_last_use_not_fetch_time() {
+        let now_ms = 1_000_000;
+        let gc_ms = state::PLUGIN_DISCOVERY_GC_TIME_MS;
+        let mut reused = cache_entry(now_ms - gc_ms - 60_000);
+        reused.last_used_ms = now_ms - 1_000;
+        let mut cache = std::collections::HashMap::from([
+            ("reused".to_string(), reused),
+            ("idle".to_string(), cache_entry(now_ms - gc_ms)),
+        ]);
+
+        let removed = state::collect_plugin_library_cache_garbage(&mut cache, None, now_ms);
+
+        assert_eq!(removed, 1);
+        assert!(cache.contains_key("reused"));
+        assert!(!cache.contains_key("idle"));
     }
 }
 

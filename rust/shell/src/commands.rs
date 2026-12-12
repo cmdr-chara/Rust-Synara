@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub enum ShellCommand {
     OpenThread(String),
@@ -963,8 +964,57 @@ fn start_sidebar_palette_search_watcher(handle: AppHandle<ShellState>) {
     });
 }
 
+fn plugin_library_observed_cache_key(s: &ShellState) -> Option<String> {
+    if s.surface == "plugins"
+        && s.plugins_tab != "mods"
+        && !s.plugin_library_active_cache_key.is_empty()
+    {
+        Some(s.plugin_library_active_cache_key.clone())
+    } else {
+        None
+    }
+}
+
+fn plugin_library_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+static PLUGIN_LIBRARY_CACHE_MAY_HAVE_ENTRIES: AtomicBool = AtomicBool::new(false);
+
+fn publish_plugin_library_cache_len(len: usize) {
+    PLUGIN_LIBRARY_CACHE_MAY_HAVE_ENTRIES.store(len > 0, Ordering::Relaxed);
+}
+
+fn start_plugin_library_cache_gc(handle: AppHandle<ShellState>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(30));
+        if !PLUGIN_LIBRARY_CACHE_MAY_HAVE_ENTRIES.load(Ordering::Relaxed) {
+            continue;
+        }
+        let now_ms = plugin_library_now_ms();
+        handle.update(move |s, _tx| {
+            let active_key = plugin_library_observed_cache_key(s);
+            if let Some(active_key) = active_key.as_deref() {
+                if let Some(entry) = s.plugin_library_cache.get_mut(active_key) {
+                    entry.last_used_ms = now_ms;
+                }
+            }
+            crate::state::collect_plugin_library_cache_garbage(
+                &mut s.plugin_library_cache,
+                active_key.as_deref(),
+                now_ms,
+            );
+            publish_plugin_library_cache_len(s.plugin_library_cache.len());
+        });
+    });
+}
+
 pub fn start_executor(handle: AppHandle<ShellState>) {
     start_sidebar_palette_search_watcher(handle.clone());
+    start_plugin_library_cache_gc(handle.clone());
     let (tx, rx) = channel::<ShellCommand>();
     let _ = CMD_TX.set(tx);
     std::thread::spawn(move || {
@@ -2146,6 +2196,17 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let cache_capabilities = capabilities.clone();
     let cache_key_for_read = cache_key.clone();
     handle.update(move |s, _tx| {
+        let observed_key = plugin_library_observed_cache_key(s);
+        crate::state::collect_plugin_library_cache_garbage(
+            &mut s.plugin_library_cache,
+            observed_key.as_deref(),
+            now_ms,
+        );
+        publish_plugin_library_cache_len(s.plugin_library_cache.len());
+        s.plugin_library_active_cache_key = cache_key_for_read.clone();
+        if let Some(entry) = s.plugin_library_cache.get_mut(&cache_key_for_read) {
+            entry.last_used_ms = now_ms;
+        }
         let cached_entry = s.plugin_library_cache.get(&cache_key_for_read).cloned();
         let fresh = cached_entry
             .as_ref()
@@ -2232,6 +2293,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 
     let logo_handle = handle.clone();
     handle.update(move |s, _tx| {
+        let completed_ms = plugin_library_now_ms();
         s.plugin_capabilities = capabilities;
         s.plugins_loading = false;
         s.plugins_workspace_missing = workspace_missing;
@@ -2420,10 +2482,8 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
             s.plugin_library_cache.insert(
                 cache_key.clone(),
                 crate::state::PluginLibraryCacheEntry {
-                    fetched_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_millis() as u64)
-                        .unwrap_or(0),
+                    fetched_ms: completed_ms,
+                    last_used_ms: completed_ms,
                     plugin_rows: s.plugin_rows.clone(),
                     skill_rows: s.skill_rows.clone(),
                     warnings: s.plugins_warnings.clone(),
@@ -2433,6 +2493,7 @@ fn fetch_plugin_library(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
                     installed_plugins: s.installed_plugins.clone(),
                 },
             );
+            publish_plugin_library_cache_len(s.plugin_library_cache.len());
         }
     });
 }
