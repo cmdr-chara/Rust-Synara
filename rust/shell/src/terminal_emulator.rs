@@ -225,6 +225,45 @@ pub struct TerminalRenderRow {
     pub spans: Vec<Span>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalCursorShape {
+    Block,
+    Underline,
+    Bar,
+}
+
+/// xterm's configured default in the upstream terminal is a bar. Explicit
+/// terminal escape sequences may then choose block or underline.
+pub fn terminal_cursor_shape(screen: &vt100::Screen) -> TerminalCursorShape {
+    match screen.cursor_style() {
+        vt100::CursorStyle::BlinkBlock | vt100::CursorStyle::SteadyBlock => TerminalCursorShape::Block,
+        vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline => {
+            TerminalCursorShape::Underline
+        }
+        vt100::CursorStyle::Default
+        | vt100::CursorStyle::BlinkVerticalBar
+        | vt100::CursorStyle::SteadyVerticalBar => TerminalCursorShape::Bar,
+    }
+}
+
+pub fn terminal_cursor_blinks(screen: &vt100::Screen) -> bool {
+    matches!(
+        screen.cursor_style(),
+        vt100::CursorStyle::Default
+            | vt100::CursorStyle::BlinkBlock
+            | vt100::CursorStyle::BlinkUnderline
+            | vt100::CursorStyle::BlinkVerticalBar
+    )
+}
+
+pub fn visible_terminal_cursor(screen: &vt100::Screen) -> Option<(u16, u16, TerminalCursorShape)> {
+    if screen.hide_cursor() || screen.scrollback() != 0 {
+        return None;
+    }
+    let (row, col) = screen.cursor_position();
+    Some((row, col, terminal_cursor_shape(screen)))
+}
+
 fn cell_render_style(
     cell: &vt100::Cell,
     palette: &TerminalPalette,
@@ -280,17 +319,50 @@ pub fn render_terminal_rows(
     screen: &vt100::Screen,
     palette: &TerminalPalette,
 ) -> Vec<TerminalRenderRow> {
+    render_terminal_rows_with_cursor_visibility(screen, palette, true)
+}
+
+pub fn render_terminal_rows_with_cursor_visibility(
+    screen: &vt100::Screen,
+    palette: &TerminalPalette,
+    cursor_visible: bool,
+) -> Vec<TerminalRenderRow> {
     let (rows_nz, cols_nz) = screen.size();
     let (rows, cols) = (rows_nz.get(), cols_nz.get());
     let (cursor_row, cursor_col) = screen.cursor_position();
-    let show_cursor = !screen.hide_cursor() && screen.scrollback() == 0;
+    let show_block_cursor = cursor_visible
+        && !screen.hide_cursor()
+        && screen.scrollback() == 0
+        && terminal_cursor_shape(screen) == TerminalCursorShape::Block;
     let mut rendered = Vec::with_capacity(rows as usize);
     for row in 0..rows {
-        let mut text = String::with_capacity(cols as usize);
+        // xterm trims trailing whitespace when a selection is copied. Blank
+        // cells are visually identical whether or not they are emitted as text,
+        // except when their background is colored or the block cursor covers
+        // them; omitting the rest gives Rune's native selection copy the same
+        // behavior without losing visible colored regions.
+        let mut render_cols = 0u16;
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let block_cursor_here = show_block_cursor && row == cursor_row && col == cursor_col;
+            if cell.has_contents()
+                || cell.inverse()
+                || color_for(cell.bgcolor(), palette).is_some()
+                || block_cursor_here
+            {
+                render_cols = col + 1;
+            }
+        }
+        let mut text = String::with_capacity(render_cols as usize);
         let mut spans = Vec::new();
         let mut current_style: Option<CellRenderStyle> = None;
         let mut current_start = 0usize;
-        for col in 0..cols {
+        for col in 0..render_cols {
             let Some(cell) = screen.cell(row, col) else {
                 continue;
             };
@@ -300,7 +372,7 @@ pub fn render_terminal_rows(
             let style = cell_render_style(
                 cell,
                 palette,
-                show_cursor && row == cursor_row && col == cursor_col,
+                show_block_cursor && row == cursor_row && col == cursor_col,
             );
             if current_style != Some(style) {
                 if let Some(previous) = current_style {
@@ -536,6 +608,50 @@ mod tests {
         let mut enter = key(Key::Enter);
         enter.mods = mods(true, false, false);
         assert_eq!(terminal_key_data(&enter, false).as_deref(), Some("\n"));
+    }
+
+    #[test]
+    fn default_bar_cursor_is_not_inverted_into_text_spans() {
+        let mut terminal = TerminalEmulator::new(5, 10);
+        terminal.process("\x1b[5 q");
+        let palette = terminal_palette(true);
+        let rows = render_terminal_rows(terminal.screen(), &palette);
+        assert_eq!(terminal_cursor_shape(terminal.screen()), TerminalCursorShape::Bar);
+        assert_eq!(
+            visible_terminal_cursor(terminal.screen()),
+            Some((0, 0, TerminalCursorShape::Bar))
+        );
+        assert!(rows[0].spans.iter().all(|span| span.bg != Some(palette.cursor)));
+    }
+
+    #[test]
+    fn cursor_blink_follows_explicit_steady_escape_sequences() {
+        let mut terminal = TerminalEmulator::new(5, 10);
+        assert!(terminal_cursor_blinks(terminal.screen()));
+        terminal.process("\x1b[6 q");
+        assert!(!terminal_cursor_blinks(terminal.screen()));
+        assert_eq!(terminal_cursor_shape(terminal.screen()), TerminalCursorShape::Bar);
+        terminal.process("\x1b[5 q");
+        assert!(terminal_cursor_blinks(terminal.screen()));
+    }
+
+    #[test]
+    fn explicit_block_cursor_stays_inverse() {
+        let mut terminal = TerminalEmulator::new(5, 10);
+        terminal.process("\x1b[2 q");
+        let palette = terminal_palette(true);
+        let rows = render_terminal_rows(terminal.screen(), &palette);
+        assert_eq!(terminal_cursor_shape(terminal.screen()), TerminalCursorShape::Block);
+        assert_eq!(rows[0].spans.first().and_then(|span| span.bg), Some(palette.cursor));
+    }
+
+    #[test]
+    fn trailing_blank_cells_are_omitted_but_interior_padding_stays() {
+        let mut terminal = TerminalEmulator::new(5, 12);
+        terminal.process("ab  cd");
+        let palette = terminal_palette(true);
+        let rows = render_terminal_rows(terminal.screen(), &palette);
+        assert_eq!(rows[0].text, "ab  cd");
     }
 
     #[test]

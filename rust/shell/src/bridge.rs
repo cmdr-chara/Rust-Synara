@@ -188,6 +188,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .get("byteLength")
                                     .and_then(serde_json::Value::as_u64)
                                     .unwrap_or(data.len() as u64);
+                                let sequence = ev.get("sequence").and_then(serde_json::Value::as_u64);
                                 let state_thread = thread_id.clone();
                                 let state_terminal = terminal_id.clone();
                                 let (written_tx, written_rx) = channel();
@@ -199,7 +200,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     if state_terminal == "dock-terminal" {
                                         s.terminal_active = true;
                                     }
-                                    s.append_terminal_output_for(&state_thread, &state_terminal, &data);
+                                    s.append_terminal_output_for(&state_thread, &state_terminal, &data, sequence);
                                     let _ = written_tx.send(());
                                 });
                                 // Match upstream xterm write acknowledgements: the backend may
@@ -217,6 +218,11 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .and_then(serde_json::Value::as_str)
                                     .unwrap_or("")
                                     .to_string();
+                                let output_seq = ev
+                                    .get("snapshot")
+                                    .and_then(|sn| sn.get("outputSeq"))
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0);
                                 term_handle.update(move |s, _tx| {
                                     let key = crate::state::ShellState::terminal_storage_key(
                                         &thread_id,
@@ -230,7 +236,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                                         s.terminal_workspace_mut(&thread_id).has_session = true;
                                         crate::persist_terminal_workspaces(s);
                                     }
-                                    s.set_terminal_output_for(&thread_id, &terminal_id, history.clone());
+                                    s.set_terminal_output_for(
+                                        &thread_id,
+                                        &terminal_id,
+                                        history.clone(),
+                                        output_seq,
+                                    );
                                 });
                             } else if kind == "cleared" {
                                 term_handle.update(move |s, _tx| {

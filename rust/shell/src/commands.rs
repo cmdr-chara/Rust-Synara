@@ -3204,6 +3204,10 @@ fn terminal_open(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let output_seq = snap
+            .get("outputSeq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let state_thread = tid.clone();
         let state_terminal = term.clone();
         handle.update(move |s, _tx| {
@@ -3227,7 +3231,7 @@ fn terminal_open(
                     emulator.pending_backend_size = None;
                 }
             }
-            s.set_terminal_output_for(&state_thread, &state_terminal, history.clone());
+            s.set_terminal_output_for(&state_thread, &state_terminal, history.clone(), output_seq);
         });
     } else {
         handle.update(move |s, _tx| {

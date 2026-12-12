@@ -594,7 +594,9 @@ mod state {
         pub recap_yesterday_tokens: i64,
         pub terminal_output: String,
         pub terminal_output_rev: u64,
+        pub terminal_cursor_blink_on: bool,
         pub terminal_outputs: std::collections::HashMap<String, String>,
+        pub terminal_output_seqs: std::collections::HashMap<String, u64>,
         pub terminal_emulators: std::collections::HashMap<String, crate::terminal_emulator::TerminalEmulator>,
         pub terminal_running: std::collections::HashSet<String>,
         pub terminal_activity_running: std::collections::HashSet<String>,
@@ -1097,7 +1099,9 @@ mod state {
             recap_yesterday_tokens: 0,
             terminal_output: String::new(),
             terminal_output_rev: 1,
+            terminal_cursor_blink_on: true,
             terminal_outputs: std::collections::HashMap::new(),
+            terminal_output_seqs: std::collections::HashMap::new(),
             terminal_emulators: std::collections::HashMap::new(),
             terminal_running: std::collections::HashSet::new(),
             terminal_activity_running: std::collections::HashSet::new(),
@@ -1436,25 +1440,50 @@ mod state {
         }
 
         pub fn remove_terminal_emulator(&mut self, thread_id: &str, terminal_id: &str) {
+            // Keep the output sequence watermark: a batch already emitted by the
+            // backend can arrive after the exit/close event that removes the
+            // emulator, and must still be filtered as a replay. Reopening the
+            // terminal installs a fresh snapshot watermark.
             self.terminal_emulators.remove(&Self::terminal_storage_key(thread_id, terminal_id));
         }
 
-        pub fn set_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str, next: String) {
+        pub fn set_terminal_output_for(
+            &mut self,
+            thread_id: &str,
+            terminal_id: &str,
+            next: String,
+            output_seq: u64,
+        ) {
             let key = Self::terminal_storage_key(thread_id, terminal_id);
             let emulator = self.terminal_emulator_mut(&key);
             emulator.reset();
             emulator.process(&next);
+            self.terminal_output_seqs.insert(key.clone(), output_seq);
             self.terminal_outputs.insert(key, next);
             self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
         }
 
-        pub fn append_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str, data: &str) {
+        pub fn append_terminal_output_for(
+            &mut self,
+            thread_id: &str,
+            terminal_id: &str,
+            data: &str,
+            sequence: Option<u64>,
+        ) -> bool {
             let key = Self::terminal_storage_key(thread_id, terminal_id);
+            if let Some(sequence) = sequence {
+                let restored = self.terminal_output_seqs.get(&key).copied().unwrap_or(0);
+                if sequence <= restored {
+                    return false;
+                }
+                self.terminal_output_seqs.insert(key.clone(), sequence);
+            }
             self.terminal_emulator_mut(&key).process(data);
             let output = self.terminal_outputs.entry(key).or_default();
             output.push_str(data);
             crate::bridge::trim_terminal_scrollback(output, 200_000);
             self.terminal_output_rev = self.terminal_output_rev.wrapping_add(1).max(1);
+            true
         }
 
         pub fn clear_terminal_output_for(&mut self, thread_id: &str, terminal_id: &str) {
@@ -14320,9 +14349,17 @@ fn dock_terminal(
         .w_full()
         .min_h(0.0)
         .selection_group(true);
+    let mut visible_cursor = None;
     if let Some(emulator) = s.terminal_emulator_for(thread_id, terminal_id) {
         let rendered_rows = if emulator.scrollback_offset == 0 {
-            crate::terminal_emulator::render_terminal_rows(emulator.screen(), &palette)
+            visible_cursor = crate::terminal_emulator::visible_terminal_cursor(emulator.screen());
+            let cursor_visible = !crate::terminal_emulator::terminal_cursor_blinks(emulator.screen())
+                || s.terminal_cursor_blink_on;
+            crate::terminal_emulator::render_terminal_rows_with_cursor_visibility(
+                emulator.screen(),
+                &palette,
+                cursor_visible,
+            )
         } else {
             let screen = emulator.screen_at_scrollback();
             crate::terminal_emulator::render_terminal_rows(&screen, &palette)
@@ -14340,6 +14377,45 @@ fn dock_terminal(
     } else if output.is_empty() {
         view = view.child(text("$ ".to_string()).font(font).color(k.c.text_muted));
     }
+
+    let cursor_layer = visible_cursor
+        .filter(|_| {
+            s.terminal_emulator_for(thread_id, terminal_id)
+                .map(|emulator| {
+                    emulator.scrollback_offset == 0
+                        && (!crate::terminal_emulator::terminal_cursor_blinks(emulator.screen())
+                            || s.terminal_cursor_blink_on)
+                })
+                .unwrap_or(false)
+        })
+        .map(|(row, col, shape)| {
+            let cell_x = 10.0 + col as f32 * crate::terminal_emulator::TERMINAL_CELL_WIDTH;
+            let cell_y = 8.0 + row as f32 * crate::terminal_emulator::TERMINAL_CELL_HEIGHT;
+            match shape {
+                crate::terminal_emulator::TerminalCursorShape::Bar => el()
+                    .key(format!("{input_key}-cursor-bar"))
+                    .pin(Some(cell_x), Some(cell_y), None, None)
+                    .w(1.0)
+                    .h(crate::terminal_emulator::TERMINAL_CELL_HEIGHT)
+                    .fill(palette.cursor),
+                crate::terminal_emulator::TerminalCursorShape::Underline => el()
+                    .key(format!("{input_key}-cursor-underline"))
+                    .pin(
+                        Some(cell_x),
+                        Some(cell_y + crate::terminal_emulator::TERMINAL_CELL_HEIGHT - 2.0),
+                        None,
+                        None,
+                    )
+                    .w(crate::terminal_emulator::TERMINAL_CELL_WIDTH)
+                    .h(2.0)
+                    .fill(palette.cursor),
+                crate::terminal_emulator::TerminalCursorShape::Block => el()
+                    .key(format!("{input_key}-cursor-inline"))
+                    .w(0.0)
+                    .h(0.0),
+            }
+        })
+        .unwrap_or_else(|| el().key(format!("{input_key}-cursor-none")).w(0.0).h(0.0));
 
     let storage_key = ShellState::terminal_storage_key(thread_id, terminal_id);
     let layout_key = storage_key.clone();
@@ -14447,7 +14523,8 @@ fn dock_terminal(
                 .w_full()
                 .min_h(0.0)
                 .fill(palette.background)
-                .child(view),
+                .child(view)
+                .child(cursor_layer),
         )
         .into()
 }
@@ -14505,6 +14582,30 @@ fn open_latest_sidechat_for_thread(s: &mut ShellState) {
 fn selected_terminal_workspace(s: &ShellState) -> state::TerminalWorkspaceState {
     let thread_id = s.terminal_thread_key();
     s.terminal_workspace_for(&thread_id)
+}
+
+fn terminal_cursor_visible_surface(s: &ShellState) -> bool {
+    s.window_focused
+        && (terminal_workspace_terminal_tab_active(s)
+            || (s.terminal_active && s.dock_active == "terminal"))
+}
+
+fn start_terminal_cursor_blink(handle: rune::AppHandle<ShellState>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(530));
+            let handle = handle.clone();
+            handle.update_if(|s, _tx| {
+                if !terminal_cursor_visible_surface(s) {
+                    let restore = !s.terminal_cursor_blink_on;
+                    s.terminal_cursor_blink_on = true;
+                    return restore;
+                }
+                s.terminal_cursor_blink_on = !s.terminal_cursor_blink_on;
+                true
+            });
+        }
+    });
 }
 
 fn terminal_workspace_open(s: &ShellState) -> bool {
@@ -14887,12 +14988,21 @@ mod terminal_workspace_state_tests {
     #[test]
     fn terminal_scrollback_is_scoped_by_thread_and_terminal() {
         let mut s = ShellState::default();
-        s.append_terminal_output_for("thread-a", "default", "alpha");
-        s.append_terminal_output_for("thread-a", "dock-terminal", "dock");
-        s.append_terminal_output_for("thread-b", "default", "beta");
+        s.append_terminal_output_for("thread-a", "default", "alpha", None);
+        s.append_terminal_output_for("thread-a", "dock-terminal", "dock", None);
+        s.append_terminal_output_for("thread-b", "default", "beta", None);
         assert_eq!(s.terminal_output_for("thread-a", "default"), "alpha");
         assert_eq!(s.terminal_output_for("thread-a", "dock-terminal"), "dock");
         assert_eq!(s.terminal_output_for("thread-b", "default"), "beta");
+    }
+
+    #[test]
+    fn terminal_output_sequences_filter_replayed_events() {
+        let mut s = ShellState::default();
+        s.set_terminal_output_for("thread-a", "default", "alpha".into(), 2);
+        assert!(!s.append_terminal_output_for("thread-a", "default", "late", Some(2)));
+        assert!(s.append_terminal_output_for("thread-a", "default", "live", Some(3)));
+        assert_eq!(s.terminal_output_for("thread-a", "default"), "alphalive");
     }
 
     #[test]
@@ -17228,6 +17338,7 @@ fn main() {
             bridge::start(handle.clone());
         }
         commands::start_executor(handle.clone());
+        start_terminal_cursor_blink(handle.clone());
         init_state()
     });
     rune::set_app_id("dev.synara.shell");

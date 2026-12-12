@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
 use tokio::sync::broadcast;
 
@@ -28,7 +28,9 @@ const EVENT_BUFFER: usize = 256;
 const ACK_MAX: u64 = 8_388_608;
 const OUTPUT_ACK_HIGH_WATERMARK: u64 = 100_000;
 const OUTPUT_ACK_LOW_WATERMARK: u64 = 5_000;
-const OUTPUT_ACK_RESUME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(10);
+const OUTPUT_BATCH_MAX_BYTES: usize = 262_144;
+const OUTPUT_BATCH_MAX_LATENCY: Duration = Duration::from_millis(50);
 
 /// Lifecycle cleanup: close every terminal session a thread owns. Deletion
 /// never leaves the shell processes behind; history cleanup follows the same
@@ -97,6 +99,10 @@ pub struct Session {
     output_unacked_bytes: AtomicU64,
     output_ack_paused: AtomicBool,
     output_ack_sync: (Mutex<()>, Condvar),
+    output_batch: (Mutex<OutputBatch>, Condvar),
+    output_seq: AtomicU64,
+    output_reader_closed: AtomicBool,
+    output_batcher_done: AtomicBool,
     terminal_mirror: Mutex<vt100::Parser>,
     has_running_subprocess: AtomicBool,
     last_input_ms: AtomicU64,
@@ -109,6 +115,10 @@ impl Session {
     }
 
     fn snapshot(&self) -> Value {
+        // Output processing is serialized by this lock. Holding it here makes
+        // `history` and `outputSeq` one consistent restore point for renderer
+        // reattach/reconnect reconciliation.
+        let _output_guard = self.output_batch.0.lock().unwrap_or_else(|e| e.into_inner());
         let status = *self.status.lock().unwrap_or_else(|e| e.into_inner());
         let (code, signal) = *self.exit.lock().unwrap_or_else(|e| e.into_inner());
         json!({
@@ -118,6 +128,7 @@ impl Session {
             "status": status,
             "pid": if status == "exited" { Value::Null } else { json!(self.pid) },
             "history": self.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            "outputSeq": self.output_seq.load(Ordering::Relaxed),
             "exitCode": code.map(Value::from).unwrap_or(Value::Null),
             "exitSignal": signal.map(Value::from).unwrap_or(Value::Null),
             "updatedAt": self.updated_at.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -709,6 +720,124 @@ impl Utf8StreamDecoder {
     }
 }
 
+struct OutputBatch {
+    pending: Vec<u8>,
+    first_at: Option<Instant>,
+    decoder: Utf8StreamDecoder,
+    deferred_decode_bytes: usize,
+    closed: bool,
+}
+
+impl Default for OutputBatch {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            first_at: None,
+            decoder: Utf8StreamDecoder::default(),
+            deferred_decode_bytes: 0,
+            closed: false,
+        }
+    }
+}
+
+fn append_output_history(session: &Session, data: &str) {
+    let mut history = session.history.lock().unwrap_or_else(|e| e.into_inner());
+    history.push_str(data);
+    if history.len() > HISTORY_MAX {
+        let cut = history.len() - HISTORY_MAX;
+        let cut = history.ceil_char_boundary(cut);
+        history.drain(..cut);
+    }
+}
+
+fn process_output_batch(session: &Session, batch: &mut OutputBatch, emit_events: bool) {
+    if batch.pending.is_empty() {
+        return;
+    }
+    let bytes = std::mem::take(&mut batch.pending);
+    batch.first_at = None;
+    let mut byte_len = bytes.len();
+    let data = batch.decoder.push(&bytes);
+    if data.is_empty() {
+        batch.deferred_decode_bytes += byte_len;
+        return;
+    }
+    byte_len += std::mem::take(&mut batch.deferred_decode_bytes);
+    append_output_history(session, &data);
+    let sequence = session.output_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    if emit_events
+        && session.stream_output.load(Ordering::Relaxed)
+        && !session.retired.load(Ordering::Relaxed)
+    {
+        note_streamed_output(session, byte_len);
+        session.emit(json!({
+            "type": "output",
+            "data": data,
+            "byteLength": byte_len,
+            "sequence": sequence,
+        }));
+    }
+}
+
+fn queue_output_bytes(session: &Session, bytes: &[u8]) {
+    let (lock, cvar) = &session.output_batch;
+    let mut batch = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if batch.pending.is_empty() {
+        batch.first_at = Some(Instant::now());
+    }
+    batch.pending.extend_from_slice(bytes);
+    cvar.notify_one();
+}
+
+fn output_batch_ready(batch: &OutputBatch) -> bool {
+    if batch.pending.is_empty() {
+        return false;
+    }
+    batch.pending.len() >= OUTPUT_BATCH_MAX_BYTES
+        || batch
+            .first_at
+            .map(|started| started.elapsed() >= OUTPUT_BATCH_MAX_LATENCY)
+            .unwrap_or(true)
+}
+
+fn spawn_output_batcher(session: &Arc<Session>) {
+    let batcher = Arc::clone(session);
+    std::thread::spawn(move || {
+        let (lock, cvar) = &batcher.output_batch;
+        loop {
+            let mut batch = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if batcher.retired.load(Ordering::Relaxed) {
+                    process_output_batch(&batcher, &mut batch, false);
+                    batcher.output_batcher_done.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if batch.closed {
+                    process_output_batch(&batcher, &mut batch, true);
+                    batcher.output_batcher_done.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if output_batch_ready(&batch) {
+                    break;
+                }
+                if batch.pending.is_empty() {
+                    batch = cvar.wait(batch).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let remaining = batch
+                        .first_at
+                        .and_then(|started| OUTPUT_BATCH_MAX_LATENCY.checked_sub(started.elapsed()))
+                        .unwrap_or(OUTPUT_BATCH_MAX_LATENCY);
+                    let (next, _) = cvar
+                        .wait_timeout(batch, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    batch = next;
+                }
+            }
+            process_output_batch(&batcher, &mut batch, true);
+        }
+    });
+}
+
 fn contains_cursor_position_query(tail: &[u8], bytes: &[u8]) -> bool {
     let mut combined = Vec::with_capacity(tail.len() + bytes.len());
     combined.extend_from_slice(tail);
@@ -830,6 +959,10 @@ fn spawn(
         output_unacked_bytes: AtomicU64::new(0),
         output_ack_paused: AtomicBool::new(false),
         output_ack_sync: (Mutex::new(()), Condvar::new()),
+        output_batch: (Mutex::new(OutputBatch::default()), Condvar::new()),
+        output_seq: AtomicU64::new(0),
+        output_reader_closed: AtomicBool::new(false),
+        output_batcher_done: AtomicBool::new(false),
         terminal_mirror: Mutex::new(vt100::Parser::new(
             std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN),
             std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN),
@@ -839,11 +972,13 @@ fn spawn(
         last_input_ms: AtomicU64::new(0),
         updated_at: Mutex::new(now_iso()),
     });
-    // Drain the pty into history and live events on a dedicated thread.
+    spawn_output_batcher(&session);
+    // Drain the pty into output batches on a dedicated thread. Decoding,
+    // history, and live events happen in the batcher so xterm-style output
+    // coalescing does not depend on blocking reads timing out.
     let drain = Arc::clone(&session);
     std::thread::spawn(move || {
         let mut buf = [0u8; 16_384];
-        let mut decoder = Utf8StreamDecoder::default();
         let mut cpr_tail = Vec::new();
         loop {
             wait_for_output_ack(&drain);
@@ -873,28 +1008,15 @@ fn spawn(
                         }
                     }
                     cpr_tail = query_tail(&cpr_tail, bytes);
-                    let data = decoder.push(bytes);
-                    if data.is_empty() {
-                        continue;
-                    }
-                    {
-                        let mut history = drain.history.lock().unwrap_or_else(|e| e.into_inner());
-                        history.push_str(&data);
-                        if history.len() > HISTORY_MAX {
-                            let cut = history.len() - HISTORY_MAX;
-                            let cut = history.ceil_char_boundary(cut);
-                            history.drain(..cut);
-                        }
-                    }
-                    if drain.stream_output.load(Ordering::Relaxed)
-                        && !drain.retired.load(Ordering::Relaxed)
-                    {
-                        note_streamed_output(&drain, n);
-                        drain.emit(json!({"type": "output", "data": data, "byteLength": n}));
-                    }
+                    queue_output_bytes(&drain, bytes);
                 }
             }
         }
+        let (lock, cvar) = &drain.output_batch;
+        let mut batch = lock.lock().unwrap_or_else(|e| e.into_inner());
+        batch.closed = true;
+        drain.output_reader_closed.store(true, Ordering::Relaxed);
+        cvar.notify_one();
     });
     // Watch the child; on exit mark status and broadcast `exited`. Poll
     // `try_wait` so the `child` lock is never held across the process's
@@ -911,6 +1033,18 @@ fn spawn(
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
+        // Let the PTY reader reach EOF and the batcher flush the terminal's
+        // final output before publishing `exited`. Output batching may hold a
+        // chunk for up to 50 ms; without this ordering the renderer can close
+        // its emulator and then recreate it with the trailing output event.
+        let wait_started = Instant::now();
+        while !(watch.output_reader_closed.load(Ordering::Relaxed)
+            && watch.output_batcher_done.load(Ordering::Relaxed))
+            && wait_started.elapsed() < Duration::from_millis(250)
+        {
+            watch.output_batch.1.notify_all();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         *watch.exit.lock().unwrap_or_else(|e| e.into_inner()) = (code, None);
         *watch.status.lock().unwrap_or_else(|e| e.into_inner()) = "exited";
         watch.emit(json!({"type": "exited", "exitCode": code.map(Value::from).unwrap_or(Value::Null), "exitSignal": Value::Null}));
@@ -1031,6 +1165,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 }
             };
             session.retired.store(true, Ordering::Relaxed);
+            session.output_batch.1.notify_all();
             terminate_process_tree(&session);
             let fresh = spawn(
                 &session.thread_id,
@@ -1184,6 +1319,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             session.retired.store(true, Ordering::Relaxed);
             session.output_ack_paused.store(false, Ordering::Relaxed);
             session.output_ack_sync.1.notify_all();
+            session.output_batch.1.notify_all();
             terminate_process_tree(&session);
             if payload
                 .get("deleteHistory")
