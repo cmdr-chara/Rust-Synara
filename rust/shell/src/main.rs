@@ -12948,18 +12948,132 @@ fn palette_snippet(text: &str, query: &str) -> Option<String> {
     Some(snippet)
 }
 
-fn sidebar_palette_actions() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
-    vec![
-        ("new-chat", "New chat", "Open the new chat landing screen", "quick"),
-        ("new-thread", "New thread", "Start a fresh thread in the current project", "quick"),
-        ("add-project", "Add project", "Open a folder as a project", "quick"),
-        ("go-inbox", "Go to Inbox", "Open Inbox", "quick"),
-        ("go-mates", "Go to Mates", "Open Mates", "quick"),
-        ("go-tasks", "Go to Tasks", "Open Tasks", "quick"),
-        ("go-automations", "Go to Automations", "Open Automations", "quick"),
-        ("settings", "Settings", "Open Settings", "settings"),
-        ("usage-settings", "Usage settings", "Open usage, limits, and provider quota", "settings"),
+struct SidebarPaletteActionDef {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    keywords: &'static [&'static str],
+    shortcut_command: Option<&'static str>,
+    group: &'static str,
+}
+
+fn sidebar_palette_actions() -> &'static [SidebarPaletteActionDef] {
+    &[
+        SidebarPaletteActionDef {
+            id: "new-chat",
+            label: "New chat",
+            description: "Open the new chat landing screen.",
+            keywords: &["chat", "new", "home"],
+            shortcut_command: Some("chat.newChat"),
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "new-thread",
+            label: "New thread",
+            description: "Start a fresh thread in the current or most recently used project.",
+            keywords: &["thread", "new", "project"],
+            shortcut_command: Some("chat.new"),
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "add-project",
+            label: "Add project",
+            description: "Open a repository or folder in the sidebar.",
+            keywords: &["folder", "repo", "repository", "open"],
+            shortcut_command: Some("sidebar.addProject"),
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "go-inbox",
+            label: "Go to Inbox",
+            description: "Open Inbox.",
+            keywords: &["Inbox", "go", "navigate"],
+            shortcut_command: None,
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "go-mates",
+            label: "Go to Mates",
+            description: "Open Mates.",
+            keywords: &["Mates", "go", "navigate"],
+            shortcut_command: None,
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "go-tasks",
+            label: "Go to Tasks",
+            description: "Open Tasks.",
+            keywords: &["Tasks", "go", "navigate"],
+            shortcut_command: None,
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "go-automations",
+            label: "Go to Automations",
+            description: "Open Automations.",
+            keywords: &["Automations", "go", "navigate"],
+            shortcut_command: None,
+            group: "quick",
+        },
+        SidebarPaletteActionDef {
+            id: "settings",
+            label: "Settings",
+            description: "Open app settings.",
+            keywords: &["preferences", "config"],
+            shortcut_command: None,
+            group: "settings",
+        },
+        SidebarPaletteActionDef {
+            id: "usage-settings",
+            label: "Usage settings",
+            description: "Open provider usage and remaining credits.",
+            keywords: &["usage", "limits", "credits", "quota", "providers"],
+            shortcut_command: Some("settings.usage"),
+            group: "settings",
+        },
     ]
+}
+
+fn sidebar_palette_action_score(action: &SidebarPaletteActionDef, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let label = palette_normalize(action.label);
+    let description = palette_normalize(action.description);
+    let keywords: Vec<String> = action.keywords.iter().map(|keyword| palette_normalize(keyword)).collect();
+    if label == query {
+        return Some(140);
+    }
+    if label.starts_with(query) {
+        return Some(120);
+    }
+    if keywords.iter().any(|keyword| keyword == query) {
+        return Some(110);
+    }
+    if label.contains(query) {
+        return Some(100);
+    }
+    if keywords.iter().any(|keyword| keyword.contains(query)) {
+        return Some(90);
+    }
+    if description.contains(query) {
+        return Some(70);
+    }
+    let mut fields = vec![label, description];
+    fields.extend(keywords);
+    if palette_tokens_match(query, &fields) {
+        return Some(60);
+    }
+    None
+}
+
+fn sidebar_palette_shortcut_label(s: &ShellState, command: Option<&str>) -> String {
+    let Some(command) = command else {
+        return String::new();
+    };
+    crate::keybindings::label_for_command(&s.keybindings, command, &|_| true)
+        .or_else(|| crate::keybindings::label_for_command(&s.default_keybindings, command, &|_| true))
+        .unwrap_or_default()
 }
 
 fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
@@ -13062,39 +13176,24 @@ fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
     );
 
     let mut action_candidates = Vec::new();
-    for (index, (id, label, description, group)) in sidebar_palette_actions().into_iter().enumerate() {
-        if query.is_empty() {
-            action_candidates.push((index, 0, id, label, description, group));
-            continue;
-        }
-        let normalized_label = palette_normalize(label);
-        let normalized_description = palette_normalize(description);
-        let score = palette_score_text(label, &query, 140, 120, 100)
-            .or_else(|| palette_score_text(description, &query, 70, 70, 70))
-            .or_else(|| {
-                if palette_tokens_match(&query, &[normalized_label, normalized_description]) {
-                    Some(60)
-                } else {
-                    None
-                }
-            });
-        if let Some(score) = score {
-            action_candidates.push((index, score, id, label, description, group));
+    for (index, action) in sidebar_palette_actions().iter().enumerate() {
+        if let Some(score) = sidebar_palette_action_score(action, &query) {
+            action_candidates.push((index, score, action));
         }
     }
     action_candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     rows.extend(
         action_candidates
             .into_iter()
-            .map(|(_, score, id, label, description, group)| SidebarPaletteRow {
-                target: SidebarPaletteTarget::Action(id),
+            .map(|(_, score, action)| SidebarPaletteRow {
+                target: SidebarPaletteTarget::Action(action.id),
                 group: if query.is_empty() {
-                    if group == "settings" { "Settings" } else { "Quick actions" }
+                    if action.group == "settings" { "Settings" } else { "Quick actions" }
                 } else {
                     "Actions"
                 },
-                title: label.into(),
-                meta: description.into(),
+                title: action.label.into(),
+                meta: sidebar_palette_shortcut_label(s, action.shortcut_command),
                 snippet: None,
                 score,
                 recency: String::new(),
@@ -13319,7 +13418,10 @@ fn activate_sidebar_palette_target_inner(
             select_settings_section(s, entry.section);
         }
         SidebarPaletteTarget::Action(action) => match action {
-            "new-chat" | "new-thread" => {
+            "new-chat" => {
+                open_new_chat_landing(s);
+            }
+            "new-thread" => {
                 s.surface = "chat".into();
                 crate::commands::send(crate::commands::ShellCommand::NewThread);
             }
@@ -17340,6 +17442,85 @@ mod sidebar_palette_tests {
     }
 
     #[test]
+    fn action_keywords_use_upstream_scoring() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_input = rune::TextEdit::new("home");
+        let rows = sidebar_palette_rows(&s);
+        assert!(rows.iter().any(|row| row.target == SidebarPaletteTarget::Action("new-chat")));
+
+        s.sidebar_palette_input = rune::TextEdit::new("repo");
+        let rows = sidebar_palette_rows(&s);
+        assert!(rows.iter().any(|row| row.target == SidebarPaletteTarget::Action("add-project")));
+
+        s.sidebar_palette_input = rune::TextEdit::new("provider quota");
+        let rows = sidebar_palette_rows(&s);
+        assert!(rows.iter().any(|row| row.target == SidebarPaletteTarget::Action("usage-settings")));
+    }
+
+    #[test]
+    fn empty_actions_show_dynamic_shortcuts_instead_of_descriptions() {
+        let mut s = palette_fixture();
+        s.keybindings_loaded = true;
+        s.keybindings = vec![
+            serde_json::json!({"command":"chat.newChat","shortcut":{"key":"n","modKey":true,"altKey":true}}),
+            serde_json::json!({"command":"chat.new","shortcut":{"key":"n","modKey":true}}),
+            serde_json::json!({"command":"sidebar.addProject","shortcut":{"key":"o","modKey":true,"shiftKey":true}}),
+            serde_json::json!({"command":"settings.usage","shortcut":{"key":"u","modKey":true,"shiftKey":true}}),
+        ];
+        let rows = sidebar_palette_rows(&s);
+        let action_row = |id: &str| {
+            rows.iter()
+                .find(|row| matches!(&row.target, SidebarPaletteTarget::Action(action) if *action == id))
+                .unwrap_or_else(|| panic!("missing palette action {id}"))
+        };
+        let new_chat_shortcut = if cfg!(target_os = "macos") { "\u{2325}\u{2318}N" } else { "Ctrl+Alt+N" };
+        let new_thread_shortcut = if cfg!(target_os = "macos") { "\u{2318}N" } else { "Ctrl+N" };
+        let add_project_shortcut = if cfg!(target_os = "macos") { "\u{21e7}\u{2318}O" } else { "Ctrl+Shift+O" };
+        let usage_shortcut = if cfg!(target_os = "macos") { "\u{21e7}\u{2318}U" } else { "Ctrl+Shift+U" };
+        assert_eq!(action_row("new-chat").meta, new_chat_shortcut);
+        assert_eq!(action_row("new-thread").meta, new_thread_shortcut);
+        assert_eq!(action_row("add-project").meta, add_project_shortcut);
+        assert_eq!(action_row("usage-settings").meta, usage_shortcut);
+        assert_eq!(action_row("settings").meta, "");
+        assert!(rows
+            .iter()
+            .filter(|row| matches!(row.target, SidebarPaletteTarget::Action(_)))
+            .all(|row| !row.meta.ends_with('.')));
+    }
+
+    #[test]
+    fn new_chat_action_and_keybinding_open_empty_landing() {
+        let mut s = palette_fixture();
+        s.surface = "settings".into();
+        s.selected_thread = Some("new".into());
+        s.messages.push(state::MessageRow {
+            role: "assistant".into(),
+            body: "existing transcript".into(),
+            created_at: "2026-01-02T00:00:00Z".into(),
+        });
+        activate_sidebar_palette_target(&mut s, SidebarPaletteTarget::Action("new-chat"));
+        assert_eq!(s.surface, "chat");
+        assert_eq!(s.selected_thread, None);
+        assert!(s.messages.is_empty());
+
+        let mut key_state = palette_fixture();
+        key_state.surface = "settings".into();
+        key_state.selected_thread = Some("new".into());
+        key_state.messages.push(state::MessageRow {
+            role: "assistant".into(),
+            body: "existing transcript".into(),
+            created_at: "2026-01-02T00:00:00Z".into(),
+        });
+        let mut rt = rune::Runtime::new(key_state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.update(|s, tx| {
+            assert!(dispatch_keybinding_command(s, "chat.newChat", tx));
+        });
+        assert_eq!(rt.state.surface, "chat");
+        assert_eq!(rt.state.selected_thread, None);
+        assert!(rt.state.messages.is_empty());
+    }
+
+    #[test]
     fn settings_entries_join_palette_only_for_non_empty_queries() {
         let s = palette_fixture();
         let rows = sidebar_palette_rows(&s);
@@ -19045,6 +19226,13 @@ fn cycle_model(s: &mut ShellState, direction: isize) -> bool {
     true
 }
 
+fn open_new_chat_landing(s: &mut ShellState) {
+    s.surface = "chat".into();
+    s.selected_thread = None;
+    s.messages.clear();
+    s.transcript_visible_limit = 80;
+}
+
 fn new_chat_with_provider(s: &mut ShellState, provider: &str) -> bool {
     if !provider.is_empty() {
         let Some(model) = s
@@ -19163,7 +19351,11 @@ fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune:
             crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
             true
         }
-        "chat.new" | "chat.newLatestProject" | "chat.newChat" | "chat.newLocal" => {
+        "chat.newChat" => {
+            open_new_chat_landing(s);
+            true
+        }
+        "chat.new" | "chat.newLatestProject" | "chat.newLocal" => {
             crate::commands::send(crate::commands::ShellCommand::NewThread);
             true
         }
@@ -19779,7 +19971,7 @@ fn main() {
                 return true;
             }
             if primary_chord('n', false, true) {
-                crate::commands::send(crate::commands::ShellCommand::NewThread);
+                open_new_chat_landing(s);
                 return true;
             }
         }
