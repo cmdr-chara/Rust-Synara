@@ -315,6 +315,39 @@ fn apply_startup_theme(s: &mut ShellState) {
     s.theme_mode = theme_mode;
 }
 
+fn theme_mode_is_dark(mode: &str) -> bool {
+    match mode {
+        "light" => false,
+        "dark" => true,
+        _ => crate::system_dark_mode(),
+    }
+}
+
+fn color_scheme_for_theme_mode(mode: &str) -> rune::ColorScheme {
+    match mode {
+        "light" => rune::ColorScheme::Light,
+        "dark" => rune::ColorScheme::Dark,
+        _ => rune::ColorScheme::System,
+    }
+}
+
+fn assign_theme_mode(s: &mut ShellState, mode: &str) {
+    if !matches!(mode, "system" | "light" | "dark") {
+        return;
+    }
+    s.theme_mode = mode.to_string();
+    s.dark_theme = theme_mode_is_dark(mode);
+}
+
+fn set_theme_mode_preference(s: &mut ShellState, tx: &mut rune::Tx, mode: &str) {
+    if !matches!(mode, "system" | "light" | "dark") {
+        return;
+    }
+    assign_theme_mode(s, mode);
+    save_theme_mode(&s.theme_mode);
+    tx.set_color_scheme(color_scheme_for_theme_mode(mode));
+}
+
 fn shortcut_any_customized(s: &ShellState) -> bool {
     s.keybindings_loaded
         && shortcut_catalog_rows().iter().any(|(command, _, _, _)| {
@@ -11465,19 +11498,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
         .role("button")
         .label(format!("{kind} theme"))
         .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
-            s.theme_mode = kind_owned.to_ascii_lowercase();
-            s.dark_theme = match kind_owned.as_str() {
-                "Light" => false,
-                "Dark" => true,
-                _ => crate::system_dark_mode(),
-            };
-            let scheme = match kind_owned.as_str() {
-                "Light" => rune::ColorScheme::Light,
-                "Dark" => rune::ColorScheme::Dark,
-                _ => rune::ColorScheme::System,
-            };
-            save_theme_mode(&s.theme_mode);
-            tx.set_color_scheme(scheme);
+            set_theme_mode_preference(s, tx, &kind_owned.to_ascii_lowercase());
         });
     card.child(
         col().key(format!("tt-col-{kind}"))
@@ -12762,12 +12783,76 @@ fn sidebar_palette_normalize_project_path(value: &str) -> String {
     palette_trim_trailing_separators(value.trim())
 }
 
+static PALETTE_SYSTEM_ICON: rune::Icon = rune::Icon {
+    name: "palette-system",
+    view: 24.0,
+    body: r#"<g><rect x="4.75" y="5.25" width="14.5" height="10.5" rx="1.75" stroke="currentColor" stroke-width="1.5"/><path d="M3.25 18.75H20.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></g>"#,
+};
+static PALETTE_SUN_ICON: rune::Icon = rune::Icon {
+    name: "palette-sun",
+    view: 24.0,
+    body: r#"<g><circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.5"/><path d="M12 3.25V5M12 19V20.75M3.25 12H5M19 12H20.75M5.8 5.8L7.05 7.05M16.95 16.95L18.2 18.2M18.2 5.8L16.95 7.05M7.05 16.95L5.8 18.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></g>"#,
+};
+static PALETTE_MOON_ICON: rune::Icon = rune::Icon {
+    name: "palette-moon",
+    view: 24.0,
+    body: r#"<path d="M15.6 3.9A8.7 8.7 0 1 0 20.1 15.6A7.2 7.2 0 0 1 15.6 3.9Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#,
+};
+
+fn palette_query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn palette_has_exact_token(query: &str, wanted: &str) -> bool {
+    palette_query_tokens(query).iter().any(|token| token == wanted)
+}
+
+fn palette_has_token_prefix_of(query: &str, keyword: &str) -> bool {
+    palette_query_tokens(query)
+        .iter()
+        .any(|token| token.len() >= 2 && keyword.starts_with(token))
+}
+
+fn palette_theme_command_modes(query: &str, resolved_dark: bool) -> Vec<&'static str> {
+    let normalized = query.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    if ["system", "auto", "automatic", "os"]
+        .iter()
+        .any(|token| palette_has_exact_token(&normalized, token))
+    {
+        return vec!["system"];
+    }
+    if palette_has_exact_token(&normalized, "light") {
+        return vec!["light", "system"];
+    }
+    if palette_has_exact_token(&normalized, "dark") {
+        return vec!["dark", "system"];
+    }
+    if palette_has_token_prefix_of(&normalized, "theme")
+        || palette_has_token_prefix_of(&normalized, "appearance")
+    {
+        return vec![if resolved_dark { "light" } else { "dark" }, "system"];
+    }
+    Vec::new()
+}
+
+fn palette_theme_command_title(mode: &str) -> String {
+    format!("Switch to {mode} theme")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarPaletteTarget {
     BrowseUp,
     Folder(String),
     Action(&'static str),
     Settings(&'static SettingsSearchEntry),
+    ThemeMode(&'static str),
     Thread(String),
     Project(String),
 }
@@ -13054,6 +13139,22 @@ fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
             }
         }));
     }
+
+    if !query.is_empty() {
+        rows.extend(
+            palette_theme_command_modes(&query, s.dark_theme)
+                .into_iter()
+                .map(|mode| SidebarPaletteRow {
+                    target: SidebarPaletteTarget::ThemeMode(mode),
+                    group: "Configure",
+                    title: palette_theme_command_title(mode),
+                    meta: String::new(),
+                    snippet: None,
+                    score: 0,
+                    recency: String::new(),
+                }),
+        );
+    }
     rows
 }
 
@@ -13116,6 +13217,14 @@ fn submit_sidebar_palette_browse_project(s: &mut ShellState) {
 }
 
 fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTarget) {
+    activate_sidebar_palette_target_inner(s, target, true);
+}
+
+fn activate_sidebar_palette_target_inner(
+    s: &mut ShellState,
+    target: SidebarPaletteTarget,
+    persist_theme_mode: bool,
+) {
     match target {
         SidebarPaletteTarget::BrowseUp => {
             if let Some(parent) = sidebar_palette_browse_parent(&s.sidebar_palette_input.text) {
@@ -13135,9 +13244,23 @@ fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTar
         }
         _ => {}
     }
-    close_sidebar_palette(s);
+    let active_theme_command = matches!(
+        &target,
+        SidebarPaletteTarget::ThemeMode(mode) if s.theme_mode == *mode
+    );
+    if !active_theme_command {
+        close_sidebar_palette(s);
+    }
     match target {
         SidebarPaletteTarget::BrowseUp | SidebarPaletteTarget::Folder(_) => {}
+        SidebarPaletteTarget::ThemeMode(mode) => {
+            if s.theme_mode != mode {
+                assign_theme_mode(s, mode);
+                if persist_theme_mode {
+                    save_theme_mode(&s.theme_mode);
+                }
+            }
+        }
         SidebarPaletteTarget::Thread(thread_id) => {
             crate::commands::send(crate::commands::ShellCommand::OpenThread(thread_id));
         }
@@ -13218,7 +13341,16 @@ fn activate_sidebar_palette_target_tx(
         SidebarPaletteTarget::Settings(entry) => entry.target,
         _ => None,
     };
+    let theme_scheme = match &target {
+        SidebarPaletteTarget::ThemeMode(mode) if s.theme_mode != *mode => {
+            Some(color_scheme_for_theme_mode(mode))
+        }
+        _ => None,
+    };
     activate_sidebar_palette_target(s, target);
+    if let Some(theme_scheme) = theme_scheme {
+        tx.set_color_scheme(theme_scheme);
+    }
     if let Some(settings_target) = settings_target {
         tx.scroll_key_to(settings_target, 96.0);
     }
@@ -13259,6 +13391,14 @@ fn sidebar_palette_row_icon(
         SidebarPaletteTarget::Settings(_) => rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 14.0)
             .color(k.c.text_muted)
             .into(),
+        SidebarPaletteTarget::ThemeMode(mode) => {
+            let glyph = match *mode {
+                "light" => &PALETTE_SUN_ICON,
+                "dark" => &PALETTE_MOON_ICON,
+                _ => &PALETTE_SYSTEM_ICON,
+            };
+            rune::icon(glyph, 14.0).color(k.c.text_muted).into()
+        }
         SidebarPaletteTarget::Action(action) => {
             let glyph = match *action {
                 "settings" | "usage-settings" => &rune_theme_opencode::icons::SETTINGS_GEAR,
@@ -13338,6 +13478,23 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
         let meta = palette_row.meta.clone();
         let snippet = palette_row.snippet.clone();
         let is_selected = index == selected;
+        let active_theme_mode = matches!(
+            &palette_row.target,
+            SidebarPaletteTarget::ThemeMode(mode) if s.theme_mode == *mode
+        );
+        let trailing_content: El = if active_theme_mode {
+            el().key(format!("palette-active-theme-{index}"))
+                .size(14.0, 14.0)
+                .center()
+                .child(rune::icon(&rune_theme_opencode::icons::CHECK, 12.0).color(k.c.text_muted))
+                .into()
+        } else {
+            text(meta)
+                .font(type_::UI_XS)
+                .color(k.c.text_faint)
+                .truncate()
+                .into()
+        };
         let text_color = if is_selected { k.c.text_base } else { k.c.text_base };
         let row_content = col().key(format!("palette-row-content-{index}"))
             .min_w(0.0)
@@ -13359,12 +13516,7 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
                             ),
                     )
                     .child(el().key(format!("palette-main-spacer-{index}")).grow(1.0))
-                    .child(
-                        text(meta)
-                            .font(type_::UI_XS)
-                            .color(k.c.text_faint)
-                            .truncate(),
-                    ),
+                    .child(trailing_content),
             )
             .child(if let Some(snippet) = snippet {
                 text(snippet)
@@ -17198,6 +17350,65 @@ mod sidebar_palette_tests {
         assert!(!s.sidebar_palette_open);
         assert_eq!(s.surface, "settings");
         assert_eq!(s.settings_section, "shortcuts");
+    }
+
+    #[test]
+    fn theme_command_queries_match_upstream_tokens() {
+        assert!(palette_theme_command_modes("", true).is_empty());
+        assert_eq!(palette_theme_command_modes("system", true), vec!["system"]);
+        assert_eq!(palette_theme_command_modes("auto os", true), vec!["system"]);
+        assert_eq!(palette_theme_command_modes("light", true), vec!["light", "system"]);
+        assert_eq!(palette_theme_command_modes("dark", false), vec!["dark", "system"]);
+        assert_eq!(palette_theme_command_modes("th", true), vec!["light", "system"]);
+        assert_eq!(palette_theme_command_modes("appe", false), vec!["dark", "system"]);
+        assert!(palette_theme_command_modes("themes", true).is_empty());
+    }
+
+    #[test]
+    fn theme_commands_join_palette_configure_group() {
+        let mut s = palette_fixture();
+        s.dark_theme = true;
+        s.theme_mode = "dark".into();
+        s.sidebar_palette_input = rune::TextEdit::new("theme");
+        let rows = sidebar_palette_rows(&s);
+        let configure: Vec<_> = rows
+            .iter()
+            .filter(|row| row.group == "Configure")
+            .map(|row| (row.target.clone(), row.title.clone()))
+            .collect();
+        assert_eq!(
+            configure,
+            vec![
+                (SidebarPaletteTarget::ThemeMode("light"), "Switch to light theme".to_string()),
+                (SidebarPaletteTarget::ThemeMode("system"), "Switch to system theme".to_string()),
+            ],
+        );
+    }
+
+    #[test]
+    fn theme_command_activation_respects_active_mode_and_updates_inactive_mode() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_open = true;
+        s.theme_mode = "dark".into();
+        s.dark_theme = true;
+
+        activate_sidebar_palette_target_inner(
+            &mut s,
+            SidebarPaletteTarget::ThemeMode("dark"),
+            false,
+        );
+        assert!(s.sidebar_palette_open);
+        assert_eq!(s.theme_mode, "dark");
+        assert!(s.dark_theme);
+
+        activate_sidebar_palette_target_inner(
+            &mut s,
+            SidebarPaletteTarget::ThemeMode("light"),
+            false,
+        );
+        assert!(!s.sidebar_palette_open);
+        assert_eq!(s.theme_mode, "light");
+        assert!(!s.dark_theme);
     }
 }
 
