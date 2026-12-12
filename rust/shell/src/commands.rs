@@ -23,6 +23,7 @@ pub enum ShellCommand {
     TerminalOpen(bool),
     TerminalOpenFor(bool, String),
     TerminalClose(bool),
+    TerminalCloseTarget(bool, String, String),
     CaptureWindow,
     TerminalWrite(String, bool),
     UpdateProvider(String),
@@ -918,7 +919,13 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::TerminalOpenFor(workspace, thread_id) => {
                     terminal_open(&client, &handle, workspace, Some(thread_id));
                 }
-                ShellCommand::TerminalClose(workspace) => terminal_close(&client, &handle, workspace),
+                ShellCommand::TerminalClose(workspace) => terminal_close(&client, &handle, workspace, None),
+                ShellCommand::TerminalCloseTarget(workspace, thread_id, terminal_id) => terminal_close(
+                    &client,
+                    &handle,
+                    workspace,
+                    Some((thread_id, terminal_id)),
+                ),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data, workspace) => {
                     let (tid, term) = current_terminal_key(&handle, workspace, None);
@@ -2357,6 +2364,7 @@ fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
                 let terminal_prefix = format!("{tid}:");
                 s.terminal_outputs.retain(|key, _| !key.starts_with(&terminal_prefix));
                 s.terminal_running.retain(|key| !key.starts_with(&terminal_prefix));
+                s.terminal_activity_running.retain(|key| !key.starts_with(&terminal_prefix));
                 crate::persist_terminal_workspaces(s);
             });
         }
@@ -2910,8 +2918,13 @@ fn is_empty_terminal_placeholder(
             .unwrap_or(true)
 }
 
-fn terminal_close(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace: bool) {
-    let (tid, term) = current_terminal_key(handle, workspace, None);
+fn terminal_close(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    workspace: bool,
+    target: Option<(String, String)>,
+) {
+    let (tid, term) = target.unwrap_or_else(|| current_terminal_key(handle, workspace, None));
     let result = client.call_result(
         "terminal.close",
         json!({
@@ -2932,6 +2945,7 @@ fn terminal_close(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspac
                 };
                 let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
                 s.terminal_running.remove(&key);
+                s.terminal_activity_running.remove(&key);
                 s.terminal_outputs.remove(&key);
                 if workspace {
                     let workspace_state = s.terminal_workspace_mut(&state_thread);

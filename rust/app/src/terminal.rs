@@ -9,9 +9,10 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use sysinfo::System;
 use tokio::sync::broadcast;
 
 use crate::todo::WsErr;
@@ -46,11 +47,7 @@ pub(crate) fn close_thread_sessions(thread_id: &str) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key)
         {
-            let _ = session
-                .child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .kill();
+            terminate_process_tree(&session);
         }
     }
 }
@@ -94,6 +91,8 @@ pub struct Session {
     exit: Mutex<(Option<i64>, Option<i64>)>,
     stream_output: AtomicBool,
     retired: AtomicBool,
+    has_running_subprocess: AtomicBool,
+    last_input_ms: AtomicU64,
     updated_at: Mutex<String>,
 }
 
@@ -338,6 +337,333 @@ fn shell_candidates() -> Vec<ShellCandidate> {
     )
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessNode {
+    pid: u32,
+    command: String,
+}
+
+type ProcessChildrenMap = HashMap<u32, Vec<ProcessNode>>;
+
+fn capture_process_children_map(system: &mut System) -> ProcessChildrenMap {
+    system.refresh_processes();
+    let mut children = ProcessChildrenMap::new();
+    for (pid, process) in system.processes() {
+        let command = if process.cmd().is_empty() {
+            process.name().to_string()
+        } else {
+            process
+                .cmd()
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let parent = process.parent().map(|pid| pid.as_u32()).unwrap_or(0);
+        children.entry(parent).or_default().push(ProcessNode {
+            pid: pid.as_u32(),
+            command,
+        });
+    }
+    children
+}
+
+fn process_executable_name(command: &str) -> String {
+    let trimmed = command.trim_start();
+    let first = if trimmed.starts_with('"') {
+        trimmed[1..].split('"').next().unwrap_or_default()
+    } else {
+        trimmed.split_whitespace().next().unwrap_or_default()
+    };
+    let normalized = first.replace('\\', "/");
+    let mut name = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for suffix in [".cmd", ".com", ".exe"] {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            name = stripped.to_string();
+            break;
+        }
+    }
+    name
+}
+
+fn is_shell_like_process_name(command: &str) -> bool {
+    matches!(
+        process_executable_name(command).as_str(),
+        "bash"
+            | "cmd"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "login"
+            | "nu"
+            | "powershell"
+            | "pwsh"
+            | "screen"
+            | "sh"
+            | "tcsh"
+            | "tmux"
+            | "zellij"
+            | "zsh"
+    )
+}
+
+fn normalize_process_token(token: &str) -> String {
+    process_executable_name(token)
+}
+
+fn derive_process_cli_kind(command: &str) -> Option<&'static str> {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("@openai/codex") {
+        return Some("codex");
+    }
+    if lower.contains("@anthropic-ai/claude-code")
+        || lower.contains("anthropic\\claude-code")
+        || lower.contains("anthropic/claude-code")
+    {
+        return Some("claude");
+    }
+    if lower.contains("google-antigravity/antigravity-cli") {
+        return Some("antigravity");
+    }
+    for token in lower.split_whitespace() {
+        match normalize_process_token(token).as_str() {
+            "codex" | "codex-cli" => return Some("codex"),
+            "claude" | "claude-code" | "claude_code" => return Some("claude"),
+            "agy" | "antigravity" | "antigravity-cli" => return Some("antigravity"),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct SubprocessActivity {
+    cli_kind: Option<&'static str>,
+    has_running_subprocess: bool,
+}
+
+fn include_child_activity(
+    activity: &mut SubprocessActivity,
+    command: &str,
+    nested: SubprocessActivity,
+) {
+    let child_cli_kind = derive_process_cli_kind(command);
+    let shell_like = is_shell_like_process_name(command);
+    if activity.cli_kind.is_none() {
+        activity.cli_kind = child_cli_kind.or(nested.cli_kind);
+    }
+    activity.has_running_subprocess =
+        activity.has_running_subprocess || !shell_like || nested.has_running_subprocess;
+}
+
+fn inspect_subprocess_activity(
+    parent_pid: u32,
+    children: &ProcessChildrenMap,
+) -> SubprocessActivity {
+    fn visit(parent_pid: u32, children: &ProcessChildrenMap, depth: usize) -> SubprocessActivity {
+        if depth > 64 {
+            return SubprocessActivity {
+                cli_kind: None,
+                has_running_subprocess: true,
+            };
+        }
+        let mut activity = SubprocessActivity::default();
+        for child in children.get(&parent_pid).cloned().unwrap_or_default() {
+            let nested = visit(child.pid, children, depth + 1);
+            include_child_activity(&mut activity, &child.command, nested);
+        }
+        activity
+    }
+    visit(parent_pid, children, 0)
+}
+
+fn descendant_pids(root_pid: u32, children: &ProcessChildrenMap) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack: Vec<u32> = children
+        .get(&root_pid)
+        .map(|nodes| nodes.iter().map(|node| node.pid).collect())
+        .unwrap_or_default();
+    while let Some(pid) = stack.pop() {
+        if out.iter().any(|existing| *existing == pid) {
+            continue;
+        }
+        out.push(pid);
+        if let Some(nodes) = children.get(&pid) {
+            stack.extend(nodes.iter().map(|node| node.pid));
+        }
+    }
+    out
+}
+
+fn terminate_process_tree(session: &Session) {
+    let pid = session.pid;
+    if pid == 0 {
+        let _ = session
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .kill();
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let pid_text = pid.to_string();
+        let graceful = std::process::Command::new("taskkill")
+            .args(["/PID", &pid_text, "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if graceful.is_err() {
+            let _ = session
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kill();
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid_text, "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut system = System::new();
+        let children = capture_process_children_map(&mut system);
+        let descendants = descendant_pids(pid, &children);
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+            for descendant in &descendants {
+                libc::kill(*descendant as i32, libc::SIGTERM);
+            }
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+                for descendant in descendants {
+                    libc::kill(descendant as i32, libc::SIGKILL);
+                }
+            }
+        });
+    }
+}
+
+fn subprocess_activity_for_session(session: &Session) -> SubprocessActivity {
+    let mut system = System::new();
+    let children = capture_process_children_map(&mut system);
+    inspect_subprocess_activity(session.pid, &children)
+}
+
+fn session_activity_busy(session: &Session, inspection_started_ms: u64) -> bool {
+    let activity = subprocess_activity_for_session(session);
+    activity.has_running_subprocess || session_recent_input_active(session, inspection_started_ms)
+}
+
+fn session_recent_input_active(session: &Session, inspection_started_ms: u64) -> bool {
+    let last_input = session.last_input_ms.load(Ordering::Relaxed);
+    last_input > 0 && last_input >= inspection_started_ms.saturating_sub(1_000)
+}
+
+fn emit_activity_if_changed(session: &Arc<Session>, activity: &SubprocessActivity) {
+    let running = activity.has_running_subprocess;
+    if session
+        .has_running_subprocess
+        .swap(running, Ordering::Relaxed)
+        == running
+    {
+        return;
+    }
+    session.emit(json!({
+        "type": "activity",
+        "hasRunningSubprocess": running,
+        "cliKind": activity.cli_kind.map(Value::from).unwrap_or(Value::Null),
+        "agentState": Value::Null,
+    }));
+}
+
+static ACTIVITY_WAKE: LazyLock<(Mutex<()>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(()), Condvar::new()));
+
+fn wake_activity_polling() {
+    let (_lock, condvar) = &*ACTIVITY_WAKE;
+    condvar.notify_one();
+}
+
+fn wait_activity_poll(any_busy: bool) {
+    let (lock, condvar) = &*ACTIVITY_WAKE;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = condvar
+        .wait_timeout(
+            guard,
+            std::time::Duration::from_millis(if any_busy { 1_000 } else { 8_000 }),
+        )
+        .unwrap_or_else(|e| e.into_inner());
+}
+
+fn ensure_activity_polling() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut system = System::new();
+        loop {
+            let sessions: Vec<Arc<Session>> = STORE
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|session| {
+                    session.pid > 0
+                        && *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running"
+                })
+                .cloned()
+                .collect();
+            if sessions.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            let inspection_started = now_ms();
+            let children = capture_process_children_map(&mut system);
+            let mut any_busy = false;
+            for session in sessions {
+                let still_running = STORE
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session.key())
+                    .map(|current| Arc::ptr_eq(current, &session))
+                    .unwrap_or(false)
+                    && *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
+                if !still_running {
+                    continue;
+                }
+                let mut activity = inspect_subprocess_activity(session.pid, &children);
+                activity.has_running_subprocess = activity.has_running_subprocess
+                    || session_recent_input_active(&session, inspection_started);
+                any_busy |= activity.has_running_subprocess;
+                emit_activity_if_changed(&session, &activity);
+            }
+            wait_activity_poll(any_busy);
+        }
+    });
+}
+
 fn spawn(
     thread_id: &str,
     terminal_id: &str,
@@ -411,6 +737,8 @@ fn spawn(
         exit: Mutex::new((None, None)),
         stream_output: AtomicBool::new(stream_output),
         retired: AtomicBool::new(false),
+        has_running_subprocess: AtomicBool::new(false),
+        last_input_ms: AtomicU64::new(0),
         updated_at: Mutex::new(now_iso()),
     });
     // Drain the pty into history and live events on a dedicated thread.
@@ -481,8 +809,9 @@ fn spawn(
     };
     if let Some(old) = old {
         old.retired.store(true, Ordering::Relaxed);
-        let _ = old.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        terminate_process_tree(&old);
     }
+    ensure_activity_polling();
     Ok(session)
 }
 
@@ -576,11 +905,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 }
             };
             session.retired.store(true, Ordering::Relaxed);
-            let _ = session
-                .child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .kill();
+            terminate_process_tree(&session);
             let fresh = spawn(
                 &session.thread_id,
                 &session.terminal_id,
@@ -618,13 +943,16 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
                 && *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running"
+                && session_activity_busy(&session, now_ms())
             {
-                return Ok(None);
+                return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
             }
             let mut w = session.writer.lock().unwrap_or_else(|e| e.into_inner());
             w.write_all(data.as_bytes())
                 .and_then(|_| w.flush())
                 .map_err(|_| terminal_error())?;
+            session.last_input_ms.store(now_ms(), Ordering::Relaxed);
+            wake_activity_polling();
             Ok(None)
         }
         "terminal.ackOutput" => {
@@ -681,12 +1009,17 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
             let Some(session) = session else {
                 return Err(WsErr(format!("Unknown terminal: {key}"), Some("NOT_FOUND")));
             };
-            if payload
+            let running = *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
+            let busy = payload
                 .get("onlyIfIdle")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
-                && *session.status.lock().unwrap_or_else(|e| e.into_inner()) == "running"
-            {
+                && running
+                && {
+                    let inspection_started = now_ms();
+                    session_activity_busy(&session, inspection_started)
+                };
+            if busy {
                 STORE
                     .sessions
                     .lock()
@@ -694,11 +1027,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                     .insert(key, Arc::clone(&session));
                 return Err(WsErr("terminal is busy".to_string(), Some("TERMINAL_BUSY")));
             }
-            let _ = session
-                .child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .kill();
+            terminate_process_tree(&session);
             if payload
                 .get("deleteHistory")
                 .and_then(|v| v.as_bool())
@@ -760,5 +1089,87 @@ mod tests {
             candidates.iter().filter(|candidate| candidate.shell == "powershell.exe").count(),
             1,
         );
+    }
+
+    #[test]
+    fn shell_leaf_process_is_not_terminal_activity() {
+        let children = ProcessChildrenMap::from([(
+            10,
+            vec![ProcessNode {
+                pid: 11,
+                command: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+            }],
+        )]);
+        let activity = inspect_subprocess_activity(10, &children);
+        assert!(!activity.has_running_subprocess);
+    }
+
+    #[test]
+    fn non_shell_child_process_is_terminal_activity() {
+        let children = ProcessChildrenMap::from([(
+            10,
+            vec![ProcessNode {
+                pid: 11,
+                command: r"C:\Python312\python.exe".into(),
+            }],
+        )]);
+        let activity = inspect_subprocess_activity(10, &children);
+        assert!(activity.has_running_subprocess);
+    }
+
+    #[test]
+    fn shell_wrapper_is_busy_when_it_has_a_non_shell_child() {
+        let children = ProcessChildrenMap::from([
+            (
+                10,
+                vec![ProcessNode {
+                    pid: 11,
+                    command: "cmd.exe".into(),
+                }],
+            ),
+            (
+                11,
+                vec![ProcessNode {
+                    pid: 12,
+                    command: "node.exe server.js".into(),
+                }],
+            ),
+        ]);
+        let activity = inspect_subprocess_activity(10, &children);
+        assert!(activity.has_running_subprocess);
+    }
+
+    #[test]
+    fn process_activity_detects_provider_cli_kind() {
+        let children = ProcessChildrenMap::from([(
+            10,
+            vec![ProcessNode {
+                pid: 11,
+                command: r"C:\Users\me\AppData\Roaming\npm\codex.cmd".into(),
+            }],
+        )]);
+        let activity = inspect_subprocess_activity(10, &children);
+        assert!(activity.has_running_subprocess);
+        assert_eq!(activity.cli_kind, Some("codex"));
+    }
+
+    #[test]
+    fn descendant_pid_collection_walks_the_whole_tree_once() {
+        let children = ProcessChildrenMap::from([
+            (
+                10,
+                vec![
+                    ProcessNode { pid: 11, command: "cmd.exe".into() },
+                    ProcessNode { pid: 12, command: "python.exe".into() },
+                ],
+            ),
+            (
+                11,
+                vec![ProcessNode { pid: 13, command: "node.exe".into() }],
+            ),
+        ]);
+        let mut descendants = descendant_pids(10, &children);
+        descendants.sort_unstable();
+        assert_eq!(descendants, vec![11, 12, 13]);
     }
 }

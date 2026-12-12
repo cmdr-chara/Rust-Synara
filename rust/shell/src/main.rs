@@ -572,6 +572,8 @@ mod state {
         pub terminal_output_rev: u64,
         pub terminal_outputs: std::collections::HashMap<String, String>,
         pub terminal_running: std::collections::HashSet<String>,
+        pub terminal_activity_running: std::collections::HashSet<String>,
+        pub terminal_close_confirm: Option<(String, String)>,
         pub terminal_workspaces: std::collections::HashMap<String, TerminalWorkspaceState>,
         pub terminal_active: bool,
         pub terminal_input: TextEdit,
@@ -1038,6 +1040,8 @@ mod state {
             terminal_output_rev: 1,
             terminal_outputs: std::collections::HashMap::new(),
             terminal_running: std::collections::HashSet::new(),
+            terminal_activity_running: std::collections::HashSet::new(),
+            terminal_close_confirm: None,
             terminal_workspaces: std::collections::HashMap::new(),
             terminal_active: false,
             terminal_input: TextEdit::new(""),
@@ -1754,7 +1758,14 @@ fn provider_glyph(provider: &str) -> &'static rune::Icon {
     }
 }
 
-fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool) -> El {
+fn thread_terminal_activity(s: &ShellState, thread_id: &str) -> bool {
+    let prefix = format!("{thread_id}:");
+    s.terminal_activity_running
+        .iter()
+        .any(|key| key.starts_with(&prefix))
+}
+
+fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: String, k: &Kit, _kbd: usize, density: usize, terminal_entry: bool, terminal_activity: bool) -> El {
     // upstream renderThreadRow: a 28px row — provider avatar (size-3) in the
     // leading glyph gutter, truncate-fade title, then the trailing cluster:
     // status slot (w-[15px]) with a 7px accent dot for a completed unread
@@ -1777,7 +1788,7 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
             .fill(if selected { k.c.layer_02 } else { Color::TRANSPARENT })
             .child(if terminal_entry {
                 rune::icon(&rune_theme_opencode::icons::TERMINAL, 12.0)
-                    .color(k.c.text_muted)
+                    .color(if terminal_activity { crate::theme::c("#14b8a6") } else { k.c.text_muted })
                     .into()
             } else {
                 rune::icon(provider_glyph(&t.provider), 12.0)
@@ -1792,6 +1803,13 @@ fn thread_card(t: &state::ThreadRow, _project: String, selected: bool, tid: Stri
                         .truncate(),
                 ),
             )
+            .child(if terminal_activity && !terminal_entry {
+                rune::icon(&rune_theme_opencode::icons::TERMINAL, 10.0)
+                    .color(crate::theme::c("#14b8a6"))
+                    .into()
+            } else {
+                el().key(format!("tta-{}", t.id)).w(0.0).into()
+            })
             .child(if t.pinned && !_project.is_empty() {
                 text(format!(" {}", _project))
                     .font(type_::LABEL)
@@ -1896,7 +1914,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
             sub = sub.child(
                 el().key(format!("space-thread-pad-{tid}"))
                     .pl(14.0)
-                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal")),
+                    .child(thread_card(t, proj, selected, tid.clone(), k, 10, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id))),
             );
             let _ = pid.clone();
         }
@@ -2186,7 +2204,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                     row().key(format!("pnest-{}", t.id))
                         .w_full()
                         .pl(18.0)
-                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal")),
+                        .child(thread_card(t, p.name.clone(), selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id))),
                 );
             }
         }
@@ -2221,7 +2239,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .find(|p| p.id == t.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal"));
+            list = list.child(thread_card(t, proj, selected, tid, k, 0, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id)));
         }
     }
     let chats_open = s.sidebar_chats_open;
@@ -2280,7 +2298,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
             kbd_index += 1;
-            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal"));
+            list = list.child(thread_card(t, proj, selected, tid, k, kbd_index, s.appearance_density, s.terminal_workspace_for(&t.id).entry_point == "terminal", thread_terminal_activity(s, &t.id)));
         }
     }
     let sidebar_border = crate::theme::c(if s.ui_dark_theme() { "#2a2a2a" } else { "#e0e0e0" });
@@ -12063,6 +12081,90 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
     root.into()
 }
 
+fn terminal_close_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some((thread_id, terminal_id)) = s.terminal_close_confirm.clone() else {
+        return el().key("terminal-close-none").w(0.0).h(0.0).into();
+    };
+    let workspace = s.terminal_workspace_for(&thread_id);
+    let terminal_title = workspace
+        .terminal_labels_by_id
+        .get(&terminal_id)
+        .map(String::as_str)
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or("Terminal");
+    let will_delete_thread = workspace.entry_point == "terminal"
+        && workspace.terminal_ids.len() <= 1
+        && s.messages.is_empty();
+    let body = if will_delete_thread {
+        "This permanently clears the terminal history for this tab and deletes the empty terminal thread."
+    } else {
+        "This permanently clears the terminal history for this tab."
+    };
+    let confirm_thread = thread_id.clone();
+    let confirm_terminal = terminal_id.clone();
+    let dark = s.ui_dark_theme();
+    let card = motion::dialog_pop_motion(
+        col().key("terminal-close-card")
+            .w(400.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(20.0)
+            .py(16.0)
+            .gap(10.0),
+    )
+        .child(text(format!("Close terminal \"{terminal_title}\"?")).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
+        .child(text(body.to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(
+            row().key("terminal-close-actions")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().key("terminal-close-spacer").grow(1.0))
+                .child(
+                    el().key("terminal-close-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.terminal_close_confirm = None;
+                        }),
+                )
+                .child(
+                    el().key("terminal-close-confirm")
+                        .role("button")
+                        .label("Close terminal")
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(crate::theme::c("#e5484d"))
+                        .child(text("Close".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .on_press(move |s: &mut ShellState| {
+                            s.terminal_close_confirm = None;
+                            crate::commands::send(crate::commands::ShellCommand::TerminalCloseTarget(
+                                true,
+                                confirm_thread.clone(),
+                                confirm_terminal.clone(),
+                            ));
+                        }),
+                ),
+        );
+    let x_shift = (win_w - 1200.0) * 0.5;
+    let y_shift = (win_h - 800.0) * 0.5;
+    el().key("terminal-close-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .child(
+            el().key("terminal-close-pos")
+                .pin(Some(400.0 + x_shift), Some(320.0 + y_shift), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn automation_delete_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some(id) = &s.automation_delete_confirm else {
         return el().key("automation-delete-none").w(0.0).h(0.0).into();
@@ -12313,6 +12415,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.automation_delete_confirm.is_some() {
         overlays.push(automation_delete_overlay(s, &k, win_w, win_h));
+    }
+    if s.terminal_close_confirm.is_some() {
+        overlays.push(terminal_close_overlay(s, &k, win_w, win_h));
     }
     if s.cr_sort_menu_open {
         overlays.push(cr_sort_menu_overlay(s, &k));
@@ -13242,6 +13347,32 @@ pub(crate) fn close_terminal_in_workspace_state(
     };
 }
 
+fn terminal_close_confirmation_enabled(s: &ShellState) -> bool {
+    s.settings_toggles
+        .get("chats-confirm-terminal")
+        .copied()
+        .unwrap_or(true)
+}
+
+fn terminal_key_has_running_activity(s: &ShellState, thread_id: &str, terminal_id: &str) -> bool {
+    let key = state::ShellState::terminal_storage_key(thread_id, terminal_id);
+    s.terminal_activity_running.contains(&key)
+}
+
+fn should_prompt_for_terminal_close(s: &ShellState, thread_id: &str, terminal_id: &str) -> bool {
+    terminal_close_confirmation_enabled(s)
+        && terminal_key_has_running_activity(s, thread_id, terminal_id)
+}
+
+fn request_close_active_terminal(s: &mut ShellState) {
+    let (thread_id, terminal_id) = s.workspace_terminal_key();
+    if should_prompt_for_terminal_close(s, &thread_id, &terminal_id) {
+        s.terminal_close_confirm = Some((thread_id, terminal_id));
+        return;
+    }
+    crate::commands::send(crate::commands::ShellCommand::TerminalClose(true));
+}
+
 fn close_terminal_workspace_view(s: &mut ShellState) {
     if !terminal_workspace_open(s) {
         return;
@@ -13259,7 +13390,7 @@ fn close_terminal_workspace_view(s: &mut ShellState) {
         persist_terminal_workspaces(s);
         return;
     }
-    crate::commands::send(crate::commands::ShellCommand::TerminalClose(true));
+    request_close_active_terminal(s);
 }
 
 #[cfg(test)]
@@ -13389,6 +13520,19 @@ mod terminal_workspace_state_tests {
         assert_eq!(terminal_thread_target_project(&s).as_deref(), Some("current"));
         s.selected_thread = None;
         assert_eq!(terminal_thread_target_project(&s).as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn terminal_close_prompt_requires_confirmation_setting_and_activity() {
+        let mut s = state::ShellState::default();
+        assert!(!should_prompt_for_terminal_close(&s, "thread", "default"));
+        s.terminal_activity_running.insert(
+            state::ShellState::terminal_storage_key("thread", "default"),
+        );
+        assert!(should_prompt_for_terminal_close(&s, "thread", "default"));
+        s.settings_toggles
+            .insert("chats-confirm-terminal".into(), false);
+        assert!(!should_prompt_for_terminal_close(&s, "thread", "default"));
     }
 }
 
@@ -15056,6 +15200,7 @@ fn main() {
             if s.rename_thread.is_some() { s.rename_thread = None; closed = true; }
             if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
+            if s.terminal_close_confirm.is_some() { s.terminal_close_confirm = None; closed = true; }
             if s.cr_sort_menu_open { s.cr_sort_menu_open = false; closed = true; }
             if s.cr_filter_menu_open { s.cr_filter_menu_open = false; closed = true; }
             if s.cr_merge_menu_open { s.cr_merge_menu_open = false; closed = true; }

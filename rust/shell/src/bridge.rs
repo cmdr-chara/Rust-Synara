@@ -185,10 +185,12 @@ pub fn start(handle: AppHandle<ShellState>) {
                                     .unwrap_or("")
                                     .to_string();
                                 term_handle.update(move |s, _tx| {
-                                    s.terminal_running.insert(crate::state::ShellState::terminal_storage_key(
+                                    let key = crate::state::ShellState::terminal_storage_key(
                                         &thread_id,
                                         &terminal_id,
-                                    ));
+                                    );
+                                    s.terminal_running.insert(key.clone());
+                                    s.terminal_activity_running.remove(&key);
                                     if terminal_id == "dock-terminal" {
                                         s.terminal_active = true;
                                     } else {
@@ -201,12 +203,40 @@ pub fn start(handle: AppHandle<ShellState>) {
                                 term_handle.update(move |s, _tx| {
                                     s.clear_terminal_output_for(&thread_id, &terminal_id);
                                 });
-                            } else if kind == "exited" {
+                            } else if kind == "activity" {
+                                let running = ev
+                                    .get("hasRunningSubprocess")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false);
                                 term_handle.update(move |s, _tx| {
-                                    s.terminal_running.remove(&crate::state::ShellState::terminal_storage_key(
+                                    let key = crate::state::ShellState::terminal_storage_key(
                                         &thread_id,
                                         &terminal_id,
-                                    ));
+                                    );
+                                    if running {
+                                        s.terminal_activity_running.insert(key);
+                                    } else {
+                                        s.terminal_activity_running.remove(&key);
+                                    }
+                                });
+                            } else if kind == "exited" {
+                                term_handle.update(move |s, _tx| {
+                                    let exited_key = crate::state::ShellState::terminal_storage_key(
+                                        &thread_id,
+                                        &terminal_id,
+                                    );
+                                    s.terminal_running.remove(&exited_key);
+                                    s.terminal_activity_running.remove(&exited_key);
+                                    if s
+                                        .terminal_close_confirm
+                                        .as_ref()
+                                        .map(|(thread, terminal)| {
+                                            thread == &thread_id && terminal == &terminal_id
+                                        })
+                                        .unwrap_or(false)
+                                    {
+                                        s.terminal_close_confirm = None;
+                                    }
                                     if terminal_id == "dock-terminal" {
                                         s.terminal_active = false;
                                     } else {
