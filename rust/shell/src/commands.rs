@@ -2691,10 +2691,16 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let keybindings_config_path = config
+            .get("keybindingsConfigPath")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         handle.update(move |s, _tx| {
             s.keybindings = keybindings;
             s.default_keybindings = default_keybindings;
             s.keybindings_loaded = true;
+            s.keybindings_config_path = keybindings_config_path;
         });
     }
 }

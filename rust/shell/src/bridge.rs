@@ -57,10 +57,16 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .and_then(serde_json::Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let keybindings_config_path = config
+                    .get("keybindingsConfigPath")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
                 handle.update(move |s, _tx| {
                     s.keybindings = keybindings;
                     s.default_keybindings = default_keybindings;
                     s.keybindings_loaded = true;
+                    s.keybindings_config_path = keybindings_config_path;
                 });
             }
             {
@@ -68,15 +74,56 @@ pub fn start(handle: AppHandle<ShellState>) {
                 // keybindings file changes upstream. The command queue owns the
                 // refetch so external edits become active without a restart.
                 let stream_client = client.clone();
+                let stream_handle = handle.clone();
                 std::thread::spawn(move || {
                     stream_client.call_stream("server.subscribeConfig", json!({}), move |values| {
-                        if values.iter().any(|event| {
+                        for event in values.iter().filter(|event| {
                             event.get("type").and_then(serde_json::Value::as_str)
                                 == Some("configUpdated")
                         }) {
                             crate::commands::send(
                                 crate::commands::ShellCommand::RefreshKeybindings,
                             );
+                            let issue = event
+                                .get("payload")
+                                .and_then(|payload| payload.get("issues"))
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|issues| {
+                                    issues.iter().find(|issue| {
+                                        issue
+                                            .get("kind")
+                                            .and_then(serde_json::Value::as_str)
+                                            .is_some_and(|kind| kind.starts_with("keybindings."))
+                                    })
+                                });
+                            if let Some(issue) = issue {
+                                let body = issue
+                                    .get("message")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("Invalid keybindings configuration.")
+                                    .to_string();
+                                stream_handle.update(move |s, _tx| {
+                                    let title = "Invalid keybindings configuration";
+                                    if s.toasts
+                                        .iter()
+                                        .any(|toast| toast.title == title && toast.body == body)
+                                    {
+                                        return;
+                                    }
+                                    let id =
+                                        s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0)
+                                            + 1;
+                                    let action_path = s.keybindings_config_path.clone();
+                                    s.toasts.push(crate::state::ToastRow {
+                                        id,
+                                        title: title.into(),
+                                        body,
+                                        action_label: "Open keybindings.json".into(),
+                                        action_path,
+                                        ..Default::default()
+                                    });
+                                });
+                            }
                         }
                     });
                 });

@@ -683,6 +683,7 @@ mod state {
         pub keybindings: Vec<serde_json::Value>,
         pub default_keybindings: Vec<serde_json::Value>,
         pub keybindings_loaded: bool,
+        pub keybindings_config_path: String,
         pub shortcut_recorder: Option<ShortcutRecorderState>,
         pub shortcut_reset_all_confirm: bool,
         pub shortcuts_search_input: rune::TextEdit,
@@ -709,10 +710,11 @@ mod state {
         /// upstream actionProps/secondaryActionProps: provider-update toasts
         /// carry "Review updates" + "Update all".
         pub provider_actions: bool,
-        /// Generic single action used for reversible operations such as
-        /// archive Undo. `action_thread_id` is the thread the action applies to.
+        /// Generic single action. `action_thread_id` is the archive Undo target;
+        /// `action_path` is a file target opened in an available editor.
         pub action_label: String,
         pub action_thread_id: String,
+        pub action_path: String,
     }
 
     #[derive(Clone, Default)]
@@ -1223,6 +1225,7 @@ mod state {
                 keybindings: Vec::new(),
                 default_keybindings: Vec::new(),
                 keybindings_loaded: false,
+                keybindings_config_path: String::new(),
                 shortcut_recorder: None,
                 shortcut_reset_all_confirm: false,
                 shortcuts_search_input: rune::TextEdit::default(),
@@ -4420,6 +4423,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
         let provider_actions = t.provider_actions;
         let action_label = t.action_label.clone();
         let action_thread_id = t.action_thread_id.clone();
+        let action_path = t.action_path.clone();
         let mut text_col = col().key(format!("toast-text-{id}"))
             .grow(1.0)
             .gap(2.0)
@@ -4469,8 +4473,9 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                     ),
             );
         }
-        if !action_label.is_empty() && !action_thread_id.is_empty() {
+        if !action_label.is_empty() && (!action_thread_id.is_empty() || !action_path.is_empty()) {
             let action_tid = action_thread_id.clone();
+            let action_target_path = t.action_path.clone();
             text_col = text_col.child(
                 row().key(format!("toast-generic-actions-{id}"))
                     .gap(2.0)
@@ -4484,7 +4489,19 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                             .radius(6.0)
                             .child(text(action_label).font(type_::LABEL).color(k.c.text_base))
                             .on_press(move |s: &mut ShellState| {
-                                crate::commands::send(crate::commands::ShellCommand::UnarchiveThread(action_tid.clone()));
+                                if !action_tid.is_empty() {
+                                    crate::commands::send(
+                                        crate::commands::ShellCommand::UnarchiveThread(
+                                            action_tid.clone(),
+                                        ),
+                                    );
+                                } else if !action_target_path.is_empty() {
+                                    crate::commands::send(
+                                        crate::commands::ShellCommand::OpenPathInEditor(
+                                            action_target_path.clone(),
+                                        ),
+                                    );
+                                }
                                 s.toasts.retain(|x| x.id != id);
                             }),
                     ),
