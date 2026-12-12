@@ -2664,6 +2664,9 @@ fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<
             handle.update(|s, _tx| {
                 if let Some(recorder) = &mut s.shortcut_recorder {
                     recorder.saving = false;
+                    recorder.reset_confirm = false;
+                    recorder.frozen_keybindings = None;
+                    recorder.frozen_default_keybindings = None;
                 }
                 push_error_toast(s, "Shortcut not saved", "The backend returned an empty reply.");
             });
@@ -2672,6 +2675,9 @@ fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<
             handle.update(move |s, _tx| {
                 if let Some(recorder) = &mut s.shortcut_recorder {
                     recorder.saving = false;
+                    recorder.reset_confirm = false;
+                    recorder.frozen_keybindings = None;
+                    recorder.frozen_default_keybindings = None;
                 }
                 push_error_toast(s, "Shortcut not saved", &error);
             });

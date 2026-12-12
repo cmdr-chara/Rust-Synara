@@ -381,6 +381,36 @@ pub fn shortcut_from_event(ev: &KeyEvent) -> Option<Value> {
     shortcut_from_event_with_physical(ev, None)
 }
 
+/// The printable character a Ctrl+Alt/Option chord types on layouts where
+/// that combination is AltGr. When the recorded key is the physical position
+/// rather than the typed character, saving the chord takes that character away
+/// from text fields, so the recorder surfaces it as a caution.
+pub fn typed_character_from_event(ev: &KeyEvent, shortcut: &Value) -> Option<String> {
+    let is_mac = cfg!(target_os = "macos");
+    let character_chord = if is_mac {
+        ev.mods.alt && !ev.mods.logo && !ev.mods.ctrl && !ev.mods.shift
+    } else {
+        ev.mods.alt && ev.mods.ctrl && !ev.mods.logo && !ev.mods.shift
+    };
+    if !character_chord {
+        return None;
+    }
+    let typed = match &ev.key {
+        Key::Text(text) if text.chars().count() == 1 => text.chars().next(),
+        Key::Command(key) => Some(*key),
+        _ => None,
+    }?;
+    if !typed.is_ascii() || !typed.is_ascii_graphic() {
+        return None;
+    }
+    let shortcut_key = shortcut.get("key").and_then(Value::as_str)?;
+    if typed.to_ascii_lowercase().to_string() == shortcut_key {
+        None
+    } else {
+        Some(typed.to_string())
+    }
+}
+
 pub fn shortcut_has_command_modifier(shortcut: &Value) -> bool {
     bool_field(shortcut, "modKey") || bool_field(shortcut, "ctrlKey") || bool_field(shortcut, "metaKey") || bool_field(shortcut, "altKey")
 }
@@ -1262,6 +1292,22 @@ mod tests {
         let ev = key_event('#', true, true, false);
         let rule = json!({"command":"literal.hash","shortcut":{"key":"#","metaKey":false,"ctrlKey":true,"shiftKey":true,"altKey":false,"modKey":false}});
         assert!(matches_shortcut_with_physical(&rule, &ev, Some(PhysicalKeyCode::Digit3)));
+    }
+
+    #[test]
+    fn altgr_typed_character_is_reported_as_caution() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let ev = key_event('@', true, false, true);
+        let shortcut = json!({"key":"2"});
+        assert_eq!(typed_character_from_event(&ev, &shortcut).as_deref(), Some("@"));
+
+        let same = key_event('2', true, false, true);
+        assert_eq!(typed_character_from_event(&same, &shortcut), None);
+
+        let shifted = key_event('@', true, true, true);
+        assert_eq!(typed_character_from_event(&shifted, &shortcut), None);
     }
 
 }
