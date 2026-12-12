@@ -579,6 +579,192 @@ pub fn evaluate_recorder_shortcut(
     }
 }
 
+fn same_shortcut_modifiers(left: &Value, right: &Value) -> bool {
+    bool_field(left, "modKey") == bool_field(right, "modKey")
+        && bool_field(left, "metaKey") == bool_field(right, "metaKey")
+        && bool_field(left, "ctrlKey") == bool_field(right, "ctrlKey")
+        && bool_field(left, "altKey") == bool_field(right, "altKey")
+        && bool_field(left, "shiftKey") == bool_field(right, "shiftKey")
+}
+
+fn when_editor_key(rule: &Value) -> Value {
+    rule.get("whenAst").cloned().unwrap_or(Value::Null)
+}
+
+/// Groups a numbered family only when every member has the same number of
+/// visible bindings and each slot uses the matching digit with identical
+/// modifiers and scope. An unassigned family is uniform too: it has zero slots.
+pub fn numbered_family_rule_groups(
+    bindings: &[Value],
+    commands: &[&str],
+) -> Option<Vec<Vec<Value>>> {
+    if commands.is_empty() {
+        return None;
+    }
+    let by_member: Vec<Vec<&Value>> = commands
+        .iter()
+        .map(|command| visible_rules_for_command(bindings, command))
+        .collect();
+    let slot_count = by_member.first().map(Vec::len).unwrap_or_default();
+    if by_member.iter().any(|rules| rules.len() != slot_count) {
+        return None;
+    }
+    let mut groups = Vec::new();
+    for slot in 0..slot_count {
+        let Some(lead) = by_member.first().and_then(|rules| rules.get(slot)).copied() else {
+            return None;
+        };
+        let mut group = Vec::new();
+        for (member_index, member_rules) in by_member.iter().enumerate() {
+            let Some(rule) = member_rules.get(slot).copied() else {
+                return None;
+            };
+            let expected_key = (member_index + 1).to_string();
+            let Some(shortcut) = rule.get("shortcut") else {
+                return None;
+            };
+            if shortcut.get("key").and_then(Value::as_str) != Some(expected_key.as_str())
+                || !same_shortcut_modifiers(shortcut, lead.get("shortcut").unwrap_or(&Value::Null))
+                || when_editor_key(rule) != when_editor_key(lead)
+            {
+                return None;
+            }
+            group.push(rule.clone());
+        }
+        groups.push(group);
+    }
+    Some(groups)
+}
+
+fn shortcut_with_number_key(shortcut: &Value, digit: usize) -> Value {
+    let mut next = shortcut.clone();
+    if let Some(object) = next.as_object_mut() {
+        object.insert("key".into(), serde_json::json!(digit.to_string()));
+    }
+    next
+}
+
+/// Numbered-family recording evaluates the whole 1–9 binding set rather than
+/// only the physical digit used to choose the modifier combination.
+pub fn evaluate_numbered_recorder_shortcut(
+    bindings: &[Value],
+    defaults: &[Value],
+    shortcut: &Value,
+    commands: &[String],
+    target_when: Option<&Value>,
+    replacing: &[Value],
+) -> RecorderAssessment {
+    if replacing.len() == commands.len() && !replacing.is_empty() {
+        let unchanged = replacing.iter().enumerate().all(|(index, rule)| {
+            let candidate = shortcut_with_number_key(shortcut, index + 1);
+            rule.get("shortcut")
+                .is_some_and(|existing| shortcut_conflict_key(existing) == shortcut_conflict_key(&candidate))
+        });
+        if unchanged {
+            return RecorderAssessment::default();
+        }
+    }
+
+    let key = shortcut.get("key").and_then(Value::as_str).unwrap_or_default();
+    if !key.bytes().all(|byte| (b'1'..=b'9').contains(&byte)) || key.len() != 1 {
+        return RecorderAssessment {
+            idle: false,
+            problem: Some("Hold the modifiers and press a number key.".into()),
+            conflicts: Vec::new(),
+        };
+    }
+    if !shortcut_has_command_modifier(shortcut) && !shortcut_is_function_key(shortcut) {
+        return RecorderAssessment {
+            idle: false,
+            problem: Some(if cfg!(target_os = "macos") {
+                "Add ⌘, ⌥ or ⌃ to that key, or use an F-key on its own.".into()
+            } else {
+                "Add Ctrl or Alt to that key, or use an F-key on its own.".into()
+            }),
+            conflicts: Vec::new(),
+        };
+    }
+    let mut collisions: Vec<Value> = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let candidate_shortcut = shortcut_with_number_key(shortcut, index + 1);
+        if let Some(reason) = fixed_shortcut_reason(&candidate_shortcut, target_when) {
+            return RecorderAssessment {
+                idle: false,
+                problem: Some(format!("{reason}. Try another.")),
+                conflicts: Vec::new(),
+            };
+        }
+        let mut candidate = serde_json::json!({
+            "command": command,
+            "shortcut": candidate_shortcut,
+        });
+        if let Some(when_ast) = target_when {
+            candidate
+                .as_object_mut()
+                .map(|object| object.insert("whenAst".into(), when_ast.clone()));
+        }
+        let candidate_key = shortcut_conflict_key(&candidate_shortcut);
+        for rule in bindings {
+            if is_unassigned(rule)
+                || shortcut_conflict_key(rule.get("shortcut").unwrap_or(&Value::Null)) != candidate_key
+                || !when_can_hold_on_platform(rule)
+            {
+                continue;
+            }
+            if replacing.iter().any(|replaced| same_resolved_rule(rule, replaced)) {
+                continue;
+            }
+            if !when_nodes_can_hold_together(&[target_when, rule.get("whenAst")]) {
+                continue;
+            }
+            if rule.get("command").and_then(Value::as_str) != Some(command.as_str())
+                && is_shipped_rule(defaults, &candidate)
+                && is_shipped_rule(defaults, rule)
+            {
+                continue;
+            }
+            if !collisions.iter().any(|existing| same_resolved_rule(existing, rule)) {
+                collisions.push(rule.clone());
+            }
+        }
+    }
+
+    if collisions.iter().any(|rule| {
+        rule.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| commands.iter().any(|row_command| row_command == command))
+    }) {
+        return RecorderAssessment {
+            idle: false,
+            problem: Some(format!(
+                "{} is already a shortcut for this command.",
+                format_shortcut_label(shortcut)
+            )),
+            conflicts: Vec::new(),
+        };
+    }
+    if collisions.iter().any(|rule| {
+        rule.get("command")
+            .and_then(Value::as_str)
+            .map(is_project_script_command)
+            .unwrap_or(false)
+    }) {
+        return RecorderAssessment {
+            idle: false,
+            problem: Some(format!(
+                "{} already runs a project script. Change it from the project's scripts first.",
+                format_shortcut_label(shortcut)
+            )),
+            conflicts: Vec::new(),
+        };
+    }
+    RecorderAssessment {
+        idle: false,
+        problem: None,
+        conflicts: collisions,
+    }
+}
+
 /// Other commands whose custom bindings sit on this command's shipped chord.
 /// Resetting the row removes these first, except project scripts, which keep
 /// winning because they are owned by their project.
@@ -831,6 +1017,104 @@ mod tests {
         let takeovers = reset_takeover_rules(&[custom.clone(), script], std::slice::from_ref(&shipped), "sidebar.toggle");
         assert_eq!(takeovers.len(), 1);
         assert!(same_resolved_rule(&takeovers[0], &custom));
+    }
+
+    #[test]
+    fn numbered_family_groups_uniform_rules_and_empty_families() {
+        let commands = (1..=9).map(|number| format!("thread.jump.{number}")).collect::<Vec<_>>();
+        let command_refs = commands.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(numbered_family_rule_groups(&[], &command_refs), Some(Vec::new()));
+        let rules = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| resolved(command, &(index + 1).to_string(), None))
+            .collect::<Vec<_>>();
+        let groups = numbered_family_rule_groups(&rules, &command_refs).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 9);
+    }
+
+    #[test]
+    fn numbered_family_explodes_when_modifiers_or_counts_differ() {
+        let commands = (1..=9).map(|number| format!("space.jump.{number}")).collect::<Vec<_>>();
+        let command_refs = commands.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut rules = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| resolved(command, &(index + 1).to_string(), None))
+            .collect::<Vec<_>>();
+        assert!(numbered_family_rule_groups(&rules, &command_refs).is_some());
+        rules[4]
+            .pointer_mut("/shortcut/shiftKey")
+            .map(|shift| *shift = json!(true));
+        assert!(numbered_family_rule_groups(&rules, &command_refs).is_none());
+        rules.pop();
+        assert!(numbered_family_rule_groups(&rules, &command_refs).is_none());
+    }
+
+    #[test]
+    fn numbered_recorder_checks_every_digit_and_ignores_replaced_members() {
+        let commands = (1..=9).map(|number| format!("thread.jump.{number}")).collect::<Vec<_>>();
+        let replacing = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| resolved(command, &(index + 1).to_string(), None))
+            .collect::<Vec<_>>();
+        let mut recorded = replacing[0].get("shortcut").unwrap().clone();
+        recorded
+            .as_object_mut()
+            .unwrap()
+            .insert("key".into(), json!("a"));
+        let assessment = evaluate_numbered_recorder_shortcut(
+            &replacing,
+            &replacing,
+            &recorded,
+            &commands,
+            None,
+            &replacing,
+        );
+        assert!(assessment.idle);
+        let recorded = replacing[0].get("shortcut").unwrap().clone();
+
+        let mut new_shortcut = recorded.clone();
+        new_shortcut
+            .as_object_mut()
+            .unwrap()
+            .insert("altKey".into(), json!(true));
+        let mut external = resolved("other.command", "7", None);
+        let mut external_shortcut = external.get("shortcut").unwrap().clone();
+        external_shortcut
+            .as_object_mut()
+            .unwrap()
+            .insert("altKey".into(), json!(true));
+        external
+            .as_object_mut()
+            .unwrap()
+            .insert("shortcut".into(), external_shortcut);
+        let mut bindings = replacing.clone();
+        bindings.push(external);
+        let assessment = evaluate_numbered_recorder_shortcut(
+            &bindings,
+            &replacing,
+            &new_shortcut,
+            &commands,
+            None,
+            &replacing,
+        );
+        assert!(assessment.ready());
+        assert_eq!(assessment.conflicts.len(), 1);
+        assert_eq!(
+            assessment.conflicts[0].get("command").and_then(Value::as_str),
+            Some("other.command")
+        );
+    }
+
+    #[test]
+    fn numbered_recorder_requires_a_number_key() {
+        let commands = (1..=9).map(|number| format!("thread.jump.{number}")).collect::<Vec<_>>();
+        let shortcut = json!({"key":"a","metaKey":false,"ctrlKey":false,"shiftKey":false,"altKey":false,"modKey":true});
+        let assessment = evaluate_numbered_recorder_shortcut(&[], &[], &shortcut, &commands, None, &[]);
+        assert_eq!(assessment.problem.as_deref(), Some("Hold the modifiers and press a number key."));
     }
 
 }
