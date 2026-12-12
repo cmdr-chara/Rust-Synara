@@ -305,7 +305,7 @@ fn srgb_channel(value: u8) -> f32 {
     }
 }
 
-fn rgb(value: (u8, u8, u8)) -> Color {
+pub(crate) fn rgb(value: (u8, u8, u8)) -> Color {
     Color {
         r: srgb_channel(value.0),
         g: srgb_channel(value.1),
@@ -675,6 +675,157 @@ pub fn terminal_key_data(ev: &KeyEvent, application_cursor: bool) -> Option<Stri
     Some(data)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalLogicalRow {
+    pub index: usize,
+    pub text: String,
+    pub wrapped: bool,
+}
+
+fn logical_row_text(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+    let mut text = String::new();
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        text.push_str(if cell.has_contents() { cell.contents() } else { " " });
+    }
+    text
+}
+
+/// Rows in logical buffer order: oldest scrollback row first, live screen rows
+/// last. vt100 exposes only a viewport plus a movable scrollback offset, so
+/// read the scrollback in non-overlapping screen-sized chunks from one clone.
+pub fn terminal_logical_rows(emulator: &TerminalEmulator) -> Vec<TerminalLogicalRow> {
+    let original = emulator.screen();
+    let (rows_nz, cols_nz) = original.size();
+    let rows = rows_nz.get() as usize;
+    let cols = cols_nz.get();
+    let scrollback = original.scrollback_len();
+    let mut screen = original.clone();
+    let mut out = Vec::with_capacity(scrollback + rows);
+    let mut start = 0usize;
+    while start < scrollback {
+        screen.set_scrollback(scrollback - start);
+        let take = (scrollback - start).min(rows);
+        for row in 0..take {
+            let row = row as u16;
+            out.push(TerminalLogicalRow {
+                index: start + row as usize,
+                text: logical_row_text(&screen, row, cols),
+                wrapped: screen.row_wrapped(row),
+            });
+        }
+        start += take;
+    }
+    screen.set_scrollback(0);
+    for row in 0..rows {
+        let row = row as u16;
+        out.push(TerminalLogicalRow {
+            index: scrollback + row as usize,
+            text: logical_row_text(&screen, row, cols),
+            wrapped: screen.row_wrapped(row),
+        });
+    }
+    // xterm trims trailing blanks only at the end of a logical line. vt100
+    // marks the originating row when it wraps into the next row, unlike
+    // xterm's continuation-row marker, so trim any row without that marker.
+    for index in 0..out.len() {
+        if !out[index].wrapped {
+            let trimmed = out[index].text.trim_end().to_string();
+            out[index].text = trimmed;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub start_row: usize,
+    pub start_col: usize,
+    pub end_row: usize,
+    pub end_col: usize,
+}
+
+fn col_at_byte(text: &str, byte_index: usize) -> usize {
+    text.get(..byte_index)
+        .unwrap_or(text)
+        .chars()
+        .count()
+}
+
+fn logical_position(
+    rows: &[TerminalLogicalRow],
+    byte_pos: usize,
+) -> (usize, usize) {
+    let mut offset = 0usize;
+    for (index, row) in rows.iter().enumerate() {
+        let row_end = offset + row.text.len();
+        if byte_pos < row_end || (byte_pos == row_end && index + 1 == rows.len()) {
+            return (
+                row.index,
+                col_at_byte(&row.text, byte_pos.saturating_sub(offset)),
+            );
+        }
+        offset = row_end;
+    }
+    let last = rows.last().unwrap();
+    (last.index, last.text.chars().count())
+}
+
+/// Search the logical buffer, joining rows that vt100 marks as wrapped so a
+/// query can cross a visual row boundary as it does in xterm's SearchAddon.
+/// Column positions are terminal columns for single-width text; full Unicode
+/// width/Unicode11 parity is a documented renderer limitation.
+pub fn search_terminal_logical_rows(
+    rows: &[TerminalLogicalRow],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<TerminalSearchMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut group_start = 0usize;
+    while group_start < rows.len() {
+        let mut group_end = group_start;
+        // vt100 marks the originating row when it wraps into the next row
+        // (xterm exposes the inverse continuation-row marker), so a logical
+        // line continues while the current row has that marker.
+        while rows[group_end].wrapped && group_end + 1 < rows.len() {
+            group_end += 1;
+        }
+        let group = &rows[group_start..=group_end];
+        let haystack: String = group.iter().map(|row| row.text.as_str()).collect();
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.chars().flat_map(char::to_lowercase).collect()
+        };
+        let folded: String = if case_sensitive {
+            haystack.clone()
+        } else {
+            haystack.chars().flat_map(char::to_lowercase).collect()
+        };
+        for (byte_start, _) in folded.match_indices(&needle) {
+            let byte_end = byte_start + needle.len();
+            let (start_row, start_col) = logical_position(group, byte_start);
+            let (end_row, end_col) = logical_position(group, byte_end);
+            matches.push(TerminalSearchMatch {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+            });
+        }
+        group_start = group_end + 1;
+    }
+    matches
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalMousePhase {
     Press,
@@ -795,6 +946,59 @@ mod tests {
             key,
             mods: Mods::default(),
         }
+    }
+
+    #[test]
+    fn logical_rows_include_scrollback_in_order() {
+        let mut terminal = TerminalEmulator::new(3, 5);
+        terminal.process("one\r\ntwo\r\nthree\r\nfour\r\n");
+        let rows = terminal_logical_rows(&terminal);
+        assert!(rows.len() >= 5);
+        let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        let one = texts.iter().position(|text| *text == "one").unwrap();
+        assert_eq!(texts[one + 1], "two");
+        assert_eq!(texts[one + 2], "three");
+        assert_eq!(texts[one + 3], "four");
+    }
+
+    #[test]
+    fn search_joins_wrapped_rows_and_respects_case() {
+        let mut terminal = TerminalEmulator::new(4, 5);
+        terminal.process("abHELLO world");
+        let rows = terminal_logical_rows(&terminal);
+        assert!(rows.first().map(|row| row.wrapped).unwrap_or(false));
+        let insensitive = search_terminal_logical_rows(&rows, "hello", false);
+        assert_eq!(insensitive.len(), 1);
+        assert_eq!(
+            insensitive[0],
+            TerminalSearchMatch {
+                start_row: 0,
+                start_col: 2,
+                end_row: 1,
+                end_col: 2,
+            }
+        );
+        assert!(search_terminal_logical_rows(&rows, "hello", true).is_empty());
+        assert_eq!(search_terminal_logical_rows(&rows, "HEL", true).len(), 1);
+    }
+
+    #[test]
+    fn insensitive_search_uses_unicode_lowercase() {
+        let rows = vec![TerminalLogicalRow {
+            index: 0,
+            text: "cafÉ".into(),
+            wrapped: false,
+        }];
+        assert_eq!(search_terminal_logical_rows(&rows, "café", false).len(), 1);
+    }
+
+    #[test]
+    fn search_preserves_spaces_on_wrapped_intermediate_rows() {
+        let mut terminal = TerminalEmulator::new(4, 5);
+        terminal.process("ab   cd");
+        let rows = terminal_logical_rows(&terminal);
+        assert_eq!(rows.first().map(|row| row.text.as_str()), Some("ab   "));
+        assert_eq!(search_terminal_logical_rows(&rows, "ab   cd", true).len(), 1);
     }
 
     #[test]

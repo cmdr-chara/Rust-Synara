@@ -546,6 +546,7 @@ mod state {
         pub terminal_font_size_px: u16,
         pub terminal_font_size_input: TextEdit,
         pub terminal_font_family_input: TextEdit,
+        pub terminal_searches: std::collections::HashMap<String, TerminalSearchState>,
         pub attachments: Vec<String>,
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
@@ -879,6 +880,34 @@ mod state {
         pub runs: Vec<AutomationRunRow>,
     }
 
+    pub struct TerminalSearchState {
+        pub input: rune::TextEdit,
+        pub open: bool,
+        pub case_sensitive: bool,
+        pub matches: Vec<crate::terminal_emulator::TerminalSearchMatch>,
+        pub active_match: Option<usize>,
+        pub cache_query: String,
+        pub cache_case_sensitive: bool,
+        pub cache_output_rev: u64,
+        pub pending_due_clock: f64,
+    }
+
+    impl Default for TerminalSearchState {
+        fn default() -> Self {
+            Self {
+                input: rune::TextEdit::new(""),
+                open: false,
+                case_sensitive: false,
+                matches: Vec::new(),
+                active_match: None,
+                cache_query: String::new(),
+                cache_case_sensitive: false,
+                cache_output_rev: 0,
+                pending_due_clock: 0.0,
+            }
+        }
+    }
+
     #[derive(Clone)]
     pub struct ReviewComment {
         pub author: String,
@@ -1054,6 +1083,7 @@ mod state {
             terminal_font_size_px: crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE,
             terminal_font_size_input: TextEdit::new(crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE.to_string()),
             terminal_font_family_input: TextEdit::new(""),
+            terminal_searches: std::collections::HashMap::new(),
             attachments: Vec::new(),
             todos: Vec::new(),
             automations: Vec::new(),
@@ -14591,6 +14621,423 @@ fn apply_terminal_font_metrics(s: &mut ShellState) -> bool {
     changed
 }
 
+fn terminal_viewport_top(emulator: &crate::terminal_emulator::TerminalEmulator) -> usize {
+    emulator
+        .screen()
+        .scrollback_len()
+        .saturating_sub(emulator.scrollback_offset)
+}
+
+fn choose_terminal_match(
+    matches: &[crate::terminal_emulator::TerminalSearchMatch],
+    viewport_top: usize,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    Some(
+        matches
+            .iter()
+            .position(|found| found.end_row >= viewport_top)
+            .unwrap_or(0),
+    )
+}
+
+fn refresh_terminal_search(s: &mut ShellState, key: &str, force: bool) -> bool {
+    let (open, query, case_sensitive, cache_query, cache_case, cache_rev, previous_active) = {
+        let Some(search) = s.terminal_searches.get(key) else {
+            return false;
+        };
+        (
+            search.open,
+            search.input.text.clone(),
+            search.case_sensitive,
+            search.cache_query.clone(),
+            search.cache_case_sensitive,
+            search.cache_output_rev,
+            search.active_match,
+        )
+    };
+    if !open {
+        return false;
+    }
+    let output_rev = s.terminal_output_rev;
+    if !force
+        && query == cache_query
+        && case_sensitive == cache_case
+        && output_rev == cache_rev
+    {
+        return false;
+    }
+    let search_criteria_changed = query != cache_query || case_sensitive != cache_case;
+    if query.is_empty() {
+        let search = s.terminal_searches.entry(key.to_string()).or_default();
+        let changed = !search.matches.is_empty()
+            || search.active_match.is_some()
+            || search.cache_output_rev != output_rev
+            || !search.cache_query.is_empty();
+        search.matches.clear();
+        search.active_match = None;
+        search.cache_query.clear();
+        search.cache_case_sensitive = case_sensitive;
+        search.cache_output_rev = output_rev;
+        search.pending_due_clock = 0.0;
+        return changed;
+    }
+    let (rows, viewport_top) = s
+        .terminal_emulators
+        .get(key)
+        .map(|emulator| {
+            (
+                crate::terminal_emulator::terminal_logical_rows(emulator),
+                terminal_viewport_top(emulator),
+            )
+        })
+        .unwrap_or_else(|| (Vec::new(), 0));
+    let matches = crate::terminal_emulator::search_terminal_logical_rows(
+        &rows,
+        &query,
+        case_sensitive,
+    );
+    let active = if search_criteria_changed {
+        choose_terminal_match(&matches, viewport_top)
+    } else {
+        previous_active.filter(|index| *index < matches.len())
+    };
+    let search = s.terminal_searches.entry(key.to_string()).or_default();
+    let changed = search.matches != matches
+        || search.active_match != active
+        || search.cache_query != query
+        || search.cache_case_sensitive != case_sensitive
+        || search.cache_output_rev != output_rev
+        || search.pending_due_clock != 0.0;
+    search.matches = matches;
+    search.active_match = active;
+    search.cache_query = query;
+    search.cache_case_sensitive = case_sensitive;
+    search.cache_output_rev = output_rev;
+    search.pending_due_clock = 0.0;
+    if search_criteria_changed {
+        if let Some(index) = active {
+            let row = search.matches[index].start_row;
+            if let Some(emulator) = s.terminal_emulators.get_mut(key) {
+                reveal_terminal_match(emulator, row);
+            }
+        }
+    }
+    changed
+}
+
+fn schedule_terminal_search_refresh(s: &mut ShellState, key: &str, tx: &mut rune::Tx) {
+    let due = tx.clock() + 0.09;
+    s.terminal_searches
+        .entry(key.to_string())
+        .or_default()
+        .pending_due_clock = due;
+    tx.wake_after(std::time::Duration::from_millis(90));
+}
+
+fn terminal_search_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let keys: Vec<String> = s.terminal_searches.keys().cloned().collect();
+    let mut changed = false;
+    let mut next_due: Option<f64> = None;
+    for key in keys {
+        let due = s
+            .terminal_searches
+            .get(&key)
+            .map(|search| search.pending_due_clock)
+            .unwrap_or(0.0);
+        if due > 0.0 {
+            if due <= clock {
+                changed |= refresh_terminal_search(s, &key, false);
+            } else {
+                next_due = Some(next_due.map_or(due, |current| current.min(due)));
+            }
+            continue;
+        }
+        let needs_output_refresh = s
+            .terminal_searches
+            .get(&key)
+            .map(|search| {
+                search.open
+                    && !search.input.text.is_empty()
+                    && search.cache_output_rev != s.terminal_output_rev
+            })
+            .unwrap_or(false);
+        if needs_output_refresh {
+            changed |= refresh_terminal_search(s, &key, false);
+        }
+    }
+    if let Some(due) = next_due {
+        tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+    }
+    changed
+}
+
+fn reveal_terminal_match(
+    emulator: &mut crate::terminal_emulator::TerminalEmulator,
+    row: usize,
+) {
+    let scrollback = emulator.screen().scrollback_len();
+    let (rows, _) = emulator.size();
+    let rows = rows as usize;
+    let top = scrollback.saturating_sub(emulator.scrollback_offset);
+    if row < top {
+        emulator.scrollback_offset = scrollback.saturating_sub(row);
+    } else if row >= top + rows {
+        emulator.scrollback_offset = scrollback.saturating_sub(row + 1 - rows);
+    }
+    emulator.scrollback_offset = emulator.scrollback_offset.min(scrollback);
+}
+
+fn terminal_search_activate(s: &mut ShellState, key: &str, next: bool) {
+    refresh_terminal_search(s, key, true);
+    let Some((new_active, row)) = ({
+        let Some(search) = s.terminal_searches.get(key) else {
+            return;
+        };
+        if search.matches.is_empty() {
+            None
+        } else {
+            let len = search.matches.len();
+            let current = search.active_match.unwrap_or(if next { len - 1 } else { 0 });
+            let new_active = if next {
+                (current + 1) % len
+            } else {
+                (current + len - 1) % len
+            };
+            Some((new_active, search.matches[new_active].start_row))
+        }
+    }) else {
+        return;
+    };
+    if let Some(search) = s.terminal_searches.get_mut(key) {
+        search.active_match = Some(new_active);
+    }
+    if let Some(emulator) = s.terminal_emulators.get_mut(key) {
+        reveal_terminal_match(emulator, row);
+    }
+}
+
+fn open_terminal_search(s: &mut ShellState, key: &str, input_key: &str, tx: &mut rune::Tx) {
+    let search = s.terminal_searches.entry(key.to_string()).or_default();
+    search.open = true;
+    tx.focus(input_key, false);
+    tx.select_all_text(input_key);
+}
+
+fn close_terminal_search(s: &mut ShellState, key: &str) {
+    let search = s.terminal_searches.entry(key.to_string()).or_default();
+    search.open = false;
+    search.input.amend_text("");
+    search.matches.clear();
+    search.active_match = None;
+    search.cache_query.clear();
+    search.pending_due_clock = 0.0;
+}
+
+static TERMINAL_CHEVRON_UP_ICON: rune::Icon = rune::Icon {
+    name: "terminal-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4.5 9.5L8 6.5L11.5 9.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#,
+};
+
+fn terminal_search_overlay(
+    k: &Kit,
+    s: &ShellState,
+    terminal_input_key: &str,
+    storage_key: &str,
+) -> El {
+    let search_input_key = format!("{terminal_input_key}-search-input");
+    let Some(search) = s.terminal_searches.get(storage_key).filter(|search| search.open) else {
+        return el().key(format!("{terminal_input_key}-search-hidden")).w(0.0).h(0.0);
+    };
+    let edit_key = storage_key.to_string();
+    let change_key = storage_key.to_string();
+    let submit_key = storage_key.to_string();
+    let escape_key = storage_key.to_string();
+    let escape_focus_key = terminal_input_key.to_string();
+    let case_key = storage_key.to_string();
+    let previous_key = storage_key.to_string();
+    let next_key = storage_key.to_string();
+    let close_key = storage_key.to_string();
+    let close_focus_key = terminal_input_key.to_string();
+    let input = rune::text_input(&search.input, type_::LABEL)
+        .key(search_input_key.clone())
+        .single_line()
+        .w(112.0)
+        .h(24.0)
+        .label("Find in terminal")
+        .placeholder("Find", k.c.text_faint)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+        .on_edit(move |s: &mut ShellState| {
+            &mut s.terminal_searches.entry(edit_key.clone()).or_default().input
+        })
+        .on_input_change(move |s: &mut ShellState, tx: &mut rune::Tx| {
+            schedule_terminal_search_refresh(s, &change_key, tx);
+        })
+        .on_submit(move |s: &mut ShellState, tx: &mut rune::Tx| {
+            terminal_search_activate(s, &submit_key, !tx.mods().shift);
+        })
+        // Focused text inputs bypass the ordinary `on_key` path in Rune; input-specific
+        // keys must be intercepted here for Escape and Shift+Enter to reach the search bar.
+        .on_input_key(move |s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if ev.key == rune::Key::Escape {
+                close_terminal_search(s, &escape_key);
+                tx.focus(&escape_focus_key, false);
+                return true;
+            }
+            if ev.key == rune::Key::Enter && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo {
+                terminal_search_activate(s, &escape_key, !ev.mods.shift);
+                return true;
+            }
+            false
+        });
+    let mut bar = row().key(format!("{terminal_input_key}-search"))
+        .pin(None, Some(4.0), Some(4.0), None)
+        .items_center()
+        .pl(8.0)
+        .pr(2.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(1.0, 3.0, Color::BLACK.alpha(0.16))
+        .child(input);
+    if !search.input.text.is_empty()
+        && search.cache_query == search.input.text
+        && search.pending_due_clock == 0.0
+        && search.matches.is_empty()
+    {
+        bar = bar.child(
+            text("No results".to_string())
+                .font(type_::UI_XS)
+                .color(k.c.text_muted)
+                .px(4.0),
+        );
+    }
+    bar = bar.child(
+        row().key(format!("{terminal_input_key}-search-case"))
+            .role("button")
+            .label("Toggle case sensitivity")
+            .checked(search.case_sensitive)
+            .keeps_text_selection()
+            .w(24.0)
+            .h(24.0)
+            .items_center()
+            .justify_center()
+            .radius(5.0)
+            .fill(if search.case_sensitive { k.c.layer_02 } else { Color::TRANSPARENT })
+            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                let search = s.terminal_searches.entry(case_key.clone()).or_default();
+                search.case_sensitive = !search.case_sensitive;
+                schedule_terminal_search_refresh(s, &case_key, tx);
+            })
+            .child(text("Aa".to_string()).font(rune::TextStyle::new(11.0, 700.0)).color(if search.case_sensitive { k.c.text_base } else { k.c.text_muted })),
+    );
+    for (suffix, label, previous, icon) in [
+        ("previous", "Previous match (Shift+Enter)", true, &TERMINAL_CHEVRON_UP_ICON),
+        ("next", "Next match (Enter)", false, &rune_theme_opencode::icons::CHEVRON_DOWN),
+    ] {
+        let action_key = if previous { previous_key.clone() } else { next_key.clone() };
+        bar = bar.child(
+            row().key(format!("{terminal_input_key}-search-{suffix}"))
+                .role("button")
+                .label(label)
+                .keeps_text_selection()
+                .w(24.0)
+                .h(24.0)
+                .items_center()
+                .justify_center()
+                .radius(5.0)
+                .on_press(move |s: &mut ShellState| {
+                    terminal_search_activate(s, &action_key, !previous);
+                })
+                .child(rune::icon(icon, 14.0).color(k.c.text_muted)),
+        );
+    }
+    bar.child(
+        row().key(format!("{terminal_input_key}-search-close"))
+            .role("button")
+            .label("Close search (Escape)")
+            .w(24.0)
+            .h(24.0)
+            .items_center()
+            .justify_center()
+            .radius(5.0)
+            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                close_terminal_search(s, &close_key);
+                tx.focus(&close_focus_key, false);
+            })
+            .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 13.0).color(k.c.text_muted)),
+    )
+    .into()
+}
+
+fn terminal_search_highlight_layers(
+    s: &ShellState,
+    storage_key: &str,
+    metrics: crate::terminal_emulator::TerminalMetrics,
+) -> Vec<El> {
+    let Some(search) = s.terminal_searches.get(storage_key).filter(|search| search.open) else {
+        return Vec::new();
+    };
+    if search.matches.is_empty() {
+        return Vec::new();
+    }
+    let Some(emulator) = s.terminal_emulators.get(storage_key) else {
+        return Vec::new();
+    };
+    let (rows, cols) = emulator.size();
+    let rows = rows as usize;
+    let cols = cols as usize;
+    let scrollback = emulator.screen().scrollback_len();
+    let top = scrollback.saturating_sub(emulator.scrollback_offset);
+    let bottom = top + rows;
+    let match_bg = crate::terminal_emulator::rgb((0x51, 0x5c, 0x6a));
+    let match_border = crate::terminal_emulator::rgb((0x74, 0x87, 0x9f));
+    let active_border = crate::terminal_emulator::rgb((0xff, 0xd3, 0x3d));
+    let mut layers = Vec::new();
+    for (index, found) in search.matches.iter().enumerate() {
+        let first = found.start_row.max(top);
+        let last = found.end_row.min(bottom.saturating_sub(1));
+        if found.end_row < top || found.start_row >= bottom || first > last {
+            continue;
+        }
+        let active = search.active_match == Some(index);
+        for logical_row in first..=last {
+            let start_col = if logical_row == found.start_row {
+                found.start_col
+            } else {
+                0
+            };
+            let end_col = if logical_row == found.end_row {
+                found.end_col
+            } else {
+                cols
+            };
+            if end_col <= start_col {
+                continue;
+            }
+            let visual_row = logical_row.saturating_sub(top);
+            let x = 10.0 + start_col as f32 * metrics.cell_width;
+            let y = 8.0 + visual_row as f32 * metrics.cell_height;
+            let width = (end_col - start_col) as f32 * metrics.cell_width;
+            layers.push(
+                el().key(format!(
+                    "{storage_key}-search-match-{index}-{logical_row}"
+                ))
+                .pin(Some(x), Some(y), None, None)
+                .w(width.max(1.0))
+                .h(metrics.cell_height)
+                .fill(match_bg)
+                .border(1.0, if active { active_border } else { match_border }),
+            );
+        }
+    }
+    layers
+}
+
 fn terminal_mouse_cell(
     x: f32,
     y: f32,
@@ -14743,6 +15190,9 @@ fn dock_terminal(
     let paste_thread = thread_id.to_string();
     let paste_terminal = terminal_id.to_string();
     let paste_key = storage_key.clone();
+    let search_input_key = format!("{input_key}-search-input");
+    let search_open_key = storage_key.clone();
+    let search_open_input_key = search_input_key.clone();
     let drag_key = storage_key.clone();
     let drag_thread = thread_id.to_string();
     let drag_terminal = terminal_id.to_string();
@@ -14777,6 +15227,10 @@ fn dock_terminal(
         })
         .on_key(move |s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
             let key = paste_key.clone();
+            if ev.is_command('f') && !ev.mods.alt && !ev.mods.shift {
+                open_terminal_search(s, &search_open_key, &search_open_input_key, tx);
+                return true;
+            }
             if (ev.is_command('v') || (ev.key == rune::Key::Insert && ev.mods.shift))
                 && !ev.mods.alt
             {
@@ -14923,17 +15377,96 @@ fn dock_terminal(
             });
     }
 
-    terminal_el
-        .child(
-            col().key(shell_key)
-                .grow(1.0)
-                .w_full()
-                .min_h(0.0)
-                .fill(palette.background)
-                .child(view)
-                .child(cursor_layer),
-        )
-        .into()
+    let search_highlights = terminal_search_highlight_layers(s, &storage_key, metrics);
+    let mut terminal_shell = col().key(shell_key)
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .fill(palette.background);
+    for highlight in search_highlights {
+        terminal_shell = terminal_shell.child(highlight);
+    }
+    terminal_shell = terminal_shell
+        .child(view)
+        .child(cursor_layer)
+        .child(terminal_search_overlay(k, s, input_key, &storage_key));
+
+    terminal_el.child(terminal_shell).into()
+}
+
+#[cfg(test)]
+mod terminal_search_tests {
+    use super::*;
+
+    fn searched_state(content: &str) -> (ShellState, String) {
+        let mut s = ShellState::default();
+        let key = ShellState::terminal_storage_key("thread", "default");
+        let emulator = s.terminal_emulator_mut(&key);
+        emulator.process(content);
+        s.terminal_output_rev = 1;
+        let search = s.terminal_searches.entry(key.clone()).or_default();
+        search.open = true;
+        search.input.amend_text("hello");
+        (s, key)
+    }
+
+    #[test]
+    fn refresh_collects_matches_and_close_clears_query() {
+        let (mut s, key) = searched_state("hello one\r\nhello two\r\n");
+        assert!(refresh_terminal_search(&mut s, &key, false));
+        let search = s.terminal_searches.get(&key).unwrap();
+        assert_eq!(search.matches.len(), 2);
+        assert_eq!(search.active_match, Some(0));
+        close_terminal_search(&mut s, &key);
+        let search = s.terminal_searches.get(&key).unwrap();
+        assert!(!search.open);
+        assert!(search.input.text.is_empty());
+        assert!(search.matches.is_empty());
+    }
+
+    #[test]
+    fn activate_next_previous_wraps_and_reveals_scrollback_match() {
+        let mut s = ShellState::default();
+        let key = ShellState::terminal_storage_key("thread", "default");
+        s.terminal_emulators.insert(
+            key.clone(),
+            crate::terminal_emulator::TerminalEmulator::new(3, 12),
+        );
+        {
+            let emulator = s.terminal_emulator_mut(&key);
+            emulator.process("hello top\r\nfill one\r\nfill two\r\nhello end\r\n");
+        }
+        s.terminal_output_rev = 1;
+        {
+            let search = s.terminal_searches.entry(key.clone()).or_default();
+            search.open = true;
+            search.input.amend_text("hello");
+        }
+        assert!(refresh_terminal_search(&mut s, &key, false));
+        assert_eq!(
+            s.terminal_searches.get(&key).unwrap().matches.len(),
+            2,
+        );
+        s.terminal_searches.get_mut(&key).unwrap().active_match = Some(0);
+        terminal_search_activate(&mut s, &key, true);
+        assert_eq!(s.terminal_searches.get(&key).unwrap().active_match, Some(1));
+        terminal_search_activate(&mut s, &key, true);
+        assert_eq!(s.terminal_searches.get(&key).unwrap().active_match, Some(0));
+        assert!(s.terminal_emulators.get(&key).unwrap().scrollback_offset > 0);
+        terminal_search_activate(&mut s, &key, false);
+        assert_eq!(s.terminal_searches.get(&key).unwrap().active_match, Some(1));
+    }
+
+    #[test]
+    fn case_toggle_requires_matching_case() {
+        let (mut s, key) = searched_state("HELLO upper\r\nhello lower\r\n");
+        assert!(refresh_terminal_search(&mut s, &key, false));
+        assert_eq!(s.terminal_searches.get(&key).unwrap().matches.len(), 2);
+        s.terminal_searches.get_mut(&key).unwrap().case_sensitive = true;
+        s.terminal_output_rev = 2;
+        assert!(refresh_terminal_search(&mut s, &key, false));
+        assert_eq!(s.terminal_searches.get(&key).unwrap().matches.len(), 1);
+    }
 }
 
 fn terminal_workspace_overlay(s: &ShellState, k: &Kit) -> El {
@@ -17447,6 +17980,7 @@ fn main() {
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
         fonts,
         families: (".AppleSystemUIFont", "ui-monospace"),
+        poll: Some(terminal_search_poll),
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
