@@ -2935,10 +2935,7 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                         .child(text(platform_shortcut_label("\u{2318},", "Ctrl+,").to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                     k.c.layer_02,
                 )
-                .on_press(|s: &mut ShellState| {
-                    s.account_popover_open = false;
-                    s.surface = "settings".into();
-                }),
+                .on_press(|s: &mut ShellState| open_settings_surface(s)),
             ),
     );
     rune_kit::popover::anchored(k, panel, "rail-bottom-1", rune_kit::Placement::TopStart, 6.0)
@@ -8487,6 +8484,20 @@ fn select_settings_section(s: &mut ShellState, section: &str) {
     } else if s.settings_section == "usage" {
         crate::commands::send(crate::commands::ShellCommand::FetchProviderUsage);
     }
+}
+
+fn open_settings_surface(s: &mut ShellState) {
+    let already_open = s.surface == "settings";
+    s.account_popover_open = false;
+    s.surface = "settings".into();
+    s.settings_section = "general".into();
+    if !already_open {
+        s.settings_search_input = rune::TextEdit::default();
+    }
+}
+
+fn is_settings_menu_accelerator(ev: &rune::KeyEvent) -> bool {
+    ev.is_command(',') && !ev.mods.shift && !ev.mods.alt
 }
 
 fn select_settings_search_result(s: &mut ShellState, tx: &mut rune::Tx, entry: &SettingsSearchEntry) {
@@ -19389,6 +19400,10 @@ fn main() {
         };
         let terminal_chord_blocked = s.terminal_input.focused || s.workspace_terminal_input.focused;
         let use_fallback_keybindings = !s.keybindings_loaded;
+        if is_settings_menu_accelerator(ev) {
+            open_settings_surface(s);
+            return true;
+        }
         if dispatch_dynamic_keybinding(s, ev, tx) {
             return true;
         }

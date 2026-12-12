@@ -194,6 +194,44 @@ fn shortcuts_render_keybindings_file_section_with_open_action() {
 }
 
 #[test]
+fn settings_menu_accelerator_matches_command_comma_without_extra_shift_or_alt() {
+    let mods = rune::Mods { cmd: true, ctrl: true, ..Default::default() };
+    assert!(crate::is_settings_menu_accelerator(&rune::KeyEvent { key: rune::Key::Command(','), mods }));
+    assert!(!crate::is_settings_menu_accelerator(&rune::KeyEvent {
+        key: rune::Key::Command(','),
+        mods: rune::Mods { shift: true, ..mods },
+    }));
+    assert!(!crate::is_settings_menu_accelerator(&rune::KeyEvent {
+        key: rune::Key::Command(','),
+        mods: rune::Mods { alt: true, ..mods },
+    }));
+    assert!(!crate::is_settings_menu_accelerator(&rune::KeyEvent {
+        key: rune::Key::Text(",".into()),
+        mods: Default::default(),
+    }));
+}
+
+#[test]
+fn open_settings_surface_matches_upstream_default_section() {
+    let mut state = crate::state::ShellState::default();
+    state.surface = "chat".into();
+    state.settings_section = "shortcuts".into();
+    state.settings_search_input = rune::TextEdit::new("keybindings");
+    state.account_popover_open = true;
+
+    crate::open_settings_surface(&mut state);
+    assert_eq!(state.surface, "settings");
+    assert_eq!(state.settings_section, "general");
+    assert!(state.settings_search_input.text.is_empty());
+    assert!(!state.account_popover_open);
+
+    state.settings_search_input = rune::TextEdit::new("theme");
+    crate::open_settings_surface(&mut state);
+    assert_eq!(state.settings_section, "general");
+    assert_eq!(state.settings_search_input.text, "theme");
+}
+
+#[test]
 fn settings_keybindings_search_selection_scrolls_to_upstream_anchor() {
     let mut baseline_state = crate::state::ShellState::default();
     baseline_state.dark_theme = true;
