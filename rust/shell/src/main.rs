@@ -383,6 +383,19 @@ mod state {
         }
     }
 
+    #[derive(Clone)]
+    pub struct ShortcutRecorderState {
+        pub command: String,
+        pub label: String,
+        pub caption: String,
+        pub replacing_rule: Option<serde_json::Value>,
+        pub when_ast: Option<serde_json::Value>,
+        pub recorded: Option<serde_json::Value>,
+        pub error: String,
+        pub saving: bool,
+        pub reset_confirm: bool,
+    }
+
     pub struct ShellState {
         pub status: String,
         pub threads: Vec<ThreadRow>,
@@ -631,6 +644,8 @@ mod state {
         pub keybindings: Vec<serde_json::Value>,
         pub default_keybindings: Vec<serde_json::Value>,
         pub keybindings_loaded: bool,
+        pub shortcut_recorder: Option<ShortcutRecorderState>,
+        pub shortcut_reset_all_confirm: bool,
         pub shortcuts_search_input: rune::TextEdit,
         pub sidebar_mode: String,
         pub dock_panes: Vec<String>,
@@ -1132,6 +1147,8 @@ mod state {
                 keybindings: Vec::new(),
                 default_keybindings: Vec::new(),
                 keybindings_loaded: false,
+                shortcut_recorder: None,
+                shortcut_reset_all_confirm: false,
                 shortcuts_search_input: rune::TextEdit::default(),
                 sidebar_mode: "home".into(),
                 dock_panes: Vec::new(),
@@ -8919,43 +8936,264 @@ fn set_tog(key: &'static str, label: &str, caption: &str, k: &Kit, toggles: &std
         .into()
 }
 
-fn set_row_shortcut(label: &str, caption: &str, keys: &str, k: &Kit) -> El {
-    // upstream keyboard-shortcuts row: bold label + caption, keycap capsule,
-    // then edit (pencil) and reset (trash) icon buttons.
-    row().key(format!("skc-{label}"))
+fn encode_when_text(when_ast: Option<&serde_json::Value>) -> Option<String> {
+    let when_ast = when_ast?;
+    match keybindingrules_rs::port::encode_keybinding_when(when_ast.clone()) {
+        Ok(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+fn shortcut_assessment(
+    s: &ShellState,
+    recorder: &crate::state::ShortcutRecorderState,
+) -> crate::keybindings::RecorderAssessment {
+    let Some(shortcut) = recorder.recorded.as_ref() else {
+        return crate::keybindings::RecorderAssessment::default();
+    };
+    crate::keybindings::evaluate_recorder_shortcut(
+        &s.keybindings,
+        &s.default_keybindings,
+        shortcut,
+        &recorder.command,
+        recorder.when_ast.as_ref(),
+        recorder.replacing_rule.as_ref(),
+    )
+}
+
+fn submit_shortcut_recorder(s: &mut ShellState) -> bool {
+    let Some(recorder) = s.shortcut_recorder.clone() else {
+        return false;
+    };
+    let Some(shortcut) = recorder.recorded.clone() else {
+        return false;
+    };
+    let assessment = shortcut_assessment(s, &recorder);
+    if !assessment.ready() {
+        return false;
+    }
+    let Some(key) = crate::keybindings::keybinding_value_from_shortcut(&shortcut) else {
+        if let Some(recorder) = &mut s.shortcut_recorder {
+            recorder.error = "That key cannot be saved as a shortcut.".into();
+        }
+        return true;
+    };
+    let mut rule = serde_json::json!({
+        "command": recorder.command,
+        "key": key,
+    });
+    if let Some(when) = encode_when_text(recorder.when_ast.as_ref()) {
+        rule.as_object_mut().map(|object| object.insert("when".into(), serde_json::json!(when)));
+    }
+    let mut edits = Vec::new();
+    for conflict in assessment.conflicts {
+        if let Some(encoded) = crate::keybindings::encode_keybinding_rule(&conflict) {
+            edits.push(serde_json::json!({ "type": "remove", "rule": encoded }));
+        }
+    }
+    let mut set = serde_json::json!({ "type": "set", "rule": rule });
+    if let Some(replacing) = recorder.replacing_rule.as_ref().and_then(crate::keybindings::encode_keybinding_rule) {
+        set.as_object_mut().map(|object| object.insert("replacing".into(), replacing));
+    }
+    edits.push(set);
+    if let Some(recorder) = &mut s.shortcut_recorder {
+        recorder.saving = true;
+        recorder.error.clear();
+    }
+    crate::commands::send(crate::commands::ShellCommand::EditKeybindings(edits));
+    true
+}
+
+fn shortcut_rule_when(rule: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    rule.and_then(|rule| rule.get("whenAst").cloned())
+        .filter(|when| !when.is_null())
+}
+
+fn open_shortcut_recorder_with_when(
+    s: &mut ShellState,
+    command: &str,
+    label: &str,
+    caption: &str,
+    replacing_rule: Option<serde_json::Value>,
+    inherited_when: Option<serde_json::Value>,
+) {
+    // Upstream `defaultWhenFor`: prefer the command's shipped scope so moved
+    // shortcuts keep yielding to focused surfaces, then fall back to the
+    // command's existing customized scope.
+    let fallback_when = crate::keybindings::visible_rules_for_command(&s.default_keybindings, command)
+        .first()
+        .copied()
+        .or_else(|| crate::keybindings::visible_rules_for_command(&s.keybindings, command).first().copied());
+    let when_ast = shortcut_rule_when(replacing_rule.as_ref())
+        .or(inherited_when)
+        .or_else(|| shortcut_rule_when(fallback_when));
+    s.shortcut_reset_all_confirm = false;
+    s.shortcut_recorder = Some(crate::state::ShortcutRecorderState {
+        command: command.to_string(),
+        label: label.to_string(),
+        caption: caption.to_string(),
+        replacing_rule,
+        when_ast,
+        recorded: None,
+        error: String::new(),
+        saving: false,
+        reset_confirm: false,
+    });
+}
+
+fn open_shortcut_recorder(
+    s: &mut ShellState,
+    command: &str,
+    label: &str,
+    caption: &str,
+    replacing_rule: Option<serde_json::Value>,
+) {
+    open_shortcut_recorder_with_when(s, command, label, caption, replacing_rule, None);
+}
+
+fn remove_shortcut_rule(rule: &serde_json::Value) {
+    if let Some(encoded) = crate::keybindings::encode_keybinding_rule(rule) {
+        crate::commands::send(crate::commands::ShellCommand::EditKeybindings(vec![
+            serde_json::json!({ "type": "remove", "rule": encoded }),
+        ]));
+    }
+}
+
+fn set_row_shortcut(
+    label: &str,
+    caption: &str,
+    command: &str,
+    bindings: Vec<serde_json::Value>,
+    k: &Kit,
+) -> El {
+    // upstream keyboard-shortcuts row: bold label + caption, one keycap per
+    // binding, then edit/add/remove controls. In the Electron UI add is a
+    // hover-only plus on the last binding; Rune keeps it visible for native
+    // discoverability while preserving the same actions.
+    let command_static = command.to_string();
+    let mut keys_col = col().key(format!("skc-{command}-bindings"))
+        .gap(4.0);
+    if bindings.is_empty() {
+        let command_open = command_static.clone();
+        let label_open = label.to_string();
+        let caption_open = caption.to_string();
+        keys_col = keys_col.child(
+            row().key(format!("skc-{command}-unassigned"))
+                .gap(6.0)
+                .items_center()
+                .child(
+                    row().key(format!("skc-{command}-empty-cap"))
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .child(text("Unassigned".to_string()).font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                )
+                .child(
+                    el().key(format!("skc-{command}-assign"))
+                        .role("button")
+                        .label(format!("Set shortcut for {label}"))
+                        .w(22.0).h(22.0).center()
+                        .radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::PENCIL_LINE, 11.0).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            open_shortcut_recorder(s, &command_open, &label_open, &caption_open, None);
+                        }),
+                ),
+        );
+    } else {
+        let binding_count = bindings.len();
+        for (index, rule) in bindings.into_iter().enumerate() {
+            let keys = rule
+                .get("shortcut")
+                .map(crate::keybindings::format_shortcut_label)
+                .unwrap_or_else(|| "Unassigned".to_string());
+            let edit_command = command_static.clone();
+            let edit_label = label.to_string();
+            let edit_caption = caption.to_string();
+            let edit_rule = rule.clone();
+            let remove_rule = rule.clone();
+            let mut binding_row = row().key(format!("skc-{command}-{index}"))
+                .gap(5.0)
+                .items_center()
+                .child(
+                    row().key(format!("skc-{command}-{index}-cap"))
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .child(text(keys).font(type_::MONO_CAPTION).color(k.c.text_base)),
+                )
+                .child(
+                    el().key(format!("skc-{command}-{index}-edit"))
+                        .role("button")
+                        .label(format!("Edit shortcut for {label}"))
+                        .w(22.0).h(22.0).center()
+                        .radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::PENCIL_LINE, 11.0).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            open_shortcut_recorder(s, &edit_command, &edit_label, &edit_caption, Some(edit_rule.clone()));
+                        }),
+                );
+            if index + 1 == binding_count {
+                let add_command = command_static.clone();
+                let add_label = label.to_string();
+                let add_caption = caption.to_string();
+                let add_rule = rule.clone();
+                binding_row = binding_row.child(
+                    el().key(format!("skc-{command}-{index}-add"))
+                        .role("button")
+                        .label(format!("Add shortcut for {label}"))
+                        .w(22.0).h(22.0).center()
+                        .radius(6.0)
+                        .child(rune::icon(&rune_theme_opencode::icons::PLUS, 11.0).color(k.c.text_muted))
+                        .on_press(move |s: &mut ShellState| {
+                            // Adding inherits this binding's `when` scope without replacing it,
+                            // matching the upstream plus action.
+                            let inherited_when = shortcut_rule_when(Some(&add_rule));
+                            open_shortcut_recorder_with_when(
+                                s,
+                                &add_command,
+                                &add_label,
+                                &add_caption,
+                                None,
+                                inherited_when,
+                            );
+                        }),
+                );
+            }
+            binding_row = binding_row.child(
+                el().key(format!("skc-{command}-{index}-remove"))
+                    .role("button")
+                    .label(format!("Remove shortcut for {label}"))
+                    .w(22.0).h(22.0).center()
+                    .radius(6.0)
+                    .child(rune::icon(&rune_theme_opencode::icons::TRASH, 11.0).color(k.c.text_muted))
+                    .on_press(move |_s: &mut ShellState| {
+                        remove_shortcut_rule(&remove_rule);
+                    }),
+            );
+            keys_col = keys_col.child(binding_row);
+        }
+    }
+
+    row().key(format!("skc-{command}"))
         .w_full()
         .py(8.0)
         .gap(12.0)
         .items_center()
         .child(
-            col().key(format!("skc-{label}-l"))
+            col().key(format!("skc-{command}-l"))
                 .grow(1.0)
                 .gap(2.0)
                 .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
                 .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
         )
-        .child(
-            row().key(format!("skc-{label}-cap"))
-                .px(10.0)
-                .py(4.0)
-                .radius(7.0)
-                .border(1.0, k.c.border_base)
-                .fill(k.c.layer_01)
-                .child(text(keys.to_string()).font(type_::MONO_CAPTION).color(k.c.text_base)),
-        )
-        .child(
-            el().key(format!("skc-{label}-edit"))
-                .w(22.0).h(22.0).center()
-                .child(rune::icon(&rune_theme_opencode::icons::PENCIL_LINE, 11.0).color(k.c.text_muted)),
-        )
-        .child(
-            el().key(format!("skc-{label}-reset"))
-                .w(22.0).h(22.0).center()
-                .child(rune::icon(&rune_theme_opencode::icons::TRASH, 11.0).color(k.c.text_muted)),
-        )
+        .child(keys_col)
         .into()
 }
-
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
     // h-8 (30px) px-3 (12px) rounded-lg (8px) border-border bg-background.
@@ -9779,23 +10017,83 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 ("chat.visible.next", "Next visible chat", "Move to the next visible chat.", platform_shortcut_label("\u{21e7}\u{2318}]", "Ctrl+Shift+]")),
                 ("chat.visible.previous", "Previous visible chat", "Move to the previous visible chat.", platform_shortcut_label("\u{21e7}\u{2318}[", "Ctrl+Shift+[")),
                 ("chat.attention.next", "Next chat needing attention", "Open the next chat that needs input or review.", platform_shortcut_label("\u{2325}\u{2318}A", "Ctrl+Alt+A")),
+                ("space.jump.1", "Jump to Void", "Switch straight to the Void tab of the space switcher.", ""),
+                ("space.jump.2", "Jump to space 2", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.3", "Jump to space 3", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.4", "Jump to space 4", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.5", "Jump to space 5", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.6", "Jump to space 6", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.7", "Jump to space 7", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.8", "Jump to space 8", "Switch straight to this tab of the space switcher.", ""),
+                ("space.jump.9", "Jump to space 9", "Switch straight to this tab of the space switcher.", ""),
+                ("chat.newCursor", "New Cursor thread", "Start a fresh thread with Cursor selected.", ""),
+                ("chat.split", "Split chat", "Open the current conversation in a second pane.", ""),
+                ("view.recent.previous", "Previous recent view", "Cycle backward through recently opened primary views.", ""),
+                ("view.recent.next", "Next recent view", "Cycle forward through recently opened primary views.", ""),
+                ("model.effort.next", "Next model effort", "Cycle the model's available effort levels and briefly show the selected level.", ""),
+                ("traitsPicker.toggle", "Reasoning picker", "Open the composer reasoning and trait controls.", ""),
+                ("search.files", "Search files", "Open the workspace file-name search palette.", ""),
+                ("search.content", "Search snippets", "Open the workspace content search palette across file snippets.", ""),
+                ("terminal.new", "Focus terminal", "Open or focus the terminal panel for this thread.", ""),
+                ("terminal.workspace.terminal", "Terminal tab", "Switch the terminal workspace to the terminal tab.", ""),
+                ("terminal.workspace.chat", "Chat tab", "Switch the terminal workspace to the chat tab.", ""),
+                ("terminal.workspace.closeActive", "Close active terminal", "Close the active terminal workspace tab.", ""),
+                ("diff.toggle", "Toggle diff", "Open or close the working tree diff panel.", ""),
+                ("diff.change.next", "Next change", "Jump the diff viewport to the next changed file.", ""),
+                ("diff.change.previous", "Previous change", "Jump the diff viewport to the previous changed file.", ""),
+                ("device.toggle", "Toggle iOS Simulator", "Reveal the iOS Simulator panel for the active thread. macOS servers only.", ""),
+                ("thread.snooze", "Snooze thread", "Open the snooze date and time picker for the active chat.", ""),
+                ("thread.markUnread", "Mark thread unread", "Mark the active chat unread and restore its dismissed notification.", ""),
+                ("threadTab.previous", "Previous tab", "Switch to the open thread tab on the left of the active one.", ""),
+                ("threadTab.next", "Next tab", "Switch to the open thread tab on the right of the active one.", ""),
+                ("threadTab.jump.1", "Jump to tab 1", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.2", "Jump to tab 2", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.3", "Jump to tab 3", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.4", "Jump to tab 4", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.5", "Jump to tab 5", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.6", "Jump to tab 6", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.7", "Jump to tab 7", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.8", "Jump to tab 8", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("threadTab.jump.9", "Jump to tab 9", "Switch straight to an open thread tab, counted from the left.", ""),
+                ("thread.jump.1", "Jump to visible thread 1", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.2", "Jump to visible thread 2", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.3", "Jump to visible thread 3", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.4", "Jump to visible thread 4", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.5", "Jump to visible thread 5", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.6", "Jump to visible thread 6", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.7", "Jump to visible thread 7", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.8", "Jump to visible thread 8", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("thread.jump.9", "Jump to visible thread 9", "Focus a visible thread directly from the sidebar number row.", ""),
+                ("editor.openFavorite", "Open in favorite editor", "Send the current thread or workspace target to your preferred editor.", ""),
+                ("git.commitAndPush", "Commit and push", "Commit pending changes and push the active thread's repo.", ""),
                 ("editor.file.save", "Save file", "Save the file open in the editor.", platform_shortcut_label("\u{2318}S", "Ctrl+S")),
             ];
             let query = s.shortcuts_search_input.text.trim().to_lowercase();
             let mut rows = Vec::new();
-            for (command, label, caption, fallback) in shortcut_rows {
-                let keys = if s.keybindings_loaded {
-                    crate::keybindings::label_for_command(&s.keybindings, command, &|name| keybinding_context(s, name))
-                        .unwrap_or_else(|| "Unassigned".to_string())
+            for (command, label, caption, _fallback) in shortcut_rows {
+                let binding_refs = if s.keybindings_loaded {
+                    crate::keybindings::visible_rules_for_command(&s.keybindings, command)
                 } else {
-                    fallback.to_string()
+                    Vec::new()
                 };
-                let haystack = format!("{label} {caption} {keys} {command}").to_lowercase();
+                let labels = binding_refs
+                    .iter()
+                    .filter_map(|rule| rule.get("shortcut"))
+                    .map(crate::keybindings::format_shortcut_label)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let haystack = format!("{label} {caption} {labels} {command}").to_lowercase();
                 if !query.is_empty() && !haystack.contains(&query) {
                     continue;
                 }
-                rows.push(set_row_shortcut(label, caption, &keys, k));
+                let bindings = binding_refs.into_iter().cloned().collect::<Vec<_>>();
+                rows.push(set_row_shortcut(label, caption, command, bindings, k));
             }
+            let any_customized = shortcut_rows.iter().any(|(command, _, _, _)| {
+                s.keybindings_loaded
+                    && !crate::keybindings::command_matches_defaults(&s.keybindings, &s.default_keybindings, command)
+            });
+            let reset_all_label = if s.shortcut_reset_all_confirm { "Confirm reset all" } else { "Reset all" };
             let mut panel = col().key("sb-keyboard")
                 .gap(4.0)
                 .child(
@@ -9819,6 +10117,29 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 .color(k.c.text_base)
                                 .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
                                 .on_edit(|s: &mut ShellState| &mut s.shortcuts_search_input),
+                        )
+                        .child(el().key("sb-kb-search-spacer").grow(1.0))
+                        .child(
+                            el().key("sb-kb-reset-all")
+                                .role("button")
+                                .label("Reset all shortcuts to defaults")
+                                .px(9.0)
+                                .py(4.0)
+                                .radius(7.0)
+                                .border(1.0, k.c.border_base)
+                                .fill(if s.shortcut_reset_all_confirm { crate::theme::c("#3a1717") } else { k.c.layer_01 })
+                                .child(text(reset_all_label.to_string()).font(type_::MONO_CAPTION).color(if s.shortcut_reset_all_confirm { crate::theme::c("#f0a6a6") } else { k.c.text_muted }))
+                                .disabled(!any_customized)
+                                .on_press(|s: &mut ShellState| {
+                                    if s.shortcut_reset_all_confirm {
+                                        s.shortcut_reset_all_confirm = false;
+                                        crate::commands::send(crate::commands::ShellCommand::EditKeybindings(vec![
+                                            serde_json::json!({ "type": "reset" }),
+                                        ]));
+                                    } else {
+                                        s.shortcut_reset_all_confirm = true;
+                                    }
+                                }),
                         ),
                 );
             if rows.is_empty() {
@@ -10021,7 +10342,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(topbar_card)
                 .into()
         }
-        
+
 "connectors" => col().key("sb-connectors")
             .gap(4.0)
             .child(set_subhead("Connectors", k))
@@ -13191,6 +13512,260 @@ fn automation_dialog_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) ->
     root.into()
 }
 
+fn shortcut_recorder_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
+    let Some(recorder) = s.shortcut_recorder.clone() else {
+        return el().key("shortcut-recorder-none").w(0.0).h(0.0).into();
+    };
+    let dark = s.ui_dark_theme();
+    let shortcut_label = recorder
+        .recorded
+        .as_ref()
+        .map(crate::keybindings::format_shortcut_label)
+        .or_else(|| {
+            recorder
+                .replacing_rule
+                .as_ref()
+                .and_then(|rule| rule.get("shortcut"))
+                .map(crate::keybindings::format_shortcut_label)
+        })
+        .unwrap_or_else(|| "Type a shortcut".to_string());
+    let has_recorded = recorder.recorded.is_some();
+    let assessment = shortcut_assessment(s, &recorder);
+    let valid = has_recorded && assessment.ready();
+    let conflicts = assessment.conflicts.clone();
+    let validation = if !recorder.error.is_empty() {
+        recorder.error.clone()
+    } else {
+        assessment.problem.clone().unwrap_or_default()
+    };
+    let title = recorder.label.clone();
+    let instructions = if recorder.replacing_rule.is_some() {
+        "Press the new keys to change its shortcut."
+    } else {
+        "Choose the keys that run it."
+    };
+    let customized = s.keybindings_loaded
+        && !crate::keybindings::command_matches_defaults(&s.keybindings, &s.default_keybindings, &recorder.command);
+    let reset_takeovers = if customized {
+        crate::keybindings::reset_takeover_rules(&s.keybindings, &s.default_keybindings, &recorder.command)
+    } else {
+        Vec::new()
+    };
+    let reset_warning = if recorder.reset_confirm && !reset_takeovers.is_empty() {
+        let parts: Vec<String> = reset_takeovers
+            .iter()
+            .map(|rule| {
+                let shortcut = rule
+                    .get("shortcut")
+                    .map(crate::keybindings::format_shortcut_label)
+                    .unwrap_or_else(|| "shortcut".into());
+                let command = rule.get("command").and_then(serde_json::Value::as_str).unwrap_or("another command");
+                format!("{shortcut} from “{command}”")
+            })
+            .collect();
+        format!("Resetting takes back {}.", parts.join(", "))
+    } else {
+        String::new()
+    };
+    let conflict_commands: Vec<String> = conflicts
+        .iter()
+        .filter_map(|rule| rule.get("command").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let shortcut_status_label = recorder
+        .recorded
+        .as_ref()
+        .map(crate::keybindings::format_shortcut_label)
+        .unwrap_or_default();
+    let status_text = if !validation.is_empty() {
+        validation.clone()
+    } else if !reset_warning.is_empty() {
+        reset_warning.clone()
+    } else if valid {
+        if conflicts.is_empty() {
+            format!("{shortcut_status_label} is available")
+        } else {
+            format!(
+                "{shortcut_status_label} already runs {}. Saving moves it here.",
+                conflict_commands.join(", ")
+            )
+        }
+    } else if cfg!(target_os = "macos") {
+        "Use ⌘, ⌥ or ⌃ with any key, or use an F-key on its own.".to_string()
+    } else {
+        "Use Ctrl or Alt with any key, or use an F-key on its own.".to_string()
+    };
+    let status_color = if !validation.is_empty() {
+        crate::theme::c("#e5484d")
+    } else if !reset_warning.is_empty() {
+        crate::theme::c(if dark { "#f4c06a" } else { "#8a5a19" })
+    } else if valid && conflicts.is_empty() {
+        crate::theme::c("#22c55e")
+    } else if valid {
+        crate::theme::c(if dark { "#f4c06a" } else { "#8a5a19" })
+    } else {
+        k.c.text_muted
+    };
+
+    let mut content = col().key("shortcut-recorder-content")
+        .gap(12.0)
+        .child(
+            row().key("shortcut-recorder-head")
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    el().key("shortcut-recorder-icon")
+                        .w(36.0)
+                        .h(36.0)
+                        .center()
+                        .radius(9.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_02)
+                        .child(rune::icon(&rune_theme_opencode::icons::KEYBOARD, 18.0).color(k.c.text_base)),
+                )
+                .child(
+                    col().key("shortcut-recorder-titlecol")
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text(title).font(rune::TextStyle::new(15.0, 500.0)).color(k.c.text_base))
+                        .child(text(instructions.to_string()).w(292.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+                ),
+        )
+        .child(
+            el().key("shortcut-recorder-well")
+                .w_full()
+                .h(88.0)
+                .center()
+                .radius(12.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_02)
+                .child(
+                    text(shortcut_label)
+                        .font(rune::TextStyle::new(15.0, 500.0))
+                        .color(if has_recorded { k.c.text_base } else { k.c.text_faint }),
+                ),
+        )
+        .child(
+            text(status_text)
+                .w(330.0)
+                .wrap()
+                .font(type_::MONO_CAPTION)
+                .color(status_color),
+        );
+
+    if customized {
+        let reset_label = if recorder.reset_confirm { "Reset anyway" } else { "Reset to default" };
+        let reset_command = recorder.command.clone();
+        content = content.child(
+            row().key("shortcut-recorder-reset-row")
+                .w_full()
+                .items_center()
+                .child(
+                    el().key("shortcut-recorder-reset")
+                        .role("button")
+                        .label("Reset shortcut to default")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .border(1.0, if recorder.reset_confirm { crate::theme::c("#7c2d2d") } else { k.c.border_base })
+                        .fill(if recorder.reset_confirm { crate::theme::c("#3a1717") } else { k.c.layer_02 })
+                        .child(text(reset_label.to_string()).font(type_::MONO_CAPTION).color(if recorder.reset_confirm { crate::theme::c("#f0a6a6") } else { k.c.text_muted }))
+                        .on_press(move |s: &mut ShellState| {
+                            let confirm = s
+                                .shortcut_recorder
+                                .as_ref()
+                                .map(|recorder| recorder.reset_confirm)
+                                .unwrap_or(false);
+                            let takeover_count = crate::keybindings::reset_takeover_rules(
+                                &s.keybindings,
+                                &s.default_keybindings,
+                                &reset_command,
+                            ).len();
+                            if confirm || takeover_count == 0 {
+                                let mut edits = Vec::new();
+                                for takeover in crate::keybindings::reset_takeover_rules(
+                                    &s.keybindings,
+                                    &s.default_keybindings,
+                                    &reset_command,
+                                ) {
+                                    if let Some(encoded) = crate::keybindings::encode_keybinding_rule(&takeover) {
+                                        edits.push(serde_json::json!({ "type": "remove", "rule": encoded }));
+                                    }
+                                }
+                                edits.push(serde_json::json!({ "type": "reset", "command": reset_command }));
+                                crate::commands::send(crate::commands::ShellCommand::EditKeybindings(edits));
+                            } else if let Some(recorder) = &mut s.shortcut_recorder {
+                                recorder.reset_confirm = true;
+                            }
+                        }),
+                )
+                .child(el().key("shortcut-recorder-reset-spacer").grow(1.0)),
+        );
+    }
+
+    let can_save = valid && !recorder.saving;
+    content = content.child(
+        row().key("shortcut-recorder-actions")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(el().key("shortcut-recorder-actions-spacer").grow(1.0))
+            .child(
+                el().key("shortcut-recorder-cancel")
+                    .role("button")
+                    .label("Cancel")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .border(1.0, k.c.border_base)
+                    .fill(k.c.layer_02)
+                    .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                    .on_press(|s: &mut ShellState| {
+                        s.shortcut_recorder = None;
+                    }),
+            )
+            .child(
+                el().key("shortcut-recorder-save")
+                    .role("button")
+                    .label("Save shortcut")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .fill(if can_save { k.c.text_accent } else { k.c.layer_02 })
+
+                    .child(text(if recorder.saving { "Saving…" } else { "Save" }.to_string()).font(type_::LABEL).color(if can_save { crate::theme::c("#ffffff") } else { k.c.text_faint }))
+                    .disabled(!can_save)
+                    .on_press(|s: &mut ShellState| {
+                        let _ = submit_shortcut_recorder(s);
+                    }),
+            ),
+    );
+
+    let card = motion::dialog_pop_motion(
+        content
+            .key("shortcut-recorder-card")
+            .w(380.0)
+            .radius(14.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(16.0)
+            .pt(16.0)
+            .pb(12.0),
+    );
+    let x = ((win_w - 380.0) * 0.5).max(16.0);
+    let y = ((win_h - 280.0) * 0.38).max(48.0);
+    el().key("shortcut-recorder-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(crate::theme::c(if dark { "#00000066" } else { "#00000033" }))
+        .child(
+            el().key("shortcut-recorder-pos")
+                .pin(Some(x), Some(y), None, None)
+                .child(card),
+        )
+        .into()
+}
+
 fn terminal_close_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let Some((thread_id, terminal_id)) = s.terminal_close_confirm.clone() else {
         return el().key("terminal-close-none").w(0.0).h(0.0).into();
@@ -13528,6 +14103,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.terminal_close_confirm.is_some() {
         overlays.push(terminal_close_overlay(s, &k, win_w, win_h));
+    }
+    if s.shortcut_recorder.is_some() {
+        overlays.push(shortcut_recorder_overlay(s, &k, win_w, win_h));
     }
     if s.cr_sort_menu_open {
         overlays.push(cr_sort_menu_overlay(s, &k));
@@ -16342,6 +16920,48 @@ fn main() {
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        if s.shortcut_recorder.is_some() {
+            if ev.key == rune::Key::Escape {
+                let reset_was_confirming = s
+                    .shortcut_recorder
+                    .as_ref()
+                    .map(|recorder| recorder.reset_confirm)
+                    .unwrap_or(false);
+                if reset_was_confirming {
+                    if let Some(recorder) = &mut s.shortcut_recorder {
+                        recorder.reset_confirm = false;
+                    }
+                } else {
+                    s.shortcut_recorder = None;
+                }
+                return true;
+            }
+            if ev.key == rune::Key::Enter
+                && !ev.mods.shift
+                && !ev.mods.alt
+                && !ev.mods.ctrl
+                && !ev.mods.logo
+            {
+                return submit_shortcut_recorder(s);
+            }
+            if ev.key == rune::Key::Tab {
+                return false;
+            }
+            if let Some(shortcut) = crate::keybindings::shortcut_from_event(ev) {
+                if let Some(recorder) = &mut s.shortcut_recorder {
+                    recorder.recorded = Some(shortcut);
+                    recorder.error.clear();
+                    recorder.reset_confirm = false;
+                }
+                return true;
+            }
+            if !matches!(ev.key, rune::Key::Modifier { .. }) {
+                if let Some(recorder) = &mut s.shortcut_recorder {
+                    recorder.error = "That key cannot be used in a shortcut.".into();
+                }
+            }
+            return true;
+        }
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
         let primary_chord = |key: char, shift: bool, alt: bool| {
@@ -16503,6 +17123,7 @@ fn main() {
             if s.automation_dialog_open { s.automation_dialog_open = false; closed = true; }
             if s.automation_delete_confirm.is_some() { s.automation_delete_confirm = None; closed = true; }
             if s.terminal_close_confirm.is_some() { s.terminal_close_confirm = None; closed = true; }
+            if s.shortcut_reset_all_confirm { s.shortcut_reset_all_confirm = false; closed = true; }
             if s.cr_sort_menu_open { s.cr_sort_menu_open = false; closed = true; }
             if s.cr_filter_menu_open { s.cr_filter_menu_open = false; closed = true; }
             if s.cr_merge_menu_open { s.cr_merge_menu_open = false; closed = true; }
@@ -16593,6 +17214,9 @@ fn main() {
             s.window_focused = focused;
             if focused && s.surface == "plugins" && s.plugins_tab != "mods" {
                 crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
+            }
+            if focused && s.keybindings_loaded {
+                crate::commands::send(crate::commands::ShellCommand::RefreshKeybindings);
             }
         })
         .on_key_capture(app_keys);

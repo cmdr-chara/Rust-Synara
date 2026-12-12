@@ -25,6 +25,7 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 browserhost-rs = { path = "../browserhost-rs" }
+keybindingrules-rs = { path = "../keybindingrules-rs" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 base64 = "0.22"
 urlencoding = "2"

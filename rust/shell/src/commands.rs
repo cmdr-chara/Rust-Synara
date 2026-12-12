@@ -83,6 +83,8 @@ pub enum ShellCommand {
     BrowserInputKey(&'static str),
     FetchProviderUsage,
     FetchPluginLibrary,
+    RefreshKeybindings,
+    EditKeybindings(Vec<Value>),
     ModsRefresh,
     ModSetEnabled {
         mod_id: String,
@@ -1026,6 +1028,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             };
             match cmd {
                 ShellCommand::OpenThread(tid) => open_thread(&client, &handle, tid),
+                ShellCommand::RefreshKeybindings => refresh_keybindings(&client, &handle),
+                ShellCommand::EditKeybindings(edits) => edit_keybindings(&client, &handle, edits),
                 ShellCommand::NewThread => {
                     handle.update(|s, _tx| {
                         s.selected_thread = None;
@@ -2623,6 +2627,72 @@ fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
         Err(error) => {
             handle.update(move |s, _tx| push_error_toast(s, "Thread not deleted", &error));
         }
+    }
+}
+
+fn keybinding_rows(value: &Value) -> Vec<Value> {
+    value
+        .get("keybindings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn edit_keybindings(client: &Client, handle: &AppHandle<ShellState>, edits: Vec<Value>) {
+    match client.call_result("server.editKeybindings", json!({ "edits": edits })) {
+        Ok(Some(result)) => {
+            let keybindings = keybinding_rows(&result);
+            handle.update(move |s, _tx| {
+                s.keybindings = keybindings;
+                s.keybindings_loaded = true;
+                s.shortcut_recorder = None;
+                s.shortcut_reset_all_confirm = false;
+                let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+                s.toasts.push(crate::state::ToastRow {
+                    id,
+                    title: "Shortcuts updated".into(),
+                    body: "Keyboard shortcut changes are active now.".into(),
+                    provider_actions: false,
+                    ..Default::default()
+                });
+            });
+        }
+        Ok(None) => {
+            handle.update(|s, _tx| {
+                if let Some(recorder) = &mut s.shortcut_recorder {
+                    recorder.saving = false;
+                }
+                push_error_toast(s, "Shortcut not saved", "The backend returned an empty reply.");
+            });
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| {
+                if let Some(recorder) = &mut s.shortcut_recorder {
+                    recorder.saving = false;
+                }
+                push_error_toast(s, "Shortcut not saved", &error);
+            });
+        }
+    }
+}
+
+fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
+    if let Ok(Some(config)) = client.call_result("server.getConfig", json!({})) {
+        let keybindings = config
+            .get("keybindings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let default_keybindings = config
+            .get("defaultKeybindings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        handle.update(move |s, _tx| {
+            s.keybindings = keybindings;
+            s.default_keybindings = default_keybindings;
+            s.keybindings_loaded = true;
+        });
     }
 }
 

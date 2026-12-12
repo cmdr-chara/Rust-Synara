@@ -13,6 +13,7 @@ fn err(msg: impl Into<String>) -> WsErr {
 }
 
 const MAX_EDITS: usize = 256;
+const MAX_KEYBINDINGS_COUNT: usize = 256;
 const STATIC_COMMANDS: &[&str] = &[
     "sidebar.toggle",
     "sidebar.search",
@@ -86,6 +87,15 @@ const STATIC_COMMANDS: &[&str] = &[
     "threadTab.next",
     "threadTab.previous",
     "threadTab.close",
+    "threadTab.jump.1",
+    "threadTab.jump.2",
+    "threadTab.jump.3",
+    "threadTab.jump.4",
+    "threadTab.jump.5",
+    "threadTab.jump.6",
+    "threadTab.jump.7",
+    "threadTab.jump.8",
+    "threadTab.jump.9",
     "editor.openFavorite",
     "editor.file.save",
     "editor.commands",
@@ -121,13 +131,23 @@ fn load_rules() -> Vec<Value> {
     std::fs::read_to_string(rules_path())
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-        .unwrap_or_else(default_rules)
+        .unwrap_or_default()
 }
 
 fn save_rules(rules: &[Value]) -> Result<(), WsErr> {
     let text = serde_json::to_string_pretty(rules).map_err(|e| err(format!("encode: {e}")))?;
-    std::fs::write(rules_path(), format!("{text}\n"))
-        .map_err(|e| err(format!("cannot write keybindings.json: {e}")))
+    let path = rules_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| err(format!("cannot create keybindings directory: {e}")))?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, format!("{text}\n"))
+        .map_err(|e| err(format!("cannot write keybindings.json: {e}")))?;
+    std::fs::rename(&temporary, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&temporary);
+        err(format!("cannot replace keybindings.json: {e}"))
+    })
 }
 
 fn valid_command(command: &str) -> bool {
@@ -183,12 +203,59 @@ fn resolved(rules: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn shipped_rule_index(rule: &Value) -> Option<usize> {
+    let identity = rule_identity(rule).ok().flatten()?;
+    default_rules().iter().position(|default| {
+        rule_identity(default).ok().flatten().as_deref() == Some(identity.as_str())
+    })
+}
+
+/// Later rules win, and shipped pairs that intentionally share a key keep their
+/// relative order. Restoring a shipped rule inserts it before the shipped rules
+/// that follow it; custom rules append and therefore win.
+fn insert_keybinding_rule(rules: &mut Vec<Value>, rule: Value) {
+    let Some(shipped_index) = shipped_rule_index(&rule) else {
+        rules.push(rule);
+        return;
+    };
+    let insert_at = rules.iter().position(|existing| {
+        shipped_rule_index(existing).is_some_and(|index| index > shipped_index)
+    });
+    match insert_at {
+        Some(index) => rules.insert(index, rule),
+        None => rules.push(rule),
+    }
+}
+
+fn insert_shipped_rules(rules: &mut Vec<Value>, command: &str) {
+    for default in default_rules() {
+        if default.get("command").and_then(Value::as_str) == Some(command) {
+            insert_keybinding_rule(rules, default);
+        }
+    }
+}
+
+fn materialize_shipped_rules(rules: &mut Vec<Value>, command: &str) {
+    if rules.iter().any(|rule| rule.get("command").and_then(Value::as_str) == Some(command)) {
+        return;
+    }
+    insert_shipped_rules(rules, command);
+}
+
 fn apply_set(rules: &mut Vec<Value>, rule: &Value, replacing: Option<&Value>) -> Result<(), WsErr> {
     check_rule(rule)?;
+    let command = rule.get("command").and_then(Value::as_str).unwrap_or_default();
     let identity = rule_identity(rule)?.unwrap();
+    materialize_shipped_rules(rules, command);
     if let Some(rep) = replacing {
         check_rule(rep)?;
+        if rep.get("command").and_then(Value::as_str) != Some(command) {
+            return Err(err("a shortcut can only replace one of its own command"));
+        }
         let rep_id = rule_identity(rep)?.unwrap();
+        if !rules.iter().any(|existing| rule_identity(existing).ok().flatten().as_deref() == Some(rep_id.as_str())) {
+            return Err(err("keybindings changed on disk; reload and retry"));
+        }
         rules.retain(|r| {
             rule_identity(r)
                 .ok()
@@ -198,18 +265,9 @@ fn apply_set(rules: &mut Vec<Value>, rule: &Value, replacing: Option<&Value>) ->
         });
     }
     rules.retain(|r| {
-        rule_identity(r)
-            .ok()
-            .flatten()
-            .map(|id| id != identity)
-            .unwrap_or(true)
+        !(r.get("command").and_then(Value::as_str) == Some(command)
+            && r.get("key").and_then(Value::as_str) == Some("unassigned"))
     });
-    rules.push(rule.clone());
-    Ok(())
-}
-
-fn apply_remove(rules: &mut Vec<Value>, rule: &Value) -> Result<(), WsErr> {
-    let identity = rule_identity(rule)?.ok_or_else(|| err("rule does not compile"))?;
     rules.retain(|r| {
         rule_identity(r)
             .ok()
@@ -217,6 +275,29 @@ fn apply_remove(rules: &mut Vec<Value>, rule: &Value) -> Result<(), WsErr> {
             .map(|id| id != identity)
             .unwrap_or(true)
     });
+    insert_keybinding_rule(rules, rule.clone());
+    Ok(())
+}
+
+fn apply_remove(rules: &mut Vec<Value>, rule: &Value) -> Result<(), WsErr> {
+    let identity = rule_identity(rule)?.ok_or_else(|| err("rule does not compile"))?;
+    let command = rule.get("command").and_then(Value::as_str).unwrap_or_default();
+    materialize_shipped_rules(rules, command);
+    if !rules.iter().any(|existing| rule_identity(existing).ok().flatten().as_deref() == Some(identity.as_str())) {
+        return Err(err("keybindings changed on disk; reload and retry"));
+    }
+    rules.retain(|r| {
+        rule_identity(r)
+            .ok()
+            .flatten()
+            .map(|id| id != identity)
+            .unwrap_or(true)
+    });
+    if !rules.iter().any(|existing| existing.get("command").and_then(Value::as_str) == Some(command))
+        && default_rules().iter().any(|default| default.get("command").and_then(Value::as_str) == Some(command))
+    {
+        rules.push(json!({ "key": "unassigned", "command": command }));
+    }
     Ok(())
 }
 
@@ -230,12 +311,25 @@ fn apply_reset(rules: &mut Vec<Value>, command: Option<&str>) -> Result<(), WsEr
             rules.retain(|r| r.get("command").and_then(Value::as_str) != Some(cmd));
             for d in defaults {
                 if d.get("command").and_then(Value::as_str) == Some(cmd) {
-                    rules.push(d);
+                    insert_keybinding_rule(rules, d);
                 }
             }
         }
         None => {
+            // Project script shortcuts are owned by their project, not by the
+            // built-in reset, matching upstream applyKeybindingEdits.
+            let script_rules: Vec<Value> = rules
+                .iter()
+                .filter(|rule| {
+                    rule.get("command")
+                        .and_then(Value::as_str)
+                        .map(|command| command.starts_with("script.") && command.ends_with(".run"))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
             *rules = defaults;
+            rules.extend(script_rules);
         }
     }
     Ok(())
@@ -244,6 +338,59 @@ fn apply_reset(rules: &mut Vec<Value>, command: Option<&str>) -> Result<(), WsEr
 /// Compiled default rules — the `DEFAULT_RESOLVED_KEYBINDINGS` equivalent.
 pub fn default_resolved() -> Vec<Value> {
     resolved(&default_rules())
+}
+
+fn shortcut_context(rule: &Value) -> Option<String> {
+    let key = rule.get("key").and_then(Value::as_str)?;
+    let parsed = kb::parse_keybinding_shortcut(json!(key)).ok()?;
+    let encoded = kb::encode_keybinding_shortcut(parsed).ok().flatten()?;
+    Some(format!(
+        "{encoded}\u{0}{}",
+        rule.get("when").and_then(Value::as_str).unwrap_or("")
+    ))
+}
+
+/// Upstream startup synchronization: a fresh install materializes the shipped
+/// rules; existing valid configs gain missing shipped commands unless one of
+/// their shortcuts is already owned by a user rule or the write cap would be
+/// exceeded. Malformed/invalid files are left untouched and surface as issues.
+pub fn sync_defaults_on_startup() -> Result<(), WsErr> {
+    let path = rules_path();
+    if !path.exists() {
+        return save_rules(&default_rules());
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(mut rules) = serde_json::from_str::<Vec<Value>>(&text) else {
+        return Ok(());
+    };
+    if rules.iter().any(|rule| check_rule(rule).is_err()) {
+        return Ok(());
+    }
+    let existing_commands: std::collections::HashSet<&str> = rules
+        .iter()
+        .filter_map(|rule| rule.get("command").and_then(Value::as_str))
+        .collect();
+    let mut missing = Vec::new();
+    for default in default_rules() {
+        let command = default.get("command").and_then(Value::as_str).unwrap_or_default();
+        if existing_commands.contains(command) {
+            continue;
+        }
+        let default_context = shortcut_context(&default);
+        if default_context.as_ref().is_some_and(|context| {
+            rules.iter().any(|rule| shortcut_context(rule).as_ref() == Some(context))
+        }) {
+            continue;
+        }
+        missing.push(default);
+    }
+    if missing.is_empty() || exceeds_keybinding_limit(rules.len(), rules.len() + missing.len()) {
+        return Ok(());
+    }
+    rules.extend(missing);
+    save_rules(&rules)
 }
 
 /// Match upstream `mergeWithDefaultKeybindings`: any valid custom entry for a
@@ -306,13 +453,29 @@ pub fn config_state() -> Value {
     }
 }
 
+fn exceeds_keybinding_limit(previous_count: usize, next_count: usize) -> bool {
+    next_count > MAX_KEYBINDINGS_COUNT && next_count > previous_count
+}
+
+fn validate_write_limit(previous_count: usize, next_count: usize) -> Result<(), WsErr> {
+    if exceeds_keybinding_limit(previous_count, next_count) {
+        Err(err(format!(
+            "You have reached the limit of {MAX_KEYBINDINGS_COUNT} shortcuts. Remove some before adding more."
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn upsert_keybinding(payload: &Value) -> Result<Value, WsErr> {
     let rule = payload
         .get("rule")
         .cloned()
         .ok_or_else(|| err("rule is required"))?;
     let mut rules = load_rules();
+    let previous_count = rules.len();
     apply_set(&mut rules, &rule, payload.get("replacing"))?;
+    validate_write_limit(previous_count, rules.len())?;
     save_rules(&rules)?;
     Ok(json!({ "keybindings": resolved(&merge_with_default_keybindings(&rules)) }))
 }
@@ -324,6 +487,7 @@ pub fn edit_keybindings(payload: &Value) -> Result<Value, WsErr> {
         .filter(|a| !a.is_empty() && a.len() <= MAX_EDITS)
         .ok_or_else(|| err("edits is required"))?;
     let mut rules = load_rules();
+    let previous_count = rules.len();
     for edit in edits {
         match edit.get("type").and_then(Value::as_str) {
             Some("set") => {
@@ -347,6 +511,7 @@ pub fn edit_keybindings(payload: &Value) -> Result<Value, WsErr> {
             _ => return Err(err("unknown edit type")),
         }
     }
+    validate_write_limit(previous_count, rules.len())?;
     save_rules(&rules)?;
     Ok(json!({ "keybindings": resolved(&merge_with_default_keybindings(&rules)) }))
 }
@@ -370,6 +535,89 @@ mod tests {
         assert_eq!(sidebar.len(), 1);
         assert_eq!(sidebar[0].get("key").and_then(Value::as_str), Some("ctrl+alt+y"));
         assert!(merged.iter().any(|rule| rule.get("command").and_then(Value::as_str) == Some("terminal.toggle")));
+    }
+
+
+    #[test]
+    fn removing_last_shipped_binding_writes_unassigned_marker() {
+        let mut rules = Vec::new();
+        let rule = json!({
+            "key": "mod+b",
+            "command": "sidebar.toggle",
+            "when": "!terminalFocus"
+        });
+        apply_remove(&mut rules, &rule).expect("remove shipped rule");
+        assert!(!rules.iter().any(|r| r.get("key").and_then(Value::as_str) == Some("mod+b")));
+        assert!(rules.iter().any(|r| {
+            r.get("command").and_then(Value::as_str) == Some("sidebar.toggle")
+                && r.get("key").and_then(Value::as_str) == Some("unassigned")
+        }));
+    }
+
+    #[test]
+    fn set_materializes_shipped_rules_before_replacing() {
+        let mut rules = Vec::new();
+        let replacing = json!({
+            "key": "mod+b",
+            "command": "sidebar.toggle",
+            "when": "!terminalFocus"
+        });
+        let rule = json!({
+            "key": "ctrl+alt+y",
+            "command": "sidebar.toggle",
+            "when": "!terminalFocus"
+        });
+        apply_set(&mut rules, &rule, Some(&replacing)).expect("replace shipped rule");
+        assert!(!rules.iter().any(|r| r.get("key").and_then(Value::as_str) == Some("mod+b")));
+        assert!(rules.iter().any(|r| r.get("key").and_then(Value::as_str) == Some("ctrl+alt+y")));
+    }
+
+    #[test]
+    fn stale_replacement_is_rejected() {
+        let mut rules = vec![json!({"key":"ctrl+alt+z","command":"sidebar.toggle"})];
+        let replacing = json!({
+            "key": "mod+b",
+            "command": "sidebar.toggle",
+            "when": "!terminalFocus"
+        });
+        let rule = json!({"key":"ctrl+alt+y","command":"sidebar.toggle"});
+        assert!(apply_set(&mut rules, &rule, Some(&replacing)).is_err());
+    }
+
+
+    #[test]
+    fn reset_all_preserves_project_script_rules() {
+        let mut rules = vec![
+            json!({"key":"ctrl+alt+1","command":"sidebar.toggle"}),
+            json!({"key":"ctrl+alt+2","command":"script.build.run"}),
+        ];
+        apply_reset(&mut rules, None).expect("reset all");
+        assert!(rules.iter().any(|r| r.get("command").and_then(Value::as_str) == Some("script.build.run")));
+        assert!(!rules.iter().any(|r| r.get("key").and_then(Value::as_str) == Some("ctrl+alt+1")));
+    }
+
+
+    #[test]
+    fn shipped_rule_insert_preserves_intentional_order_pairs() {
+        let close_active = default_rules()
+            .into_iter()
+            .find(|rule| rule.get("command").and_then(Value::as_str) == Some("terminal.workspace.closeActive"))
+            .expect("workspace close default");
+        let close_terminal = default_rules()
+            .into_iter()
+            .find(|rule| rule.get("command").and_then(Value::as_str) == Some("terminal.close"))
+            .expect("terminal close default");
+        let mut rules = vec![close_active];
+        insert_keybinding_rule(&mut rules, close_terminal);
+        assert_eq!(rules[0].get("command").and_then(Value::as_str), Some("terminal.close"));
+        assert_eq!(rules[1].get("command").and_then(Value::as_str), Some("terminal.workspace.closeActive"));
+    }
+
+    #[test]
+    fn write_limit_allows_shrinking_an_over_cap_config() {
+        assert!(exceeds_keybinding_limit(256, 257));
+        assert!(!exceeds_keybinding_limit(260, 257));
+        assert!(!exceeds_keybinding_limit(255, 256));
     }
 
     #[test]
