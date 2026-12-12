@@ -4753,6 +4753,7 @@ dependencies = [
  "keybindingrules-rs",
  "libc",
  "qrcode",
+ "regex",
  "rune",
  "rune-image",
  "rune-kit",

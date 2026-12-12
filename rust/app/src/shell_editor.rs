@@ -29,26 +29,34 @@ const EDITORS: &[Editor] = &[
 ];
 
 fn on_path(cmd: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(cmd);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if candidate.is_file()
-                && std::fs::metadata(&candidate)
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        return crate::acp_runner::resolve_executable_on_path(cmd)
+            .map(|path| path.to_string_lossy().into_owned());
+    }
+    #[cfg(not(windows))]
+    {
+        let path = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(cmd);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
+                if candidate.is_file()
+                    && std::fs::metadata(&candidate)
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+            #[cfg(not(unix))]
+            if candidate.is_file() {
                 return Some(candidate.to_string_lossy().into_owned());
             }
         }
-        #[cfg(not(unix))]
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
+        None
     }
-    None
 }
 
 /// `resolveAvailableEditors` — ids of known editors found on PATH or installed
@@ -63,13 +71,14 @@ pub fn available_editors() -> Vec<String> {
             out.push(e.id.to_string());
         }
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     out.push("file-manager".to_string());
     out
 }
 
 fn spawn_detached(command: &str, args: &[String]) -> Result<(), String> {
-    std::process::Command::new(command)
+    let mut process = crate::acp_runner::provider_process_command(command);
+    process
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -77,6 +86,32 @@ fn spawn_detached(command: &str, args: &[String]) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("failed to spawn detached process: {e}"))
+}
+
+fn target_has_position(target: &str) -> bool {
+    regex::Regex::new(r"^(.*?):(\d+)(?::(\d+))?$")
+        .unwrap()
+        .is_match(target)
+}
+
+fn editor_command_args(target: &str) -> Vec<String> {
+    // Cursor, Trae and VS Code all use upstream's `goto` launch style. Keeping
+    // the position suffix in one argument lets the editor parse file:line:column.
+    if target_has_position(target) {
+        vec!["--goto".to_string(), target.to_string()]
+    } else {
+        vec![target.to_string()]
+    }
+}
+
+fn system_open_command() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    }
 }
 
 pub fn open_in_editor(payload: &Value) -> Result<Value, crate::todo::WsErr> {
@@ -90,8 +125,8 @@ pub fn open_in_editor(payload: &Value) -> Result<Value, crate::todo::WsErr> {
         return Err(crate::todo::err_pub("Missing required field: cwd"));
     }
 
-    if editor == "system-default" {
-        return spawn_detached("open", &[cwd.to_string()])
+    if editor == "system-default" || editor == "file-manager" {
+        return spawn_detached(system_open_command(), &[cwd.to_string()])
             .map(|()| Value::Null)
             .map_err(crate::todo::err_pub);
     }
@@ -105,7 +140,7 @@ pub fn open_in_editor(payload: &Value) -> Result<Value, crate::todo::WsErr> {
     for cmd in def.commands {
         if let Some(bin) = on_path(cmd) {
             // launchStyle "goto" with a bare directory opens the directory.
-            return spawn_detached(&bin, &[cwd.to_string()])
+            return spawn_detached(&bin, &editor_command_args(cwd))
                 .map(|()| Value::Null)
                 .map_err(crate::todo::err_pub);
         }
@@ -127,4 +162,24 @@ pub fn open_in_editor(payload: &Value) -> Result<Value, crate::todo::WsErr> {
     Err(crate::todo::err_pub(format!(
         "Editor command not found: {first_cmd}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goto_editors_preserve_file_line_column_targets() {
+        assert!(target_has_position(r"C:\repo\src\main.rs:12:7"));
+        assert!(target_has_position("/repo/src/main.rs:12"));
+        assert!(!target_has_position(r"C:\repo\src\main.rs"));
+        assert_eq!(
+            editor_command_args(r"C:\repo\src\main.rs:12:7"),
+            vec!["--goto".to_string(), r"C:\repo\src\main.rs:12:7".to_string()],
+        );
+        assert_eq!(
+            editor_command_args(r"C:\repo"),
+            vec![r"C:\repo".to_string()],
+        );
+    }
 }

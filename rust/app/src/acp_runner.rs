@@ -945,7 +945,7 @@ fn executable_on_path(binary: &str) -> bool {
 /// shims and cannot be spawned directly by CreateProcess; route them through
 /// cmd.exe while preserving piped stdio.
 #[cfg(windows)]
-fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
     if binary.contains('/') || binary.contains(char::from(92)) {
         return is_executable_file(std::path::Path::new(binary)).then(|| PathBuf::from(binary));
     }

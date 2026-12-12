@@ -776,6 +776,25 @@ fn logical_position(
     (last.index, last.text.chars().count())
 }
 
+fn logical_line_groups(rows: &[TerminalLogicalRow]) -> Vec<(&[TerminalLogicalRow], String)> {
+    let mut groups = Vec::new();
+    let mut group_start = 0usize;
+    while group_start < rows.len() {
+        let mut group_end = group_start;
+        // vt100 marks the originating row when it wraps into the next row
+        // (xterm exposes the inverse continuation-row marker), so a logical
+        // line continues while the current row has that marker.
+        while rows[group_end].wrapped && group_end + 1 < rows.len() {
+            group_end += 1;
+        }
+        let group = &rows[group_start..=group_end];
+        let text: String = group.iter().map(|row| row.text.as_str()).collect();
+        groups.push((group, text));
+        group_start = group_end + 1;
+    }
+    groups
+}
+
 /// Search the logical buffer, joining rows that vt100 marks as wrapped so a
 /// query can cross a visual row boundary as it does in xterm's SearchAddon.
 /// Column positions are terminal columns for single-width text; full Unicode
@@ -789,22 +808,12 @@ pub fn search_terminal_logical_rows(
         return Vec::new();
     }
     let mut matches = Vec::new();
-    let mut group_start = 0usize;
-    while group_start < rows.len() {
-        let mut group_end = group_start;
-        // vt100 marks the originating row when it wraps into the next row
-        // (xterm exposes the inverse continuation-row marker), so a logical
-        // line continues while the current row has that marker.
-        while rows[group_end].wrapped && group_end + 1 < rows.len() {
-            group_end += 1;
-        }
-        let group = &rows[group_start..=group_end];
-        let haystack: String = group.iter().map(|row| row.text.as_str()).collect();
-        let needle = if case_sensitive {
-            query.to_string()
-        } else {
-            query.chars().flat_map(char::to_lowercase).collect()
-        };
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.chars().flat_map(char::to_lowercase).collect()
+    };
+    for (group, haystack) in logical_line_groups(rows) {
         let folded: String = if case_sensitive {
             haystack.clone()
         } else {
@@ -821,9 +830,335 @@ pub fn search_terminal_logical_rows(
                 end_col,
             });
         }
-        group_start = group_end + 1;
     }
     matches
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalLinkKind {
+    Url,
+    Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalLinkTextMatch {
+    pub kind: TerminalLinkKind,
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalLinkMatch {
+    pub kind: TerminalLinkKind,
+    pub text: String,
+    pub start_row: usize,
+    pub start_col: usize,
+    pub end_row: usize,
+    pub end_col: usize,
+}
+
+fn terminal_url_pattern() -> &'static regex::Regex {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| regex::Regex::new(r#"https?://[^\s"'`<>]+"#).unwrap())
+}
+
+fn terminal_path_pattern() -> &'static regex::Regex {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?:~/|\.{1,2}/|/|[A-Za-z]:\\|\\\\)[^\s"'`<>]+|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+(?::\d+){0,2}"#,
+        )
+        .unwrap()
+    })
+}
+
+fn trim_closing_delimiters(value: &str) -> &str {
+    let mut end = value.len();
+    let bytes = value.as_bytes();
+    while end > 0 && matches!(bytes[end - 1], b'.' | b',' | b';' | b'!' | b'?') {
+        end -= 1;
+    }
+    for (open, close) in [(b'(', b')'), (b'[', b']'), (b'{', b'}')] {
+        loop {
+            if end == 0 || bytes[end - 1] != close {
+                break;
+            }
+            let opens = bytes[..end].iter().filter(|byte| **byte == open).count();
+            let closes = bytes[..end].iter().filter(|byte| **byte == close).count();
+            if opens >= closes {
+                break;
+            }
+            end -= 1;
+        }
+    }
+    &value[..end]
+}
+
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+fn forward_drive_needs_upstream_filter(line: &str, start: usize, text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'/'
+    {
+        return false;
+    }
+    line[..start]
+        .chars()
+        .next_back()
+        .map(|ch| ch == '@' || ch == '.' || ch == '-' || ch == '_' || ch.is_ascii_alphanumeric())
+        .unwrap_or(false)
+}
+
+fn terminal_forward_drive_path_pattern() -> &'static regex::Regex {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PATTERN.get_or_init(|| {
+        regex::Regex::new(r#"(?:^|[^A-Za-z0-9_@.-])([A-Za-z]:/[^\s"'`<>]+)"#).unwrap()
+    })
+}
+
+fn push_terminal_link_candidate(
+    line: &str,
+    kind: TerminalLinkKind,
+    raw: &str,
+    start: usize,
+    existing: &[TerminalLinkTextMatch],
+    matches: &mut Vec<TerminalLinkTextMatch>,
+) {
+    if raw.is_empty() {
+        return;
+    }
+    let trimmed = trim_closing_delimiters(raw);
+    if trimmed.is_empty() {
+        return;
+    }
+    if kind == TerminalLinkKind::Path {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return;
+        }
+        if forward_drive_needs_upstream_filter(line, start, trimmed) {
+            return;
+        }
+    }
+    let end = start + trimmed.len();
+    let collides = existing
+        .iter()
+        .chain(matches.iter())
+        .any(|other| ranges_overlap(start, end, other.start, other.end));
+    if collides {
+        return;
+    }
+    matches.push(TerminalLinkTextMatch {
+        kind,
+        text: trimmed.to_string(),
+        start,
+        end,
+    });
+}
+
+fn collect_forward_drive_path_matches(
+    line: &str,
+    existing: &[TerminalLinkTextMatch],
+) -> Vec<TerminalLinkTextMatch> {
+    let mut matches = Vec::new();
+    for captures in terminal_forward_drive_path_pattern().captures_iter(line) {
+        let Some(found) = captures.get(1) else {
+            continue;
+        };
+        push_terminal_link_candidate(
+            line,
+            TerminalLinkKind::Path,
+            found.as_str(),
+            found.start(),
+            existing,
+            &mut matches,
+        );
+    }
+    matches
+}
+
+fn collect_terminal_link_matches(
+    line: &str,
+    kind: TerminalLinkKind,
+    pattern: &regex::Regex,
+    existing: &[TerminalLinkTextMatch],
+) -> Vec<TerminalLinkTextMatch> {
+    let mut matches = Vec::new();
+    for found in pattern.find_iter(line) {
+        let raw = found.as_str();
+        let start = found.start();
+        if raw.is_empty() {
+            continue;
+        }
+        let trimmed = trim_closing_delimiters(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        push_terminal_link_candidate(
+            line,
+            kind.clone(),
+            raw,
+            start,
+            existing,
+            &mut matches,
+        );
+    }
+    matches
+}
+
+/// Extract upstream-style HTTP(S) and path links from one logical terminal line.
+/// Positions are byte-oriented like the rest of the Rune terminal renderer;
+/// full Unicode width parity remains a renderer limitation.
+pub fn extract_terminal_links(line: &str) -> Vec<TerminalLinkTextMatch> {
+    let urls = collect_terminal_link_matches(
+        line,
+        TerminalLinkKind::Url,
+        terminal_url_pattern(),
+        &[],
+    );
+    let mut paths = collect_terminal_link_matches(
+        line,
+        TerminalLinkKind::Path,
+        terminal_path_pattern(),
+        &urls,
+    );
+    paths.extend(collect_forward_drive_path_matches(line, &urls));
+    paths.sort_by_key(|link| link.start);
+    let mut deduped_paths: Vec<TerminalLinkTextMatch> = Vec::new();
+    for path in paths {
+        if deduped_paths.iter().any(|other| ranges_overlap(path.start, path.end, other.start, other.end)) {
+            continue;
+        }
+        deduped_paths.push(path);
+    }
+    let paths = deduped_paths;
+    let mut out = urls;
+    out.extend(paths);
+    out.sort_by_key(|link| link.start);
+    out
+}
+
+/// Extract links from the logical terminal buffer, joining rows wrapped by the
+/// terminal application so a URL or path can cross visual row boundaries.
+pub fn extract_terminal_logical_links(rows: &[TerminalLogicalRow]) -> Vec<TerminalLinkMatch> {
+    let mut out = Vec::new();
+    for (group, text) in logical_line_groups(rows) {
+        for link in extract_terminal_links(&text) {
+            let (start_row, start_col) = logical_position(group, link.start);
+            let (end_row, end_col) = logical_position(group, link.end);
+            out.push(TerminalLinkMatch {
+                kind: link.kind,
+                text: link.text,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+            });
+        }
+    }
+    out
+}
+
+pub fn terminal_link_hit(link: &TerminalLinkMatch, row: usize, col: usize) -> bool {
+    if row < link.start_row || row > link.end_row {
+        return false;
+    }
+    if row == link.start_row && col < link.start_col {
+        return false;
+    }
+    if row == link.end_row && col >= link.end_col {
+        return false;
+    }
+    true
+}
+
+fn split_path_and_position(value: &str) -> (String, Option<String>, Option<String>) {
+    let pattern = regex::Regex::new(r"^(.*?):(\d+)(?::(\d+))?$").unwrap();
+    let Some(captures) = pattern.captures(value) else {
+        return (value.to_string(), None, None);
+    };
+    let path = captures.get(1).map(|m| m.as_str()).unwrap_or(value).to_string();
+    let trailing = captures.get(2).map(|m| m.as_str().to_string());
+    let column = captures.get(3).map(|m| m.as_str().to_string());
+    (path, trailing, column)
+}
+
+fn is_windows_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\'))
+        || value.starts_with(r"\\")
+}
+
+fn is_absolute_path(value: &str) -> bool {
+    value.starts_with('/') || is_windows_absolute_path(value)
+}
+
+fn is_windows_path_style(value: &str) -> bool {
+    is_windows_absolute_path(value) || value.contains(char::from(92))
+}
+
+fn join_terminal_path(base: &str, next: &str, separator: char) -> String {
+    let clean_base = base.trim_end_matches(['/', char::from(92)]);
+    if separator == char::from(92) {
+        let clean_base = clean_base.replace('/', "\\");
+        format!("{}\\{}", clean_base, next.replace('/', "\\"))
+    } else {
+        format!("{}/{}", clean_base, next.trim_start_matches('/'))
+    }
+}
+
+fn infer_home_from_terminal_cwd(cwd: &str) -> Option<String> {
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = cwd.strip_prefix(prefix) {
+            let user = rest.split('/').next().filter(|part| !part.is_empty())?;
+            return Some(format!("{prefix}{user}"));
+        }
+    }
+    let bytes = cwd.as_bytes();
+    if bytes.len() > 10 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes[2] == b'\\' && cwd[3..].starts_with("Users\\") {
+            let rest = &cwd[9..];
+            let user = rest.split('\\').next().filter(|part| !part.is_empty())?;
+            return Some(format!("{}\\Users\\{}", &cwd[..2], user));
+        }
+        if bytes[2] == b'/' && cwd[3..].starts_with("Users/") {
+            let rest = &cwd[9..];
+            let user = rest.split('/').next().filter(|part| !part.is_empty())?;
+            return Some(format!("{}\\Users\\{}", &cwd[..2], user));
+        }
+    }
+    None
+}
+
+/// Resolve a terminal path link as upstream does: `~/` from the terminal cwd's
+/// home shape, relative paths against the terminal cwd, and `:line[:column]`
+/// preserved for editor launch arguments.
+pub fn resolve_terminal_path_link_target(raw_path: &str, cwd: &str) -> String {
+    let (path, line, column) = split_path_and_position(raw_path);
+    let mut resolved = path.clone();
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = infer_home_from_terminal_cwd(cwd) {
+            let separator = if is_windows_path_style(&home) { char::from(92) } else { '/' };
+            resolved = join_terminal_path(&home, rest, separator);
+        }
+    } else if !is_absolute_path(&path) {
+        let separator = if is_windows_path_style(cwd) { char::from(92) } else { '/' };
+        resolved = join_terminal_path(cwd, &path, separator);
+    }
+    match (line, column) {
+        (Some(line), Some(column)) => format!("{resolved}:{line}:{column}"),
+        (Some(line), None) => format!("{resolved}:{line}"),
+        _ => resolved,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -980,6 +1315,92 @@ mod tests {
         );
         assert!(search_terminal_logical_rows(&rows, "hello", true).is_empty());
         assert_eq!(search_terminal_logical_rows(&rows, "HEL", true).len(), 1);
+    }
+
+    #[test]
+    fn extracts_url_and_path_links_like_upstream() {
+        let line = "failed at https://example.com/docs and src/components/ThreadTerminalDrawer.tsx:42";
+        let links = extract_terminal_links(line);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].kind, TerminalLinkKind::Url);
+        assert_eq!(links[0].text, "https://example.com/docs");
+        assert_eq!((links[0].start, links[0].end), (10, 34));
+        assert_eq!(links[1].kind, TerminalLinkKind::Path);
+        assert_eq!(links[1].text, "src/components/ThreadTerminalDrawer.tsx:42");
+        assert_eq!((links[1].start, links[1].end), (39, 81));
+    }
+
+    #[test]
+    fn link_extraction_trims_punctuation_and_unbalanced_delimiters() {
+        let line = "(https://example.com/docs), ./src/main.ts:12.";
+        let links = extract_terminal_links(line);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].text, "https://example.com/docs");
+        assert_eq!((links[0].start, links[0].end), (1, 25));
+        assert_eq!(links[1].text, "./src/main.ts:12");
+        assert_eq!((links[1].start, links[1].end), (28, 44));
+    }
+
+    #[test]
+    fn link_extraction_filters_host_drive_prefixes() {
+        let links = extract_terminal_links("docker cp web-a:/app/x git@h:/repo");
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].text, "/app/x");
+        assert_eq!(links[1].text, "/repo");
+        let windows = extract_terminal_links("open C:/Users/julius/project/src/main.ts:12");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].text, "C:/Users/julius/project/src/main.ts:12");
+    }
+
+    #[test]
+    fn logical_links_cross_wrapped_rows_and_hit_cells() {
+        let rows = vec![
+            TerminalLogicalRow { index: 4, text: "see https://example.com/a".into(), wrapped: true },
+            TerminalLogicalRow { index: 5, text: "/bc?x=1".into(), wrapped: false },
+        ];
+        let links = extract_terminal_logical_links(&rows);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].text, "https://example.com/a/bc?x=1");
+        assert_eq!((links[0].start_row, links[0].end_row), (4, 5));
+        assert!(terminal_link_hit(&links[0], 4, 5));
+        assert!(terminal_link_hit(&links[0], 5, 0));
+        assert!(!terminal_link_hit(&links[0], 4, 3));
+    }
+
+    #[test]
+    fn path_targets_resolve_like_upstream() {
+        assert_eq!(
+            resolve_terminal_path_link_target(
+                "src/components/ThreadTerminalDrawer.tsx:42:7",
+                "/Users/julius/project",
+            ),
+            "/Users/julius/project/src/components/ThreadTerminalDrawer.tsx:42:7",
+        );
+        assert_eq!(
+            resolve_terminal_path_link_target(
+                "/Users/julius/project/src/main.ts:12",
+                "/Users/julius/project",
+            ),
+            "/Users/julius/project/src/main.ts:12",
+        );
+        assert_eq!(
+            resolve_terminal_path_link_target(
+                "src/main.ts:12",
+                r"C:\Users\julius\project",
+            ),
+            r"C:\Users\julius\project\src\main.ts:12",
+        );
+        assert_eq!(
+            resolve_terminal_path_link_target(
+                "./linkfolder",
+                "C:/Users/Administrator/Downloads/notification-workspace",
+            ),
+            r"C:\Users\Administrator\Downloads\notification-workspace\.\linkfolder",
+        );
+        assert_eq!(
+            resolve_terminal_path_link_target("~/file.txt", "C:/Users/Administrator/work"),
+            r"C:\Users\Administrator\file.txt",
+        );
     }
 
     #[test]

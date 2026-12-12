@@ -66,6 +66,7 @@ pub enum ShellCommand {
     ImportRun(Vec<String>),
     OpenProjectDialog,
     CreateProjectAtPath(String),
+    OpenPathInEditor(String),
 
     CanvasList,
     CanvasGet(String),
@@ -1082,6 +1083,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::ImportScan => import_scan(&client, &handle),
                 ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
                 ShellCommand::CreateProjectAtPath(path) => create_project_at_path(&client, &handle, path),
+                ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -2697,6 +2699,40 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
     }
 }
 
+fn open_path_in_editor(client: &Arc<Client>, handle: &AppHandle<ShellState>, target: String) {
+    let editor = client
+        .call_result("server.getConfig", json!({}))
+        .ok()
+        .flatten()
+        .and_then(|config| {
+            config
+                .get("availableEditors")
+                .and_then(Value::as_array)
+                .and_then(|editors| {
+                    editors
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .next()
+                        .map(str::to_string)
+                })
+        });
+    let Some(editor) = editor else {
+        handle.update(move |s, _tx| {
+            push_error_toast(s, "No available editors", "No supported editor was found on PATH.");
+        });
+        return;
+    };
+    let result = client.call_result(
+        "shell.openInEditor",
+        json!({"cwd": target, "editor": editor}),
+    );
+    if let Err(error) = result {
+        handle.update(move |s, _tx| {
+            push_error_toast(s, "Unable to open path", &error);
+        });
+    }
+}
+
 fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
     let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
     s.toasts.push(crate::state::ToastRow {
@@ -3209,11 +3245,19 @@ fn terminal_open(
             .get("outputSeq")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let session_cwd = snap
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let state_thread = tid.clone();
         let state_terminal = term.clone();
         handle.update(move |s, _tx| {
             let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
             s.terminal_running.insert(key.clone());
+            if !session_cwd.is_empty() {
+                s.terminal_cwds.insert(key.clone(), session_cwd.clone());
+            }
             if workspace {
                 let workspace_state = s.terminal_workspace_mut(&state_thread);
                 workspace_state.has_session = true;

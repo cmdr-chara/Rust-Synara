@@ -33,6 +33,7 @@ qrcode = { version = "0.14", default-features = false }
 url = "2"
 libc = "0.2"
 vt100 = "0.18.1"
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.48", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }

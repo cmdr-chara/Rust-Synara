@@ -628,6 +628,12 @@ mod state {
         pub terminal_cursor_blink_on: bool,
         pub terminal_outputs: std::collections::HashMap<String, String>,
         pub terminal_output_seqs: std::collections::HashMap<String, u64>,
+        pub terminal_cwds: std::collections::HashMap<String, String>,
+        pub terminal_link_hovers: std::collections::HashMap<String, crate::terminal_emulator::TerminalLinkMatch>,
+        pub terminal_link_cache: std::collections::HashMap<
+            String,
+            (u64, u64, u16, u16, Vec<crate::terminal_emulator::TerminalLinkMatch>),
+        >,
         pub terminal_emulators: std::collections::HashMap<String, crate::terminal_emulator::TerminalEmulator>,
         pub terminal_running: std::collections::HashSet<String>,
         pub terminal_activity_running: std::collections::HashSet<String>,
@@ -1165,6 +1171,9 @@ mod state {
             terminal_cursor_blink_on: true,
             terminal_outputs: std::collections::HashMap::new(),
             terminal_output_seqs: std::collections::HashMap::new(),
+            terminal_cwds: std::collections::HashMap::new(),
+            terminal_link_hovers: std::collections::HashMap::new(),
+            terminal_link_cache: std::collections::HashMap::new(),
             terminal_emulators: std::collections::HashMap::new(),
             terminal_running: std::collections::HashSet::new(),
             terminal_activity_running: std::collections::HashSet::new(),
@@ -15038,6 +15047,137 @@ fn terminal_search_highlight_layers(
     layers
 }
 
+#[cfg(test)]
+fn terminal_link_activation_at(
+    s: &ShellState,
+    key: &str,
+    x: f32,
+    y: f32,
+    metrics: crate::terminal_emulator::TerminalMetrics,
+) -> Option<crate::terminal_emulator::TerminalLinkMatch> {
+    if x < 10.0 || y < 8.0 {
+        return None;
+    }
+    let emulator = s.terminal_emulators.get(key)?;
+    let col = ((x - 10.0) / metrics.cell_width).floor() as usize;
+    let visual_row = ((y - 8.0) / metrics.cell_height).floor() as usize;
+    let row = terminal_viewport_top(emulator) + visual_row;
+    let rows = crate::terminal_emulator::terminal_logical_rows(emulator);
+    crate::terminal_emulator::extract_terminal_logical_links(&rows)
+        .into_iter()
+        .find(|link| crate::terminal_emulator::terminal_link_hit(link, row, col))
+}
+
+fn terminal_link_activation_modifier(tx: &rune::Tx) -> bool {
+    let mods = tx.mods();
+    if cfg!(target_os = "macos") {
+        mods.logo && !mods.ctrl
+    } else {
+        mods.ctrl && !mods.logo
+    }
+}
+
+fn terminal_link_matches_cached(
+    s: &mut ShellState,
+    key: &str,
+) -> Vec<crate::terminal_emulator::TerminalLinkMatch> {
+    let Some(emulator) = s.terminal_emulators.get(key) else {
+        return Vec::new();
+    };
+    let (rows, cols) = emulator.size();
+    let output_seq = s.terminal_output_seqs.get(key).copied().unwrap_or(0);
+    let output_rev = s.terminal_output_rev;
+    if let Some((cached_seq, cached_rev, cached_rows, cached_cols, cached)) =
+        s.terminal_link_cache.get(key)
+    {
+        if *cached_seq == output_seq
+            && *cached_rev == output_rev
+            && *cached_rows == rows
+            && *cached_cols == cols
+        {
+            return cached.clone();
+        }
+    }
+    let logical_rows = crate::terminal_emulator::terminal_logical_rows(emulator);
+    let matches = crate::terminal_emulator::extract_terminal_logical_links(&logical_rows);
+    if s.terminal_link_cache.len() >= 512 {
+        s.terminal_link_cache.clear();
+    }
+    s.terminal_link_cache.insert(
+        key.to_string(),
+        (output_seq, output_rev, rows, cols, matches.clone()),
+    );
+    matches
+}
+
+fn terminal_link_activation_at_cached(
+    s: &mut ShellState,
+    key: &str,
+    x: f32,
+    y: f32,
+    metrics: crate::terminal_emulator::TerminalMetrics,
+) -> Option<crate::terminal_emulator::TerminalLinkMatch> {
+    if x < 10.0 || y < 8.0 {
+        return None;
+    }
+    let row_base = terminal_viewport_top(s.terminal_emulators.get(key)?);
+    let col = ((x - 10.0) / metrics.cell_width).floor() as usize;
+    let visual_row = ((y - 8.0) / metrics.cell_height).floor() as usize;
+    let row = row_base + visual_row;
+    terminal_link_matches_cached(s, key)
+        .into_iter()
+        .find(|link| crate::terminal_emulator::terminal_link_hit(link, row, col))
+}
+
+fn terminal_link_hover_layers(
+    s: &ShellState,
+    storage_key: &str,
+    metrics: crate::terminal_emulator::TerminalMetrics,
+    underline_color: Color,
+) -> Vec<El> {
+    let Some(link) = s.terminal_link_hovers.get(storage_key) else {
+        return Vec::new();
+    };
+    let Some(emulator) = s.terminal_emulators.get(storage_key) else {
+        return Vec::new();
+    };
+    let (rows, cols) = emulator.size();
+    let rows = rows as usize;
+    let cols = cols as usize;
+    let top = terminal_viewport_top(emulator);
+    let bottom = top + rows;
+    if link.end_row < top || link.start_row >= bottom {
+        return Vec::new();
+    }
+    let first = link.start_row.max(top);
+    let last = link.end_row.min(bottom.saturating_sub(1));
+    let mut layers = Vec::new();
+    for logical_row in first..=last {
+        let start_col = if logical_row == link.start_row { link.start_col } else { 0 };
+        let end_col = if logical_row == link.end_row { link.end_col } else { cols };
+        if end_col <= start_col {
+            continue;
+        }
+        let visual_row = logical_row.saturating_sub(top);
+        layers.push(
+            el().key(format!(
+                "{storage_key}-link-hover-{}-{}-{logical_row}",
+                link.start_row, link.start_col
+            ))
+            .pin(
+                Some(10.0 + start_col as f32 * metrics.cell_width),
+                Some(8.0 + (visual_row + 1) as f32 * metrics.cell_height - 2.0),
+                None,
+                None,
+            )
+            .w(((end_col - start_col) as f32 * metrics.cell_width).max(1.0))
+            .h(1.0)
+            .fill(underline_color),
+        );
+    }
+    layers
+}
+
 fn terminal_mouse_cell(
     x: f32,
     y: f32,
@@ -15199,6 +15339,9 @@ fn dock_terminal(
     let move_key = storage_key.clone();
     let move_thread = thread_id.to_string();
     let move_terminal = terminal_id.to_string();
+    let press_key = storage_key.clone();
+    let hover_key = storage_key.clone();
+    let hover_clear_key = storage_key.clone();
 
     let mut terminal_el = el().key(input_key)
         .role("application")
@@ -15295,7 +15438,63 @@ fn dock_terminal(
             };
             emulator.scroll_lines(if wheel.dy > 0.0 { lines } else { -lines });
             true
+        })
+        .on_pointer_move_local(move |s: &mut ShellState, point, tx| {
+            if mouse_reporting || !terminal_link_activation_modifier(tx) {
+                s.terminal_link_hovers.remove(&hover_key);
+                return;
+            }
+            let next = terminal_link_activation_at_cached(
+                s,
+                &hover_key,
+                point.x,
+                point.y,
+                metrics,
+            );
+            match next {
+                Some(link) => {
+                    s.terminal_link_hovers.insert(hover_key.clone(), link);
+                }
+                None => {
+                    s.terminal_link_hovers.remove(&hover_key);
+                }
+            }
+        })
+        .on_hover_change(move |s: &mut ShellState, inside, _tx| {
+            if !inside {
+                s.terminal_link_hovers.remove(&hover_clear_key);
+            }
+        })
+        .on_any_press(move |s: &mut ShellState, button, point, tx| {
+            if button != rune::PointerButton::Primary || !terminal_link_activation_modifier(tx) {
+                return;
+            }
+            let Some(link) = terminal_link_activation_at_cached(s, &press_key, point.x, point.y, metrics)
+            else {
+                return;
+            };
+            match link.kind {
+                crate::terminal_emulator::TerminalLinkKind::Url => {
+                    let _ = tx.open_url(&link.text);
+                }
+                crate::terminal_emulator::TerminalLinkKind::Path => {
+                    let cwd = s
+                        .terminal_cwds
+                        .get(&press_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let target = crate::terminal_emulator::resolve_terminal_path_link_target(
+                        &link.text,
+                        &cwd,
+                    );
+                    crate::commands::send(crate::commands::ShellCommand::OpenPathInEditor(target));
+                }
+            }
         });
+
+    if s.terminal_link_hovers.contains_key(&storage_key) {
+        terminal_el = terminal_el.cursor(rune::Cursor::Pointer);
+    }
 
     if mouse_reporting {
         terminal_el = terminal_el
@@ -15378,6 +15577,7 @@ fn dock_terminal(
     }
 
     let search_highlights = terminal_search_highlight_layers(s, &storage_key, metrics);
+    let link_hovers = terminal_link_hover_layers(s, &storage_key, metrics, palette.foreground);
     let mut terminal_shell = col().key(shell_key)
         .grow(1.0)
         .w_full()
@@ -15386,8 +15586,11 @@ fn dock_terminal(
     for highlight in search_highlights {
         terminal_shell = terminal_shell.child(highlight);
     }
+    terminal_shell = terminal_shell.child(view);
+    for hover in link_hovers {
+        terminal_shell = terminal_shell.child(hover);
+    }
     terminal_shell = terminal_shell
-        .child(view)
         .child(cursor_layer)
         .child(terminal_search_overlay(k, s, input_key, &storage_key));
 
@@ -15455,6 +15658,21 @@ mod terminal_search_tests {
         assert!(s.terminal_emulators.get(&key).unwrap().scrollback_offset > 0);
         terminal_search_activate(&mut s, &key, false);
         assert_eq!(s.terminal_searches.get(&key).unwrap().active_match, Some(1));
+    }
+
+    #[test]
+    fn ctrl_click_position_finds_terminal_link() {
+        let mut s = ShellState::default();
+        let key = ShellState::terminal_storage_key("thread", "default");
+        s.terminal_emulator_mut(&key).process("open https://example.com/docs
+");
+        let metrics = crate::terminal_emulator::TerminalMetrics::default();
+        let x = 10.0 + 6.5 * metrics.cell_width;
+        let y = 8.0 + 0.5 * metrics.cell_height;
+        let link = terminal_link_activation_at(&s, &key, x, y, metrics).unwrap();
+        assert_eq!(link.kind, crate::terminal_emulator::TerminalLinkKind::Url);
+        assert_eq!(link.text, "https://example.com/docs");
+        assert!(terminal_link_activation_at(&s, &key, 10.0, y, metrics).is_none());
     }
 
     #[test]
