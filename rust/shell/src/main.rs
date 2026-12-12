@@ -370,6 +370,7 @@ fn apply_default_settings_state(s: &mut ShellState) {
     s.terminal_font_size_input = TextEdit::new(crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE.to_string());
     s.terminal_font_family_input = TextEdit::default();
     s.disabled_providers.clear();
+    s.keybindings_file_error.clear();
     s.settings_restore_confirm = false;
     s.settings_restore_focus_pending = false;
 }
@@ -764,6 +765,8 @@ mod state {
         pub default_keybindings: Vec<serde_json::Value>,
         pub keybindings_loaded: bool,
         pub keybindings_config_path: String,
+        pub keybindings_file_opening: bool,
+        pub keybindings_file_error: String,
         pub shortcut_recorder: Option<ShortcutRecorderState>,
         pub shortcut_reset_all_confirm: bool,
         pub shortcut_reset_focus_pending: bool,
@@ -1309,6 +1312,8 @@ mod state {
                 default_keybindings: Vec::new(),
                 keybindings_loaded: false,
                 keybindings_config_path: String::new(),
+                keybindings_file_opening: false,
+                keybindings_file_error: String::new(),
                 shortcut_recorder: None,
                 shortcut_reset_all_confirm: false,
                 shortcut_reset_focus_pending: false,
@@ -8411,6 +8416,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("notifications", "Notifications", "Wait for subagents", "background subagents finished alert", "Alert once the agent and all of its background subagents have finished."),
         settings_entry!("notifications", "Notifications", "AppSnap capture sound", "sound shutter appsnap capture", "Play a sound when an AppSnap is captured."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Keyboard shortcuts", "key bindings hotkeys advanced keybindings", "Review keyboard shortcuts."),
+        settings_entry!("shortcuts", "Keyboard shortcuts", "Keybindings", "shortcuts keybindings json file advanced bindings preferred editor", "Open the persisted `keybindings.json` file to edit advanced bindings directly."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Toggle sidebar", "ctrl b collapse reveal sidebar", "Collapse or reveal the sidebar shell."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Add project", "ctrl shift o open folder project", "Open the Create project dialog to import a local folder."),
         settings_entry!("shortcuts", "Keyboard shortcuts", "Search projects and threads", "ctrl k command palette search chats projects", "Open the sidebar search palette from anywhere in the app."),
@@ -9648,6 +9654,84 @@ fn set_row_shortcut(
         .into()
 }
 
+fn display_fs_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
+}
+
+fn keybindings_file_row(s: &ShellState, k: &Kit) -> El {
+    let resolving = s.keybindings_config_path.is_empty();
+    let path_label = if resolving {
+        "Resolving keybindings path...".to_string()
+    } else {
+        display_fs_path(&s.keybindings_config_path)
+    };
+    let control_label = if s.keybindings_file_opening { "Opening..." } else { "Open file" };
+    let disabled = resolving || s.keybindings_file_opening;
+    let target = s.keybindings_config_path.clone();
+    let (status, status_color) = if s.keybindings_file_error.is_empty() {
+        ("Opens in your preferred editor.".to_string(), k.c.text_muted)
+    } else {
+        (s.keybindings_file_error.clone(), crate::theme::c("#dc2626"))
+    };
+    row().key("setting-keybindings")
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(
+            col().key("setting-keybindings-copy")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Keybindings".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(
+                    text("Open the persisted `keybindings.json` file to edit advanced bindings directly.".to_string())
+                        .w(420.0)
+                        .wrap()
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text(path_label)
+                        .w(420.0)
+                        .wrap()
+                        .font(type_::MONO_CAPTION)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(status)
+                        .w(420.0)
+                        .wrap()
+                        .font(type_::MONO_CAPTION)
+                        .color(status_color),
+                ),
+        )
+        .child(
+            row().key("keybindings-open-file")
+                .role("button")
+                .label(control_label)
+                .h(30.0)
+                .px(12.0)
+                .radius(8.0)
+                .items_center()
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .hover_fill(k.c.layer_02)
+                .opacity(if disabled { 0.45 } else { 1.0 })
+                .disabled(disabled)
+                .child(text(control_label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.keybindings_file_opening = true;
+                    s.keybindings_file_error.clear();
+                    crate::commands::send(crate::commands::ShellCommand::OpenKeybindingsFile(target.clone()));
+                }),
+        )
+        .into()
+}
+
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
     // h-8 (30px) px-3 (12px) rounded-lg (8px) border-border bg-background.
@@ -10806,7 +10890,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             } else {
                 panel = panel.child(set_card("sb-kb-main", k, density_scale, rows));
             }
-            panel.into()
+            panel
+                .child(set_subhead("Keybindings file", k))
+                .child(set_card("sb-kb-file", k, density_scale, vec![keybindings_file_row(s, k)]))
+                .into()
         }
         "usage" => col().key("sb-usage")
             .gap(4.0)
@@ -17085,6 +17172,8 @@ mod settings_search_tests {
         assert_eq!(rows.first().map(|entry| entry.title), Some("Keep computer awake"));
         let rows = ranked_settings_search_entries("pull request attribution");
         assert_eq!(rows.first().map(|entry| entry.title), Some("Add Synara attribution"));
+        let rows = ranked_settings_search_entries("keybindings json");
+        assert_eq!(rows.first().map(|entry| entry.title), Some("Keybindings"));
     }
 
     #[test]

@@ -70,6 +70,15 @@ pub fn snapshot_events() -> Vec<Value> {
     ]
 }
 
+fn config_path_string(path: &std::path::Path) -> String {
+    let value = path.to_string_lossy().to_string();
+    if cfg!(windows) {
+        value.replace('/', "\\")
+    } else {
+        value
+    }
+}
+
 /// `server.getConfig` — static paths, merged keybindings config (+ issues),
 /// editors resolvable on this host, and provider statuses ([] until the
 /// provider matrix is ported).
@@ -85,14 +94,26 @@ pub fn get_config() -> Value {
         "studioWorkspaceRoot": w.get("studioWorkspaceRoot").cloned().unwrap_or(Value::Null),
         "groupsWorkspaceRoot": w.get("groupsWorkspaceRoot").cloned().unwrap_or(Value::Null),
         "worktreesDir": realpath_nearest_existing(&base.join("worktrees")).to_string_lossy(),
-        "keybindingsConfigPath": realpath_nearest_existing(&state.join("keybindings.json"))
-            .to_string_lossy(),
+        "keybindingsConfigPath": config_path_string(&state.join("keybindings.json")),
         "keybindings": kb.get("keybindings").cloned().unwrap_or(Value::Array(vec![])),
         "defaultKeybindings": crate::server_keybindings::default_resolved(),
         "issues": kb.get("issues").cloned().unwrap_or(Value::Array(vec![])),
         "providers": crate::provider_cache::provider_statuses(),
         "availableEditors": crate::shell_editor::available_editors(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn keybindings_config_path_uses_windows_separators_like_upstream() {
+        let path = std::path::PathBuf::from(r"C:\Users\test\home/userdata").join("keybindings.json");
+        assert_eq!(
+            super::config_path_string(&path),
+            r"C:\Users\test\home\userdata\keybindings.json",
+        );
+    }
 }
 
 struct KeepAwakeProcess {

@@ -67,6 +67,7 @@ pub enum ShellCommand {
     OpenProjectDialog,
     CreateProjectAtPath(String),
     OpenPathInEditor(String),
+    OpenKeybindingsFile(String),
 
     CanvasList,
     CanvasGet(String),
@@ -1084,6 +1085,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::ImportRun(keys) => import_run(&client, &handle, keys),
                 ShellCommand::CreateProjectAtPath(path) => create_project_at_path(&client, &handle, path),
                 ShellCommand::OpenPathInEditor(target) => open_path_in_editor(&client, &handle, target),
+                ShellCommand::OpenKeybindingsFile(target) => open_keybindings_file(&client, &handle, target),
                 ShellCommand::CanvasList => canvas_list(&client, &handle),
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
@@ -2718,38 +2720,110 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
     }
 }
 
-fn open_path_in_editor(client: &Arc<Client>, handle: &AppHandle<ShellState>, target: String) {
-    let editor = client
-        .call_result("server.getConfig", json!({}))
+const EDITOR_PRIORITY: &[&str] = &[
+    "cursor",
+    "trae",
+    "vscode",
+    "vscode-insiders",
+    "vscodium",
+    "zed",
+    "windsurf",
+    "sublime",
+    "antigravity",
+    "ghostty",
+    "muxy",
+    "terminal",
+    "iterm",
+    "warp",
+    "xcode",
+    "idea",
+    "webstorm",
+    "pycharm",
+    "phpstorm",
+    "goland",
+    "clion",
+    "rider",
+    "rubymine",
+    "datagrip",
+    "rustrover",
+    "android-studio",
+    "file-manager",
+    "system-default",
+];
+
+fn choose_preferred_editor(stored: Option<&str>, available: &[String]) -> Option<String> {
+    if let Some(stored) = stored {
+        if EDITOR_PRIORITY.contains(&stored) && available.iter().any(|editor| editor == stored) {
+            return Some(stored.to_string());
+        }
+    }
+    EDITOR_PRIORITY
+        .iter()
+        .find(|editor| available.iter().any(|candidate| candidate == *editor))
+        .map(|editor| (*editor).to_string())
+}
+
+fn preferred_editor_path() -> std::path::PathBuf {
+    crate::desktop_identity::configured_home_dir().join("last-editor")
+}
+
+fn resolve_and_persist_preferred_editor(available: &[String]) -> Option<String> {
+    let stored = std::fs::read_to_string(preferred_editor_path())
         .ok()
-        .flatten()
-        .and_then(|config| {
-            config
-                .get("availableEditors")
-                .and_then(Value::as_array)
-                .and_then(|editors| {
-                    editors
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .next()
-                        .map(str::to_string)
-                })
-        });
-    let Some(editor) = editor else {
-        handle.update(move |s, _tx| {
-            push_error_toast(s, "No available editors", "No supported editor was found on PATH.");
-        });
-        return;
-    };
-    let result = client.call_result(
-        "shell.openInEditor",
-        json!({"cwd": target, "editor": editor}),
-    );
-    if let Err(error) = result {
+        .map(|value| value.trim().to_string());
+    let selected = choose_preferred_editor(stored.as_deref(), available)?;
+    if stored.as_deref() != Some(selected.as_str()) {
+        let path = preferred_editor_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, &selected);
+    }
+    Some(selected)
+}
+
+fn open_editor_target(client: &Arc<Client>, target: String) -> Result<(), String> {
+    let config = client
+        .call_result("server.getConfig", json!({}))
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The backend returned an empty config reply.".to_string())?;
+    let available = config
+        .get("availableEditors")
+        .and_then(Value::as_array)
+        .map(|editors| {
+            editors
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let editor = resolve_and_persist_preferred_editor(&available)
+        .ok_or_else(|| "No available editors found.".to_string())?;
+    client
+        .call_result("shell.openInEditor", json!({"cwd": target, "editor": editor}))
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "The backend returned an empty editor reply.".to_string())?;
+    Ok(())
+}
+
+fn open_path_in_editor(client: &Arc<Client>, handle: &AppHandle<ShellState>, target: String) {
+    if let Err(error) = open_editor_target(client, target) {
         handle.update(move |s, _tx| {
             push_error_toast(s, "Unable to open path", &error);
         });
     }
+}
+
+fn open_keybindings_file(client: &Arc<Client>, handle: &AppHandle<ShellState>, target: String) {
+    let result = open_editor_target(client, target);
+    handle.update(move |s, _tx| {
+        s.keybindings_file_opening = false;
+        match result {
+            Ok(()) => s.keybindings_file_error.clear(),
+            Err(error) => s.keybindings_file_error = error,
+        }
+    });
 }
 
 fn push_error_toast(s: &mut ShellState, title: &str, body: &str) {
@@ -4605,6 +4679,31 @@ mod terminal_workspace_tests {
         workspace.entry_point = "terminal".into();
         state.threads[0].preview = "user reply".into();
         assert!(!is_empty_terminal_placeholder(&state, &workspace, "thread-1"));
+    }
+}
+
+#[cfg(test)]
+mod editor_preference_tests {
+    use super::*;
+
+    #[test]
+    fn preferred_editor_uses_stored_choice_when_still_available() {
+        let available = vec!["cursor".to_string(), "vscode".to_string(), "file-manager".to_string()];
+        assert_eq!(
+            choose_preferred_editor(Some("vscode"), &available).as_deref(),
+            Some("vscode"),
+        );
+    }
+
+    #[test]
+    fn preferred_editor_falls_back_to_upstream_priority_and_persistable_ids() {
+        let available = vec!["file-manager".to_string(), "vscode".to_string()];
+        assert_eq!(
+            choose_preferred_editor(Some("not-an-editor"), &available).as_deref(),
+            Some("vscode"),
+        );
+        assert_eq!(choose_preferred_editor(None, &available).as_deref(), Some("vscode"));
+        assert_eq!(choose_preferred_editor(None, &[]), None);
     }
 }
 

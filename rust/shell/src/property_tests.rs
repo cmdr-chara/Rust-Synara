@@ -112,6 +112,7 @@ fn settings_restore_state_reset_returns_supported_values_to_defaults() {
     state.terminal_font_size_px = crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE + 4;
     state.terminal_font_family_input = rune::TextEdit::new("Cascadia Mono");
     state.disabled_providers = vec!["codex".into(), "claude".into()];
+    state.keybindings_file_error = "editor failed".into();
     state.settings_restore_confirm = true;
     state.settings_restore_focus_pending = true;
 
@@ -125,6 +126,7 @@ fn settings_restore_state_reset_returns_supported_values_to_defaults() {
     assert_eq!(state.terminal_font_size_px, crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE);
     assert!(state.terminal_font_family_input.text.is_empty());
     assert!(state.disabled_providers.is_empty());
+    assert!(state.keybindings_file_error.is_empty());
     assert!(!state.settings_restore_confirm);
     assert!(!state.settings_restore_focus_pending);
     assert!(crate::settings_restore_changed_labels(&state).is_empty());
@@ -168,6 +170,27 @@ fn shortcut_reset_confirmation_overlay_renders_upstream_actions() {
     assert!(card[3] > 123.0, "long upstream confirmation copy must wrap inside the card");
     assert!(rt.presented("shortcut-reset-cancel").is_some());
     assert!(rt.presented("shortcut-reset-confirm").is_some());
+}
+
+#[test]
+fn shortcuts_render_keybindings_file_section_with_open_action() {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "settings".into();
+    state.settings_section = "shortcuts".into();
+    state.keybindings_config_path = r"C:\Users\test\userdata\keybindings.json".into();
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("sb-kb-file").is_some());
+    assert!(rt.presented("setting-keybindings").is_some());
+    assert!(rt.presented("keybindings-open-file").is_some());
+    assert_eq!(
+        crate::display_fs_path(r"\\?\C:\Users\test\userdata\keybindings.json"),
+        r"C:\Users\test\userdata\keybindings.json",
+    );
 }
 
 /// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
