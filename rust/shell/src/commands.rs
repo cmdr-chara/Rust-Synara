@@ -19,7 +19,9 @@ pub enum ShellCommand {
     OpenExplorerFile(String),
     SaveExplorerFile,
     NewThread,
+    NewTerminalThread(String),
     TerminalOpen(bool),
+    TerminalOpenFor(bool, String),
     TerminalClose(bool),
     CaptureWindow,
     TerminalWrite(String, bool),
@@ -834,6 +836,9 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             s.transcript_visible_limit = 80;
                     });
                 }
+                ShellCommand::NewTerminalThread(project_id) => {
+                    create_terminal_thread(&client, &handle, &project_id);
+                }
                 ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
                 ShellCommand::CreateSidechat => create_sidechat(&client, &handle),
                 ShellCommand::OpenSidechat(tid) => open_sidechat(&client, &handle, tid),
@@ -909,11 +914,14 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         }
                     }
                 }
-                ShellCommand::TerminalOpen(workspace) => terminal_open(&client, &handle, workspace),
+                ShellCommand::TerminalOpen(workspace) => terminal_open(&client, &handle, workspace, None),
+                ShellCommand::TerminalOpenFor(workspace, thread_id) => {
+                    terminal_open(&client, &handle, workspace, Some(thread_id));
+                }
                 ShellCommand::TerminalClose(workspace) => terminal_close(&client, &handle, workspace),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data, workspace) => {
-                    let (tid, term) = current_terminal_key(&handle, workspace);
+                    let (tid, term) = current_terminal_key(&handle, workspace, None);
                     client.call(
                         "terminal.write",
                         json!({"threadId": tid, "terminalId": term, "data": data}),
@@ -1037,11 +1045,26 @@ fn fetch_missing_visual_specs(
     }
 }
 
+fn queue_workspace_terminal_open_if_needed(handle: &AppHandle<ShellState>, tid: &str) {
+    let (tx, rx) = channel();
+    let thread_id = tid.to_string();
+    handle.update(move |s, _tx| {
+        let workspace = s.terminal_workspace_for(&thread_id);
+        let terminal_id = workspace.active_terminal_id.clone();
+        let should_open = workspace.terminal_open
+            && !s.terminal_key_running(&thread_id, &terminal_id);
+        let _ = tx.send(should_open);
+    });
+    if rx.recv().unwrap_or(false) {
+        crate::commands::send(ShellCommand::TerminalOpenFor(true, tid.to_string()));
+    }
+}
+
 fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     handle.update({
         let tid = tid.clone();
         move |s, _tx| {
-            s.selected_thread = Some(tid);
+            s.selected_thread = Some(tid.clone());
             s.sidechat_thread_id.clear();
             s.sidechat_messages.clear();
             s.sidechat_loading = false;
@@ -1052,8 +1075,18 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             s.surface = "chat".into();
             // upstream reveals the active thread in the sidebar list
             s.sidebar_chats_open = true;
+            {
+                let workspace = s.terminal_workspace_mut(&tid);
+                if workspace.entry_point == "terminal" {
+                    crate::open_thread_terminal_page_state(workspace, None);
+                } else {
+                    crate::open_thread_chat_page_state(workspace);
+                }
+            }
+            crate::persist_terminal_workspaces(s);
         }
     });
+    queue_workspace_terminal_open_if_needed(handle, &tid);
     let payload = json!({"threadId": tid});
     if let Some(detail) = client.call("orchestration.getThreadDetailSnapshot", payload.clone()) {
         dump_detail_once(&detail);
@@ -2320,6 +2353,11 @@ fn delete_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Stri
                 }
                 s.thread_menu_delete_confirm = None;
                 s.archive_delete_confirm = None;
+                s.terminal_workspaces.remove(&tid);
+                let terminal_prefix = format!("{tid}:");
+                s.terminal_outputs.retain(|key, _| !key.starts_with(&terminal_prefix));
+                s.terminal_running.retain(|key| !key.starts_with(&terminal_prefix));
+                crate::persist_terminal_workspaces(s);
             });
         }
         Ok(None) => {
@@ -2541,23 +2579,18 @@ fn dump_detail_once(detail: &Value) {
     }
 }
 
-/// Upstream behavior: sending with no open thread auto-creates a thread in the
-/// first project, selects it, then starts the turn.
-fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
-    let (tx, rx) = channel();
-    handle.update(move |s, _tx| {
-        let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
-    });
-    let Some(pid) = rx.recv().ok().flatten() else {
-        return Err("Add a project before sending.".to_string());
-    };
+fn dispatch_thread_create(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    project_id: &str,
+    title: &str,
+) -> Result<String, String> {
     let tid = uuid();
-    let title: String = text.chars().take(40).collect();
     let mut create = json!({
         "type": "thread.create",
         "commandId": uuid(),
         "threadId": tid,
-        "projectId": pid,
+        "projectId": project_id,
         "title": title,
         "runtimeMode": runtime_mode(handle),
         "interactionMode": interaction_mode(handle),
@@ -2568,19 +2601,8 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
         create[key] = Value::Null;
     }
     create["modelSelection"] = model_selection(handle);
-    let result = client.call_result("orchestration.dispatchCommand", create);
-    match result {
-        Ok(Some(_)) => {
-            let tid2 = tid.clone();
-            handle.update(move |s, _tx| {
-                s.selected_thread = Some(tid2);
-                s.messages.clear();
-            s.transcript_visible_limit = 80;
-            });
-            // pick up live streaming for the new thread
-            crate::commands::send(ShellCommand::OpenThread(tid.clone()));
-            Ok(tid)
-        }
+    match client.call_result("orchestration.dispatchCommand", create) {
+        Ok(Some(_)) => Ok(tid),
         other => {
             let err = match other {
                 Ok(None) => "empty reply".to_string(),
@@ -2592,11 +2614,64 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
     }
 }
 
-fn current_terminal_key(handle: &AppHandle<ShellState>, workspace: bool) -> (String, String) {
+fn open_created_thread(handle: &AppHandle<ShellState>, tid: &str) {
+    let tid2 = tid.to_string();
+    handle.update(move |s, _tx| {
+        s.selected_thread = Some(tid2);
+        s.messages.clear();
+        s.transcript_visible_limit = 80;
+    });
+    crate::commands::send(ShellCommand::OpenThread(tid.to_string()));
+}
+
+/// Upstream behavior: sending with no open thread auto-creates a thread in the
+/// first project, selects it, then starts the turn.
+fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
+    let (tx, rx) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
+    });
+    let Some(pid) = rx.recv().ok().flatten() else {
+        return Err("Add a project before sending.".to_string());
+    };
+    let title: String = text.chars().take(40).collect();
+    let tid = dispatch_thread_create(client, handle, &pid, &title)?;
+    open_created_thread(handle, &tid);
+    Ok(tid)
+}
+
+fn create_terminal_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_id: &str) {
+    match dispatch_thread_create(client, handle, project_id, "New terminal") {
+        Ok(tid) => {
+            let state_thread = tid.clone();
+            handle.update(move |s, _tx| {
+                let workspace = s.terminal_workspace_mut(&state_thread);
+                crate::open_thread_terminal_page_state(workspace, Some(true));
+                crate::persist_terminal_workspaces(s);
+            });
+            open_created_thread(handle, &tid);
+        }
+        Err(error) => {
+            handle.update(move |s, _tx| {
+                push_error_toast(s, "Terminal thread not created", &error);
+            });
+        }
+    }
+}
+
+fn current_terminal_key(
+    handle: &AppHandle<ShellState>,
+    workspace: bool,
+    thread_override: Option<String>,
+) -> (String, String) {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
         let key = if workspace {
-            s.workspace_terminal_key()
+            if let Some(thread_id) = thread_override.as_deref() {
+                s.workspace_terminal_key_for(thread_id)
+            } else {
+                s.workspace_terminal_key()
+            }
         } else {
             s.dock_terminal_key()
         };
@@ -2703,9 +2778,8 @@ fn resolve_thread_workspace_cwd(
     working_directory.or(project_cwd)
 }
 
-fn selected_thread_workspace_cwd(s: &ShellState) -> Option<String> {
-    let selected = s.selected_thread.as_deref()?;
-    let thread = s.threads.iter().find(|thread| thread.id == selected)?;
+fn thread_workspace_cwd(s: &ShellState, thread_id: &str) -> Option<String> {
+    let thread = s.threads.iter().find(|thread| thread.id == thread_id)?;
     let project_cwd = s
         .projects
         .iter()
@@ -2720,8 +2794,16 @@ fn selected_thread_workspace_cwd(s: &ShellState) -> Option<String> {
     )
 }
 
-fn terminal_workspace_cwd(s: &ShellState) -> Option<String> {
-    if s
+fn selected_thread_workspace_cwd(s: &ShellState) -> Option<String> {
+    thread_workspace_cwd(s, s.selected_thread.as_deref()?)
+}
+
+fn terminal_workspace_cwd_for(s: &ShellState, thread_id: Option<&str>) -> Option<String> {
+    if let Some(thread_id) = thread_id {
+        if s.threads.iter().any(|thread| thread.id == thread_id) {
+            return thread_workspace_cwd(s, thread_id);
+        }
+    } else if s
         .selected_thread
         .as_deref()
         .and_then(|selected| s.threads.iter().find(|thread| thread.id == selected))
@@ -2735,12 +2817,19 @@ fn terminal_workspace_cwd(s: &ShellState) -> Option<String> {
         .or_else(|| Some(std::env::temp_dir().to_string_lossy().into_owned()))
 }
 
-fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace: bool) {
-    let (tid, term) = current_terminal_key(handle, workspace);
+
+fn terminal_open(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    workspace: bool,
+    thread_override: Option<String>,
+) {
+    let (tid, term) = current_terminal_key(handle, workspace, thread_override.clone());
     let cwd = {
         let (tx, rx) = channel();
+        let thread_override = thread_override.clone();
         handle.update(move |s, _tx| {
-            let _ = tx.send(terminal_workspace_cwd(s));
+            let _ = tx.send(terminal_workspace_cwd_for(s, thread_override.as_deref()));
         });
         rx.recv().ok().flatten()
     };
@@ -2787,6 +2876,7 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace
             } else {
                 s.terminal_active = true;
             }
+            crate::persist_terminal_workspaces(s);
             s.set_terminal_output_for(&state_thread, &state_terminal, history.clone());
         });
     } else {
@@ -2800,8 +2890,28 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace
     }
 }
 
+fn is_empty_terminal_placeholder(
+    s: &ShellState,
+    workspace: &crate::state::TerminalWorkspaceState,
+    thread_id: &str,
+) -> bool {
+    workspace.entry_point == "terminal"
+        && workspace.terminal_ids.len() <= 1
+        && s.messages.is_empty()
+        && s
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .map(|thread| {
+                thread.title.trim() == "New terminal"
+                    && thread.preview.trim().is_empty()
+                    && thread.turn_status.trim().is_empty()
+            })
+            .unwrap_or(true)
+}
+
 fn terminal_close(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspace: bool) {
-    let (tid, term) = current_terminal_key(handle, workspace);
+    let (tid, term) = current_terminal_key(handle, workspace, None);
     let result = client.call_result(
         "terminal.close",
         json!({
@@ -2814,7 +2924,12 @@ fn terminal_close(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspac
         Ok(_) => {
             let state_thread = tid.clone();
             let state_terminal = term.clone();
+            let (delete_tx, delete_rx) = channel();
             handle.update(move |s, _tx| {
+                let should_delete_placeholder = workspace && {
+                    let workspace_state = s.terminal_workspace_for(&state_thread);
+                    is_empty_terminal_placeholder(s, &workspace_state, &state_thread)
+                };
                 let key = ShellState::terminal_storage_key(&state_thread, &state_terminal);
                 s.terminal_running.remove(&key);
                 s.terminal_outputs.remove(&key);
@@ -2824,8 +2939,13 @@ fn terminal_close(client: &Arc<Client>, handle: &AppHandle<ShellState>, workspac
                 } else {
                     s.terminal_active = false;
                 }
+                crate::persist_terminal_workspaces(s);
                 s.terminal_output_rev = s.terminal_output_rev.wrapping_add(1).max(1);
+                let _ = delete_tx.send(should_delete_placeholder);
             });
+            if delete_rx.recv().unwrap_or(false) {
+                delete_thread(client, handle, tid.clone());
+            }
         }
         Err(error) => {
             handle.update(move |s, _tx| {
@@ -4017,7 +4137,7 @@ mod terminal_workspace_tests {
         });
         state.selected_thread = Some("thread-1".to_string());
 
-        assert_eq!(terminal_workspace_cwd(&state), None);
+        assert_eq!(terminal_workspace_cwd_for(&state, None), None);
     }
 
     #[test]
@@ -4029,7 +4149,7 @@ mod terminal_workspace_tests {
             ..Default::default()
         });
 
-        assert_eq!(terminal_workspace_cwd(&state).as_deref(), Some("C:/repo"));
+        assert_eq!(terminal_workspace_cwd_for(&state, None).as_deref(), Some("C:/repo"));
     }
 
     #[test]
@@ -4039,6 +4159,28 @@ mod terminal_workspace_tests {
                 .as_deref(),
             Some("/repo/.worktrees/feature-a"),
         );
+    }
+
+    #[test]
+    fn empty_terminal_placeholder_requires_terminal_entry_and_no_thread_content() {
+        let mut state = crate::state::ShellState::default();
+        state.threads.push(crate::state::ThreadRow {
+            id: "thread-1".into(),
+            title: "New terminal".into(),
+            ..Default::default()
+        });
+        let mut workspace = crate::state::TerminalWorkspaceState {
+            entry_point: "terminal".into(),
+            ..Default::default()
+        };
+        assert!(is_empty_terminal_placeholder(&state, &workspace, "thread-1"));
+
+        workspace.entry_point = "chat".into();
+        assert!(!is_empty_terminal_placeholder(&state, &workspace, "thread-1"));
+
+        workspace.entry_point = "terminal".into();
+        state.threads[0].preview = "user reply".into();
+        assert!(!is_empty_terminal_placeholder(&state, &workspace, "thread-1"));
     }
 }
 

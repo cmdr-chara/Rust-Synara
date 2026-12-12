@@ -193,6 +193,7 @@ pub fn start(handle: AppHandle<ShellState>) {
                                         s.terminal_active = true;
                                     } else {
                                         s.terminal_workspace_mut(&thread_id).has_session = true;
+                                        crate::persist_terminal_workspaces(s);
                                     }
                                     s.set_terminal_output_for(&thread_id, &terminal_id, history.clone());
                                 });
@@ -215,7 +216,10 @@ pub fn start(handle: AppHandle<ShellState>) {
                                         );
                                         s.terminal_outputs.remove(&key);
                                         if let Some(workspace) = s.terminal_workspaces.get_mut(&thread_id) {
-                                            crate::close_terminal_in_workspace_state(workspace, &terminal_id);
+                                            if workspace.terminal_open {
+                                                crate::close_terminal_in_workspace_state(workspace, &terminal_id);
+                                                crate::persist_terminal_workspaces(s);
+                                            }
                                         }
                                     }
                                 });
