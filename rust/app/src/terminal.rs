@@ -505,6 +505,55 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .get("streamOutput")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let key = format!("{thread_id}:{terminal_id}");
+            let existing = STORE
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned();
+            if let Some(existing) = existing {
+                let running = *existing.status.lock().unwrap_or_else(|e| e.into_inner()) == "running";
+                if running {
+                    // Renderer reattach/reconcile must never SIGTERM a live shell or agent.
+                    // Upstream preserves the original cwd/env for a running PTY, updates
+                    // streaming/ack ownership, and only resizes when dimensions changed.
+                    if payload.get("streamOutput").is_some() {
+                        existing.stream_output.store(stream, Ordering::Relaxed);
+                    }
+                    let target_cols = if payload.get("cols").is_some() {
+                        cols
+                    } else {
+                        *existing.cols.lock().unwrap_or_else(|e| e.into_inner())
+                    };
+                    let target_rows = if payload.get("rows").is_some() {
+                        rows
+                    } else {
+                        *existing.rows.lock().unwrap_or_else(|e| e.into_inner())
+                    };
+                    let current = (
+                        *existing.cols.lock().unwrap_or_else(|e| e.into_inner()),
+                        *existing.rows.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    if current != (target_cols, target_rows) {
+                        existing
+                            .master
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .resize(PtySize {
+                                rows: target_rows,
+                                cols: target_cols,
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            })
+                            .map_err(|_| terminal_error())?;
+                        *existing.cols.lock().unwrap_or_else(|e| e.into_inner()) = target_cols;
+                        *existing.rows.lock().unwrap_or_else(|e| e.into_inner()) = target_rows;
+                    }
+                    *existing.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
+                    return Ok(Some(existing.snapshot()));
+                }
+            }
             let session = spawn(&thread_id, &terminal_id, &cwd, cols, rows, &env, stream)?;
             session.emit(json!({"type": "started", "snapshot": session.snapshot()}));
             Ok(Some(session.snapshot()))
