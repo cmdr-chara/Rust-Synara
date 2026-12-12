@@ -8351,7 +8351,7 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     m
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SettingsSearchEntry {
     section: &'static str,
     section_label: &'static str,
@@ -12767,6 +12767,7 @@ enum SidebarPaletteTarget {
     BrowseUp,
     Folder(String),
     Action(&'static str),
+    Settings(&'static SettingsSearchEntry),
     Thread(String),
     Project(String),
 }
@@ -12994,6 +12995,22 @@ fn sidebar_palette_rows(s: &ShellState) -> Vec<SidebarPaletteRow> {
     );
 
     if !query.is_empty() {
+        rows.extend(
+            ranked_settings_search_entries(&s.sidebar_palette_input.text)
+                .into_iter()
+                .map(|entry| SidebarPaletteRow {
+                    target: SidebarPaletteTarget::Settings(entry),
+                    group: "Settings",
+                    title: entry.title.into(),
+                    meta: entry.section_label.into(),
+                    snippet: None,
+                    score: 0,
+                    recency: String::new(),
+                }),
+        );
+    }
+
+    if !query.is_empty() {
         let mut project_candidates = Vec::new();
         for project in &s.projects {
             let folder = std::path::Path::new(&project.root)
@@ -13152,6 +13169,10 @@ fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTar
                 s.transcript_visible_limit = 80;
             }
         }
+        SidebarPaletteTarget::Settings(entry) => {
+            s.surface = "settings".into();
+            select_settings_section(s, entry.section);
+        }
         SidebarPaletteTarget::Action(action) => match action {
             "new-chat" | "new-thread" => {
                 s.surface = "chat".into();
@@ -13188,14 +13209,29 @@ fn activate_sidebar_palette_target(s: &mut ShellState, target: SidebarPaletteTar
     }
 }
 
-fn activate_sidebar_palette_selection(s: &mut ShellState) {
+fn activate_sidebar_palette_target_tx(
+    s: &mut ShellState,
+    tx: &mut rune::Tx,
+    target: SidebarPaletteTarget,
+) {
+    let settings_target = match &target {
+        SidebarPaletteTarget::Settings(entry) => entry.target,
+        _ => None,
+    };
+    activate_sidebar_palette_target(s, target);
+    if let Some(settings_target) = settings_target {
+        tx.scroll_key_to(settings_target, 96.0);
+    }
+}
+
+fn activate_sidebar_palette_selection_tx(s: &mut ShellState, tx: &mut rune::Tx) {
     let rows = sidebar_palette_rows(s);
     if rows.is_empty() {
         return;
     }
     let index = s.sidebar_palette_selected.min(rows.len() - 1);
     let target = rows[index].target.clone();
-    activate_sidebar_palette_target(s, target);
+    activate_sidebar_palette_target_tx(s, tx, target);
 }
 
 fn sidebar_palette_row_icon(
@@ -13220,6 +13256,9 @@ fn sidebar_palette_row_icon(
                 .color(k.c.text_muted)
                 .into()
         }
+        SidebarPaletteTarget::Settings(_) => rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 14.0)
+            .color(k.c.text_muted)
+            .into(),
         SidebarPaletteTarget::Action(action) => {
             let glyph = match *action {
                 "settings" | "usage-settings" => &rune_theme_opencode::icons::SETTINGS_GEAR,
@@ -13363,8 +13402,8 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
                 })
                 .child(sidebar_palette_row_icon(&palette_row.target, s, k))
                 .child(row_content)
-                .on_press(move |s: &mut ShellState| {
-                    activate_sidebar_palette_target(s, target.clone());
+                .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
+                    activate_sidebar_palette_target_tx(s, tx, target.clone());
                 }),
         );
     }
@@ -17125,6 +17164,41 @@ mod sidebar_palette_tests {
         let rows = sidebar_palette_rows(&s);
         assert!(rows.iter().any(|row| row.group == "Actions" && row.target == SidebarPaletteTarget::Action("usage-settings")));
     }
+
+    #[test]
+    fn settings_entries_join_palette_only_for_non_empty_queries() {
+        let s = palette_fixture();
+        let rows = sidebar_palette_rows(&s);
+        assert!(!rows.iter().any(|row| matches!(row.target, SidebarPaletteTarget::Settings(_))));
+
+        let mut s = palette_fixture();
+        s.sidebar_palette_input = rune::TextEdit::new("keybindings json");
+        let rows = sidebar_palette_rows(&s);
+        let row = rows
+            .iter()
+            .find(|row| {
+                matches!(row.target, SidebarPaletteTarget::Settings(entry) if entry.title == "Keybindings")
+            })
+            .expect("keybindings settings row");
+        assert_eq!(row.group, "Settings");
+        assert_eq!(row.meta, "Keyboard shortcuts");
+    }
+
+    #[test]
+    fn settings_palette_activation_opens_matching_section() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_open = true;
+        let entry = settings_search_entries()
+            .iter()
+            .find(|entry| entry.title == "Keybindings")
+            .expect("keybindings entry");
+
+        activate_sidebar_palette_target(&mut s, SidebarPaletteTarget::Settings(entry));
+
+        assert!(!s.sidebar_palette_open);
+        assert_eq!(s.surface, "settings");
+        assert_eq!(s.settings_section, "shortcuts");
+    }
 }
 
 #[cfg(test)]
@@ -19502,10 +19576,10 @@ fn main() {
                     if ((ev.mods.cmd || ev.mods.ctrl) && highlighted_is_folder) || !highlighted_is_browse {
                         submit_sidebar_palette_browse_project(s);
                     } else {
-                        activate_sidebar_palette_selection(s);
+                        activate_sidebar_palette_selection_tx(s, tx);
                     }
                 } else {
-                    activate_sidebar_palette_selection(s);
+                    activate_sidebar_palette_selection_tx(s, tx);
                 }
                 return true;
             }

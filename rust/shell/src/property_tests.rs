@@ -280,6 +280,46 @@ fn settings_keybindings_search_selection_scrolls_to_upstream_anchor() {
     );
 }
 
+#[test]
+fn palette_settings_activation_reveals_deep_link_target() {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    state.sidebar_palette_open = true;
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        let entry = crate::settings_search_entries()
+            .iter()
+            .find(|entry| entry.title == "Keybindings")
+            .expect("keybindings search entry");
+        crate::activate_sidebar_palette_target_tx(
+            s,
+            tx,
+            crate::SidebarPaletteTarget::Settings(entry),
+        );
+    });
+    rt.frame(0.0);
+
+    let rt_state = &rt.state;
+    assert_eq!(rt_state.surface, "settings");
+    assert_eq!(rt_state.settings_section, "shortcuts");
+    assert!(!rt_state.sidebar_palette_open);
+    let viewport = rt.presented("settings-content-scroll").expect("settings viewport").0;
+    let target = rt.presented("setting-keybindings").expect("keybindings row").0;
+    let viewport_bottom = viewport[1] + viewport[3];
+    let target_bottom = target[1] + target[3];
+    assert!(
+        target[1] >= viewport[1] && target_bottom <= viewport_bottom,
+        "palette activation must reveal the keybindings target: target {:?}, viewport {:?}",
+        target,
+        viewport,
+    );
+}
+
 /// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
 /// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
 /// mean 127.5 across every 8x8 tile.
