@@ -4901,3 +4901,127 @@ fn composer_chip_summary_matches_claude_status_and_context_rules() {
     let summary = crate::composer::composer_model_chip_summary(&s);
     assert_eq!(summary.context_window_label.as_deref(), Some("(1M next)"));
 }
+
+#[test]
+fn composer_chip_freezes_effort_label_while_slider_picker_is_open() {
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "gpt-5.3-codex".into()),
+        json!({
+            "supportedReasoningEfforts":[
+                {"value":"low","label":"Low"},
+                {"value":"medium","label":"Medium","isDefault":true},
+                {"value":"high","label":"High"},
+                {"value":"xhigh","label":"Extra high"}
+            ],
+            "defaultReasoningEffort":"medium"
+        }),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("reasoningEffort".into(), Some(json!("low")))],
+    ));
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let closed_chip = rt.presented("model-chip").expect("model chip").0;
+
+    rt.update(|s, _| {
+        s.picker_open = true;
+        crate::picker::prepare_open(s);
+    });
+    let frozen = rt
+        .state
+        .model_chip_frozen_label
+        .as_ref()
+        .expect("slider picker opening freezes the trigger label");
+    assert_eq!(frozen.model_label, "5.3 Codex");
+    assert_eq!(frozen.status_label.as_deref(), Some("Low"));
+
+    rt.frame(1.0 / 60.0);
+    let initial_chip = rt.presented("model-chip").expect("model chip").0;
+    assert!(
+        (initial_chip[2] - closed_chip[2]).abs() < 0.5,
+        "opening the slider picker must not resize the trigger: closed {closed_chip:?}, open {initial_chip:?}",
+    );
+    assert!(rt.presented("model-chip-open-placeholder").is_some());
+
+    rt.update(|s, _| {
+        assert!(crate::commit_model_options_patch(
+            s,
+            vec![("reasoningEffort".into(), Some(json!("xhigh")))],
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    let frozen_chip = rt.presented("model-chip").expect("model chip").0;
+    assert!(
+        (frozen_chip[2] - initial_chip[2]).abs() < 0.5,
+        "open slider picker must keep the trigger width frozen: {initial_chip:?} vs {frozen_chip:?}",
+    );
+    assert_eq!(
+        rt.state
+            .model_chip_frozen_label
+            .as_ref()
+            .and_then(|label| label.status_label.as_deref()),
+        Some("Low"),
+    );
+
+    rt.update(|s, _| crate::picker::close_picker(s));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("model-chip-open-placeholder").is_none());
+    assert!(rt.state.model_chip_frozen_label.is_none());
+    let live_chip = rt.presented("model-chip").expect("model chip").0;
+    assert!(
+        live_chip[2] > frozen_chip[2] + 1.0,
+        "closing must restore the live wider effort label: frozen {frozen_chip:?}, live {live_chip:?}",
+    );
+}
+
+#[test]
+fn composer_chip_does_not_freeze_in_menu_mode() {
+    let mut s = crate::state::ShellState::default();
+    s.settings_toggles
+        .insert("chats-effort-slider".to_string(), false);
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "gpt-5.3-codex".into()),
+        json!({
+            "supportedReasoningEfforts":[
+                {"value":"low","label":"Low"},
+                {"value":"medium","label":"Medium","isDefault":true}
+            ]
+        }),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+
+    s.picker_open = true;
+    crate::picker::prepare_open(&mut s);
+    assert!(s.model_chip_frozen_label.is_none());
+    crate::picker::close_picker(&mut s);
+    assert!(!s.picker_open);
+}

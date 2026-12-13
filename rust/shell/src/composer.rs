@@ -363,29 +363,57 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
 
 fn model_chip(s: &ShellState, t: &Synara) -> El {
     let summary = composer_model_chip_summary(s);
+    let frozen_label = if s.picker_open {
+        s.model_chip_frozen_label.as_ref()
+    } else {
+        None
+    };
     let model_label = if s.model_explicit {
-        summary.model_label.clone()
+        frozen_label
+            .map(|label| label.model_label.clone())
+            .unwrap_or_else(|| summary.model_label.clone())
     } else {
         "Adaptive".to_string()
     };
     let label_key = if s.model_explicit {
-        format!("model-label-{}", s.model_slug)
+        format!("model-label-{model_label}")
     } else {
         "model-label-adaptive".to_string()
     };
+    let status_label = if s.model_explicit {
+        if let Some(label) = frozen_label {
+            label.status_label.clone()
+        } else {
+            summary.status_label.clone()
+        }
+    } else {
+        None
+    };
+    let context_window_label = if s.model_explicit {
+        if let Some(label) = frozen_label {
+            label.context_window_label.clone()
+        } else {
+            summary.context_window_label.clone()
+        }
+    } else {
+        None
+    };
+    let shows_ultrafast_badge = s.model_explicit
+        && frozen_label
+            .map(|label| label.shows_ultrafast_badge)
+            .unwrap_or(summary.shows_ultrafast_badge);
+    let shows_fast_badge = s.model_explicit
+        && frozen_label
+            .map(|label| label.shows_fast_badge)
+            .unwrap_or(summary.shows_fast_badge);
     let active_prov_icon = if summary.provider.is_empty() {
         None
     } else {
         crate::provider_icons::named(&summary.provider)
     };
 
-    let mut content = row().key("model-chip")
-        .role("button")
-        .label("Change model and reasoning")
-        .h(CAPSULE_H)
-        .px(10.0)
+    let mut label_content = row().key("model-chip-label-content")
         .gap(6.0)
-        .radius(9999.0)
         .items_center();
 
     if s.model_explicit {
@@ -403,10 +431,10 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                         .fill(crate::theme::c(accent)),
                 );
             }
-            content = content.child(icon_box);
+            label_content = label_content.child(icon_box);
         }
     } else {
-        content = content.child(
+        label_content = label_content.child(
             el().key("model-chip-adaptive-icon")
                 .center()
                 .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 14.0).color(t.foreground)),
@@ -415,7 +443,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 
     if s.model_explicit {
         if let Some(account_name) = summary.account_name.as_ref() {
-            content = content.child(
+            label_content = label_content.child(
                 el().key("model-chip-account-name")
                     .max_w(96.0)
                     .child(
@@ -428,7 +456,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         }
     }
 
-    content = content.child(
+    label_content = label_content.child(
         crate::motion::composer_label_enter(
             el().key(label_key).child(
                 text(model_label)
@@ -439,55 +467,85 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         ),
     );
 
-    if s.model_explicit && summary.shows_ultrafast_badge {
-        content = content.child(
+    if shows_ultrafast_badge {
+        label_content = label_content.child(
             el().key("model-chip-ultrafast-icon")
                 .center()
                 .child(crate::picker::ultrafast_glyph("model-chip-ultrafast-glyph", t.foreground)),
         );
-    } else if s.model_explicit && summary.shows_fast_badge {
+    } else if shows_fast_badge {
         let notice = crate::picker::composer_fast_mode_notice(s);
         let (fast_color, fast_icon) = if notice.is_some() {
             (t.muted_foreground.alpha(0.7), crate::picker::ICON_ZAP)
         } else {
             (t.foreground, crate::picker::ICON_ZAP_FILLED)
         };
-        content = content.child(
+        label_content = label_content.child(
             el().key("model-chip-fast-icon")
                 .center()
                 .child(rune::icon(fast_icon, 14.0).color(fast_color)),
         );
     }
 
-    if s.model_explicit {
-        if let Some(status_label) = summary.status_label.as_ref() {
-            content = content.child(
-                el().key("model-chip-status")
-                    .child(
-                        text(status_label.clone())
-                            .font(type_::UI_SM)
-                            .color(t.muted_foreground),
-                    ),
-            );
-        }
+    if let Some(status_label) = status_label {
+        label_content = label_content.child(
+            el().key("model-chip-status")
+                .child(
+                    text(status_label)
+                        .font(type_::UI_SM)
+                        .color(t.muted_foreground),
+                ),
+        );
     }
-    if s.model_explicit {
-        if let Some(context_label) = summary.context_window_label.as_ref() {
-            content = content.child(
-                el().key("model-chip-context")
-                    .child(
-                        text(context_label.clone())
-                            .font(type_::UI_SM)
-                            .color(t.muted_foreground),
-                    ),
-            );
-        }
+    if let Some(context_label) = context_window_label {
+        label_content = label_content.child(
+            el().key("model-chip-context")
+                .child(
+                    text(context_label)
+                        .font(type_::UI_SM)
+                        .color(t.muted_foreground),
+                ),
+        );
     }
+
+    if frozen_label.is_some() {
+        label_content = label_content.opacity(0.0).a11y_hidden();
+    }
+    let mut label_wrap = row().key("model-chip-label-wrap")
+        .items_center()
+        .child(label_content);
+
+    if frozen_label.is_some() {
+        label_wrap = label_wrap.child(
+            crate::motion::composer_label_enter(
+                el().key("model-chip-open-placeholder")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .child(
+                        text("Select effort".to_string())
+                            .font(type_::UI_SM)
+                            .color(t.muted_foreground)
+                            .truncate(),
+                    ),
+            ),
+        );
+    }
+
+    let content = row().key("model-chip")
+        .role("button")
+        .label("Change model and reasoning")
+        .h(CAPSULE_H)
+        .px(10.0)
+        .radius(9999.0)
+        .items_center()
+        .child(label_wrap);
 
     crate::motion::interactive_button(content, t.chip_fill)
         .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
-            s.picker_open = !s.picker_open;
             if s.picker_open {
+                crate::picker::close_picker(s);
+            } else {
+                s.picker_open = true;
                 crate::picker::prepare_open(s);
                 crate::picker::reveal_active_tab(s, tx);
             }

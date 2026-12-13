@@ -1714,6 +1714,7 @@ mod state {
         /// draft. Unlike sticky state, this keeps thread-local Claude context.
         pub landing_model_options: std::collections::BTreeMap<String, serde_json::Value>,
         pub picker_open: bool,
+        pub model_chip_frozen_label: Option<FrozenModelChipLabel>,
         pub picker_search: TextEdit,
         pub models: Vec<ModelOption>,
         pub model_instances: std::collections::BTreeMap<(String, String), Vec<String>>,
@@ -1932,6 +1933,15 @@ mod state {
         pub kind: String,
         pub label: String,
         pub detail: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FrozenModelChipLabel {
+        pub model_label: String,
+        pub status_label: Option<String>,
+        pub context_window_label: Option<String>,
+        pub shows_fast_badge: bool,
+        pub shows_ultrafast_badge: bool,
     }
 
     pub struct ThreadRowLite {
@@ -2345,6 +2355,7 @@ mod state {
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
                 picker_open: std::env::var("SYNARA_PICKER_OPEN").is_ok(),
+                model_chip_frozen_label: None,
                 picker_search: TextEdit::new(""),
                 models: Vec::new(),
                 model_instances: std::collections::BTreeMap::new(),
@@ -4639,8 +4650,10 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                 .center()
                 .radius(6.0)
                 .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
-                    s.picker_open = !s.picker_open;
                     if s.picker_open {
+                        crate::picker::close_picker(s);
+                    } else {
+                        s.picker_open = true;
                         crate::picker::prepare_open(s);
                         crate::picker::reveal_active_tab(s, tx);
                     }
@@ -23166,7 +23179,7 @@ fn main() {
         }
         if ev.key == rune::Key::Escape {
             let mut closed = false;
-            if s.picker_open { s.picker_open = false; s.picker_trait_menu.clear(); closed = true; }
+            if s.picker_open { picker::close_picker(s); closed = true; }
             if s.more_menu_open { s.more_menu_open = false; closed = true; }
             if s.sidebar_surface_menu_open { s.sidebar_surface_menu_open = false; closed = true; }
             if s.sidebar_palette_open { close_sidebar_palette(s); closed = true; }

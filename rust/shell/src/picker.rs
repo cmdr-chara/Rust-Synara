@@ -142,7 +142,28 @@ pub fn provider_tabs(s: &ShellState) -> Vec<String> {
     tabs
 }
 
+pub(crate) fn freeze_model_chip_label(s: &mut ShellState) {
+    if s.model_chip_frozen_label.is_some() || !composer_uses_effort_slider(s) {
+        return;
+    }
+    let summary = crate::composer::composer_model_chip_summary(s);
+    s.model_chip_frozen_label = Some(crate::state::FrozenModelChipLabel {
+        model_label: summary.model_label,
+        status_label: summary.status_label,
+        context_window_label: summary.context_window_label,
+        shows_fast_badge: summary.shows_fast_badge,
+        shows_ultrafast_badge: summary.shows_ultrafast_badge,
+    });
+}
+
+pub(crate) fn close_picker(s: &mut ShellState) {
+    s.picker_open = false;
+    s.picker_trait_menu.clear();
+    s.model_chip_frozen_label = None;
+}
+
 pub fn prepare_open(s: &mut ShellState) {
+    freeze_model_chip_label(s);
     s.picker_tabs_scroll_x.snap(0.0);
     s.picker_trait_menu.clear();
     s.effort_wheel_accumulated_px = 0.0;
@@ -438,7 +459,7 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
             }
         }
     }
-    s.picker_open = false;
+    close_picker(s);
 }
 
 pub fn reveal_active_tab(s: &ShellState, tx: &mut rune::Tx) {
@@ -652,7 +673,7 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
                 t.button_secondary_hover,
             )
             .on_press(|s: &mut ShellState| {
-                s.picker_open = false;
+                close_picker(s);
                 s.surface = "settings".to_string();
                 s.settings_section = "providers".to_string();
             }),
@@ -917,7 +938,7 @@ fn composer_effort_slider_enabled(s: &ShellState) -> bool {
         .unwrap_or(true)
 }
 
-fn composer_uses_effort_slider(s: &ShellState) -> bool {
+pub(crate) fn composer_uses_effort_slider(s: &ShellState) -> bool {
     composer_effort_slider_enabled(s) && !current_effort_levels(s).is_empty()
 }
 
