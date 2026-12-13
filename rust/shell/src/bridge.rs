@@ -103,6 +103,104 @@ pub(crate) fn model_catalog_targets(
     targets
 }
 
+pub(crate) const MAX_CUSTOM_MODEL_COUNT: usize = 32;
+pub(crate) const MAX_CUSTOM_MODEL_LENGTH: usize = 256;
+
+fn normalized_custom_models(values: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(rows) = values.as_array() else {
+        return out;
+    };
+    for row in rows {
+        let Some(slug) = row.as_str().map(str::trim) else {
+            continue;
+        };
+        if slug.is_empty() || slug.len() > MAX_CUSTOM_MODEL_LENGTH || out.iter().any(|existing| existing == slug) {
+            continue;
+        }
+        out.push(slug.to_string());
+        if out.len() >= MAX_CUSTOM_MODEL_COUNT {
+            break;
+        }
+    }
+    out
+}
+
+fn is_derived_codex_account(settings: &serde_json::Value, instance_id: &str) -> bool {
+    settings
+        .get("providers")
+        .and_then(|providers| providers.get("codex"))
+        .and_then(|codex| codex.get("accounts"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|accounts| {
+            accounts.iter().any(|account| {
+                account
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| crate::codex_account_instance_id(id) == instance_id)
+            })
+        })
+}
+
+/// Upstream `getCustomModelsForProviderInstance`: an explicit instance array
+/// wins even when empty; default instances and derived legacy Codex accounts
+/// inherit the provider list, while other non-default instances start empty.
+pub(crate) fn custom_models_for_account(
+    settings: &serde_json::Value,
+    account: &crate::state::ProviderAccountOption,
+) -> Vec<String> {
+    if let Some(instance_models) = settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(&account.instance_id))
+        .and_then(|instance| instance.get("config"))
+        .and_then(|config| config.get("customModels"))
+        .filter(|models| models.is_array())
+    {
+        return normalized_custom_models(instance_models);
+    }
+    if account.is_default
+        || (account.provider == "codex"
+            && is_derived_codex_account(settings, &account.instance_id))
+    {
+        return settings
+            .get("providers")
+            .and_then(|providers| providers.get(&account.provider))
+            .and_then(|provider| provider.get("customModels"))
+            .map(normalized_custom_models)
+            .unwrap_or_default();
+    }
+    Vec::new()
+}
+
+/// Merge custom slugs into the flattened catalog without losing which account
+/// exposes them. A duplicate row is not needed for availability: one shared
+/// model option can be exposed by different instances through `instances`.
+pub(crate) fn append_custom_model_options(
+    options: &mut Vec<crate::state::ModelOption>,
+    instances: &mut std::collections::BTreeMap<(String, String), Vec<String>>,
+    custom_rows: Vec<(String, String, Vec<String>)>,
+) {
+    for (instance_id, provider, models) in custom_rows {
+        for slug in models {
+            let key = (provider.clone(), slug.clone());
+            let instance_list = instances.entry(key.clone()).or_default();
+            if !instance_list.contains(&instance_id) {
+                instance_list.push(instance_id.clone());
+            }
+            if !options
+                .iter()
+                .any(|model| model.provider == key.0 && model.slug == key.1)
+            {
+                options.push(crate::state::ModelOption {
+                    provider: provider.clone(),
+                    name: slug.clone(),
+                    slug,
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn merge_model_catalog_results(
     results: Vec<(ModelCatalogTarget, Option<serde_json::Value>)>,
 ) -> (
@@ -186,6 +284,11 @@ pub(crate) fn merge_model_catalog_results(
 /// catalog entries upstream, while the merged state remains deterministic in
 /// target order.
 pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState>) {
+    // Settings events, provider toggles and startup can overlap. Serialize the
+    // refresh instead of dropping one: the later caller rereads settings after
+    // the earlier fetch, so account/custom-model edits are never lost.
+    static FETCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _fetch_guard = FETCH_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let local_disabled = crate::load_disabled_providers();
     let settings = client.call_result("server.getSettings", json!({})).ok().flatten();
     let disabled = settings
@@ -193,6 +296,25 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
         .map(disabled_providers_from_settings)
         .unwrap_or(local_disabled);
     let targets = model_catalog_targets(settings.as_ref(), &disabled);
+    let custom_rows = settings
+        .as_ref()
+        .map(|settings| {
+            let accounts = crate::derive_provider_account_options(settings, &disabled);
+            targets
+                .iter()
+                .filter_map(|(instance_id, provider)| {
+                    let account = accounts.iter().find(|account| {
+                        account.instance_id == *instance_id && account.provider == *provider
+                    })?;
+                    Some((
+                        instance_id.clone(),
+                        provider.clone(),
+                        custom_models_for_account(settings, account),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let results = std::thread::scope(|scope| {
         let handles = targets
             .iter()
@@ -218,8 +340,9 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
             })
             .collect::<Vec<_>>()
     });
-    let (options, instances, failed, attempted, failed_attempts) =
+    let (mut options, mut instances, failed, attempted, failed_attempts) =
         merge_model_catalog_results(results);
+    append_custom_model_options(&mut options, &mut instances, custom_rows);
     let replace_catalog = attempted == 0 || !options.is_empty() || failed_attempts < attempted;
     handle.update(move |s, _tx| {
         // upstream never toasts about unavailable CLIs: the state is visible on
@@ -347,10 +470,18 @@ pub fn start(handle: AppHandle<ShellState>) {
                 let stream_handle = handle.clone();
                 std::thread::spawn(move || {
                     let refresh_client = stream_client.clone();
+                    let mut initial_snapshot = true;
                     stream_client.call_stream("server.subscribeSettings", json!({}), move |values| {
                         for value in values.iter() {
                             if let Some(settings) = value.get("settings") {
-                                if apply_server_provider_settings(settings, &stream_handle) {
+                                apply_server_provider_settings(settings, &stream_handle);
+                                // The opening snapshot is immediately followed by the
+                                // startup sync+fetch below. Later events must refetch:
+                                // provider instances and custom model lists affect the
+                                // catalog even when enablement did not change.
+                                if initial_snapshot {
+                                    initial_snapshot = false;
+                                } else {
                                     fetch_model_catalog(&refresh_client, &stream_handle);
                                 }
                             }

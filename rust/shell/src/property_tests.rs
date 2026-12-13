@@ -2399,6 +2399,97 @@ fn model_catalog_merge_dedupes_models_but_keeps_instance_availability() {
 }
 
 #[test]
+fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "enabled": true,
+                "customModels": [" shared-codex ", "shared-codex", ""],
+                "accounts": [{"id":"work","label":"Work"}]
+            },
+            "opencode": {
+                "enabled": true,
+                "customModels": ["openai/custom-opencode"]
+            }
+        },
+        "providerInstances": {
+            "codex": {"driver":"codex","displayName":"Codex"},
+            "codex_work": {"driver":"codex","displayName":"Work","config":{"customModels":["work-only"]}},
+            "opencode_project": {"driver":"opencode","displayName":"Project"}
+        }
+    });
+    let accounts = crate::derive_provider_account_options(&settings, &[]);
+    let account = |instance_id: &str| {
+        accounts
+            .iter()
+            .find(|account| account.instance_id == instance_id)
+            .expect("account option")
+    };
+
+    assert_eq!(
+        crate::bridge::custom_models_for_account(&settings, account("codex")),
+        vec!["shared-codex"]
+    );
+    assert_eq!(
+        crate::bridge::custom_models_for_account(&settings, account("codex_work")),
+        vec!["work-only"]
+    );
+    assert_eq!(
+        crate::bridge::custom_models_for_account(&settings, account("opencode")),
+        vec!["openai/custom-opencode"]
+    );
+    assert!(crate::bridge::custom_models_for_account(&settings, account("opencode_project")).is_empty());
+
+    let inherited_settings = json!({
+        "providers": {
+            "codex": {
+                "enabled": true,
+                "customModels": ["shared-codex"],
+                "accounts": [{"id":"work","label":"Work"}]
+            }
+        }
+    });
+    let inherited_accounts = crate::derive_provider_account_options(&inherited_settings, &[]);
+    let work = inherited_accounts
+        .iter()
+        .find(|account| account.instance_id == "codex_work")
+        .expect("derived codex work account");
+    assert_eq!(
+        crate::bridge::custom_models_for_account(&inherited_settings, work),
+        vec!["shared-codex"]
+    );
+
+    let mut options = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "shared-codex".into(),
+        name: "Shared Codex".into(),
+    }];
+    let mut instances = std::collections::BTreeMap::new();
+    instances.insert(
+        ("codex".to_string(), "shared-codex".to_string()),
+        vec!["codex".to_string()],
+    );
+    crate::bridge::append_custom_model_options(
+        &mut options,
+        &mut instances,
+        vec![
+            ("codex".to_string(), "codex".to_string(), vec!["shared-codex".to_string()]),
+            ("codex_work".to_string(), "codex".to_string(), vec!["shared-codex".to_string(), "work-only".to_string()]),
+        ],
+    );
+
+    assert_eq!(options.len(), 2);
+    assert_eq!(
+        instances[&("codex".to_string(), "shared-codex".to_string())],
+        vec!["codex".to_string(), "codex_work".to_string()]
+    );
+    assert_eq!(
+        instances[&("codex".to_string(), "work-only".to_string())],
+        vec!["codex_work".to_string()]
+    );
+}
+
+#[test]
 fn picker_rows_and_starred_availability_are_exact_to_instance_catalogs() {
     let settings = json!({
         "providerInstances": {
