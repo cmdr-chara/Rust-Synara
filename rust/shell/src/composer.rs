@@ -244,8 +244,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             )
             .child(if s.fast_mode
                 && crate::selected_model_runtime_context(s)
-                    .map(|(provider, _, _, descriptor)| {
-                        crate::model_traits::supports_fast_mode(&provider, descriptor)
+                    .map(|(provider, _, slug, descriptor)| {
+                        crate::model_traits::supports_fast_mode(&provider, &slug, descriptor)
                     })
                     .unwrap_or(false)
             {
@@ -258,8 +258,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             })
             .child(if s.model_explicit {
                 let label = crate::selected_model_runtime_context(s)
-                    .map(|(provider, _, _, descriptor)| {
-                        let levels = crate::model_traits::effort_levels_for_model(&provider, descriptor);
+                    .map(|(provider, _, slug, descriptor)| {
+                        let levels = crate::model_traits::effort_levels_for_model(&provider, &slug, descriptor);
                         let runtime_effort = descriptor
                             .and_then(crate::model_traits::descriptor_current_effort);
                         let index = crate::model_traits::selected_effort_index(

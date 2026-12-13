@@ -1209,7 +1209,7 @@ pub(crate) fn toggle_starred_model_for_instance(
             provider,
             slug,
         );
-        let levels = crate::model_traits::effort_levels_for_model(provider, descriptor);
+        let levels = crate::model_traits::effort_levels_for_model(provider, slug, descriptor);
         let runtime_effort = descriptor.and_then(crate::model_traits::descriptor_current_effort);
         let effort = (!levels.is_empty()).then(|| {
             let index = crate::model_traits::selected_effort_index(
@@ -1218,7 +1218,7 @@ pub(crate) fn toggle_starred_model_for_instance(
             );
             levels[index].value.clone()
         });
-        let fast_mode = crate::model_traits::supports_fast_mode(provider, descriptor)
+        let fast_mode = crate::model_traits::supports_fast_mode(provider, slug, descriptor)
             .then_some(s.fast_mode);
         s.starred.push(state::StarredModelPreset {
             provider: provider.to_string(),

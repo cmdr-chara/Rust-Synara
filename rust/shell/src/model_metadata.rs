@@ -435,3 +435,229 @@ pub(crate) fn is_built_in_model_slug(provider: &str, slug: &str) -> bool {
 pub(crate) fn model_slug_length(value: &str) -> usize {
     value.encode_utf16().count()
 }
+
+// ── Static model capabilities ─────────────────────────────────────────
+// Product metadata mirrored from upstream contracts; runtime discovery can
+// override these startup fallbacks.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StaticEffortControl {
+    ApiEffort,
+    ProviderSetting,
+    PromptPrefix,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StaticEffortSpec {
+    pub(crate) value: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) is_default: bool,
+    pub(crate) control: StaticEffortControl,
+    pub(crate) api_effort_value: Option<&'static str>,
+    pub(crate) description: Option<&'static str>,
+}
+
+const fn effort(value: &'static str, label: &'static str, is_default: bool) -> StaticEffortSpec {
+    StaticEffortSpec { value, label, is_default, control: StaticEffortControl::ApiEffort, api_effort_value: None, description: None }
+}
+const fn prompt_effort(value: &'static str, label: &'static str) -> StaticEffortSpec {
+    StaticEffortSpec { value, label, is_default: false, control: StaticEffortControl::PromptPrefix, api_effort_value: None, description: None }
+}
+const fn setting_effort(value: &'static str, label: &'static str, api_effort_value: &'static str) -> StaticEffortSpec {
+    StaticEffortSpec { value, label, is_default: false, control: StaticEffortControl::ProviderSetting, api_effort_value: Some(api_effort_value), description: Some("xhigh + workflows") }
+}
+const fn described_effort(value: &'static str, label: &'static str, is_default: bool, description: &'static str) -> StaticEffortSpec {
+    StaticEffortSpec { value, label, is_default, control: StaticEffortControl::ApiEffort, api_effort_value: None, description: Some(description) }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StaticContextOption {
+    pub(crate) value: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) is_default: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StaticModelCapabilities {
+    pub(crate) efforts: &'static [StaticEffortSpec],
+    pub(crate) supports_fast_mode: bool,
+    pub(crate) supports_thinking_toggle: bool,
+    pub(crate) prompt_injected_efforts: &'static [&'static str],
+    pub(crate) context_window_options: &'static [StaticContextOption],
+    pub(crate) auto_compact_window_options: &'static [StaticContextOption],
+    pub(crate) context_window_tokens: Option<u32>,
+}
+
+const EMPTY_STATIC_CAPS: StaticModelCapabilities = StaticModelCapabilities {
+    efforts: &[], supports_fast_mode: false, supports_thinking_toggle: false,
+    prompt_injected_efforts: &[], context_window_options: &[], auto_compact_window_options: &[], context_window_tokens: None,
+};
+const CLAUDE_AUTO_COMPACT_WINDOWS: [StaticContextOption; 4] = [
+    StaticContextOption { value: "auto", label: "Auto (Claude Code)", is_default: true },
+    StaticContextOption { value: "200k", label: "200k", is_default: false },
+    StaticContextOption { value: "400k", label: "400k", is_default: false },
+    StaticContextOption { value: "1m", label: "1M", is_default: false },
+];
+
+const fn caps(efforts: &'static [StaticEffortSpec], fast: bool, thinking: bool) -> StaticModelCapabilities {
+    StaticModelCapabilities { efforts, supports_fast_mode: fast, supports_thinking_toggle: thinking, prompt_injected_efforts: &[], context_window_options: &[], auto_compact_window_options: &[], context_window_tokens: None }
+}
+const fn claude_caps(efforts: &'static [StaticEffortSpec], fast: bool, thinking: bool, injected: &'static [&'static str]) -> StaticModelCapabilities {
+    StaticModelCapabilities { efforts, supports_fast_mode: fast, supports_thinking_toggle: thinking, prompt_injected_efforts: injected, context_window_options: &[], auto_compact_window_options: &CLAUDE_AUTO_COMPACT_WINDOWS, context_window_tokens: Some(1_000_000) }
+}
+
+const CODEX_GPT5: [StaticEffortSpec; 4] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false)];
+const CODEX_GPT55: [StaticEffortSpec; 4] = [effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false)];
+const CODEX_GPT6: [StaticEffortSpec; 6] = [effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false),effort("max","Max",false),effort("ultra","Ultra",false)];
+const CODEX_GPT6_LUNA: [StaticEffortSpec; 5] = [effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false),effort("max","Max",false)];
+
+const CLAUDE_NO_FAST_XHIGH: [StaticEffortSpec; 6] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false),effort("max","Max",false),setting_effort("ultracode","Ultracode","xhigh")];
+const CLAUDE_FLAGSHIP: [StaticEffortSpec; 7] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false),effort("max","Max",false),prompt_effort("ultrathink","Ultrathink"),setting_effort("ultracode","Ultracode","xhigh")];
+const CLAUDE_EXTENDED: [StaticEffortSpec; 5] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("max","Max",false),prompt_effort("ultrathink","Ultrathink")];
+const CLAUDE_OPUS45: [StaticEffortSpec; 3] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true)];
+const ULTRATHINK: [&str; 1] = ["ultrathink"];
+const CLAUDE_NO_FAST_XHIGH_CAPS: StaticModelCapabilities = claude_caps(&CLAUDE_NO_FAST_XHIGH,false,false,&[]);
+const CLAUDE_FABLE52_CAPS: StaticModelCapabilities = claude_caps(&CLAUDE_NO_FAST_XHIGH,true,false,&[]);
+const CLAUDE_OPUS5_CAPS: StaticModelCapabilities = claude_caps(&CLAUDE_NO_FAST_XHIGH,true,false,&[]);
+const CLAUDE_FLAGSHIP_CAPS: StaticModelCapabilities = claude_caps(&CLAUDE_FLAGSHIP,true,false,&ULTRATHINK);
+const CLAUDE_EXTENDED_CAPS: StaticModelCapabilities = claude_caps(&CLAUDE_EXTENDED,true,false,&ULTRATHINK);
+const CLAUDE_EXTENDED_NOFAST_CAPS: StaticModelCapabilities = claude_caps(&CLAUDE_EXTENDED,false,false,&ULTRATHINK);
+const CLAUDE_OPUS45_CAPS: StaticModelCapabilities = StaticModelCapabilities { auto_compact_window_options: &[], context_window_tokens: Some(200_000), ..claude_caps(&CLAUDE_OPUS45,false,false,&[]) };
+const CLAUDE_HAIKU45_CAPS: StaticModelCapabilities = StaticModelCapabilities { auto_compact_window_options: &[], context_window_tokens: Some(200_000), ..claude_caps(&[],false,true,&[]) };
+
+const GROK_LOW: StaticEffortSpec = described_effort("low","Low",false,"Quick, fast implementations");
+const GROK_MEDIUM: StaticEffortSpec = described_effort("medium","Medium",false,"Balanced effort with standard implementation and testing");
+const GROK_HIGH: StaticEffortSpec = described_effort("high","High",false,"Higher implementation quality with extensive reasoning");
+const GROK_XHIGH: StaticEffortSpec = described_effort("xhigh","Extra High",false,"Highest effort and reasoning level");
+const GROK_BUILD: [StaticEffortSpec; 4] = [effort("none","None",false),StaticEffortSpec{is_default:true,..GROK_LOW},GROK_MEDIUM,GROK_HIGH];
+const GROK45: [StaticEffortSpec; 3] = [GROK_LOW,GROK_MEDIUM,StaticEffortSpec{is_default:true,..GROK_HIGH}];
+const GROK46: [StaticEffortSpec; 4] = [GROK_LOW,GROK_MEDIUM,StaticEffortSpec{is_default:true,..GROK_HIGH},GROK_XHIGH];
+
+const CURSOR_CLAUDE: [StaticEffortSpec; 5] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false),effort("max","Max",false)];
+const CURSOR_GPT56: [StaticEffortSpec; 6] = [effort("none","None",false),effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false),effort("max","Max",false)];
+const CURSOR_GPT5X: [StaticEffortSpec; 5] = [effort("none","None",false),effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false)];
+const CURSOR_CODEX: [StaticEffortSpec; 4] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false)];
+const CURSOR_LMH: [StaticEffortSpec; 3] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true)];
+const CURSOR_HIGH_MAX: [StaticEffortSpec; 2] = [effort("high","High",true),effort("max","Max",false)];
+const CURSOR_HIGH_ONLY: [StaticEffortSpec; 1] = [effort("high","High",true)];
+const CURSOR_MEDIUM_ONLY: [StaticEffortSpec; 1] = [effort("medium","Medium",true)];
+const CURSOR_GEMINI36: [StaticEffortSpec; 4] = [effort("minimal","Minimal",false),effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true)];
+const CURSOR_GLM: [StaticEffortSpec; 2] = [effort("high","High",true),effort("max","Max",false)];
+
+const DROID_CLAUDE_XHIGH: [StaticEffortSpec; 6] = [effort("off","Off",false),effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false),effort("max","Max",false)];
+const DROID_CLAUDE_MAX: [StaticEffortSpec; 5] = [effort("off","Off",false),effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("max","Max",false)];
+const DROID_CLAUDE_BASIC: [StaticEffortSpec; 4] = [effort("off","Off",true),effort("low","Low",false),effort("medium","Medium",false),effort("high","High",false)];
+const DROID_GPT_MEDIUM: [StaticEffortSpec; 4] = [effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false)];
+const DROID_GPT56: [StaticEffortSpec; 6] = [effort("none","None",false),effort("low","Low",false),effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false),effort("max","Maximum",false)];
+const DROID_GPT_PRO: [StaticEffortSpec; 3] = [effort("medium","Medium",true),effort("high","High",false),effort("xhigh","Extra High",false)];
+const DROID_GPT_HIGH: [StaticEffortSpec; 5] = [effort("none","None",false),effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true),effort("xhigh","Extra High",false)];
+const DROID_GPT52: [StaticEffortSpec; 5] = [effort("off","Off",false),effort("low","Low",true),effort("medium","Medium",false),effort("high","High",false),effort("xhigh","Extra High",false)];
+const DROID_GEMINI_HIGH: [StaticEffortSpec; 3] = [effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true)];
+const DROID_GEMINI_MINIMAL: [StaticEffortSpec; 4] = [effort("minimal","Minimal",false),effort("low","Low",false),effort("medium","Medium",false),effort("high","High",true)];
+const DROID_CORE_HIGH: [StaticEffortSpec; 2] = [effort("off","Off",false),effort("high","High",true)];
+const DROID_CORE_DEEPSEEK: [StaticEffortSpec; 4] = [effort("off","Off",false),effort("low","Low",false),effort("high","High",true),effort("max","Max",false)];
+const DROID_HIGH_ONLY: [StaticEffortSpec; 1] = [effort("high","High",true)];
+
+fn exact_static_model_capabilities(provider: &str, slug: &str) -> StaticModelCapabilities {
+    match provider {
+        "codex" => match slug {
+            "gpt-6-astra" | "gpt-6-sol" => caps(&CODEX_GPT6,true,false),
+            "gpt-6-luna" => caps(&CODEX_GPT6_LUNA,true,false),
+            "gpt-5.5" => caps(&CODEX_GPT55,true,false),
+            "gpt-5.4"|"gpt-5.4-mini"|"gpt-5.3-codex"|"gpt-5.3-codex-spark"|"gpt-5.2-codex"|"gpt-5.2" => caps(&CODEX_GPT5,true,false),
+            _ => EMPTY_STATIC_CAPS,
+        },
+        "claudeAgent" => match slug {
+            "claude-fable-5-2" => CLAUDE_FABLE52_CAPS,
+            "claude-fable-5-1"|"claude-fable-5" => CLAUDE_NO_FAST_XHIGH_CAPS,
+            "claude-opus-5-5"|"claude-opus-5" => CLAUDE_OPUS5_CAPS,
+            "claude-opus-4-8"|"claude-opus-4-7" => CLAUDE_FLAGSHIP_CAPS,
+            "claude-opus-4-6" => CLAUDE_EXTENDED_CAPS,
+            "claude-opus-4-5" => CLAUDE_OPUS45_CAPS,
+            "claude-sonnet-5-5"|"claude-sonnet-5"|"claude-haiku-5-5" => CLAUDE_NO_FAST_XHIGH_CAPS,
+            "claude-sonnet-4-6" => CLAUDE_EXTENDED_NOFAST_CAPS,
+            "claude-haiku-4-5" => CLAUDE_HAIKU45_CAPS,
+            _ => EMPTY_STATIC_CAPS,
+        },
+        "grok" => match slug {
+            "grok-4.6" => caps(&GROK46,false,false),
+            "grok-4.5" => caps(&GROK45,false,false),
+            "grok-build"|"grok-build-0.1" => caps(&GROK_BUILD,false,false),
+            _ => EMPTY_STATIC_CAPS,
+        },
+        "cursor" => match slug {
+            "composer-2.5" => caps(&[],true,false),
+            "claude-opus-5"|"claude-opus-4-8"|"claude-opus-4-7" => caps(&CURSOR_CLAUDE,true,true),
+            "claude-opus-4-6" => caps(&CURSOR_HIGH_MAX,false,true),
+            "claude-opus-4-5" => caps(&CURSOR_HIGH_ONLY,false,true),
+            "claude-fable-5"|"claude-sonnet-5" => caps(&CURSOR_CLAUDE,false,true),
+            "claude-sonnet-4-6" => caps(&CURSOR_MEDIUM_ONLY,false,true),
+            "claude-sonnet-4-5"|"claude-sonnet-4" => caps(&[],false,true),
+            "gpt-5.6-sol"|"gpt-5.6-terra"|"gpt-5.6-luna" => caps(&CURSOR_GPT56,true,false),
+            "gpt-5.5"|"gpt-5.4" => caps(&CURSOR_GPT5X,true,false),
+            "gpt-5.4-mini"|"gpt-5.4-nano" => caps(&CURSOR_GPT5X,false,false),
+            "gpt-5.3-codex"|"gpt-5.2" => caps(&CURSOR_CODEX,true,false),
+            "gpt-5.1" => caps(&CURSOR_LMH,false,false),
+            "grok-4.5" => caps(&CURSOR_LMH,true,false),
+            "grok-4.6" => caps(&CURSOR_CODEX,true,false),
+            "gemini-3.6-flash" => caps(&CURSOR_GEMINI36,false,false),
+            "glm-5.2" => caps(&CURSOR_GLM,false,false),
+            _ => EMPTY_STATIC_CAPS,
+        },
+        "droid" => match slug {
+            "claude-fable-5"|"claude-opus-4-8"|"claude-opus-4-8-fast"|"claude-sonnet-5" => caps(&DROID_CLAUDE_XHIGH,false,false),
+            "claude-opus-4-7"|"claude-opus-4-7-fast"|"claude-opus-4-6"|"claude-sonnet-4-6" => caps(&DROID_CLAUDE_MAX,false,false),
+            "claude-opus-4-5-20251101"|"claude-sonnet-4-5-20250929"|"claude-haiku-4-5-20251001" => caps(&DROID_CLAUDE_BASIC,false,false),
+            "gpt-5.6-sol"|"gpt-5.6-terra"|"gpt-5.6-luna" => caps(&DROID_GPT56,false,false),
+            "gpt-5.5"|"gpt-5.5-fast"|"gpt-5.4"|"gpt-5.4-fast"|"gpt-5.3-codex"|"gpt-5.3-codex-fast" => caps(&DROID_GPT_MEDIUM,false,false),
+            "gpt-5.5-pro" => caps(&DROID_GPT_PRO,false,false),
+            "gpt-5.4-mini" => caps(&DROID_GPT_HIGH,false,false),
+            "gpt-5.2" => caps(&DROID_GPT52,false,false),
+            "gemini-3.1-pro-preview" => caps(&DROID_GEMINI_HIGH,false,false),
+            "gemini-3.5-flash"|"gemini-3-flash-preview" => caps(&DROID_GEMINI_MINIMAL,false,false),
+            "glm-5.2"|"glm-5.2-fast"|"glm-5.1"|"nemotron-3-ultra"|"kimi-k2.7-code"|"kimi-k2.6" => caps(&DROID_CORE_HIGH,false,false),
+            "deepseek-v4-pro"|"deepseek-v4-flash-0731" => caps(&DROID_CORE_DEEPSEEK,false,false),
+            "minimax-m3"|"minimax-m2.7" => caps(&DROID_HIGH_ONLY,false,false),
+            _ => EMPTY_STATIC_CAPS,
+        },
+        "devin" => match slug {
+            "swe-1-6"|"swe-1-7" => caps(&[],true,false),
+            _ => EMPTY_STATIC_CAPS,
+        },
+        _ => EMPTY_STATIC_CAPS,
+    }
+}
+
+fn resolve_grok_static_efforts(model: &str) -> &'static [StaticEffortSpec] {
+    let slug = model.trim().to_lowercase();
+    let version = regex::Regex::new(r"grok-(\d+)\.(\d+)").ok()
+        .and_then(|pattern| pattern.captures(&slug))
+        .and_then(|captures| Some((captures.get(1)?.as_str().parse::<u32>().ok()?, captures.get(2)?.as_str().parse::<u32>().ok()?)));
+    if let Some((major, minor)) = version {
+        if major > 4 || (major == 4 && minor >= 6) { return &GROK46; }
+        if major == 4 && minor == 5 { return &GROK45; }
+    }
+    &GROK_BUILD
+}
+
+/// Static startup capabilities for a normalized provider model. Exact catalog
+/// entries win; only newer Claude-family releases and Grok generations inherit
+/// their family ladder, matching upstream `getModelCapabilities`.
+pub(crate) fn static_model_capabilities(provider: &str, model: &str) -> StaticModelCapabilities {
+    let normalized = normalize_model_slug(model, provider);
+    if normalized.is_empty() { return EMPTY_STATIC_CAPS; }
+    let base = if provider == "claudeAgent" { strip_claude_context_window_suffix(&normalized).0.to_string() } else { normalized };
+    let exact = exact_static_model_capabilities(provider, &base);
+    if !exact.efforts.is_empty() || exact.supports_fast_mode || exact.supports_thinking_toggle || !exact.auto_compact_window_options.is_empty() {
+        return exact;
+    }
+    if provider == "claudeAgent" {
+        if let Some(newest) = resolve_newest_known_claude_family_model(&base) {
+            return exact_static_model_capabilities(provider, newest);
+        }
+    }
+    if provider == "grok" {
+        return caps(resolve_grok_static_efforts(&base), false, false);
+    }
+    exact
+}

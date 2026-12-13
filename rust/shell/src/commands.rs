@@ -2029,10 +2029,10 @@ pub(crate) fn locked_disabled_thread_model_selection(s: &ShellState) -> Option<V
 
 /// Build the provider-specific transport options for the selected traits.
 /// Runtime-discovered effort ladders use their exact values and defaults;
-/// the legacy fixed fallback keeps the previous closest-value approximation
-/// until the static capability table is ported.
+/// models without discovery use the static capability table as upstream.
 pub(crate) fn model_selection_options(
     provider: &str,
+    model: &str,
     effort: Option<&str>,
     fast_mode: bool,
     fast_mode_explicit: bool,
@@ -2047,13 +2047,13 @@ pub(crate) fn model_selection_options(
             _ => "reasoningEffort",
         }
         .to_string());
-    if let Some(levels) = runtime_descriptor
-        .and_then(|descriptor| crate::model_traits::descriptor_effort_levels(provider, descriptor))
-    {
+    let levels = crate::model_traits::effort_levels_for_model(provider, model, runtime_descriptor);
+    if !levels.is_empty() {
         let valid = |value: &str| levels.iter().any(|level| level.value == value);
         let selected = effort.filter(|selected| !selected.trim().is_empty() && valid(selected));
         let default = levels
-            .get(crate::model_traits::default_effort_index(&levels))
+            .iter()
+            .find(|level| level.is_default)
             .map(|level| level.value.as_str());
         let runtime_current = runtime_descriptor
             .and_then(crate::model_traits::descriptor_current_effort)
@@ -2069,33 +2069,18 @@ pub(crate) fn model_selection_options(
             _ => selected.filter(|selected| Some(*selected) != default),
         };
         if let Some(value) = transport_value {
-            options.insert(key.clone(), json!(value));
-        }
-    } else if let Some(selected) = effort {
-        let index = match selected {
-            "none" | "minimal" => 0,
-            "low" => 1,
-            "medium" => 2,
-            "high" => 3,
-            "max" | "xhigh" | "ultra" => 4,
-            _ => 2,
-        };
-        if index != 2 {
-            let value = match provider {
-                "codex" | "cursor" | "commandcode" | "antigravity" | "droid" | "devin" => {
-                    ["low", "low", "medium", "high", "xhigh"][index]
-                }
-                "claudeAgent" => ["low", "low", "medium", "high", "max"][index],
-                "grok" => ["none", "low", "medium", "high", "xhigh"][index],
-                "pi" | "omp" => ["minimal", "low", "medium", "high", "max"][index],
-                _ => "",
-            };
-            if !value.is_empty() {
+            let prompt_injected = provider == "claudeAgent"
+                && levels.iter().any(|level| {
+                    level.value == value
+                        && level.control
+                            == crate::model_metadata::StaticEffortControl::PromptPrefix
+                });
+            if !prompt_injected {
                 options.insert(key.clone(), json!(value));
             }
         }
     }
-    if crate::model_traits::supports_fast_mode(provider, runtime_descriptor) {
+    if crate::model_traits::supports_fast_mode(provider, model, runtime_descriptor) {
         if provider == "cursor" {
             // Cursor needs the standard/fast lane pinned explicitly; upstream
             // transports false even when the user only accepted the default.
@@ -2156,6 +2141,7 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                 );
                 if let Some(options) = model_selection_options(
                     &provider,
+                    &slug,
                     s.effort.as_deref(),
                     s.fast_mode,
                     s.fast_mode_explicit,
@@ -2170,6 +2156,7 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                 if let Some(options) =
                     model_selection_options(
                         "commandcode",
+                        "deepseek/deepseek-v4.1-flash",
                         s.effort.as_deref(),
                         s.fast_mode,
                         s.fast_mode_explicit,

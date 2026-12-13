@@ -738,10 +738,10 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
 
 fn current_effort_levels(s: &ShellState) -> Vec<crate::model_traits::ModelEffortLevel> {
     crate::selected_model_runtime_context(s)
-        .map(|(provider, _, _, descriptor)| {
-            crate::model_traits::effort_levels_for_model(&provider, descriptor)
+        .map(|(provider, _, slug, descriptor)| {
+            crate::model_traits::effort_levels_for_model(&provider, &slug, descriptor)
         })
-        .unwrap_or_else(crate::model_traits::fallback_effort_levels)
+        .unwrap_or_else(Vec::new)
 }
 
 fn current_runtime_effort(s: &ShellState) -> Option<String> {
@@ -752,8 +752,8 @@ fn current_runtime_effort(s: &ShellState) -> Option<String> {
 
 fn current_supports_fast_mode(s: &ShellState) -> bool {
     crate::selected_model_runtime_context(s)
-        .map(|(provider, _, _, descriptor)| {
-            crate::model_traits::supports_fast_mode(&provider, descriptor)
+        .map(|(provider, _, slug, descriptor)| {
+            crate::model_traits::supports_fast_mode(&provider, &slug, descriptor)
         })
         .unwrap_or(false)
 }

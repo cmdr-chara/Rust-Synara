@@ -1,6 +1,6 @@
 //! Runtime-aware model trait helpers mirrored from the upstream composer.
-//! Static fallback behavior stays deliberately small until the full static
-//! capability table is ported; discovered descriptors are authoritative here.
+//! Runtime descriptors override the static startup capability table using the
+//! same provider-specific precedence as upstream.
 
 use serde_json::Value;
 
@@ -9,6 +9,9 @@ pub(crate) struct ModelEffortLevel {
     pub(crate) value: String,
     pub(crate) label: String,
     pub(crate) is_default: bool,
+    pub(crate) control: crate::model_metadata::StaticEffortControl,
+    pub(crate) api_effort_value: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 pub(crate) fn runtime_effort_label(value: &str) -> String {
@@ -62,21 +65,19 @@ pub(crate) fn runtime_primary_select_key(descriptor: Option<&Value>) -> Option<S
         .map(str::to_string)
 }
 
-pub(crate) fn fallback_effort_levels() -> Vec<ModelEffortLevel> {
-    [
-        ("minimal", "Minimal"),
-        ("low", "Low"),
-        ("medium", "Medium"),
-        ("high", "High"),
-        ("max", "Max"),
-    ]
-    .into_iter()
-    .map(|(value, label)| ModelEffortLevel {
-        value: value.to_string(),
-        label: label.to_string(),
-        is_default: value == "medium",
-    })
-    .collect()
+fn static_effort_levels(provider: &str, model: &str) -> Vec<ModelEffortLevel> {
+    crate::model_metadata::static_model_capabilities(provider, model)
+        .efforts
+        .iter()
+        .map(|level| ModelEffortLevel {
+            value: level.value.to_string(),
+            label: level.label.to_string(),
+            is_default: level.is_default,
+            control: level.control,
+            api_effort_value: level.api_effort_value.map(str::to_string),
+            description: level.description.map(str::to_string),
+        })
+        .collect()
 }
 
 /// Runtime effort ladder for one descriptor. `None` means the provider did not
@@ -84,10 +85,30 @@ pub(crate) fn fallback_effort_levels() -> Vec<ModelEffortLevel> {
 /// fallback. Claude is the exception: its empty runtime ladder is meaningful.
 pub(crate) fn descriptor_effort_levels(
     provider: &str,
+    model: &str,
     descriptor: &Value,
 ) -> Option<Vec<ModelEffortLevel>> {
     let mut descriptor_default: Option<String> = None;
-    let rows = if descriptor.get("optionDescriptors").and_then(Value::as_array).is_some() {
+    let option_descriptor_mode = descriptor
+        .get("optionDescriptors")
+        .and_then(Value::as_array)
+        .is_some();
+    let runtime_prompt_injected_values = if option_descriptor_mode {
+        primary_select_descriptor(descriptor)
+            .and_then(|primary| primary.get("promptInjectedValues"))
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let rows = if option_descriptor_mode {
         let Some(primary) = primary_select_descriptor(descriptor) else {
             return Some(Vec::new());
         };
@@ -124,7 +145,13 @@ pub(crate) fn descriptor_effort_levels(
                     .filter(|label| !label.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| runtime_effort_label(value));
-                Some((value.to_string(), label))
+                let description = row
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|description| !description.is_empty())
+                    .map(str::to_string);
+                Some((value.to_string(), label, description))
             })
             .collect::<Vec<_>>()
     } else {
@@ -148,39 +175,103 @@ pub(crate) fn descriptor_effort_levels(
                     .filter(|label| !label.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| runtime_effort_label(value));
-                Some((value.to_string(), label))
+                let description = row
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|description| !description.is_empty())
+                    .map(str::to_string);
+                Some((value.to_string(), label, description))
             })
             .collect::<Vec<_>>()
     };
     if rows.is_empty() {
-        // Claude's empty runtime ladder is authoritative (the model exposes no
-        // effort control). Other providers keep their static fallback when the
-        // runtime row merely omits/empties this legacy field.
-        return (provider == "claudeAgent").then(Vec::new);
+        // Rich option descriptors are authoritative even when they contain no
+        // primary select. Claude's empty legacy ladder is authoritative too;
+        // other empty legacy rows keep their static fallback upstream.
+        return (option_descriptor_mode || provider == "claudeAgent").then(Vec::new);
     }
-    let reported_default = descriptor_default.as_deref().or_else(|| {
-        descriptor
-            .get("defaultReasoningEffort")
-            .and_then(Value::as_str)
-    });
-    let reported_default = reported_default
+    let legacy_runtime_values = descriptor
+        .get("supportedReasoningEfforts")
+        .and_then(Value::as_array)
+        .map(|efforts| {
+            efforts
+                .iter()
+                .filter_map(|row| row.get("value").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != "default")
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+    let legacy_default = descriptor
+        .get("defaultReasoningEffort")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty() && !(provider == "claudeAgent" && *value == "default"));
-    let default = reported_default
-        .filter(|value| rows.iter().any(|(row_value, _)| row_value == value))
-        .map(str::to_string)
-        .or_else(|| {
-            rows.iter()
-                .find(|(value, _)| value == "medium")
-                .map(|(value, _)| value.clone())
-        })
-        .unwrap_or_else(|| rows[0].0.clone());
+    let static_capabilities = crate::model_metadata::static_model_capabilities(provider, model);
+    let static_default = static_capabilities
+        .efforts
+        .iter()
+        .find(|level| level.is_default)
+        .map(|level| level.value);
+    // Legacy runtime rows merge their reported/static default upstream. Rich
+    // option descriptors instead own their explicit `isDefault`; only Claude's
+    // compatibility path injects the legacy default into older descriptors.
+    let default = if option_descriptor_mode {
+        descriptor_default
+            .filter(|value| rows.iter().any(|(row_value, ..)| row_value == value))
+            .or_else(|| {
+                if provider != "claudeAgent" || legacy_runtime_values.is_none() {
+                    return None;
+                }
+                let runtime_default = legacy_default.or_else(|| {
+                    static_default.filter(|value| {
+                        legacy_runtime_values
+                            .as_ref()
+                            .is_some_and(|values| values.iter().any(|row| row == value))
+                    })
+                });
+                runtime_default
+                    .filter(|value| rows.iter().any(|(row_value, ..)| row_value == value))
+                    .map(str::to_string)
+            })
+    } else {
+        legacy_default
+            .filter(|value| rows.iter().any(|(row_value, ..)| row_value == value))
+            .map(str::to_string)
+            .or_else(|| {
+                static_default
+                    .filter(|value| rows.iter().any(|(row_value, ..)| row_value == value))
+                    .map(str::to_string)
+            })
+    };
     Some(
         rows.into_iter()
-            .map(|(value, label)| ModelEffortLevel {
-                is_default: value == default,
-                value,
-                label,
+            .map(|(value, label, description)| {
+                let static_level = static_capabilities
+                    .efforts
+                    .iter()
+                    .find(|level| level.value == value);
+                let control = if runtime_prompt_injected_values
+                    .iter()
+                    .any(|injected| *injected == value.as_str())
+                {
+                    crate::model_metadata::StaticEffortControl::PromptPrefix
+                } else {
+                    static_level
+                        .map(|level| level.control)
+                        .unwrap_or(crate::model_metadata::StaticEffortControl::ApiEffort)
+                };
+                ModelEffortLevel {
+                    is_default: default.as_deref() == Some(value.as_str()),
+                    value,
+                    label,
+                    control,
+                    api_effort_value: static_level
+                        .and_then(|level| level.api_effort_value)
+                        .map(str::to_string),
+                    description,
+                }
             })
             .collect(),
     )
@@ -200,19 +291,16 @@ pub(crate) fn descriptor_current_effort(descriptor: &Value) -> Option<String> {
 
 pub(crate) fn effort_levels_for_model(
     provider: &str,
+    model: &str,
     descriptor: Option<&Value>,
 ) -> Vec<ModelEffortLevel> {
     descriptor
-        .and_then(|descriptor| descriptor_effort_levels(provider, descriptor))
-        .unwrap_or_else(fallback_effort_levels)
+        .and_then(|descriptor| descriptor_effort_levels(provider, model, descriptor))
+        .unwrap_or_else(|| static_effort_levels(provider, model))
 }
 
 pub(crate) fn default_effort_index(levels: &[ModelEffortLevel]) -> usize {
-    levels
-        .iter()
-        .position(|level| level.is_default)
-        .or_else(|| levels.iter().position(|level| level.value == "medium"))
-        .unwrap_or(0)
+    levels.iter().position(|level| level.is_default).unwrap_or(0)
 }
 
 pub(crate) fn selected_effort_index(levels: &[ModelEffortLevel], selected: Option<&str>) -> usize {
@@ -258,14 +346,12 @@ pub(crate) fn runtime_descriptor_for_model<'a>(
         .map(|(_, descriptor)| descriptor)
 }
 
-pub(crate) fn provider_fallback_supports_fast_mode(provider: &str) -> bool {
-    matches!(provider, "codex" | "claudeAgent" | "cursor" | "devin")
-}
-
 /// Runtime discovery is authoritative for Codex, Cursor, and Devin once a
-/// descriptor exists, matching upstream. Other providers keep their static
-/// fallback until the static capability table is ported.
-pub(crate) fn supports_fast_mode(provider: &str, descriptor: Option<&Value>) -> bool {
+/// descriptor exists. Claude accepts an explicit runtime override; every other
+/// provider keeps its static capability, matching upstream.
+pub(crate) fn supports_fast_mode(provider: &str, model: &str, descriptor: Option<&Value>) -> bool {
+    let static_support = crate::model_metadata::static_model_capabilities(provider, model)
+        .supports_fast_mode;
     if let Some(descriptor) = descriptor {
         if matches!(provider, "codex" | "cursor" | "devin") {
             return descriptor
@@ -273,9 +359,26 @@ pub(crate) fn supports_fast_mode(provider: &str, descriptor: Option<&Value>) -> 
                 .and_then(Value::as_bool)
                 == Some(true);
         }
-        if let Some(value) = descriptor.get("supportsFastMode").and_then(Value::as_bool) {
-            return value;
+        if provider == "claudeAgent" {
+            return descriptor
+                .get("supportsFastMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(static_support);
         }
     }
-    provider_fallback_supports_fast_mode(provider)
+    static_support
+}
+
+pub(crate) fn supports_thinking_toggle(
+    provider: &str,
+    model: &str,
+    descriptor: Option<&Value>,
+) -> bool {
+    descriptor
+        .and_then(|descriptor| descriptor.get("supportsThinkingToggle"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            crate::model_metadata::static_model_capabilities(provider, model)
+                .supports_thinking_toggle
+        })
 }

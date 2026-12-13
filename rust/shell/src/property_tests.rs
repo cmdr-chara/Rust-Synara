@@ -1859,32 +1859,36 @@ fn new_chat_default_settings_persist_upstream_keys_without_clobbering() {
 #[test]
 fn model_selection_options_use_provider_transport_keys() {
     assert_eq!(
-        crate::commands::model_selection_options("codex", Some("medium"), false, false, None),
+        crate::commands::model_selection_options("codex", "gpt-5.5", Some("medium"), false, false, None),
         None
     );
     assert_eq!(
-        crate::commands::model_selection_options("codex", Some("xhigh"), true, false, None),
+        crate::commands::model_selection_options("codex", "gpt-5.5", Some("xhigh"), true, false, None),
         Some(json!({"reasoningEffort":"xhigh","fastMode":true}))
     );
     assert_eq!(
-        crate::commands::model_selection_options("claudeAgent", Some("max"), true, false, None),
+        crate::commands::model_selection_options("claudeAgent", "claude-opus-4-8", Some("max"), true, false, None),
         Some(json!({"effort":"max","fastMode":true}))
     );
     assert_eq!(
-        crate::commands::model_selection_options("pi", Some("minimal"), true, false, None),
-        Some(json!({"thinkingLevel":"minimal"}))
-    );
-    assert_eq!(
-        crate::commands::model_selection_options("grok", Some("none"), false, false, None),
-        Some(json!({"reasoningEffort":"none"}))
-    );
-    assert_eq!(
-        crate::commands::model_selection_options("opencode", Some("xhigh"), true, false, None),
+        crate::commands::model_selection_options("pi", "pi-model", Some("minimal"), true, false, None),
         None
     );
     assert_eq!(
-        crate::commands::model_selection_options("commandcode", Some("low"), true, false, None),
+        crate::commands::model_selection_options("grok", "grok-4.6", Some("low"), false, false, None),
         Some(json!({"reasoningEffort":"low"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("grok", "grok-4.6", Some("none"), false, false, None),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("opencode", "openai/gpt-5", Some("xhigh"), true, false, None),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("commandcode", "deepseek/deepseek-v4.1-flash", Some("low"), true, false, None),
+        None
     );
 }
 
@@ -1902,6 +1906,7 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
     assert_eq!(
         crate::commands::model_selection_options(
             "cursor",
+            "zz-model",
             Some("high"),
             true,
             false,
@@ -1912,6 +1917,7 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
     assert_eq!(
         crate::commands::model_selection_options(
             "cursor",
+            "zz-model",
             Some("low"),
             true,
             false,
@@ -1932,6 +1938,7 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
     assert_eq!(
         crate::commands::model_selection_options(
             "cursor",
+            "zz-model",
             Some("low"),
             true,
             false,
@@ -1942,6 +1949,7 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
     assert_eq!(
         crate::commands::model_selection_options(
             "cursor",
+            "zz-model",
             Some("low"),
             false,
             false,
@@ -1954,6 +1962,7 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
     assert_eq!(
         crate::commands::model_selection_options(
             "cursor",
+            "zz-model",
             Some("low"),
             false,
             true,
@@ -1966,6 +1975,7 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
     assert_eq!(
         crate::commands::model_selection_options(
             "cursor",
+            "zz-model",
             Some("xhigh"),
             true,
             false,
@@ -1995,7 +2005,7 @@ fn runtime_option_descriptors_override_legacy_effort_rows() {
             ]
         }]
     });
-    let levels = crate::model_traits::descriptor_effort_levels("opencode", &descriptor)
+    let levels = crate::model_traits::descriptor_effort_levels("opencode", "openai/gpt-5", &descriptor)
         .expect("runtime option descriptor should produce a ladder");
     assert_eq!(
         levels.iter().map(|level| level.value.as_str()).collect::<Vec<_>>(),
@@ -2013,6 +2023,7 @@ fn runtime_option_descriptors_override_legacy_effort_rows() {
     assert_eq!(
         crate::commands::model_selection_options(
             "opencode",
+            "openai/gpt-5",
             Some("balanced"),
             false,
             false,
@@ -3353,4 +3364,281 @@ fn default_account_menu_filters_disabled_providers() {
     assert!(rt.presented("default-account-menu").is_some());
     assert!(rt.presented("default-account-option-commandcode").is_some());
     assert!(rt.presented("default-account-option-codex").is_none());
+}
+
+
+#[test]
+fn static_model_capabilities_cover_builtin_and_future_family_fallbacks() {
+    let codex = crate::model_metadata::static_model_capabilities("codex", "gpt-6-sol");
+    assert_eq!(
+        codex.efforts.iter().map(|level| (level.value, level.is_default)).collect::<Vec<_>>(),
+        vec![
+            ("low", false),
+            ("medium", true),
+            ("high", false),
+            ("xhigh", false),
+            ("max", false),
+            ("ultra", false),
+        ]
+    );
+    assert!(codex.supports_fast_mode);
+
+    let future_opus = crate::model_metadata::static_model_capabilities("claudeAgent", "claude-opus-6");
+    assert_eq!(
+        future_opus.efforts.iter().map(|level| level.value).collect::<Vec<_>>(),
+        vec!["low", "medium", "high", "xhigh", "max", "ultracode"]
+    );
+    assert!(future_opus.supports_fast_mode);
+    assert_eq!(future_opus.auto_compact_window_options.len(), 4);
+    assert_eq!(future_opus.context_window_tokens, Some(1_000_000));
+    assert_eq!(
+        future_opus.efforts.iter().find(|level| level.value == "ultracode").and_then(|level| level.description),
+        Some("xhigh + workflows")
+    );
+    let opus48 = crate::model_metadata::static_model_capabilities("claudeAgent", "claude-opus-4-8");
+    assert!(opus48.prompt_injected_efforts.contains(&"ultrathink"));
+
+    let haiku = crate::model_metadata::static_model_capabilities("claudeAgent", "claude-haiku-4-5");
+    assert!(haiku.efforts.is_empty());
+    assert!(haiku.supports_thinking_toggle);
+    assert_eq!(haiku.context_window_tokens, Some(200_000));
+    assert!(!haiku.supports_fast_mode);
+
+    let grok47 = crate::model_metadata::static_model_capabilities("grok", "grok-4.7-code-fast");
+    assert_eq!(
+        grok47.efforts.iter().map(|level| level.value).collect::<Vec<_>>(),
+        vec!["low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(
+        grok47.efforts.iter().find(|level| level.value == "xhigh").and_then(|level| level.description),
+        Some("Highest effort and reasoning level")
+    );
+    let grok_build = crate::model_metadata::static_model_capabilities("grok", "grok-build-next");
+    assert_eq!(
+        grok_build.efforts.iter().map(|level| (level.value, level.is_default)).collect::<Vec<_>>(),
+        vec![("none", false), ("low", true), ("medium", false), ("high", false)]
+    );
+
+    let cursor_composer = crate::model_metadata::static_model_capabilities("cursor", "composer-2.5");
+    assert!(cursor_composer.efforts.is_empty());
+    assert!(cursor_composer.supports_fast_mode);
+}
+
+#[test]
+fn static_model_capabilities_drive_fallback_ladders_fast_mode_and_transport() {
+    let levels = crate::model_traits::effort_levels_for_model("codex", "gpt-5.5", None);
+    assert_eq!(
+        levels.iter().map(|level| (level.value.as_str(), level.is_default)).collect::<Vec<_>>(),
+        vec![("low", false), ("medium", true), ("high", false), ("xhigh", false)]
+    );
+    assert!(crate::model_traits::supports_fast_mode("codex", "gpt-5.5", None));
+    assert!(!crate::model_traits::supports_fast_mode("claudeAgent", "claude-fable-5", None));
+    assert!(crate::model_traits::supports_fast_mode("claudeAgent", "claude-fable-5-2", None));
+    assert!(!crate::model_traits::supports_fast_mode("grok", "grok-4.6", None));
+
+    assert_eq!(
+        crate::commands::model_selection_options("codex", "gpt-5.5", Some("medium"), false, false, None),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("codex", "gpt-5.5", Some("xhigh"), false, false, None),
+        Some(json!({"reasoningEffort":"xhigh"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("claudeAgent", "claude-opus-4-8", Some("ultrathink"), false, false, None),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("claudeAgent", "claude-opus-4-8", Some("ultracode"), false, false, None),
+        Some(json!({"effort":"ultracode"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("cursor", "gpt-5.5", None, false, false, None),
+        Some(json!({"reasoningEffort":"medium","fastMode":false}))
+    );
+
+    let no_default = json!({"supportedReasoningEfforts":[{"value":"low","label":"Low"},{"value":"high","label":"High"}]});
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            "zz-no-default",
+            None,
+            false,
+            false,
+            Some(&no_default),
+        ),
+        None
+    );
+}
+
+#[test]
+fn runtime_empty_ladders_and_defaults_merge_with_static_capabilities_upstream() {
+    let empty_runtime = json!({"supportedReasoningEfforts":[]});
+    let cursor_levels = crate::model_traits::effort_levels_for_model(
+        "cursor",
+        "gpt-5.5",
+        Some(&empty_runtime),
+    );
+    assert_eq!(
+        cursor_levels.iter().map(|level| level.value.as_str()).collect::<Vec<_>>(),
+        vec!["none", "low", "medium", "high", "xhigh"]
+    );
+    let claude_levels = crate::model_traits::effort_levels_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&empty_runtime),
+    );
+    assert!(claude_levels.is_empty());
+    let empty_rich = json!({"optionDescriptors":[]});
+    assert!(crate::model_traits::effort_levels_for_model(
+        "cursor",
+        "gpt-5.5",
+        Some(&empty_rich),
+    ).is_empty());
+
+    let no_default_runtime = json!({
+        "supportedReasoningEfforts":[
+            {"value":"low","label":"Low"},
+            {"value":"high","label":"High"}
+        ]
+    });
+    let levels = crate::model_traits::effort_levels_for_model(
+        "codex",
+        "gpt-5.4",
+        Some(&no_default_runtime),
+    );
+    assert_eq!(crate::model_traits::default_effort_index(&levels), 1);
+
+    let no_fast_runtime = json!({"supportedReasoningEfforts":[{"value":"high","label":"High"}]});
+    assert!(!crate::model_traits::supports_fast_mode("cursor", "gpt-5.5", Some(&no_fast_runtime)));
+    assert!(crate::model_traits::supports_fast_mode(
+        "claudeAgent",
+        "claude-fable-5-2",
+        Some(&json!({"supportedReasoningEfforts":[{"value":"high","label":"High"}]})),
+    ));
+
+    let prompt_runtime = json!({
+        "supportedReasoningEfforts":[
+            {"value":"max","label":"Max"},
+            {"value":"ultrathink","label":"Ultrathink"},
+            {"value":"ultracode","label":"Ultracode"}
+        ]
+    });
+    let prompt_levels = crate::model_traits::effort_levels_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&prompt_runtime),
+    );
+    assert_eq!(
+        prompt_levels.iter().find(|level| level.value == "ultrathink").map(|level| level.control),
+        Some(crate::model_metadata::StaticEffortControl::PromptPrefix)
+    );
+    assert_eq!(
+        prompt_levels.iter().find(|level| level.value == "ultracode").and_then(|level| level.api_effort_value.as_deref()),
+        Some("xhigh")
+    );
+
+    let rich_without_default = json!({
+        "optionDescriptors":[{
+            "id":"reasoningEffort",
+            "type":"select",
+            "options":[{"id":"low","label":"Low"},{"id":"high","label":"High"}]
+        }],
+        "defaultReasoningEffort":"high"
+    });
+    let rich_levels = crate::model_traits::effort_levels_for_model(
+        "cursor",
+        "gpt-5.5",
+        Some(&rich_without_default),
+    );
+    assert!(!rich_levels.iter().any(|level| level.is_default));
+    assert_eq!(crate::model_traits::default_effort_index(&rich_levels), 0);
+
+    let claude_rich_without_default = json!({
+        "optionDescriptors":[{
+            "id":"effort",
+            "type":"select",
+            "options":[{"id":"low","label":"Low"},{"id":"high","label":"High"}]
+        }],
+        "defaultReasoningEffort":"high",
+        "supportedReasoningEfforts":[{"value":"low"},{"value":"high"}]
+    });
+    let claude_rich_levels = crate::model_traits::effort_levels_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&claude_rich_without_default),
+    );
+    assert!(claude_rich_levels.iter().any(|level| level.value == "high" && level.is_default));
+
+    let claude_rich_without_legacy_field = json!({
+        "optionDescriptors":[{
+            "id":"effort",
+            "type":"select",
+            "options":[{"id":"low","label":"Low"},{"id":"high","label":"High"}]
+        }],
+        "defaultReasoningEffort":"high"
+    });
+    let without_legacy_levels = crate::model_traits::effort_levels_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&claude_rich_without_legacy_field),
+    );
+    assert!(!without_legacy_levels.iter().any(|level| level.is_default));
+
+    let claude_rich_empty_legacy = json!({
+        "optionDescriptors":[{
+            "id":"effort",
+            "type":"select",
+            "options":[{"id":"low","label":"Low"},{"id":"high","label":"High"}]
+        }],
+        "supportedReasoningEfforts":[]
+    });
+    let empty_legacy_levels = crate::model_traits::effort_levels_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&claude_rich_empty_legacy),
+    );
+    assert!(!empty_legacy_levels.iter().any(|level| level.is_default));
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "claudeAgent",
+            "claude-opus-4-8",
+            Some("ultrathink"),
+            false,
+            false,
+            Some(&prompt_runtime),
+        ),
+        None
+    );
+
+    let descriptor_prompt_runtime = json!({
+        "optionDescriptors":[{
+            "id":"effort",
+            "type":"select",
+            "promptInjectedValues":["deepthink"],
+            "options":[
+                {"id":"high","label":"High"},
+                {"id":"deepthink","label":"Deep Think","description":"Prompt-only deep mode"}
+            ]
+        }]
+    });
+    let levels = crate::model_traits::effort_levels_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&descriptor_prompt_runtime),
+    );
+    let deepthink = levels.iter().find(|level| level.value == "deepthink").expect("deepthink level");
+    assert_eq!(deepthink.control, crate::model_metadata::StaticEffortControl::PromptPrefix);
+    assert_eq!(deepthink.description.as_deref(), Some("Prompt-only deep mode"));
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "claudeAgent",
+            "claude-opus-4-8",
+            Some("deepthink"),
+            false,
+            false,
+            Some(&descriptor_prompt_runtime),
+        ),
+        None
+    );
 }
