@@ -4603,3 +4603,120 @@ fn opencode_agent_trait_defaults_commits_and_transports_upstream_values() {
     assert!(crate::model_options::current_model_options(&s).is_none());
     assert_eq!(crate::picker::selected_agent_value(&s).as_deref(), Some("build"));
 }
+
+
+fn fast_mode_activity(kind: &str, payload: serde_json::Value) -> serde_json::Value {
+    json!({"kind": kind, "payload": payload})
+}
+
+#[test]
+fn fast_mode_notice_derivation_matches_upstream_activity_rules() {
+    assert_eq!(crate::state::fast_mode_notice_from_activities(&[]), None);
+    assert_eq!(
+        crate::state::fast_mode_notice_from_activities(&[fast_mode_activity(
+            "fast-mode.state",
+            json!({"state":"on"}),
+        )]),
+        None
+    );
+    for reason in ["sdk_opt_in_required", "preference", "pending"] {
+        assert_eq!(
+            crate::state::fast_mode_notice_from_activities(&[fast_mode_activity(
+                "fast-mode.state",
+                json!({"state":"off","disabledReason":reason}),
+            )]),
+            None
+        );
+    }
+
+    let blocked = crate::state::fast_mode_notice_from_activities(&[fast_mode_activity(
+        "fast-mode.state",
+        json!({"state":"off","disabledReason":"free"}),
+    )])
+    .expect("blocked notice");
+    assert_eq!(blocked.kind, "blocked");
+    assert_eq!(blocked.label, "Fast unavailable");
+    assert_eq!(
+        blocked.detail,
+        "Fast mode is not active: this Claude plan does not include it. Requests run at standard speed."
+    );
+
+    let cooldown = crate::state::fast_mode_notice_from_activities(&[
+        fast_mode_activity("fast-mode.state", json!({"state":"off","disabledReason":"free"})),
+        fast_mode_activity("fast-mode.state", json!({"state":"cooldown"})),
+    ])
+    .expect("cooldown notice");
+    assert_eq!(cooldown.kind, "cooldown");
+    assert_eq!(cooldown.label, "Fast paused");
+    assert_eq!(
+        cooldown.detail,
+        "Fast mode is paused after a rate limit. Requests run at standard speed for now."
+    );
+
+    assert_eq!(
+        crate::state::fast_mode_notice_from_activities(&[
+            fast_mode_activity("fast-mode.state", json!({"state":"off","disabledReason":"free"})),
+            fast_mode_activity("provider.handoff", json!({})),
+        ]),
+        None
+    );
+    assert!(
+        crate::state::fast_mode_notice_from_activities(&[
+            fast_mode_activity("fast-mode.state", json!({"state":"off","disabledReason":"free"})),
+            fast_mode_activity("provider.handoff.failed", json!({})),
+        ])
+        .is_some()
+    );
+}
+
+#[test]
+fn fast_mode_notice_is_claude_only_and_requires_requested_supported_fast_mode() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![
+        crate::state::ModelOption {
+            provider: "claudeAgent".into(),
+            slug: "claude-opus-5".into(),
+            name: "Claude Opus 5".into(),
+        },
+        crate::state::ModelOption {
+            provider: "codex".into(),
+            slug: "gpt-5.3-codex".into(),
+            name: "GPT-5.3 Codex".into(),
+        },
+    ];
+    s.fast_mode_notice = Some(crate::state::FastModeNotice {
+        kind: "blocked".into(),
+        label: "Fast unavailable".into(),
+        detail: "detail".into(),
+    });
+    s.fast_mode_notice_thread_id = "thread-1".into();
+    s.selected_thread = Some("thread-1".into());
+
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "claudeAgent",
+        "claudeAgent",
+        "claude-opus-5",
+        "Claude Opus 5",
+    );
+    assert!(crate::picker::composer_fast_mode_notice(&s).is_none());
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("fastMode".into(), Some(json!(true)))],
+    ));
+    let notice = crate::picker::composer_fast_mode_notice(&s).expect("claude notice");
+    assert_eq!(notice.label, "Fast unavailable");
+
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("fastMode".into(), Some(json!(true)))],
+    ));
+    assert!(crate::picker::composer_fast_mode_notice(&s).is_none());
+}

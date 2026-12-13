@@ -40,6 +40,7 @@ struct ParkedClaude {
     reader: BufReader<ChildStdout>,
     session_id: Option<String>,
     launch_key: String,
+    fast_mode_signature: Option<String>,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -1229,6 +1230,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                         reader,
                         session_id: stored_session,
                         launch_key,
+                        fast_mode_signature: None,
                     },
                 );
                 crate::parked_lru::register(thread_id, "claude");
@@ -1289,6 +1291,39 @@ pub(crate) fn write_turn_completed_activity(
         summary,
         &Value::Object(payload),
     );
+}
+
+
+fn append_fast_mode_state_activity(thread_id: &str, turn_id: &str, payload: &Value) {
+    if let Ok(conn) = open_state_rw() {
+        let _ = append_activity(
+            &conn,
+            thread_id,
+            turn_id,
+            "info",
+            "fast-mode.state",
+            "Fast mode state reported",
+            payload,
+        );
+    }
+}
+
+fn fast_mode_state_report(message: &Value) -> Option<(String, Value)> {
+    let state = message.get("fast_mode_state").and_then(Value::as_str)?;
+    if !matches!(state, "on" | "off" | "cooldown") {
+        return None;
+    }
+    let reason = message
+        .get("fast_mode_disabled_reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.trim().is_empty());
+    let signature = format!("{}:{}", state, reason.unwrap_or(""));
+    let mut payload = serde_json::Map::new();
+    payload.insert("state".into(), json!(state));
+    if let Some(reason) = reason {
+        payload.insert("disabledReason".into(), json!(reason));
+    }
+    Some((signature, Value::Object(payload)))
 }
 
 fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<(), WsErr> {
@@ -1362,6 +1397,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
     let parked = take_parked(thread_id, &launch_key);
     let fresh = parked.is_none();
+    let mut last_fast_mode_signature = parked
+        .as_ref()
+        .and_then(|parked| parked.fast_mode_signature.clone());
     let mut monitor_cursor = crate::claude_monitor::MonitorCursor::default();
     let turn_started_at = {
         let now = std::time::SystemTime::now()
@@ -1507,6 +1545,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 "system" => {
                     let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
                     if subtype == "init" {
+                        // A fresh CLI process establishes the fast-mode baseline;
+                        // upstream resets the dedupe signature here even when init
+                        // carries no fast-mode fields.
+                        last_fast_mode_signature = None;
+                        if let Some((signature, payload)) = fast_mode_state_report(&v) {
+                            last_fast_mode_signature = Some(signature);
+                            append_fast_mode_state_activity(thread_id, &turn_id, &payload);
+                        }
                         if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                             session_id = Some(sid.to_string());
                             let _ = set_session(
@@ -1877,6 +1923,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         "totalCostUsd": v.get("total_cost_usd").cloned().unwrap_or(Value::Null),
                         "usage": v.get("usage").cloned().unwrap_or(Value::Null),
                     }));
+                    // Results carry the fast mode state that actually served the
+                    // request. Claude can refuse a requested speed, so publish
+                    // each changed state/reason pair for the composer notice.
+                    if let Some((signature, payload)) = fast_mode_state_report(&v) {
+                        if last_fast_mode_signature.as_deref() != Some(signature.as_str()) {
+                            last_fast_mode_signature = Some(signature);
+                            append_fast_mode_state_activity(thread_id, &turn_id, &payload);
+                        }
+                    }
                     if subtype == "success" {
                         break Ok("completed".to_string());
                     }
@@ -1938,6 +1993,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         reader,
                         session_id: session_id.clone(),
                         launch_key,
+                        fast_mode_signature: last_fast_mode_signature.clone(),
                     },
                 );
                 crate::parked_lru::register(thread_id, "claude");
@@ -2311,4 +2367,30 @@ for line in sys.stdin:
         }
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn fast_mode_state_report_normalizes_result_payload() {
+        let (signature, payload) = super::fast_mode_state_report(&serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "fast_mode_state": "off",
+            "fast_mode_disabled_reason": "free",
+        }))
+        .expect("fast-mode report");
+        assert_eq!(signature, "off:free");
+        assert_eq!(payload["state"], serde_json::json!("off"));
+        assert_eq!(payload["disabledReason"], serde_json::json!("free"));
+
+        let (signature, payload) = super::fast_mode_state_report(&serde_json::json!({
+            "fast_mode_state": "cooldown",
+        }))
+        .expect("cooldown report");
+        assert_eq!(signature, "cooldown:");
+        assert!(payload.get("disabledReason").is_none());
+        assert!(super::fast_mode_state_report(&serde_json::json!({
+            "fast_mode_state": "unexpected",
+        }))
+        .is_none());
+    }
+
 }

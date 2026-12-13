@@ -249,9 +249,15 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                     })
                     .unwrap_or(false)
             {
+                let notice = crate::picker::composer_fast_mode_notice(s);
+                let (fast_color, fast_icon) = if notice.is_some() {
+                    (t.muted_foreground.alpha(0.7), crate::picker::ICON_ZAP)
+                } else {
+                    (t.foreground, crate::picker::ICON_ZAP_FILLED)
+                };
                 el().key("model-chip-fast-icon")
                     .center()
-                    .child(rune::icon(crate::picker::ICON_ZAP, 12.0).color(t.accent_orange))
+                    .child(rune::icon(fast_icon, 14.0).color(fast_color))
                     .into()
             } else {
                 el().key("model-chip-fast-none").w(0.0).into()

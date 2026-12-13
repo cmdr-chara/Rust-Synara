@@ -30,7 +30,13 @@ static ICON_PLUS: &rune::Icon = &rune::Icon {
 pub(crate) static ICON_ZAP: &rune::Icon = &rune::Icon {
     name: "zap",
     view: 24.0,
-    body: r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" />"##,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M19.7978 8.75H13.75C13.4739 8.75 13.25 8.52614 13.25 8.25V2.3557C13.25 1.86505 12.6169 1.66792 12.3384 2.07183L3.7906 14.4661C3.56185 14.7978 3.79928 15.25 4.2022 15.25H10.25C10.5261 15.25 10.75 15.4739 10.75 15.75V21.6443C10.75 22.135 11.383 22.3321 11.6616 21.9282L20.2094 9.53387C20.4382 9.20218 20.2007 8.75 19.7978 8.75Z" />"##,
+};
+
+pub(crate) static ICON_ZAP_FILLED: &rune::Icon = &rune::Icon {
+    name: "zap-filled",
+    view: 24.0,
+    body: r##"<path fill="currentColor" d="M13.9992 2.35561C13.9992 1.12899 12.4165 0.636187 11.7202 1.64595L3.17236 14.0403C2.60048 14.8695 3.19407 15.9999 4.20137 15.9999H9.99917V21.6442C9.99917 22.8708 11.5818 23.3637 12.2782 22.3539L20.826 9.95958C21.3979 9.13036 20.8043 7.99992 19.797 7.99992H13.9992V2.35561Z" />"##,
 };
 
 static ICON_CHECK: &rune::Icon = &rune::Icon {
@@ -961,6 +967,19 @@ fn trait_row(
     })
 }
 
+pub(crate) fn composer_fast_mode_notice(s: &ShellState) -> Option<crate::state::FastModeNotice> {
+    let is_claude = crate::selected_model_runtime_context(s)
+        .is_some_and(|(provider, _, _, _)| provider == "claudeAgent");
+    if !is_claude
+        || !current_supports_fast_control(s)
+        || !crate::model_options::effective_fast_mode_enabled(s)
+        || s.selected_thread.as_deref() != Some(s.fast_mode_notice_thread_id.as_str())
+    {
+        return None;
+    }
+    s.fast_mode_notice.clone()
+}
+
 fn trait_rows(s: &ShellState, t: &Synara) -> El {
     let mut rows = col().key("picker-trait-rows").w_full().px(4.0).pb(4.0).gap(1.0);
     if current_supports_thinking_control(s) {
@@ -1030,12 +1049,16 @@ fn trait_rows(s: &ShellState, t: &Synara) -> El {
         };
         rows = rows.child(trait_row(s, t, "speed", "Speed", value_label.to_string(), false));
     } else if !uses_slider && current_supports_fast_control(s) {
+        let notice = composer_fast_mode_notice(s);
         let value_label = if crate::model_options::effective_fast_mode_enabled(s) {
-            "Fast"
+            notice
+                .as_ref()
+                .map(|notice| notice.label.clone())
+                .unwrap_or_else(|| "Fast".to_string())
         } else {
-            "Standard"
+            "Standard".to_string()
         };
-        rows = rows.child(trait_row(s, t, "speed", "Speed", value_label.to_string(), false));
+        rows = rows.child(trait_row(s, t, "speed", "Speed", value_label, false));
     }
     if has_agent_trait_control(s) {
         let selected = selected_agent_value(s).unwrap_or_else(|| "build".to_string());
@@ -1412,10 +1435,12 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
     let ultrafast_enabled = crate::model_options::current_ultrafast_enabled(s);
     let speed_enabled = fast_enabled || ultrafast_enabled;
     let can_reset = (!prompt_controlled && active != default_index) || speed_enabled;
-    let speed_color = if speed_enabled {
+    let fast_mode_notice = composer_fast_mode_notice(s);
+    let speed_serving = speed_enabled && fast_mode_notice.is_none();
+    let speed_color = if speed_serving {
         t.accent_orange
     } else {
-        t.muted_foreground.alpha(0.75)
+        t.muted_foreground
     };
     let speed_glyph: El = if ultrafast_enabled {
         el().key("effort-ultrafast-glyph")
@@ -1432,7 +1457,8 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
             )
             .into()
     } else {
-        rune::icon(ICON_ZAP, 14.0).color(speed_color).into()
+        let icon = if speed_serving { ICON_ZAP_FILLED } else { ICON_ZAP };
+        rune::icon(icon, 14.0).color(speed_color).into()
     };
     let fast_control = if supports_ultrafast {
         crate::motion::interactive_button(
@@ -1468,9 +1494,13 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
             el().key("effort-fast-mode")
                 .role("button")
                 .label(if fast_enabled {
-                    "Disable fast mode"
+                    if let Some(notice) = &fast_mode_notice {
+                        format!("Fast mode: {}", notice.label)
+                    } else {
+                        "Disable fast mode".to_string()
+                    }
                 } else {
-                    "Enable fast mode"
+                    "Enable fast mode".to_string()
                 })
                 .size(24.0, 24.0)
                 .radius(8.0)
@@ -1637,7 +1667,24 @@ fn composer_trait_footer(s: &ShellState, t: &Synara) -> El {
     if uses_slider {
         footer = footer.child(effort_footer(s, t));
     }
-    footer.child(trait_rows(s, t))
+    footer = footer.child(trait_rows(s, t));
+    if let Some(notice) = composer_fast_mode_notice(s) {
+        footer = footer.child(
+            el().key("fast-mode-notice")
+                .w_full()
+                .px(12.0)
+                .pt(4.0)
+                .pb(6.0)
+                .child(
+                    text(notice.detail)
+                        .font(TextStyle::new(12.0, 400.0).lh(16.5))
+                        .color(t.muted_foreground)
+                        .w(PICKER_W - 24.0)
+                        .wrap(),
+                ),
+        );
+    }
+    footer
 }
 
 

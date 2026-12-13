@@ -1686,6 +1686,8 @@ mod state {
         pub sidechat_creating: bool,
         pub messages: Vec<MessageRow>,
         pub tools: Vec<ToolRow>,
+        pub fast_mode_notice: Option<FastModeNotice>,
+        pub fast_mode_notice_thread_id: String,
         pub expanded_turns: std::collections::HashSet<String>,
     pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
@@ -1923,6 +1925,13 @@ mod state {
         pub name: String,
         pub display_name: String,
         pub description: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct FastModeNotice {
+        pub kind: String,
+        pub label: String,
+        pub detail: String,
     }
 
     pub struct ThreadRowLite {
@@ -2319,6 +2328,8 @@ mod state {
                 sidechat_creating: false,
                 messages: Vec::new(),
             tools: Vec::new(),
+                fast_mode_notice: None,
+                fast_mode_notice_thread_id: String::new(),
             expanded_turns: std::collections::HashSet::new(),
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
@@ -2409,6 +2420,51 @@ mod state {
         }
     }
 
+    fn fast_mode_notice_from_activity(activity: &Value) -> Option<FastModeNotice> {
+        let payload = activity.get("payload")?;
+        let state = payload.get("state").and_then(Value::as_str)?;
+        if state == "cooldown" {
+            return Some(FastModeNotice {
+                kind: "cooldown".into(),
+                label: "Fast paused".into(),
+                detail: "Fast mode is paused after a rate limit. Requests run at standard speed for now.".into(),
+            });
+        }
+        if state != "off" {
+            return None;
+        }
+        let reason = payload.get("disabledReason").and_then(Value::as_str);
+        if reason.is_none_or(|reason| matches!(reason, "sdk_opt_in_required" | "preference" | "pending")) {
+            return None;
+        }
+        let detail = match reason.unwrap_or("") {
+            "extra_usage_disabled" => "Fast mode is not active: usage credits are turned off for this Claude account. Requests run at standard speed.",
+            "free" => "Fast mode is not active: this Claude plan does not include it. Requests run at standard speed.",
+            "not_first_party" => "Fast mode is not active: it needs a first-party Anthropic account. Requests run at standard speed.",
+            "disabled_by_env" => "Fast mode is not active: it is disabled in this environment. Requests run at standard speed.",
+            "model_not_allowed" => "Fast mode is not active: this model does not support it. Requests run at standard speed.",
+            "network_error" => "Fast mode is not active: Claude could not check its availability. Requests run at standard speed.",
+            _ => "Fast mode is not active: Claude reported it as unavailable. Requests run at standard speed.",
+        };
+        Some(FastModeNotice {
+            kind: "blocked".into(),
+            label: "Fast unavailable".into(),
+            detail: detail.into(),
+        })
+    }
+
+    pub(crate) fn fast_mode_notice_from_activities(activities: &[Value]) -> Option<FastModeNotice> {
+        for activity in activities.iter().rev() {
+            if activity.get("kind").and_then(Value::as_str) == Some("provider.handoff") {
+                return None;
+            }
+            if activity.get("kind").and_then(Value::as_str) == Some("fast-mode.state") {
+                return fast_mode_notice_from_activity(activity);
+            }
+        }
+        None
+    }
+
     pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         let Some(messages) = detail
             .get("thread")
@@ -2417,6 +2473,18 @@ mod state {
         else {
             return;
         };
+        s.fast_mode_notice_thread_id = detail
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        s.fast_mode_notice = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+            .map(|activities| fast_mode_notice_from_activities(activities))
+            .unwrap_or(None);
         let mut rows: Vec<(String, MessageRow)> = messages
             .iter()
             .filter_map(|m| {
