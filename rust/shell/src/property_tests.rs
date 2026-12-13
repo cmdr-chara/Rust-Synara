@@ -1724,3 +1724,134 @@ fn plugin_library_project_default_provider_fallback() {
     s.threads[0].model_selection = serde_json::json!({});
     assert_eq!(crate::plugin_library_preferred_provider(&s), "droid");
 }
+
+#[test]
+fn provider_account_options_match_upstream_derivation_and_disablement() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id": "work", "label": "Work"}],
+                "selectedAccountId": "work"
+            }
+        },
+        "providerInstances": {
+            "claude_work": {"driver": "claudeAgent", "displayName": "Work", "enabled": true},
+            "claude_off": {"driver": "claudeAgent", "displayName": "Off", "enabled": false},
+            "codex_team": {"driver": "codex", "displayName": "Team", "enabled": true}
+        }
+    });
+    let options = crate::derive_provider_account_options(&settings, &[]);
+    let codex = options
+        .iter()
+        .filter(|option| option.provider == "codex")
+        .collect::<Vec<_>>();
+    assert!(codex.iter().any(|option| option.instance_id == "codex" && option.is_default));
+    assert!(codex.iter().any(|option| option.instance_id == "codex_work" && option.label == "Work"));
+    assert!(codex.iter().any(|option| option.instance_id == "codex_team" && option.label == "Team"));
+    let claude_off = options
+        .iter()
+        .find(|option| option.instance_id == "claude_off")
+        .expect("explicit Claude account");
+    assert!(!claude_off.enabled);
+
+    let disabled = vec!["claudeAgent".to_string()];
+    let options = crate::derive_provider_account_options(&settings, &disabled);
+    assert!(options
+        .iter()
+        .filter(|option| option.provider == "claudeAgent")
+        .all(|option| !option.enabled));
+    assert!(options
+        .iter()
+        .filter(|option| option.provider == "codex")
+        .all(|option| option.enabled));
+}
+
+#[test]
+fn new_chat_default_resolution_matches_upstream_account_rules() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id": "work", "label": "Work"}],
+                "selectedAccountId": "work"
+            }
+        },
+        "providerInstances": {
+            "claude_work": {"driver": "claudeAgent", "displayName": "Work", "enabled": true},
+            "claude_off": {"driver": "claudeAgent", "displayName": "Off", "enabled": false}
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.default_provider = "claudeAgent".into();
+    s.default_provider_instance_id = "claude_work".into();
+    assert_eq!(crate::resolve_new_chat_default_instance_id(&s).as_deref(), Some("claude_work"));
+    let selected = crate::selected_new_chat_account(&s).expect("selected Claude work account");
+    assert_eq!(selected.instance_id, "claude_work");
+
+    s.default_provider_instance_id = "claude_off".into();
+    assert_eq!(crate::resolve_new_chat_default_instance_id(&s), None);
+    assert!(crate::selected_new_chat_account(&s).is_none());
+
+    s.default_provider_instance_id.clear();
+    let selected = crate::selected_new_chat_account(&s).expect("provider default account");
+    assert_eq!(selected.instance_id, "claudeAgent");
+
+    s.default_provider = "codex".into();
+    s.codex_selected_account_id = "work".into();
+    assert_eq!(crate::resolve_new_chat_default_instance_id(&s).as_deref(), Some("codex_work"));
+    assert_eq!(crate::model_selection_instance_id_for_provider(&s, "codex"), "codex_work");
+    assert_eq!(crate::model_selection_instance_id_for_provider(&s, "claudeAgent"), "claudeAgent");
+
+    assert_eq!(crate::resolve_selected_codex_account_id(&settings), "work");
+    let invalid_selection = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id": "work", "label": "Work"}],
+                "selectedAccountId": "missing"
+            }
+        }
+    });
+    assert_eq!(crate::resolve_selected_codex_account_id(&invalid_selection), "default");
+
+    let disabled = vec!["codex".to_string()];
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &disabled);
+    assert_eq!(crate::resolve_new_chat_default_instance_id(&s), None);
+    assert!(crate::selected_new_chat_account(&s).is_none());
+}
+
+#[test]
+fn new_chat_default_settings_persist_upstream_keys_without_clobbering() {
+    let mut object = serde_json::Map::new();
+    object.insert("uiDensity".into(), json!("compact"));
+    object.insert("defaultProvider".into(), json!("claudeAgent"));
+    object.insert("defaultProviderInstanceId".into(), json!(" claude_work "));
+    assert_eq!(
+        crate::read_new_chat_default_from_object(&object),
+        ("claudeAgent".to_string(), "claude_work".to_string())
+    );
+
+    crate::insert_new_chat_default_into_object(&mut object, "codex", "");
+    assert_eq!(object.get("defaultProvider").and_then(serde_json::Value::as_str), Some("codex"));
+    assert_eq!(object.get("defaultProviderInstanceId").and_then(serde_json::Value::as_str), Some(""));
+    assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+}
+
+#[test]
+fn default_account_menu_filters_disabled_providers() {
+    let disabled = vec!["codex".to_string()];
+    let mut s = crate::state::ShellState::default();
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "settings".into();
+    s.settings_section = "general".into();
+    s.disabled_providers = disabled.clone();
+    s.provider_account_options = crate::derive_provider_account_options(&json!({}), &disabled);
+    s.default_account_menu_open = true;
+    let mut rt = rune::Runtime::new(s, crate::view, (1400.0, 900.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert!(rt.presented("default-account-select").is_some());
+    assert!(rt.presented("default-account-menu").is_some());
+    assert!(rt.presented("default-account-option-commandcode").is_some());
+    assert!(rt.presented("default-account-option-codex").is_none());
+}

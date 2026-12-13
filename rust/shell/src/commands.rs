@@ -2040,7 +2040,8 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                     s.model_slug = slug.clone();
                     s.model_name = name;
                 }
-                json!({"provider": provider.clone(), "instanceId": provider, "model": slug})
+                let instance_id = crate::model_selection_instance_id_for_provider(s, &provider);
+                json!({"provider": provider.clone(), "instanceId": instance_id, "model": slug})
             }
             _ if s.models.is_empty() => json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
             _ => json!({"provider": "", "model": ""}),

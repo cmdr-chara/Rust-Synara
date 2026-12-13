@@ -60,6 +60,115 @@ fn materialize_environment(raw: &Value) -> Vec<(String, String)> {
     out
 }
 
+fn stable_slug_hash(value: &str) -> String {
+    let mut hash = 0x811c9dc5u32;
+    for unit in value.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut encoded = Vec::new();
+    let mut value = hash;
+    while value > 0 {
+        encoded.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    if encoded.is_empty() {
+        encoded.push(b'0');
+    }
+    encoded.reverse();
+    let encoded = String::from_utf8(encoded).unwrap_or_else(|_| "0".to_string());
+    format!("{:0>7}", encoded)
+}
+
+fn slug_codex_account_id(account_id: &str) -> String {
+    let mut slug = String::new();
+    let mut last_separator = false;
+    for ch in account_id.trim().chars() {
+        let valid = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+        if valid {
+            slug.push(ch);
+            last_separator = false;
+        } else if !last_separator {
+            slug.push('_');
+            last_separator = true;
+        }
+    }
+    while slug.contains("__") {
+        slug = slug.replace("__", "_");
+    }
+    let slug = slug.trim_matches('_');
+    if slug.is_empty() {
+        "account".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+fn codex_account_instance_id(account_id: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    const PREFIX: &str = "codex_";
+    let normalized = account_id.trim();
+    let slug = slug_codex_account_id(normalized);
+    let raw = format!("{PREFIX}{slug}");
+    if raw.len() <= MAX_CHARS && slug == normalized {
+        return raw;
+    }
+    let hash = stable_slug_hash(normalized);
+    let available = MAX_CHARS - PREFIX.len() - 1 - hash.len();
+    let truncated = slug.chars().take(available).collect::<String>();
+    format!("{PREFIX}{truncated}_{hash}")
+}
+
+fn trimmed_value<'a>(config: &'a Value, key: &str) -> Option<&'a str> {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn trimmed_value_or_empty<'a>(config: &'a Value, key: &str) -> &'a str {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn conflicts_with_derived_codex_account_identity(
+    derived_driver: &str,
+    derived_config: &Value,
+    explicit_driver: &str,
+    explicit: &Value,
+) -> bool {
+    if derived_driver != "codex" || trimmed_value(derived_config, "accountId").is_none() {
+        return false;
+    }
+    if explicit_driver != "codex" {
+        return true;
+    }
+    let explicit_config = explicit.get("config").filter(|config| config.is_object());
+    if let Some(explicit_config) = explicit_config {
+        for key in ["accountId", "homePath", "shadowHomePath"] {
+            let Some(explicit_value) = explicit_config.get(key) else {
+                continue;
+            };
+            let matches = explicit_value
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|value| value == trimmed_value_or_empty(derived_config, key));
+            if !matches {
+                return true;
+            }
+        }
+    }
+    explicit
+        .get("environment")
+        .and_then(Value::as_array)
+        .is_some_and(|environment| !environment.is_empty())
+}
+
 /// Derive instances from the settings document, upstream
 /// `deriveProviderInstances`: unresolved automation entries and unknown
 /// drivers are skipped; `isDefault` holds when the instance id is the driver
@@ -93,6 +202,81 @@ pub(crate) fn derive_instances(settings: &Value) -> Vec<ResolvedInstance> {
             ),
         );
     }
+
+    // Upstream derives legacy Codex accounts into deterministic provider
+    // instances before explicit rows overlay them. Blank account homes stay
+    // blank so isolation does not mistake them for the shared default home.
+    if let Some(codex) = settings
+        .get("providers")
+        .and_then(|providers| providers.get("codex"))
+        .filter(|codex| codex.is_object())
+    {
+        let codex_enabled = codex.get("enabled").and_then(Value::as_bool) != Some(false);
+        let binary_path = codex
+            .get("binaryPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let custom_models = codex
+            .get("customModels")
+            .filter(|models| models.is_array())
+            .cloned()
+            .unwrap_or(json!([]));
+        if let Some(accounts) = codex.get("accounts").and_then(Value::as_array) {
+            for account in accounts {
+                let account_id = account
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if account_id.is_empty() || account_id == "default" {
+                    continue;
+                }
+                let label = account
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(&account_id)
+                    .to_string();
+                let home_path = account
+                    .get("homePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let shadow_home_path = account
+                    .get("shadowHomePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let config = json!({
+                    "binaryPath": binary_path.clone(),
+                    "homePath": home_path,
+                    "shadowHomePath": shadow_home_path,
+                    "accountId": account_id.clone(),
+                    "customModels": custom_models.clone(),
+                });
+                merged.insert(
+                    codex_account_instance_id(&account_id),
+                    (
+                        "codex".to_string(),
+                        codex_enabled,
+                        config.clone(),
+                        json!({
+                            "driver": "codex",
+                            "displayName": label,
+                            "enabled": codex_enabled,
+                            "config": config,
+                        }),
+                    ),
+                );
+            }
+        }
+    }
+
     if let Some(map) = settings.get("providerInstances").and_then(Value::as_object) {
         for (instance_id, raw) in map {
             if is_unresolved_automation_instance_id(instance_id) {
@@ -114,6 +298,17 @@ pub(crate) fn derive_instances(settings: &Value) -> Vec<ResolvedInstance> {
                 .filter(|config| config.is_object())
                 .cloned()
                 .unwrap_or(json!({}));
+            if let Some((derived_driver, _, derived_config, _)) = merged.get(instance_id) {
+                if conflicts_with_derived_codex_account_identity(
+                    derived_driver,
+                    derived_config,
+                    driver,
+                    raw,
+                ) {
+                    merged.remove(instance_id);
+                    continue;
+                }
+            }
             let (config, _derived_enabled, merged_raw) = match merged.get(instance_id) {
                 Some((derived_driver, derived_enabled, derived_config, derived_raw))
                     if derived_driver == driver =>
@@ -398,6 +593,81 @@ mod tests {
         assert!(!resolved.is_default);
         let fallback = resolve_instance(&settings, None, Some("codex")).unwrap();
         assert_eq!(fallback.instance_id, "codex");
+    }
+
+    #[test]
+    fn legacy_codex_accounts_derive_deterministic_instances() {
+        let settings = json!({
+            "providers": {
+                "codex": {
+                    "enabled": true,
+                    "binaryPath": "codex-custom",
+                    "customModels": [{"slug": "legacy-model"}],
+                    "accounts": [
+                        {"id": "work", "label": "Work", "homePath": "", "shadowHomePath": ""},
+                        {"id": "default", "label": "Skipped", "homePath": "", "shadowHomePath": ""}
+                    ]
+                }
+            }
+        });
+        let resolved = resolve_instance(&settings, Some("codex_work"), Some("codex")).unwrap();
+        assert_eq!(resolved.instance_id, "codex_work");
+        assert!(!resolved.is_default);
+        assert_eq!(resolved.config["accountId"], json!("work"));
+        assert_eq!(resolved.config["binaryPath"], json!("codex-custom"));
+        assert_eq!(resolved.config["homePath"], json!(""));
+        assert_eq!(resolved.config["customModels"], json!([{"slug": "legacy-model"}]));
+        assert!(resolve_instance(&settings, Some("codex_default"), Some("codex")).is_none());
+    }
+
+    #[test]
+    fn sparse_explicit_codex_account_rows_merge_without_freezing_launch_config() {
+        let settings = json!({
+            "providers": {
+                "codex": {
+                    "enabled": true,
+                    "binaryPath": "codex-live",
+                    "customModels": [],
+                    "accounts": [{"id": "work", "label": "Work", "homePath": "", "shadowHomePath": ""}]
+                }
+            },
+            "providerInstances": {
+                "codex_work": {"driver": "codex", "config": {"customModels": [{"slug": "override"}]}}
+            }
+        });
+        let resolved = resolve_instance(&settings, Some("codex_work"), Some("codex")).unwrap();
+        assert_eq!(resolved.config["binaryPath"], json!("codex-live"));
+        assert_eq!(resolved.config["accountId"], json!("work"));
+        assert_eq!(resolved.config["customModels"], json!([{"slug": "override"}]));
+    }
+
+    #[test]
+    fn conflicting_explicit_codex_account_identity_fails_closed() {
+        let base = json!({
+            "enabled": true,
+            "binaryPath": "codex",
+            "customModels": [],
+            "accounts": [{"id": "work", "label": "Work", "homePath": "", "shadowHomePath": ""}]
+        });
+        let mismatched_home = json!({
+            "providers": {"codex": base.clone()},
+            "providerInstances": {
+                "codex_work": {"driver": "codex", "config": {"homePath": "C:/other"}}
+            }
+        });
+        assert!(resolve_instance(&mismatched_home, Some("codex_work"), Some("codex")).is_none());
+
+        let added_environment = json!({
+            "providers": {"codex": base},
+            "providerInstances": {
+                "codex_work": {
+                    "driver": "codex",
+                    "config": {"accountId": "work", "homePath": "", "shadowHomePath": ""},
+                    "environment": [{"name": "TOKEN", "value": "x"}]
+                }
+            }
+        });
+        assert!(resolve_instance(&added_environment, Some("codex_work"), Some("codex")).is_none());
     }
 
     #[test]

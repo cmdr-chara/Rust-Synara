@@ -51,10 +51,14 @@ pub(crate) fn apply_server_provider_settings(
     handle: &AppHandle<ShellState>,
 ) -> bool {
     let disabled = disabled_providers_from_settings(settings);
+    let account_options = crate::derive_provider_account_options(settings, &disabled);
+    let codex_selected_account_id = crate::resolve_selected_codex_account_id(settings);
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
         s.disabled_providers = disabled;
+        s.provider_account_options = account_options;
+        s.codex_selected_account_id = codex_selected_account_id;
     });
     changed
 }
@@ -113,19 +117,35 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
         if replace_catalog {
             s.models = options;
         }
-        let current_valid = s
-            .models
-            .iter()
-            .any(|m| m.slug == s.model_slug && crate::provider_enabled(s, &m.provider));
-        if !current_valid {
-            let selected = s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.slug == "deepseek/deepseek-v4.1-flash")
-                .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode" && m.slug.contains("flash")))
-                .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode"))
-                .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).next())
-                .map(|first| (first.slug.clone(), first.name.clone()));
-            if let Some((slug, name)) = selected {
+        let adaptive_default = (!s.model_explicit)
+            .then(|| {
+                s.models
+                    .iter()
+                    .filter(|m| crate::provider_enabled(s, &m.provider))
+                    .find(|m| m.provider == s.default_provider)
+                    .map(|model| (model.slug.clone(), model.name.clone()))
+            })
+            .flatten();
+        if let Some((slug, name)) = adaptive_default {
+            if s.model_slug != slug {
                 s.model_slug = slug;
                 s.model_name = name;
+            }
+        } else {
+            let current_valid = s
+                .models
+                .iter()
+                .any(|m| m.slug == s.model_slug && crate::provider_enabled(s, &m.provider));
+            if !current_valid {
+                let selected = s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.slug == "deepseek/deepseek-v4.1-flash")
+                    .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode" && m.slug.contains("flash")))
+                    .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode"))
+                    .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).next())
+                    .map(|first| (first.slug.clone(), first.name.clone()));
+                if let Some((slug, name)) = selected {
+                    s.model_slug = slug;
+                    s.model_name = name;
+                }
             }
         }
     });

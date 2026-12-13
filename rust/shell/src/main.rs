@@ -287,6 +287,9 @@ fn apply_startup_appearance(s: &mut ShellState) {
     s.terminal_font_size_px = terminal_font_size;
     s.terminal_font_size_input = TextEdit::new(terminal_font_size.to_string());
     s.terminal_font_family_input = TextEdit::new(terminal_font_family);
+    let (default_provider, default_provider_instance_id) = load_new_chat_default();
+    s.default_provider = default_provider;
+    s.default_provider_instance_id = default_provider_instance_id;
 }
 
 fn startup_theme_mode() -> String {
@@ -366,6 +369,9 @@ fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
     }
     if s.appearance_chat_width != 0 {
         labels.push("Chat width");
+    }
+    if s.default_provider != DEFAULT_NEW_CHAT_PROVIDER || !s.default_provider_instance_id.is_empty() {
+        labels.push("Agent and account");
     }
     if crate::terminal_emulator::normalize_terminal_font_size(Some(s.terminal_font_size_px))
         != crate::terminal_emulator::TERMINAL_DEFAULT_FONT_SIZE
@@ -472,6 +478,9 @@ fn apply_default_settings_state(s: &mut ShellState) {
     s.terminal_font_family_input = TextEdit::default();
     s.disabled_providers.clear();
     s.settings_toggles = default_layout_toggles();
+    s.default_provider = DEFAULT_NEW_CHAT_PROVIDER.to_string();
+    s.default_provider_instance_id.clear();
+    s.default_account_menu_open = false;
     s.keybindings_file_error.clear();
     s.settings_restore_confirm = false;
     s.settings_restore_focus_pending = false;
@@ -484,6 +493,7 @@ fn restore_default_settings(s: &mut ShellState) {
     save_theme_mode("system");
     save_appearance_settings(s);
     save_settings_toggles(&s.settings_toggles);
+    save_new_chat_default(DEFAULT_NEW_CHAT_PROVIDER, "");
     if had_disabled_providers {
         save_disabled_providers(&s.disabled_providers);
         crate::commands::send(crate::commands::ShellCommand::ResetProviderEnablement(
@@ -526,6 +536,393 @@ pub(crate) const USER_PROVIDER_KINDS: [&str; 11] = [
     "devin",
     "omp",
 ];
+
+pub(crate) const DEFAULT_NEW_CHAT_PROVIDER: &str = "codex";
+
+pub(crate) fn provider_display_name(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "claudeAgent" => "Claude",
+        "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
+        "grok" => "Grok",
+        "droid" => "Droid",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "commandcode" => "Command Code",
+        "devin" => "Devin",
+        "omp" => "Oh My Pi",
+        _ => "Provider",
+    }
+}
+
+fn upsert_provider_account_option(
+    options: &mut Vec<state::ProviderAccountOption>,
+    option: state::ProviderAccountOption,
+) {
+    if let Some(existing) = options
+        .iter_mut()
+        .find(|existing| existing.instance_id == option.instance_id)
+    {
+        *existing = option;
+    } else {
+        options.push(option);
+    }
+}
+
+fn fallback_provider_instance_label(instance_id: &str) -> String {
+    let mut label = String::new();
+    let mut word_start = true;
+    let mut previous_lower = false;
+    for ch in instance_id.chars() {
+        if ch == '_' || ch == '-' {
+            if !label.is_empty() && !label.ends_with(' ') {
+                label.push(' ');
+            }
+            word_start = true;
+            previous_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && previous_lower && !label.ends_with(' ') {
+            label.push(' ');
+            word_start = true;
+        }
+        if word_start {
+            label.extend(ch.to_uppercase());
+            word_start = false;
+        } else {
+            label.push(ch);
+        }
+        previous_lower = ch.is_lowercase();
+    }
+    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() {
+        instance_id.to_string()
+    } else {
+        label
+    }
+}
+
+fn stable_slug_hash(value: &str) -> String {
+    let mut hash = 0x811c9dc5u32;
+    for unit in value.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut encoded = Vec::new();
+    let mut value = hash;
+    while value > 0 {
+        encoded.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    if encoded.is_empty() {
+        encoded.push(b'0');
+    }
+    encoded.reverse();
+    let encoded = String::from_utf8(encoded).unwrap_or_else(|_| "0".to_string());
+    format!("{:0>7}", encoded)
+}
+
+fn slug_codex_account_id(account_id: &str) -> String {
+    let mut slug = String::new();
+    let mut last_separator = false;
+    for ch in account_id.trim().chars() {
+        let valid = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
+        if valid {
+            slug.push(ch);
+            last_separator = false;
+        } else if !last_separator {
+            slug.push('_');
+            last_separator = true;
+        }
+    }
+    while slug.contains("__") {
+        slug = slug.replace("__", "_");
+    }
+    let slug = slug.trim_matches('_');
+    if slug.is_empty() {
+        "account".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+pub(crate) fn codex_account_instance_id(account_id: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    const PREFIX: &str = "codex_";
+    let normalized = account_id.trim();
+    let slug = slug_codex_account_id(normalized);
+    let raw = format!("{PREFIX}{slug}");
+    if raw.len() <= MAX_CHARS && slug == normalized {
+        return raw;
+    }
+    let hash = stable_slug_hash(normalized);
+    let available = MAX_CHARS - PREFIX.len() - 1 - hash.len();
+    let truncated = slug.chars().take(available).collect::<String>();
+    format!("{PREFIX}{truncated}_{hash}")
+}
+
+pub(crate) fn resolve_selected_codex_account_id(settings: &serde_json::Value) -> String {
+    let selected = settings
+        .get("providers")
+        .and_then(|providers| providers.get("codex"))
+        .and_then(|codex| codex.get("selectedAccountId"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default")
+        .trim();
+    if selected == "default" {
+        return "default".to_string();
+    }
+    let mut seen = std::collections::HashSet::from(["default".to_string()]);
+    if let Some(accounts) = settings
+        .get("providers")
+        .and_then(|providers| providers.get("codex"))
+        .and_then(|codex| codex.get("accounts"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for account in accounts {
+            let Some(id) = account.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let id = id.trim();
+            if id.is_empty() || id.len() > 64 || !seen.insert(id.to_string()) {
+                continue;
+            }
+            if id == selected {
+                return id.to_string();
+            }
+        }
+    }
+    "default".to_string()
+}
+
+/// Upstream `getProviderInstanceOptions`, limited to the user-facing providers
+/// Rune exposes. Default instances are implicit; server `providerInstances` and
+/// Codex accounts layer on top of them.
+pub(crate) fn derive_provider_account_options(
+    settings: &serde_json::Value,
+    disabled_providers: &[String],
+) -> Vec<state::ProviderAccountOption> {
+    let mut options = Vec::new();
+    for provider in USER_PROVIDER_KINDS {
+        let disabled = disabled_providers.iter().any(|entry| entry == provider);
+        upsert_provider_account_option(
+            &mut options,
+            state::ProviderAccountOption {
+                instance_id: provider.to_string(),
+                provider: provider.to_string(),
+                label: provider_display_name(provider).to_string(),
+                enabled: !disabled,
+                is_default: true,
+            },
+        );
+    }
+
+    if let Some(accounts) = settings
+        .get("providers")
+        .and_then(|providers| providers.get("codex"))
+        .and_then(|codex| codex.get("accounts"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut seen = std::collections::HashSet::from(["default".to_string()]);
+        for account in accounts {
+            let Some(id) = account.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let id = id.trim();
+            if id.is_empty() || id.len() > 64 || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let label = account
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            upsert_provider_account_option(
+                &mut options,
+                state::ProviderAccountOption {
+                    instance_id: codex_account_instance_id(id),
+                    provider: "codex".to_string(),
+                    label,
+                    enabled: !disabled_providers.iter().any(|entry| entry == "codex"),
+                    is_default: false,
+                },
+            );
+        }
+    }
+
+    if let Some(instances) = settings
+        .get("providerInstances")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (instance_id, raw) in instances {
+            let Some(driver) = raw.get("driver").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if !USER_PROVIDER_KINDS.contains(&driver) || instance_id.trim().is_empty() {
+                continue;
+            }
+            let is_default = instance_id == driver;
+            let derived_label = options
+                .iter()
+                .find(|option| option.instance_id == *instance_id && option.provider == driver)
+                .map(|option| option.label.clone());
+            let label = raw
+                .get("displayName")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_string)
+                .or(derived_label)
+                .unwrap_or_else(|| {
+                    if is_default {
+                        provider_display_name(driver).to_string()
+                    } else {
+                        fallback_provider_instance_label(instance_id)
+                    }
+                });
+            let config_enabled = raw
+                .get("config")
+                .and_then(|config| config.get("enabled"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(false);
+            let enabled = raw.get("enabled").and_then(serde_json::Value::as_bool) != Some(false)
+                && config_enabled
+                && !disabled_providers.iter().any(|entry| entry == driver);
+            upsert_provider_account_option(
+                &mut options,
+                state::ProviderAccountOption {
+                    instance_id: instance_id.clone(),
+                    provider: driver.to_string(),
+                    label,
+                    enabled,
+                    is_default,
+                },
+            );
+        }
+    }
+
+    options.sort_by(|left, right| {
+        let left_order = USER_PROVIDER_KINDS
+            .iter()
+            .position(|provider| *provider == left.provider)
+            .unwrap_or(USER_PROVIDER_KINDS.len());
+        let right_order = USER_PROVIDER_KINDS
+            .iter()
+            .position(|provider| *provider == right.provider)
+            .unwrap_or(USER_PROVIDER_KINDS.len());
+        left_order
+            .cmp(&right_order)
+            .then_with(|| right.is_default.cmp(&left.is_default))
+            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+            .then_with(|| left.instance_id.cmp(&right.instance_id))
+    });
+    options
+}
+
+pub(crate) fn new_chat_account_options(s: &ShellState) -> Vec<state::ProviderAccountOption> {
+    s.provider_account_options
+        .iter()
+        .filter(|account| account.enabled)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn resolve_new_chat_default_instance_id(s: &ShellState) -> Option<String> {
+    let stored = s.default_provider_instance_id.trim();
+    let requested = if !stored.is_empty() {
+        Some(stored.to_string())
+    } else if s.default_provider == "codex" {
+        let selected = s.codex_selected_account_id.trim();
+        if selected.is_empty() || selected == "default" {
+            None
+        } else {
+            Some(codex_account_instance_id(selected))
+        }
+    } else {
+        None
+    }?;
+    s.provider_account_options
+        .iter()
+        .find(|account| {
+            account.instance_id == requested
+                && account.provider == s.default_provider
+                && account.enabled
+        })
+        .map(|account| account.instance_id.clone())
+}
+
+pub(crate) fn selected_new_chat_account(s: &ShellState) -> Option<state::ProviderAccountOption> {
+    let selected_instance_id = resolve_new_chat_default_instance_id(s).or_else(|| {
+        if s.default_provider_instance_id.trim().is_empty() {
+            Some(s.default_provider.clone())
+        } else {
+            None
+        }
+    })?;
+    s.provider_account_options
+        .iter()
+        .find(|account| {
+            account.instance_id == selected_instance_id
+                && account.provider == s.default_provider
+                && account.enabled
+        })
+        .cloned()
+}
+
+pub(crate) fn new_chat_account_label(
+    account: &state::ProviderAccountOption,
+    options: &[state::ProviderAccountOption],
+) -> String {
+    let provider_label = provider_display_name(&account.provider);
+    let provider_accounts = options
+        .iter()
+        .filter(|entry| entry.provider == account.provider && entry.enabled)
+        .count();
+    if account.is_default && provider_accounts == 1 {
+        return provider_label.to_string();
+    }
+    if account
+        .label
+        .to_lowercase()
+        .contains(&provider_label.to_lowercase())
+    {
+        account.label.clone()
+    } else {
+        format!("{provider_label} · {}", account.label)
+    }
+}
+
+pub(crate) fn model_selection_instance_id_for_provider(s: &ShellState, provider: &str) -> String {
+    if provider == s.default_provider {
+        resolve_new_chat_default_instance_id(s).unwrap_or_else(|| provider.to_string())
+    } else {
+        provider.to_string()
+    }
+}
+
+fn set_default_new_chat_account(s: &mut ShellState, provider: &str, instance_id: &str) {
+    s.default_provider = provider.to_string();
+    s.default_provider_instance_id = instance_id.to_string();
+    save_new_chat_default(provider, instance_id);
+    if !s.model_explicit {
+        if let Some(model) = s
+            .models
+            .iter()
+            .find(|model| model.provider == provider && provider_enabled(s, &model.provider))
+        {
+            s.model_slug = model.slug.clone();
+            s.model_name = model.name.clone();
+        }
+    }
+}
+
+fn reset_default_new_chat_account(s: &mut ShellState) {
+    set_default_new_chat_account(s, DEFAULT_NEW_CHAT_PROVIDER, "");
+}
 
 fn provider_enabled(s: &ShellState, provider: &str) -> bool {
     !s.disabled_providers.iter().any(|disabled| disabled == provider)
@@ -931,6 +1328,11 @@ mod state {
         pub dock_active: String,
         pub providers_failed: Vec<String>,
         pub provider_rows: Vec<ProviderRow>,
+        pub provider_account_options: Vec<ProviderAccountOption>,
+        pub codex_selected_account_id: String,
+        pub default_provider: String,
+        pub default_provider_instance_id: String,
+        pub default_account_menu_open: bool,
         /// Explicit/startup fallback only; render code must use `ui_dark_theme()` so
         /// System can follow live OS appearance changes.
         pub dark_theme: bool,
@@ -1022,6 +1424,15 @@ mod state {
                 || now_ms.saturating_sub(entry.last_used_ms) < PLUGIN_DISCOVERY_GC_TIME_MS
         });
         before - cache.len()
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProviderAccountOption {
+        pub instance_id: String,
+        pub provider: String,
+        pub label: String,
+        pub enabled: bool,
+        pub is_default: bool,
     }
 
     pub struct ProviderRow {
@@ -1490,6 +1901,11 @@ mod state {
                 dock_active: String::new(),
                 providers_failed: Vec::new(),
                 provider_rows: Vec::new(),
+                provider_account_options: crate::derive_provider_account_options(&serde_json::json!({}), &[]),
+                codex_selected_account_id: String::new(),
+                default_provider: crate::DEFAULT_NEW_CHAT_PROVIDER.into(),
+                default_provider_instance_id: String::new(),
+                default_account_menu_open: false,
                 dark_theme: crate::system_dark_mode(),
                 theme_mode: "system".to_string(),
                 tour_step: -1,
@@ -8663,6 +9079,46 @@ fn write_settings_file_object(object: serde_json::Map<String, serde_json::Value>
     }
 }
 
+fn read_new_chat_default_from_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, String) {
+    let provider = object
+        .get("defaultProvider")
+        .and_then(serde_json::Value::as_str)
+        .filter(|provider| USER_PROVIDER_KINDS.contains(provider))
+        .unwrap_or(DEFAULT_NEW_CHAT_PROVIDER)
+        .to_string();
+    let instance_id = object
+        .get("defaultProviderInstanceId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (provider, instance_id)
+}
+
+fn insert_new_chat_default_into_object(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    provider: &str,
+    instance_id: &str,
+) {
+    object.insert("defaultProvider".to_string(), serde_json::json!(provider));
+    object.insert(
+        "defaultProviderInstanceId".to_string(),
+        serde_json::json!(instance_id),
+    );
+}
+
+fn load_new_chat_default() -> (String, String) {
+    read_new_chat_default_from_object(&read_settings_file_object())
+}
+
+fn save_new_chat_default(provider: &str, instance_id: &str) {
+    let mut object = read_settings_file_object();
+    insert_new_chat_default_into_object(&mut object, provider, instance_id);
+    write_settings_file_object(object);
+}
+
 fn merge_settings_toggles_from_object(
     toggles: &mut std::collections::HashMap<String, bool>,
     object: &serde_json::Map<String, serde_json::Value>,
@@ -10239,6 +10695,102 @@ fn keybindings_file_row(s: &ShellState, k: &Kit) -> El {
         .into()
 }
 
+fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
+    let label = "Agent and account";
+    let caption = "New chats start on this account until you pick another in the model picker. After that they reuse your most recent choice.";
+    let options = new_chat_account_options(s);
+    let selected = selected_new_chat_account(s);
+    let dirty = s.default_provider != DEFAULT_NEW_CHAT_PROVIDER
+        || !s.default_provider_instance_id.is_empty();
+    let mut title = row().key("default-account-title-row")
+        .gap(4.0)
+        .items_center()
+        .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base));
+    if dirty {
+        title = title.child(
+            el().key("default-account-reset")
+                .role("button")
+                .label("Reset agent and account to default")
+                .size(20.0, 20.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(k.c.layer_02)
+                .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
+                .on_press(|s: &mut ShellState| {
+                    reset_default_new_chat_account(s);
+                    s.default_account_menu_open = false;
+                }),
+        );
+    }
+
+    let value_label = selected
+        .as_ref()
+        .map(|account| new_chat_account_label(account, &options))
+        .unwrap_or_else(|| "Choose an enabled account".to_string());
+    let selected_icon = selected
+        .as_ref()
+        .and_then(|account| {
+            let icon_key = match account.provider.as_str() {
+                "claudeAgent" => "claude",
+                other => other,
+            };
+            crate::provider_icons::named(icon_key)
+        });
+    let disabled = options.is_empty();
+    let trigger = row().key("default-account-select")
+        .role("button")
+        .label("Agent and account")
+        .w(176.0)
+        .h(30.0)
+        .px(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .items_center()
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .hover_fill(k.c.layer_02)
+        .opacity(if disabled { 0.45 } else { 1.0 })
+        .child(if let Some(icon) = selected_icon {
+            rune::icon(icon, 14.0).color(k.c.text_muted).into()
+        } else {
+            el().key("default-account-no-provider-icon").w(0.0).into()
+        })
+        .child(
+            el().key("default-account-value-wrap")
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(value_label)
+                        .font(type_::LABEL)
+                        .color(if selected.is_some() { k.c.text_base } else { k.c.text_muted })
+                        .truncate(),
+                ),
+        )
+        .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(k.c.text_muted));
+    let trigger = if disabled {
+        trigger
+    } else {
+        trigger.on_press(|s: &mut ShellState| {
+            s.default_account_menu_open = !s.default_account_menu_open;
+        })
+    };
+
+    row().key(setting_row_anchor_id(label))
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(
+            col().key("default-account-left")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(title)
+                .child(text(caption.to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+        )
+        .child(trigger)
+        .into()
+}
+
 fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
     // Electron SettingsRow + SettingsSelectControl / Button outline:
     // h-8 (30px) px-3 (12px) rounded-lg (8px) border-border bg-background.
@@ -11189,7 +11741,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("New chats", k))
             .child(set_card("sb-gen-newchats", k, density_scale, vec![
-                set_row_control("Agent and account", "New chats start on this account until you pick another in the model picker. After that they reuse your most recent choice.", "Codex", k),
+                default_new_chat_account_row(s, k),
                 set_row_control("New threads", "Pick the default workspace mode for newly created draft threads.", "Local", k),
             ]))
             .child(set_subhead("Power", k))
@@ -13098,6 +13650,80 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
             s.thread_menu = None;
         })
         .child(panel)
+        .into()
+}
+
+fn default_account_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    if !s.default_account_menu_open {
+        return el().key("default-account-menu-none");
+    }
+    let options = new_chat_account_options(s);
+    let mut panel = motion::popover_motion(
+        col().key("default-account-menu")
+            .w(220.0)
+            .max_h(320.0)
+            .scroll(rune::ScrollSpec::default())
+            .py(4.0)
+            .px(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    );
+    for account in options.iter() {
+        let label = new_chat_account_label(account, options.as_slice());
+        let provider = account.provider.clone();
+        let instance_id = account.instance_id.clone();
+        let key_id = account
+            .instance_id
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '-' })
+            .collect::<String>();
+        let icon_key = match account.provider.as_str() {
+            "claudeAgent" => "claude",
+            other => other,
+        };
+        panel = panel.child(
+            row().key(format!("default-account-option-{key_id}"))
+                .role("button")
+                .label(&label)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .items_center()
+                .gap(8.0)
+                .hover_fill(k.c.layer_02)
+                .child(if let Some(icon) = crate::provider_icons::named(icon_key) {
+                    rune::icon(icon, 14.0).color(k.c.text_muted).into()
+                } else {
+                    el().key(format!("default-account-option-icon-none-{key_id}")).w(14.0).into()
+                })
+                .child(
+                    el().key(format!("default-account-option-label-{key_id}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(text(label.clone()).font(type_::LABEL).color(k.c.text_base).truncate()),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    set_default_new_chat_account(s, &provider, &instance_id);
+                    s.default_account_menu_open = false;
+                }),
+        );
+    }
+    let menu = rune_kit::popover::anchored(
+        k,
+        panel,
+        "default-account-select",
+        rune_kit::Placement::BottomEnd,
+        4.0,
+    );
+    el().key("default-account-menu-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut ShellState| {
+            s.default_account_menu_open = false;
+        })
+        .child(menu)
         .into()
 }
 
@@ -16641,6 +17267,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.runtime_menu_open {
         overlays.push(runtime_menu_overlay(s, &k));
+    }
+    if s.default_account_menu_open {
+        overlays.push(default_account_menu_overlay(s, &k));
     }
     if s.extras_menu_open {
         overlays.push(extras_menu_overlay(s, &k));
@@ -21125,6 +21754,7 @@ fn main() {
             if s.sidebar_palette_open { close_sidebar_palette(s); closed = true; }
             if s.sidebar_search_open { s.sidebar_search_open = false; closed = true; }
             if s.runtime_menu_open { s.runtime_menu_open = false; closed = true; }
+            if s.default_account_menu_open { s.default_account_menu_open = false; closed = true; }
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
             if s.account_popover_open { s.account_popover_open = false; closed = true; }
             if s.thread_menu.is_some() { s.thread_menu = None; closed = true; }

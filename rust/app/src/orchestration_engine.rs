@@ -2547,6 +2547,25 @@ mod selected_provider_validation_tests {
         .expect_err("disabled default instance must reject");
         assert!(error.0.contains("disabled"));
     }
+
+    #[test]
+    fn legacy_codex_account_instance_validates_for_thread_creation() {
+        let settings = json!({
+            "providers": {
+                "codex": {
+                    "enabled": true,
+                    "binaryPath": "codex",
+                    "customModels": [],
+                    "accounts": [{"id": "work", "label": "Work", "homePath": "", "shadowHomePath": ""}]
+                }
+            }
+        });
+        validate_selected_provider_instance_with_settings(
+            &settings,
+            &json!({"provider": "codex", "instanceId": "codex_work", "model": "gpt-5.3-codex"}),
+        )
+        .expect("derived legacy Codex account must validate");
+    }
 }
 
 pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr> {
