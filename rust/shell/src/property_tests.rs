@@ -5025,3 +5025,285 @@ fn composer_chip_does_not_freeze_in_menu_mode() {
     crate::picker::close_picker(&mut s);
     assert!(!s.picker_open);
 }
+
+#[test]
+fn context_window_composer_label_matches_upstream_matrix() {
+    let model = "claude-fable-5-1";
+    let cases: [(
+        Option<&str>,
+        Option<&str>,
+        Option<f64>,
+        Option<&str>,
+        Option<&str>,
+    ); 12] = [
+        (Some("auto"), Some("auto"), Some(967_000.0), Some(model), Some("(1M)")),
+        (Some("auto"), Some("auto"), Some(367_000.0), Some(model), Some("(400k)")),
+        (Some("400k"), Some("400k"), Some(367_000.0), Some(model), Some("(400k)")),
+        (Some("400k"), Some("1m"), Some(367_000.0), Some(model), Some("(400k · 1M next)")),
+        (Some("1m"), Some("1m"), Some(967_000.0), Some("claude-fable-5-1[1m]"), Some("(1M)")),
+        (Some("1m"), Some("1m"), Some(167_000.0), Some(model), Some("(200k)")),
+        (Some("200k"), Some("1m"), Some(167_000.0), Some(model), Some("(200k · 1M next)")),
+        (Some("1m"), Some("auto"), Some(967_000.0), Some(model), Some("(1M · Auto next)")),
+        (None, Some("1m"), None, None, Some("(1M next)")),
+        (None, Some("auto"), None, None, None),
+        (Some("1m"), Some("1m"), Some(967_000.0), Some("claude-opus-4-7"), Some("(1M next)")),
+        (Some("1m"), Some("1m"), Some(50_000.0), Some(model), Some("(1M target)")),
+    ];
+
+    for (applied, selected, max_tokens, observed_model, expected) in cases {
+        let runtime = crate::context_window::ContextWindowRuntime {
+            applied_value: applied.map(str::to_string),
+            observed_model: observed_model.map(str::to_string),
+            observed_max_tokens: max_tokens,
+            ..Default::default()
+        };
+        let label = crate::context_window::composer_label(
+            "claudeAgent",
+            model,
+            Some(&runtime),
+            selected,
+        );
+        assert_eq!(
+            label.as_deref(),
+            expected,
+            "applied {applied:?}, selected {selected:?}, max {max_tokens:?}, observed {observed_model:?}",
+        );
+        assert_eq!(
+            crate::context_window::composer_label("codex", model, Some(&runtime), selected),
+            None,
+        );
+    }
+}
+
+fn context_activity(kind: &str, payload: serde_json::Value) -> serde_json::Value {
+    json!({"kind":kind,"payload":payload})
+}
+
+fn context_cache(model: &str) -> serde_json::Value {
+    json!({
+        "model":model,
+        "observedAt":"2026-09-17T00:00:00.000Z",
+        "state":"unknown",
+        "source":"request-usage"
+    })
+}
+
+#[test]
+fn context_window_runtime_keeps_stable_observed_budget() {
+    let model = "claude-fable-5-1";
+    let activities = vec![
+        context_activity("context-window.configured", json!({"cleared":true})),
+        context_activity("context-window.updated", json!({
+            "usedTokens":1000,
+            "maxTokens":200_000,
+            "claudeCache":context_cache(model)
+        })),
+        context_activity("context-window.updated", json!({
+            "usedTokens":2000,
+            "maxTokens":1_000_000,
+            "claudeCache":context_cache(model)
+        })),
+        context_activity("context-window.updated", json!({
+            "usedTokens":3000,
+            "maxTokens":200_000,
+            "claudeCache":context_cache(model)
+        })),
+    ];
+
+    let runtime = crate::context_window::runtime_from_activities(&activities);
+    assert_eq!(runtime.applied_value.as_deref(), Some("auto"));
+    assert_eq!(runtime.observed_model.as_deref(), Some(model));
+    assert_eq!(runtime.observed_max_tokens, Some(1_000_000.0));
+    assert_eq!(
+        crate::context_window::composer_label(
+            "claudeAgent",
+            model,
+            Some(&runtime),
+            Some("auto"),
+        )
+        .as_deref(),
+        Some("(1M)"),
+    );
+}
+
+#[test]
+fn context_window_runtime_resets_across_handoff_and_configuration() {
+    let model = "claude-fable-5-1";
+    let base = vec![
+        context_activity("context-window.configured", json!({"cleared":true})),
+        context_activity("context-window.updated", json!({
+            "usedTokens":2000,
+            "maxTokens":1_000_000,
+            "claudeCache":context_cache(model)
+        })),
+    ];
+    let mut handoff = base.clone();
+    handoff.push(context_activity("provider.handoff", json!({})));
+    assert!(crate::context_window::runtime_from_activities(&handoff)
+        .observed_model
+        .is_none());
+
+    let mut reconfigured = base.clone();
+    reconfigured.push(context_activity(
+        "context-window.configured",
+        json!({"maxTokens":200_000}),
+    ));
+    let reconfigured = crate::context_window::runtime_from_activities(&reconfigured);
+    assert!(reconfigured.observed_model.is_none());
+    assert_eq!(reconfigured.applied_value.as_deref(), Some("200k"));
+
+    let mut same_configuration_restart = base.clone();
+    same_configuration_restart.push(context_activity(
+        "context-compaction",
+        json!({"state":"compacted"}),
+    ));
+    same_configuration_restart.push(context_activity(
+        "context-window.configured",
+        json!({"cleared":true}),
+    ));
+    same_configuration_restart.push(context_activity(
+        "context-window.updated",
+        json!({"usedTokens":1000,"maxTokens":200_000,"claudeCache":context_cache(model)}),
+    ));
+    let restarted = crate::context_window::runtime_from_activities(&same_configuration_restart);
+    assert_eq!(restarted.observed_max_tokens, Some(1_000_000.0));
+}
+
+#[test]
+fn thread_detail_context_activities_drive_composer_chip_label() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "claudeAgent".into(),
+        slug: "claude-opus-5".into(),
+        name: "Claude Opus 5".into(),
+    }];
+    s.model_runtime_descriptors.insert(
+        ("claudeAgent".into(), "claudeAgent".into(), "claude-opus-5".into()),
+        json!({
+            "optionDescriptors":[{
+                "id":"autoCompactWindow",
+                "type":"select",
+                "options":[
+                    {"id":"auto","label":"Auto","isDefault":true},
+                    {"id":"200k","label":"200k"},
+                    {"id":"1m","label":"1M"}
+                ]
+            }]
+        }),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "claudeAgent",
+        "claudeAgent",
+        "claude-opus-5",
+        "Claude Opus 5",
+    );
+    s.selected_thread = Some("thread-1".into());
+    s.thread_model_options
+        .entry("thread-1".into())
+        .or_default()
+        .insert("claudeAgent".into(), json!({"autoCompactWindow":"1m"}));
+
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread":{
+                "id":"thread-1",
+                "messages":[],
+                "activities":[
+                    {"kind":"context-window.configured","payload":{"maxTokens":1_000_000}},
+                    {"kind":"context-window.updated","payload":{
+                        "usedTokens":20_000,
+                        "maxTokens":1_000_000,
+                        "claudeCache":{
+                            "model":"claude-opus-5",
+                            "observedAt":"2026-09-17T00:00:00.000Z",
+                            "state":"unknown",
+                            "source":"request-usage"
+                        }
+                    }}
+                ]
+            }
+        }),
+    );
+
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.context_window_label.as_deref(), Some("(1M)"));
+
+    s.thread_model_options
+        .entry("thread-2".into())
+        .or_default()
+        .insert("claudeAgent".into(), json!({"autoCompactWindow":"1m"}));
+    s.selected_thread = Some("thread-2".into());
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.context_window_label.as_deref(), Some("(1M next)"));
+}
+
+#[test]
+fn context_window_compaction_invalidates_latest_usage_but_not_observed_budget() {
+    let model = "claude-fable-5-1";
+    let activities = vec![
+        context_activity("context-window.configured", json!({"cleared":true})),
+        context_activity("context-window.updated", json!({
+            "usedTokens":2000,
+            "maxTokens":1_000_000,
+            "claudeCache":context_cache(model)
+        })),
+        context_activity("context-compaction", json!({"state":"compacted"})),
+    ];
+    let runtime = crate::context_window::runtime_from_activities(&activities);
+    assert_eq!(runtime.latest_max_tokens, None);
+    assert_eq!(runtime.observed_model.as_deref(), Some(model));
+    assert_eq!(runtime.observed_max_tokens, Some(1_000_000.0));
+
+    let mut invalid_cache = activities.clone();
+    invalid_cache[1] = context_activity("context-window.updated", json!({
+        "usedTokens":2000,
+        "maxTokens":1_000_000,
+        "claudeCache":{
+            "model":model,
+            "observedAt":"not-a-date",
+            "state":"unknown",
+            "source":"request-usage"
+        }
+    }));
+    assert!(crate::context_window::runtime_from_activities(&invalid_cache)
+        .observed_model
+        .is_none());
+}
+
+#[test]
+fn context_window_observed_budget_follows_new_epoch_and_newest_model() {
+    let model = "claude-fable-5-1";
+    let base = vec![
+        context_activity("context-window.configured", json!({"cleared":true})),
+        context_activity("context-window.updated", json!({
+            "usedTokens":2000,
+            "maxTokens":1_000_000,
+            "claudeCache":context_cache(model)
+        })),
+    ];
+
+    let mut reconfigured = base.clone();
+    reconfigured.push(context_activity(
+        "context-window.configured",
+        json!({"maxTokens":200_000}),
+    ));
+    reconfigured.push(context_activity("context-window.updated", json!({
+        "usedTokens":1000,
+        "maxTokens":167_000,
+        "claudeCache":context_cache(model)
+    })));
+    let runtime = crate::context_window::runtime_from_activities(&reconfigured);
+    assert_eq!(runtime.observed_max_tokens, Some(167_000.0));
+
+    let mut newest_model = base.clone();
+    newest_model.push(context_activity("context-window.updated", json!({
+        "usedTokens":1000,
+        "maxTokens":200_000,
+        "claudeCache":context_cache("claude-sonnet-5")
+    })));
+    let runtime = crate::context_window::runtime_from_activities(&newest_model);
+    assert_eq!(runtime.observed_model.as_deref(), Some("claude-sonnet-5"));
+    assert_eq!(runtime.observed_max_tokens, Some(200_000.0));
+}

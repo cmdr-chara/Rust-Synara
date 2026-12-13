@@ -81,26 +81,6 @@ fn normalize_provider_accent_color(value: &str) -> Option<String> {
     }
 }
 
-fn context_window_short_label(value: &str) -> Option<String> {
-    let normalized = value.trim().to_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    if normalized == "auto" {
-        return Some("Auto".to_string());
-    }
-    if normalized == "1m" {
-        return Some("1M".to_string());
-    }
-    if normalized == "200k" {
-        return Some("200k".to_string());
-    }
-    if let Some(prefix) = normalized.strip_suffix('m') {
-        return Some(format!("{prefix}M"));
-    }
-    Some(normalized)
-}
-
 pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSummary {
     let fallback_label = display_name(&s.model_name);
     let Some((provider, instance_id, slug, descriptor)) = crate::selected_model_runtime_context(s) else {
@@ -168,16 +148,25 @@ pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSu
         let explicit = crate::model_options::option_string(options, "autoCompactWindow")
             .or_else(|| crate::model_options::option_string(options, "contextWindow"))
             .map(str::to_string);
-        crate::model_traits::context_window_trait_for_model(&provider, &slug, descriptor)
-            .and_then(|trait_| {
-                explicit
-                    .or(trait_.runtime_current.clone())
-                    .or_else(|| crate::model_traits::select_trait_default(&trait_))
+        let selected_context = crate::model_traits::context_window_trait_for_model(
+            &provider, &slug, descriptor,
+        )
+        .and_then(|trait_| {
+            explicit
+                .or(trait_.runtime_current.clone())
+                .or_else(|| crate::model_traits::select_trait_default(&trait_))
+        });
+        let runtime = s.context_window_runtime.as_ref().filter(|_| {
+            s.selected_thread.as_deref().is_some_and(|thread_id| {
+                thread_id == s.context_window_runtime_thread_id
             })
-            .as_deref()
-            .and_then(context_window_short_label)
-            .filter(|label| label != "Auto")
-            .map(|label| format!("({label} next)"))
+        });
+        crate::context_window::composer_label(
+            &provider,
+            &slug,
+            runtime,
+            selected_context.as_deref(),
+        )
     } else {
         None
     };

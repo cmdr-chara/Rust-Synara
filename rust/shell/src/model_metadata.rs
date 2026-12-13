@@ -192,7 +192,7 @@ fn aliased_model_slug(provider: &str, key: &str) -> Option<&'static str> {
     }
 }
 
-fn strip_claude_context_window_suffix(value: &str) -> (&str, Option<String>) {
+pub(crate) fn strip_claude_context_window_suffix(value: &str) -> (&str, Option<String>) {
     if !value.ends_with(']') {
         return (value, None);
     }

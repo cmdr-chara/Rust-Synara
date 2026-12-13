@@ -9,6 +9,7 @@ mod provider_icons;
 mod rail_icons;
 mod logo;
 mod composer;
+mod context_window;
 mod model_metadata;
 mod model_options;
 mod model_traits;
@@ -1688,6 +1689,8 @@ mod state {
         pub tools: Vec<ToolRow>,
         pub fast_mode_notice: Option<FastModeNotice>,
         pub fast_mode_notice_thread_id: String,
+        pub context_window_runtime: Option<crate::context_window::ContextWindowRuntime>,
+        pub context_window_runtime_thread_id: String,
         pub expanded_turns: std::collections::HashSet<String>,
     pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
@@ -2340,6 +2343,8 @@ mod state {
             tools: Vec::new(),
                 fast_mode_notice: None,
                 fast_mode_notice_thread_id: String::new(),
+                context_window_runtime: None,
+                context_window_runtime_thread_id: String::new(),
             expanded_turns: std::collections::HashSet::new(),
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
@@ -2496,6 +2501,12 @@ mod state {
             .and_then(Value::as_array)
             .map(|activities| fast_mode_notice_from_activities(activities))
             .unwrap_or(None);
+        s.context_window_runtime_thread_id = s.fast_mode_notice_thread_id.clone();
+        s.context_window_runtime = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+            .map(|activities| crate::context_window::runtime_from_activities(activities));
         let mut rows: Vec<(String, MessageRow)> = messages
             .iter()
             .filter_map(|m| {
