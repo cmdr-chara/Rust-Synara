@@ -72,53 +72,162 @@ pub(crate) fn sync_server_provider_settings(client: &Client, handle: &AppHandle<
     }
 }
 
-/// Refresh the picker model catalog. Disabled providers are not probed at all,
-/// matching the upstream model catalog's disabled-provider guard.
-pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState>) {
-    let disabled = crate::load_disabled_providers();
-    let mut options = Vec::new();
-    let mut failed: Vec<&str> = Vec::new();
-    let mut attempted = 0usize;
-    for prov in ["commandcode", "codex", "devin", "claudeAgent"] {
-        if disabled.iter().any(|provider| provider == prov) {
-            continue;
+pub(crate) type ModelCatalogTarget = (String, String);
+
+/// One upstream model query per enabled provider instance. Server settings are
+/// authoritative; when they are unavailable the implicit default instances are
+/// used so a settings-RPC outage does not silence model discovery.
+pub(crate) fn model_catalog_targets(
+    settings: Option<&serde_json::Value>,
+    disabled: &[String],
+) -> Vec<ModelCatalogTarget> {
+    let mut targets = Vec::new();
+    if let Some(settings) = settings {
+        for account in crate::derive_provider_account_options(settings, disabled) {
+            if !account.enabled
+                || targets
+                    .iter()
+                    .any(|target: &ModelCatalogTarget| target.0 == account.instance_id)
+            {
+                continue;
+            }
+            targets.push((account.instance_id, account.provider));
         }
-        attempted += 1;
-        let result = client.call(
-            "provider.listModels",
-            json!({"provider": prov, "instanceId": prov, "cwd": null}),
-        );
-        if result.is_none() {
-            failed.push(prov);
-        }
-        if let Some(v) = result {
-            let rows = v
-                .get("models")
-                .or_else(|| v.get("values"))
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for m in rows {
-                let slug = m.get("slug").and_then(serde_json::Value::as_str).unwrap_or("");
-                let name = m.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
-                if !slug.is_empty() {
-                    options.push(crate::state::ModelOption {
-                        provider: prov.to_string(),
-                        slug: slug.to_string(),
-                        name: if name.is_empty() { slug.to_string() } else { name.to_string() },
-                    });
-                }
+    } else {
+        for provider in crate::USER_PROVIDER_KINDS {
+            if !disabled.iter().any(|entry| entry == provider) {
+                targets.push((provider.to_string(), provider.to_string()));
             }
         }
     }
-    let replace_catalog = attempted == 0 || !options.is_empty() || failed.len() < attempted;
-    let failed: Vec<String> = failed.iter().map(|provider| provider.to_string()).collect();
+    targets
+}
+
+pub(crate) fn merge_model_catalog_results(
+    results: Vec<(ModelCatalogTarget, Option<serde_json::Value>)>,
+) -> (
+    Vec<crate::state::ModelOption>,
+    std::collections::BTreeMap<(String, String), Vec<String>>,
+    Vec<String>,
+    usize,
+    usize,
+) {
+    let mut options = Vec::new();
+    let mut option_keys = std::collections::HashSet::new();
+    let mut instances: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut attempted_providers = std::collections::BTreeSet::new();
+    let mut successful_providers = std::collections::BTreeSet::new();
+    let attempted = results.len();
+    let mut failed_attempts = 0usize;
+
+    for ((instance_id, provider), result) in results {
+        attempted_providers.insert(provider.clone());
+        let Some(result) = result else {
+            failed_attempts += 1;
+            continue;
+        };
+        let rows = result
+            .get("models")
+            .or_else(|| result.get("values"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if rows.is_empty()
+            && result
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|error| !error.trim().is_empty())
+        {
+            failed_attempts += 1;
+        } else {
+            successful_providers.insert(provider.clone());
+        }
+        for model in rows {
+            let slug = model
+                .get("slug")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let name = model
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if slug.is_empty() {
+                continue;
+            }
+            let key = (provider.clone(), slug.to_string());
+            let instance_list = instances.entry(key.clone()).or_default();
+            if !instance_list.contains(&instance_id) {
+                instance_list.push(instance_id.clone());
+            }
+            if option_keys.insert(key) {
+                options.push(crate::state::ModelOption {
+                    provider: provider.clone(),
+                    slug: slug.to_string(),
+                    name: if name.is_empty() {
+                        slug.to_string()
+                    } else {
+                        name.to_string()
+                    },
+                });
+            }
+        }
+    }
+    let failed_providers = attempted_providers
+        .difference(&successful_providers)
+        .cloned()
+        .collect();
+    (options, instances, failed_providers, attempted, failed_attempts)
+}
+
+/// Refresh the picker model catalog. Disabled providers are not probed at all,
+/// matching the upstream model catalog's disabled-provider guard. Queries are
+/// per provider instance and run concurrently like the independent React Query
+/// catalog entries upstream, while the merged state remains deterministic in
+/// target order.
+pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState>) {
+    let local_disabled = crate::load_disabled_providers();
+    let settings = client.call_result("server.getSettings", json!({})).ok().flatten();
+    let disabled = settings
+        .as_ref()
+        .map(disabled_providers_from_settings)
+        .unwrap_or(local_disabled);
+    let targets = model_catalog_targets(settings.as_ref(), &disabled);
+    let results = std::thread::scope(|scope| {
+        let handles = targets
+            .iter()
+            .map(|(instance_id, provider)| {
+                let instance_id = instance_id.clone();
+                let provider = provider.clone();
+                scope.spawn(move || {
+                    let result = client.call(
+                        "provider.listModels",
+                        json!({"provider": provider, "instanceId": instance_id, "cwd": null}),
+                    );
+                    ((instance_id, provider), result)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(index, handle)| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| (targets[index].clone(), None))
+            })
+            .collect::<Vec<_>>()
+    });
+    let (options, instances, failed, attempted, failed_attempts) =
+        merge_model_catalog_results(results);
+    let replace_catalog = attempted == 0 || !options.is_empty() || failed_attempts < attempted;
     handle.update(move |s, _tx| {
         // upstream never toasts about unavailable CLIs: the state is visible on
         // the providers settings rows only.
         s.providers_failed = failed;
         if replace_catalog {
             s.models = options;
+            s.model_instances = instances;
         }
         if crate::apply_sticky_model_selection(s) {
             return;

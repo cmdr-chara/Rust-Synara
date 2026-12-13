@@ -200,6 +200,18 @@ fn starred_account_label(s: &ShellState, preset: &crate::state::StarredModelPres
     }
 }
 
+pub fn model_available_for_instance(
+    s: &ShellState,
+    provider: &str,
+    slug: &str,
+    instance_id: &str,
+) -> bool {
+    let key = (provider.to_string(), slug.to_string());
+    s.model_instances
+        .get(&key)
+        .is_none_or(|instances| instances.iter().any(|instance| instance == instance_id))
+}
+
 pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
     let query = s.picker_search.text.trim().to_lowercase();
     let mut out = Vec::new();
@@ -209,10 +221,16 @@ pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
             {
                 continue;
             }
-            let model = s
-                .models
-                .iter()
-                .find(|model| model.provider == preset.provider && model.slug == preset.slug);
+            let model = s.models.iter().find(|model| {
+                model.provider == preset.provider
+                    && model.slug == preset.slug
+                    && model_available_for_instance(
+                        s,
+                        &preset.provider,
+                        &preset.slug,
+                        &preset.instance_id,
+                    )
+            });
             let raw_name = model
                 .map(|model| {
                     if model.name.is_empty() {
@@ -268,7 +286,10 @@ pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
         return out;
     };
     for m in &s.models {
-        if !crate::provider_enabled(s, &m.provider) || m.provider != tab.provider {
+        if !crate::provider_enabled(s, &m.provider)
+            || m.provider != tab.provider
+            || !model_available_for_instance(s, &m.provider, &m.slug, &tab.instance_id)
+        {
             continue;
         }
         if !query.is_empty()

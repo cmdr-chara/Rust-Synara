@@ -2326,6 +2326,129 @@ fn starred_tab_hides_removed_accounts_but_keeps_missing_models_unavailable() {
 }
 
 #[test]
+fn model_catalog_targets_cover_enabled_user_provider_instances() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "enabled": true,
+                "accounts": [{"id":"work","label":"Work"}]
+            },
+            "cursor": {"enabled": false}
+        },
+        "providerInstances": {
+            "codex": {"driver":"codex","displayName":"Codex"},
+            "codex_work": {"driver":"codex","displayName":"Work"},
+            "opencode_project": {"driver":"opencode","displayName":"Project"}
+        }
+    });
+    let targets = crate::bridge::model_catalog_targets(Some(&settings), &["cursor".to_string()]);
+
+    assert!(targets.contains(&("codex".to_string(), "codex".to_string())));
+    assert!(targets.contains(&("codex_work".to_string(), "codex".to_string())));
+    assert!(targets.contains(&("opencode".to_string(), "opencode".to_string())));
+    assert!(targets.contains(&("opencode_project".to_string(), "opencode".to_string())));
+    assert!(targets.contains(&("omp".to_string(), "omp".to_string())));
+    assert!(!targets.iter().any(|(_, provider)| provider == "cursor"));
+
+    let fallback = crate::bridge::model_catalog_targets(None, &[]);
+    assert_eq!(fallback.len(), crate::USER_PROVIDER_KINDS.len());
+    assert!(fallback.iter().all(|(instance, provider)| instance == provider));
+}
+
+#[test]
+fn model_catalog_merge_dedupes_models_but_keeps_instance_availability() {
+    let (options, instances, failed, attempted, failed_attempts) =
+        crate::bridge::merge_model_catalog_results(vec![
+            (
+                ("codex".to_string(), "codex".to_string()),
+                Some(json!({"models":[
+                    {"slug":"gpt-a","name":"GPT A"},
+                    {"slug":"gpt-b","name":"GPT B"}
+                ]})),
+            ),
+            (
+                ("codex_work".to_string(), "codex".to_string()),
+                Some(json!({"models":[
+                    {"slug":"gpt-a","name":"GPT A"},
+                    {"slug":"gpt-c","name":"GPT C"}
+                ]})),
+            ),
+            (("codex_removed".to_string(), "codex".to_string()), None),
+            (("cursor".to_string(), "cursor".to_string()), None),
+        ]);
+
+    assert_eq!(attempted, 4);
+    assert_eq!(failed_attempts, 2);
+    assert_eq!(failed, vec!["cursor"]);
+    assert_eq!(
+        options.iter().map(|model| model.slug.as_str()).collect::<Vec<_>>(),
+        vec!["gpt-a", "gpt-b", "gpt-c"]
+    );
+    assert_eq!(
+        instances[&("codex".to_string(), "gpt-a".to_string())],
+        vec!["codex".to_string(), "codex_work".to_string()]
+    );
+    assert_eq!(
+        instances[&("codex".to_string(), "gpt-b".to_string())],
+        vec!["codex".to_string()]
+    );
+    assert_eq!(
+        instances[&("codex".to_string(), "gpt-c".to_string())],
+        vec!["codex_work".to_string()]
+    );
+}
+
+#[test]
+fn picker_rows_and_starred_availability_are_exact_to_instance_catalogs() {
+    let settings = json!({
+        "providerInstances": {
+            "codex": {"driver":"codex","displayName":"Codex"},
+            "codex_work": {"driver":"codex","displayName":"Work"}
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-a".into(), name: "GPT A".into() },
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-b".into(), name: "GPT B".into() },
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-c".into(), name: "GPT C".into() },
+    ];
+    s.model_instances.insert(
+        ("codex".to_string(), "gpt-a".to_string()),
+        vec!["codex".to_string(), "codex_work".to_string()],
+    );
+    s.model_instances.insert(
+        ("codex".to_string(), "gpt-b".to_string()),
+        vec!["codex".to_string()],
+    );
+    s.model_instances.insert(
+        ("codex".to_string(), "gpt-c".to_string()),
+        vec!["codex_work".to_string()],
+    );
+
+    s.picker_tab = "codex".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.iter().map(|row| row.slug.as_str()).collect::<Vec<_>>(), vec!["gpt-a", "gpt-b"]);
+
+    s.picker_tab = "codex_work".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.iter().map(|row| row.slug.as_str()).collect::<Vec<_>>(), vec!["gpt-a", "gpt-c"]);
+
+    s.starred = vec![crate::state::StarredModelPreset {
+        provider: "codex".into(),
+        instance_id: "codex_work".into(),
+        slug: "gpt-b".into(),
+        effort: None,
+        fast_mode: None,
+    }];
+    s.picker_tab = "starred".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].selectable);
+    assert_eq!(rows[0].detail, "Unavailable");
+}
+
+#[test]
 fn commit_model_selection_tracks_provider_instance_keys() {
     let settings = json!({
         "providers": {
