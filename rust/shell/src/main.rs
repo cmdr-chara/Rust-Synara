@@ -293,6 +293,7 @@ fn apply_startup_appearance(s: &mut ShellState) {
     let (sticky_model_selections, sticky_active_instance_id) = load_sticky_model_selections();
     s.sticky_model_selections = sticky_model_selections;
     s.sticky_active_instance_id = sticky_active_instance_id;
+    s.starred = load_starred_models();
 }
 
 fn startup_theme_mode() -> String {
@@ -1018,9 +1019,17 @@ pub(crate) fn model_selection_instance_id_for_model(
     model_selection_instance_id_for_provider(s, provider)
 }
 
-pub(crate) fn commit_model_selection(
+pub(crate) fn model_selection_instance_for_new_pick(s: &ShellState, provider: &str) -> String {
+    sticky_model_selection_for_new_chat(s)
+        .filter(|selection| selection.provider == provider)
+        .map(|selection| selection.instance_id)
+        .unwrap_or_else(|| model_selection_instance_id_for_provider(s, provider))
+}
+
+pub(crate) fn commit_model_selection_for_instance(
     s: &mut ShellState,
     provider: &str,
+    instance_id: &str,
     slug: &str,
     display_name: &str,
 ) {
@@ -1030,10 +1039,11 @@ pub(crate) fn commit_model_selection(
     if !USER_PROVIDER_KINDS.contains(&provider) || slug.trim().is_empty() {
         return;
     }
-    let instance_id = sticky_model_selection_for_new_chat(s)
-        .filter(|selection| selection.provider == provider)
-        .map(|selection| selection.instance_id)
-        .unwrap_or_else(|| model_selection_instance_id_for_provider(s, provider));
+    let instance_id = if instance_id.trim().is_empty() {
+        model_selection_instance_id_for_provider(s, provider)
+    } else {
+        instance_id.trim().to_string()
+    };
     let key = instance_id.clone();
     s.sticky_model_selections.insert(
         key.clone(),
@@ -1048,6 +1058,71 @@ pub(crate) fn commit_model_selection(
     // tests cover persistence and the packaged app writes through this path.
     if !cfg!(test) {
         save_sticky_model_selections(s);
+    }
+}
+
+pub(crate) fn commit_model_selection(
+    s: &mut ShellState,
+    provider: &str,
+    slug: &str,
+    display_name: &str,
+) {
+    let instance_id = model_selection_instance_for_new_pick(s, provider);
+    commit_model_selection_for_instance(s, provider, &instance_id, slug, display_name);
+}
+
+pub(crate) fn starred_slot_matches(
+    preset: &state::StarredModelPreset,
+    provider: &str,
+    instance_id: &str,
+    slug: &str,
+) -> bool {
+    preset.provider == provider && preset.instance_id == instance_id && preset.slug == slug
+}
+
+pub(crate) fn starred_model_is_starred(
+    s: &ShellState,
+    provider: &str,
+    instance_id: &str,
+    slug: &str,
+) -> bool {
+    s.starred
+        .iter()
+        .any(|preset| starred_slot_matches(preset, provider, instance_id, slug))
+}
+
+pub(crate) fn toggle_starred_model(s: &mut ShellState, provider: &str, slug: &str) {
+    if !USER_PROVIDER_KINDS.contains(&provider) || slug.trim().is_empty() {
+        return;
+    }
+    let instance_id = model_selection_instance_for_new_pick(s, provider);
+    if s
+        .starred
+        .iter()
+        .any(|preset| starred_slot_matches(preset, provider, &instance_id, slug))
+    {
+        s.starred
+            .retain(|preset| !starred_slot_matches(preset, provider, &instance_id, slug));
+    } else {
+        s.starred.push(state::StarredModelPreset {
+            provider: provider.to_string(),
+            instance_id,
+            slug: slug.to_string(),
+            effort: Some(s.effort.min(4)),
+            fast_mode: Some(s.fast_mode),
+        });
+    }
+    if !cfg!(test) {
+        save_starred_models(s);
+    }
+}
+
+pub(crate) fn remove_starred_preset(s: &mut ShellState, index: usize) {
+    if index < s.starred.len() {
+        s.starred.remove(index);
+        if !cfg!(test) {
+            save_starred_models(s);
+        }
     }
 }
 
@@ -1443,7 +1518,7 @@ mod state {
         pub picker_open: bool,
         pub picker_search: TextEdit,
         pub models: Vec<ModelOption>,
-        pub starred: Vec<String>,
+        pub starred: Vec<StarredModelPreset>,
         pub picker_tab: String,
         pub working: bool,
         pub env_panel_open: bool,
@@ -1589,6 +1664,15 @@ mod state {
         pub provider: String,
         pub instance_id: String,
         pub slug: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StarredModelPreset {
+        pub provider: String,
+        pub instance_id: String,
+        pub slug: String,
+        pub effort: Option<usize>,
+        pub fast_mode: Option<bool>,
     }
 
     pub struct ProviderRow {
@@ -9380,6 +9464,138 @@ fn load_sticky_model_selections() -> (
     String,
 ) {
     read_sticky_model_selections_from_object(&read_settings_file_object())
+}
+
+fn starred_effort_name(effort: usize) -> &'static str {
+    match effort.min(4) {
+        0 => "minimal",
+        1 => "low",
+        2 => "medium",
+        3 => "high",
+        _ => "max",
+    }
+}
+
+fn starred_effort_index(value: &str) -> Option<usize> {
+    match value.trim().to_lowercase().as_str() {
+        "minimal" => Some(0),
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        "max" | "xhigh" | "ultra" => Some(4),
+        _ => None,
+    }
+}
+
+fn same_starred_preset(
+    left: &state::StarredModelPreset,
+    right: &state::StarredModelPreset,
+) -> bool {
+    left.provider == right.provider
+        && left.instance_id == right.instance_id
+        && left.slug == right.slug
+        && left.effort == right.effort
+        && left.fast_mode == right.fast_mode
+}
+
+fn read_starred_models_from_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<state::StarredModelPreset> {
+    let mut presets = Vec::new();
+    let Some(rows) = object
+        .get("starredModels")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return presets;
+    };
+    for raw in rows {
+        let Some(provider) = raw
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .and_then(normalize_sticky_provider)
+        else {
+            continue;
+        };
+        let slug = raw
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if slug.is_empty() {
+            continue;
+        }
+        let instance_id = raw
+            .get("instanceId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(provider)
+            .to_string();
+        let effort = raw
+            .get("effort")
+            .and_then(serde_json::Value::as_str)
+            .and_then(starred_effort_index);
+        let fast_mode = raw.get("fastMode").and_then(serde_json::Value::as_bool);
+        let preset = state::StarredModelPreset {
+            provider: provider.to_string(),
+            instance_id,
+            slug,
+            effort,
+            fast_mode,
+        };
+        if !presets.iter().any(|existing| same_starred_preset(existing, &preset)) {
+            presets.push(preset);
+        }
+    }
+    presets
+}
+
+fn insert_starred_models_into_object(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    presets: &[state::StarredModelPreset],
+) {
+    if presets.is_empty() {
+        object.remove("starredModels");
+        return;
+    }
+    let rows = presets
+        .iter()
+        .map(|preset| {
+            let mut row = serde_json::Map::new();
+            row.insert("provider".into(), serde_json::json!(preset.provider));
+            if preset.instance_id != preset.provider {
+                row.insert("instanceId".into(), serde_json::json!(preset.instance_id));
+            }
+            row.insert("model".into(), serde_json::json!(preset.slug));
+            row.insert(
+                "effort".into(),
+                preset
+                    .effort
+                    .map(|effort| serde_json::json!(starred_effort_name(effort)))
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            row.insert(
+                "fastMode".into(),
+                preset
+                    .fast_mode
+                    .map(serde_json::Value::Bool)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            serde_json::Value::Object(row)
+        })
+        .collect();
+    object.insert("starredModels".into(), serde_json::Value::Array(rows));
+}
+
+fn load_starred_models() -> Vec<state::StarredModelPreset> {
+    read_starred_models_from_object(&read_settings_file_object())
+}
+
+fn save_starred_models(s: &ShellState) {
+    let mut object = read_settings_file_object();
+    insert_starred_models_into_object(&mut object, &s.starred);
+    write_settings_file_object(object);
 }
 
 fn save_sticky_model_selections(s: &ShellState) {
@@ -21518,7 +21734,22 @@ fn main() {
                 state::ModelOption { provider: "opencode".into(), slug: "opencode/deepseek-v4.1-flash".into(), name: "DeepSeek V4.1 Flash".into() },
                 state::ModelOption { provider: "devin".into(), slug: "devin/swe-2.1".into(), name: "Devin SWE 2.1".into() },
             ];
-            s.starred = vec!["opencode/deepseek-v4.1-flash".into(), "claude/claude-sonnet-4-6".into()];
+            s.starred = vec![
+                state::StarredModelPreset {
+                    provider: "opencode".into(),
+                    instance_id: "opencode".into(),
+                    slug: "opencode/deepseek-v4.1-flash".into(),
+                    effort: Some(2),
+                    fast_mode: Some(false),
+                },
+                state::StarredModelPreset {
+                    provider: "claude".into(),
+                    instance_id: "claude".into(),
+                    slug: "claude/claude-sonnet-4-6".into(),
+                    effort: Some(2),
+                    fast_mode: Some(false),
+                },
+            ];
             s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into(), ..Default::default() }];
             s.threads = vec![
                 state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, has_fork: false, has_handoff: false, has_pr: true, ..Default::default() },
@@ -22065,9 +22296,8 @@ fn main() {
             for (idx, digit) in ('1'..='9').enumerate() {
                 if ev.is_command(digit) {
                     let visible = picker::visible_models(s);
-                    if let Some((provider, slug, display)) = visible.get(idx) {
-                        commit_model_selection(s, provider, slug, display);
-                        s.picker_open = false;
+                    if let Some(row) = visible.get(idx).cloned() {
+                        picker::select_row(s, &row);
                         return true;
                     }
                 }

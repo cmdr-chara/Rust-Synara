@@ -45,6 +45,17 @@ impl Rng {
     }
 }
 
+
+fn starred_test_preset(provider: &str, slug: &str) -> crate::state::StarredModelPreset {
+    crate::state::StarredModelPreset {
+        provider: provider.into(),
+        instance_id: provider.into(),
+        slug: slug.into(),
+        effort: Some(2),
+        fast_mode: Some(false),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pillar 3: Property tests for every historical bug fixed on branch Rune
 // ---------------------------------------------------------------------------
@@ -672,23 +683,29 @@ fn prop_picker_tabs_and_visible_models_invariants() {
         crate::state::ModelOption { provider: "claude".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
         crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-mini".into(), name: "GPT-5.3 Mini".into() },
     ];
-    s.starred = vec!["claude/sonnet-4.6".into()];
+    s.starred = vec![starred_test_preset("claude", "claude/sonnet-4.6")];
 
     let tabs = crate::picker::provider_tabs(&s);
     assert_eq!(tabs, vec!["starred", "codex", "claude"]);
 
     s.picker_tab = "starred".into();
     let vis_starred = crate::picker::visible_models(&s);
-    assert_eq!(vis_starred, vec![("claude".into(), "claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]);
+    assert_eq!(vis_starred.len(), 1);
+    assert_eq!(vis_starred[0].provider, "claude");
+    assert_eq!(vis_starred[0].slug, "claude/sonnet-4.6");
+    assert_eq!(vis_starred[0].display, "Claude Sonnet 4.6");
 
     s.picker_tab = "codex".into();
     let vis_codex = crate::picker::visible_models(&s);
     assert_eq!(vis_codex.len(), 2);
-    assert_eq!(vis_codex[0].2, "GPT-5.3 Codex");
+    assert_eq!(vis_codex[0].display, "GPT-5.3 Codex");
 
     s.picker_search = rune::TextEdit::new("mini");
     let vis_filtered = crate::picker::visible_models(&s);
-    assert_eq!(vis_filtered, vec![("codex".into(), "codex/gpt-5.3-mini".into(), "GPT-5.3 Mini".into())]);
+    assert_eq!(vis_filtered.len(), 1);
+    assert_eq!(vis_filtered[0].provider, "codex");
+    assert_eq!(vis_filtered[0].slug, "codex/gpt-5.3-mini");
+    assert_eq!(vis_filtered[0].display, "GPT-5.3 Mini");
 }
 
 #[test]
@@ -716,16 +733,19 @@ fn picker_hides_disabled_provider_tabs_and_starred_models() {
         crate::state::ModelOption { provider: "codex".into(), slug: "codex/gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
         crate::state::ModelOption { provider: "claudeAgent".into(), slug: "claude/sonnet-4.6".into(), name: "Claude Sonnet 4.6".into() },
     ];
-    s.starred = vec!["codex/gpt-5.3-codex".into(), "claude/sonnet-4.6".into()];
+    s.starred = vec![
+        starred_test_preset("codex", "codex/gpt-5.3-codex"),
+        starred_test_preset("claudeAgent", "claude/sonnet-4.6"),
+    ];
     s.model_slug = "codex/gpt-5.3-codex".into();
     s.disabled_providers = vec!["codex".into()];
 
     assert_eq!(crate::picker::provider_tabs(&s), vec!["starred", "claudeAgent"]);
     s.picker_tab = "starred".into();
-    assert_eq!(
-        crate::picker::visible_models(&s),
-        vec![("claudeAgent".into(), "claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]
-    );
+    let visible = crate::picker::visible_models(&s);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].provider, "claudeAgent");
+    assert_eq!(visible[0].slug, "claude/sonnet-4.6");
 
     s.picker_search = rune::TextEdit::new("stale query");
     crate::picker::prepare_open(&mut s);
@@ -1972,6 +1992,178 @@ fn new_chat_landing_seeds_sticky_model_selection() {
     assert!(s.model_explicit);
     assert_eq!(s.model_slug, "gpt-5.3-codex");
     assert_eq!(s.model_name, "GPT-5.3 Codex");
+}
+
+#[test]
+fn starred_model_settings_persist_presets_without_clobbering() {
+    let mut object = serde_json::Map::new();
+    object.insert("uiDensity".into(), json!("compact"));
+    let presets = vec![
+        crate::state::StarredModelPreset {
+            provider: "codex".into(),
+            instance_id: "codex_work".into(),
+            slug: "gpt-5.3-codex".into(),
+            effort: Some(3),
+            fast_mode: Some(true),
+        },
+        crate::state::StarredModelPreset {
+            provider: "claudeAgent".into(),
+            instance_id: "claudeAgent".into(),
+            slug: "claude-sonnet".into(),
+            effort: None,
+            fast_mode: None,
+        },
+    ];
+
+    crate::insert_starred_models_into_object(&mut object, &presets);
+    assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+    let rows = object
+        .get("starredModels")
+        .and_then(serde_json::Value::as_array)
+        .expect("starred rows persisted");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["instanceId"], json!("codex_work"));
+    assert_eq!(rows[0]["effort"], json!("high"));
+    assert_eq!(rows[0]["fastMode"], json!(true));
+    assert!(rows[1].get("instanceId").is_none());
+    assert_eq!(rows[1]["effort"], serde_json::Value::Null);
+
+    let loaded = crate::read_starred_models_from_object(&object);
+    assert_eq!(loaded, presets);
+
+    let mut legacy = serde_json::Map::new();
+    legacy.insert(
+        "starredModels".into(),
+        json!([
+            {"provider":"gemini","model":"gemini-3-pro","effort":"xhigh","fastMode":false},
+            {"provider":"gemini","model":"gemini-3-pro","effort":"max","fastMode":false},
+            {"provider":"unknown","model":"ignored"}
+        ]),
+    );
+    let loaded = crate::read_starred_models_from_object(&legacy);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].provider, "antigravity");
+    assert_eq!(loaded[0].effort, Some(4));
+
+    crate::insert_starred_models_into_object(&mut object, &[]);
+    assert!(!object.contains_key("starredModels"));
+    assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+}
+
+#[test]
+fn starred_toggle_pins_account_and_traits_then_removes_whole_slot() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.default_provider = "codex".into();
+    s.default_provider_instance_id = "codex_work".into();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.effort = 3;
+    s.fast_mode = true;
+
+    crate::toggle_starred_model(&mut s, "codex", "gpt-5.3-codex");
+    assert_eq!(s.starred.len(), 1);
+    assert_eq!(s.starred[0].instance_id, "codex_work");
+    assert_eq!(s.starred[0].effort, Some(3));
+    assert_eq!(s.starred[0].fast_mode, Some(true));
+
+    s.starred.push(crate::state::StarredModelPreset {
+        effort: Some(1),
+        fast_mode: Some(false),
+        ..s.starred[0].clone()
+    });
+    crate::toggle_starred_model(&mut s, "codex", "gpt-5.3-codex");
+    assert!(s.starred.is_empty());
+}
+
+#[test]
+fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-5.3-mini".into(), name: "GPT-5.3 Mini".into() },
+    ];
+    s.starred = vec![crate::state::StarredModelPreset {
+        provider: "codex".into(),
+        instance_id: "codex_work".into(),
+        slug: "gpt-5.3-codex".into(),
+        effort: Some(0),
+        fast_mode: Some(true),
+    }];
+    s.picker_tab = "starred".into();
+    s.picker_open = true;
+
+    s.picker_search = rune::TextEdit::new("mini");
+    assert!(crate::picker::visible_models(&s).is_empty());
+    s.picker_search = rune::TextEdit::default();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].selectable);
+    assert_eq!(rows[0].detail, "Work · Minimal · Fast");
+
+    crate::picker::select_row(&mut s, &rows[0]);
+    assert!(!s.picker_open);
+    assert_eq!(s.effort, 0);
+    assert!(s.fast_mode);
+    assert_eq!(s.model_slug, "gpt-5.3-codex");
+    assert_eq!(s.sticky_active_instance_id, "codex_work");
+    assert_eq!(s.sticky_model_selections["codex_work"].slug, "gpt-5.3-codex");
+}
+
+#[test]
+fn starred_tab_hides_removed_accounts_but_keeps_missing_models_unavailable() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.starred = vec![
+        crate::state::StarredModelPreset {
+            provider: "codex".into(),
+            instance_id: "codex_removed".into(),
+            slug: "gpt-5.3-codex".into(),
+            effort: None,
+            fast_mode: None,
+        },
+        crate::state::StarredModelPreset {
+            provider: "codex".into(),
+            instance_id: "codex".into(),
+            slug: "gpt-5.3-missing".into(),
+            effort: None,
+            fast_mode: None,
+        },
+    ];
+    s.picker_tab = "starred".into();
+
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].instance_id, "codex");
+    assert_eq!(rows[0].slug, "gpt-5.3-missing");
+    assert!(!rows[0].selectable);
+    assert_eq!(rows[0].detail, "Unavailable");
+
+    crate::picker::prepare_open(&mut s);
+    assert_eq!(s.picker_tab, "starred");
 }
 
 #[test]

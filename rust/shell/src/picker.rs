@@ -63,10 +63,8 @@ pub fn prepare_open(s: &mut ShellState) {
         .find(|model| model.slug == s.model_slug)
         .map(|model| model.provider.clone())
         .unwrap_or_default();
-    let starred_usable = s.starred.iter().any(|slug| {
-        s.models
-            .iter()
-            .any(|model| &model.slug == slug && crate::provider_enabled(s, &model.provider))
+    let starred_usable = s.starred.iter().any(|preset| {
+        crate::provider_enabled(s, &preset.provider) && starred_account_usable(s, preset)
     });
     let tabs = provider_tabs(s);
     s.picker_tab = if starred_usable {
@@ -85,18 +83,120 @@ pub fn prepare_open(s: &mut ShellState) {
     s.picker_search = rune::TextEdit::default();
 }
 
-pub fn visible_models(s: &ShellState) -> Vec<(String, String, String)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerModelRow {
+    pub key: String,
+    pub provider: String,
+    pub instance_id: String,
+    pub slug: String,
+    pub display: String,
+    pub detail: String,
+    pub selectable: bool,
+    pub preset_index: Option<usize>,
+}
+
+fn starred_traits_label(preset: &crate::state::StarredModelPreset) -> String {
+    let mut parts = Vec::new();
+    if let Some(effort) = preset.effort {
+        parts.push(crate::composer::EFFORTS[effort.min(4)].to_string());
+    }
+    if preset.fast_mode == Some(true) {
+        parts.push("Fast".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn starred_account_usable(s: &ShellState, preset: &crate::state::StarredModelPreset) -> bool {
+    if let Some(account) = s.provider_account_options.iter().find(|account| {
+        account.provider == preset.provider && account.instance_id == preset.instance_id
+    }) {
+        return account.enabled;
+    }
+    preset.instance_id == preset.provider || s.provider_account_options.is_empty()
+}
+
+fn starred_account_label(s: &ShellState, preset: &crate::state::StarredModelPreset) -> String {
+    let Some(account) = s.provider_account_options.iter().find(|account| {
+        account.provider == preset.provider && account.instance_id == preset.instance_id
+    }) else {
+        return String::new();
+    };
+    let has_siblings = s
+        .provider_account_options
+        .iter()
+        .any(|candidate| {
+            candidate.provider == preset.provider
+                && candidate.instance_id != preset.instance_id
+                && candidate.enabled
+        });
+    if has_siblings || !account.is_default {
+        account.label.clone()
+    } else {
+        String::new()
+    }
+}
+
+pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
     let query = s.picker_search.text.trim().to_lowercase();
     let mut out = Vec::new();
-    for m in &s.models {
-        if !crate::provider_enabled(s, &m.provider) {
-            continue;
-        }
-        if s.picker_tab == "starred" {
-            if !s.starred.contains(&m.slug) && query.is_empty() {
+    if s.picker_tab == "starred" {
+        for (index, preset) in s.starred.iter().enumerate() {
+            if !crate::provider_enabled(s, &preset.provider) || !starred_account_usable(s, preset)
+            {
                 continue;
             }
-        } else if m.provider != s.picker_tab {
+            let model = s
+                .models
+                .iter()
+                .find(|model| model.provider == preset.provider && model.slug == preset.slug);
+            let raw_name = model
+                .map(|model| {
+                    if model.name.is_empty() {
+                        model.slug.clone()
+                    } else {
+                        model.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| preset.slug.clone());
+            let display = crate::composer::display_name(&raw_name);
+            let account_label = starred_account_label(s, preset);
+            if !query.is_empty()
+                && !format!(
+                    "{} {} {} {}",
+                    raw_name, preset.slug, preset.provider, account_label
+                )
+                .to_lowercase()
+                .contains(&query)
+            {
+                continue;
+            }
+            let selectable = model.is_some();
+            let traits = starred_traits_label(preset);
+            let detail = if !selectable {
+                "Unavailable".to_string()
+            } else {
+                [account_label, traits]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            out.push(PickerModelRow {
+                key: format!("row-starred-{index}"),
+                provider: preset.provider.clone(),
+                instance_id: preset.instance_id.clone(),
+                slug: preset.slug.clone(),
+                display,
+                detail,
+                selectable,
+                preset_index: Some(index),
+            });
+        }
+        return out;
+    }
+
+    for m in &s.models {
+        if !crate::provider_enabled(s, &m.provider) || m.provider != s.picker_tab {
             continue;
         }
         if !query.is_empty()
@@ -110,13 +210,43 @@ pub fn visible_models(s: &ShellState) -> Vec<(String, String, String)> {
         } else {
             m.name.clone()
         };
-        out.push((
-            m.provider.clone(),
-            m.slug.clone(),
-            crate::composer::display_name(&raw),
-        ));
+        let instance_id = crate::model_selection_instance_for_new_pick(s, &m.provider);
+        out.push(PickerModelRow {
+            key: format!("row-{}", m.slug),
+            provider: m.provider.clone(),
+            instance_id,
+            slug: m.slug.clone(),
+            display: crate::composer::display_name(&raw),
+            detail: String::new(),
+            selectable: true,
+            preset_index: None,
+        });
     }
     out
+}
+
+pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
+    if !row.selectable {
+        return;
+    }
+    if let Some(index) = row.preset_index {
+        if let Some(preset) = s.starred.get(index).cloned() {
+            if let Some(effort) = preset.effort {
+                s.effort = effort.min(4);
+            }
+            if let Some(fast_mode) = preset.fast_mode {
+                s.fast_mode = fast_mode;
+            }
+        }
+    }
+    crate::commit_model_selection_for_instance(
+        s,
+        &row.provider,
+        &row.instance_id,
+        &row.slug,
+        &row.display,
+    );
+    s.picker_open = false;
 }
 
 fn tab_strip(s: &ShellState, t: &Synara) -> El {
@@ -266,7 +396,6 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
 }
 
 fn model_rows(s: &ShellState, t: &Synara) -> El {
-    let query = s.picker_search.text.trim().to_lowercase();
     let mut rows = col()
         .key("picker-rows")
         .w_full()
@@ -278,34 +407,35 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         .shrink()
         .scroll(rune::ScrollSpec::default());
     let kbd_font = TextStyle::new(10.0, 500.0).lh(12.0);
-    let mut idx = 0usize;
-    for m in &s.models {
-        if !crate::provider_enabled(s, &m.provider) {
-            continue;
-        }
-        if s.picker_tab == "starred" {
-            if !s.starred.contains(&m.slug) && query.is_empty() {
-                continue;
-            }
-        } else if m.provider != s.picker_tab {
-            continue;
-        }
-        if !query.is_empty()
-            && !m.name.to_lowercase().contains(&query)
-            && !m.slug.to_lowercase().contains(&query)
-        {
-            continue;
-        }
-        idx += 1;
-        let slug = m.slug.clone();
-        let raw = if m.name.is_empty() {
-            m.slug.clone()
+    for (row_index, picker_row) in visible_models(s).into_iter().enumerate() {
+        let idx = row_index + 1;
+        let slug = picker_row.slug.clone();
+        let name = picker_row.display.clone();
+        let selected = if picker_row.preset_index.is_some() {
+            s.model_slug == picker_row.slug
+                && (s.sticky_active_instance_id.is_empty()
+                    || picker_row.instance_id == s.sticky_active_instance_id)
+                && picker_row
+                    .preset_index
+                    .and_then(|index| s.starred.get(index))
+                    .map(|preset| {
+                        (preset.effort.is_none() || preset.effort == Some(s.effort.min(4)))
+                            && (preset.fast_mode.is_none() || preset.fast_mode == Some(s.fast_mode))
+                    })
+                    .unwrap_or(false)
         } else {
-            m.name.clone()
+            s.model_slug == picker_row.slug
         };
-        let name = crate::composer::display_name(&raw);
-        let selected = s.model_slug == m.slug;
-        let starred = s.starred.contains(&m.slug);
+        let starred = if picker_row.preset_index.is_some() {
+            true
+        } else {
+            crate::starred_model_is_starred(
+                s,
+                &picker_row.provider,
+                &picker_row.instance_id,
+                &picker_row.slug,
+            )
+        };
         let hint = if idx < 10 {
             if cfg!(target_os = "macos") { format!("⌘{idx}") } else { format!("Ctrl+{idx}") }
         } else {
@@ -313,7 +443,7 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         };
         let show_provider_icon = s.picker_tab == "starred";
         let mut r = row()
-            .key(format!("row-{slug}"))
+            .key(picker_row.key.clone())
             .role("button")
             .label(format!("model {name}"))
             .w_full()
@@ -328,24 +458,40 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                 Color::TRANSPARENT
             });
         if show_provider_icon {
-            if let Some(icon) = crate::provider_icons::named(&m.provider) {
+            if let Some(icon) = crate::provider_icons::named(&picker_row.provider) {
                 r = r.child(rune::icon(icon, 13.0).color(t.muted_foreground));
             }
         }
         r = r.child(
-            el().key(format!("txt-{slug}"))
+            el().key(format!("txt-{}", picker_row.key))
                 .grow(1.0)
                 .shrink()
                 .child(
                     text(name.clone())
                         .font(type_::BODY)
-                        .color(t.foreground)
+                        .color(if picker_row.selectable {
+                            t.foreground
+                        } else {
+                            t.muted_foreground
+                        })
                         .truncate(),
                 ),
         );
+        if !picker_row.detail.is_empty() {
+            r = r.child(
+                el().key(format!("detail-{}", picker_row.key))
+                    .shrink()
+                    .child(
+                        text(picker_row.detail.clone())
+                            .font(type_::UI_XS)
+                            .color(t.muted_foreground)
+                            .truncate(),
+                    ),
+            );
+        }
         if !hint.is_empty() {
             r = r.child(
-                el().key(format!("kbd-{slug}"))
+                el().key(format!("kbd-{}", picker_row.key))
                     .h(16.0)
                     .px(4.5)
                     .center()
@@ -354,9 +500,13 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                     .child(text(hint).font(kbd_font).color(t.muted_foreground)),
             );
         }
+        let star_key = picker_row
+            .preset_index
+            .map(|index| format!("star-preset-{index}"))
+            .unwrap_or_else(|| format!("star-{slug}"));
         r = r.child(
             crate::motion::interactive_button(
-                el().key(format!("star-{slug}"))
+                el().key(star_key)
                     .role("button")
                     .label(format!("star {name}"))
                     .size(22.0, 22.0)
@@ -366,24 +516,23 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                 t.button_secondary_hover,
             )
             .on_press({
-                let slug2 = slug.clone();
+                let provider = picker_row.provider.clone();
+                let slug2 = picker_row.slug.clone();
+                let preset_index = picker_row.preset_index;
                 move |s: &mut ShellState| {
-                    if let Some(pos) = s.starred.iter().position(|x| x == &slug2) {
-                        s.starred.remove(pos);
+                    if let Some(index) = preset_index {
+                        crate::remove_starred_preset(s, index);
                     } else {
-                        s.starred.push(slug2.clone());
+                        crate::toggle_starred_model(s, &provider, &slug2);
                     }
                 }
             }),
         );
         rows = rows.child(
             crate::motion::interactive_row(r, t.button_secondary_hover).on_press({
-                let provider = m.provider.clone();
-                let slug3 = slug.clone();
-                let display = name.clone();
+                let picker_row = picker_row.clone();
                 move |s: &mut ShellState| {
-                    crate::commit_model_selection(s, &provider, &slug3, &display);
-                    s.picker_open = false;
+                    select_row(s, &picker_row);
                 }
             }),
         );
