@@ -2772,6 +2772,70 @@ fn effort_slider_wheel_accumulates_trackpad_travel_into_single_steps() {
 }
 
 #[test]
+fn effort_slider_keyboard_steps_and_limits_follow_the_ladder() {
+    let mut state = crate::state::ShellState::default();
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    state.picker_open = true;
+    state.picker_tab = "codex".into();
+    state.default_provider = "codex".into();
+    state.default_provider_instance_id = "codex".into();
+    state.model_slug = "zz-speed".into();
+    state.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "zz-speed".into(),
+        name: "Speed Test".into(),
+    }];
+    state.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "zz-speed".into()),
+        json!({
+            "supportedReasoningEfforts":[
+                {"value":"low","label":"Low"},
+                {"value":"medium","label":"Medium","isDefault":true},
+                {"value":"high","label":"High"}
+            ],
+            "defaultReasoningEffort":"medium"
+        }),
+    );
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("effort-slider", false));
+    rt.frame(0.016);
+
+    let effort = |rt: &rune::Runtime<crate::state::ShellState>| {
+        rt.state.sticky_model_selections
+            .get("codex")
+            .and_then(|selection| selection.options.as_ref())
+            .and_then(|options| options.get("reasoningEffort"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    fn key(
+        rt: &mut rune::Runtime<crate::state::ShellState>,
+        key: rune::Key,
+    ) {
+        rt.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+        rt.frame(0.016);
+    }
+
+    key(&mut rt, rune::Key::Right);
+    assert_eq!(effort(&rt).as_deref(), Some("high"), "ArrowRight raises one step");
+    key(&mut rt, rune::Key::Left);
+    assert_eq!(effort(&rt).as_deref(), Some("medium"), "ArrowLeft lowers one step");
+    key(&mut rt, rune::Key::Home);
+    assert_eq!(effort(&rt).as_deref(), Some("low"), "Home jumps to the lowest effort");
+    key(&mut rt, rune::Key::End);
+    assert_eq!(effort(&rt).as_deref(), Some("high"), "End jumps to the highest effort");
+    key(&mut rt, rune::Key::Up);
+    assert_eq!(effort(&rt).as_deref(), Some("high"), "ArrowUp clamps at the top");
+    key(&mut rt, rune::Key::Home);
+    key(&mut rt, rune::Key::Down);
+    assert_eq!(effort(&rt).as_deref(), Some("low"), "ArrowDown clamps at the bottom");
+}
+
+#[test]
 fn model_picker_tabs_are_instance_aware() {
     let settings = json!({
         "providerInstances": {

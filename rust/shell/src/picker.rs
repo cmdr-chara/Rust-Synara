@@ -1090,6 +1090,18 @@ fn effort_ladder_index(s: &ShellState, levels: &[crate::model_traits::ModelEffor
     }
 }
 
+fn commit_effort_ladder_index(s: &mut ShellState, index: usize) -> bool {
+    if ultrathink_prompt_controlled(s) {
+        return false;
+    }
+    let levels = current_effort_levels(s);
+    let Some(level) = levels.get(index) else {
+        return false;
+    };
+    let value = level.value.clone();
+    commit_effort_value(s, &value)
+}
+
 fn step_effort_ladder(s: &mut ShellState, direction: isize) {
     if ultrathink_prompt_controlled(s) {
         return;
@@ -1101,10 +1113,7 @@ fn step_effort_ladder(s: &mut ShellState, direction: isize) {
     let active = effort_ladder_index(s, &levels) as isize;
     let next = (active + direction).clamp(0, levels.len() as isize - 1) as usize;
     if next as isize != active {
-        if let Some(level) = levels.get(next) {
-            let value = level.value.clone();
-            commit_effort_value(s, &value);
-        }
+        commit_effort_ladder_index(s, next);
     }
 }
 
@@ -1212,9 +1221,12 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
         let lbl = levels[i].label.clone();
         let value = levels[i].value.clone();
         hits = hits.child(
+            // Hit zones are pointer implementation details; upstream exposes one
+            // slider thumb to assistive technology, not one button per stop.
             el().key(format!("effort-stop-{i}"))
                 .role("button")
                 .label(format!("Effort {lbl}"))
+                .a11y_hidden()
                 .w(seg_w)
                 .h(THUMB_D)
                 .on_press(move |s: &mut ShellState| {
@@ -1228,6 +1240,19 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     } else {
         Color::BLACK.alpha(0.14)
     };
+    let accent = t.accent_orange;
+    let focus_base = if s.ui_dark_theme() {
+        // Upstream dark focus borders mix the accent 30% toward white before
+        // applying the slider's 40% ring alpha.
+        Color {
+            r: accent.r * 0.7 + 0.3,
+            g: accent.g * 0.7 + 0.3,
+            b: accent.b * 0.7 + 0.3,
+            a: 1.0,
+        }
+    } else {
+        accent
+    };
     let thumb = el()
         .key("effort-thumb")
         .pin(Some(thumb_x), Some(0.0), None, None)
@@ -1235,12 +1260,40 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
         .radius(THUMB_D * 0.5)
         .fill(Color::WHITE)
         .border(1.0, thumb_border)
-        .shadow(1.5, 4.0, Color::BLACK.alpha(0.22));
+        .shadow(1.5, 4.0, Color::BLACK.alpha(0.22))
+        .focus_ring_for("effort-slider", 2.0, 1.0, focus_base.alpha(0.4));
 
+    let active_value_text = levels[active].label.clone();
+    let last_index = steps.saturating_sub(1) as f64;
     let mut track_stack = el()
         .key("effort-slider")
+        .label("Reasoning effort")
+        .range_value(active as f64, 0.0, last_index)
+        .range_step(1.0)
+        .a11y_value(active_value_text)
+        .disabled(prompt_controlled)
+        .on_step(|s: &mut ShellState, delta, _tx| {
+            step_effort_ladder(s, delta as isize);
+        })
+        .on_step_limit(|s: &mut ShellState, max, _tx| {
+            let levels = current_effort_levels(s);
+            if levels.is_empty() {
+                return;
+            }
+            let index = if max { levels.len() - 1 } else { 0 };
+            commit_effort_ladder_index(s, index);
+        })
+        .on_set_value(|s: &mut ShellState, value, _tx| {
+            let levels = current_effort_levels(s);
+            if levels.is_empty() {
+                return;
+            }
+            let index = value.round().clamp(0.0, levels.len() as f64 - 1.0) as usize;
+            commit_effort_ladder_index(s, index);
+        })
         .w(TRACK_W)
         .h(THUMB_D)
+        .no_focus_ring()
         .on_wheel(|s: &mut ShellState, wheel, _tx| effort_wheel(s, wheel))
         .child(
             el().key("effort-track-bg")
