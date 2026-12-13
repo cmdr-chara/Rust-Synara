@@ -2404,7 +2404,7 @@ fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
         "providers": {
             "codex": {
                 "enabled": true,
-                "customModels": [" shared-codex ", "shared-codex", ""],
+                "customModels": [" shared-codex ", "shared-codex", "", "luna"],
                 "accounts": [{"id":"work","label":"Work"}]
             },
             "opencode": {
@@ -2487,6 +2487,73 @@ fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
         instances[&("codex".to_string(), "work-only".to_string())],
         vec!["codex_work".to_string()]
     );
+}
+
+#[test]
+fn custom_model_editor_validates_normalizes_and_updates_provider_lists() {
+    assert_eq!(
+        crate::model_metadata::normalize_model_slug(" luna ", "codex"),
+        "gpt-6-luna"
+    );
+    assert_eq!(
+        crate::model_metadata::normalize_model_slug("claude-opus-5[1m]", "claudeAgent"),
+        "claude-opus-5[1m]"
+    );
+    assert_eq!(
+        crate::model_metadata::normalize_model_slug("swe-1.6-medium", "devin"),
+        "swe-1-6"
+    );
+    assert_eq!(
+        crate::custom_model_key_fragment("opencode-openai/custom-ui"),
+        "opencode-openai_2Fcustom-ui"
+    );
+    assert_ne!(
+        crate::custom_model_key_fragment("opencode-openai/custom-ui"),
+        crate::custom_model_key_fragment("opencode-openai-custom-ui")
+    );
+
+    let mut s = crate::state::ShellState::default();
+    assert_eq!(
+        crate::validate_custom_model_input(&s, "codex", ""),
+        Err("Enter a model slug.".to_string())
+    );
+    assert_eq!(
+        crate::validate_custom_model_input(&s, "codex", "luna"),
+        Err("That model is already built in.".to_string())
+    );
+    assert_eq!(
+        crate::validate_custom_model_input(&s, "codex", &"x".repeat(257)),
+        Err("Model slugs must be 256 characters or less.".to_string())
+    );
+    assert!(crate::validate_custom_model_input(&s, "codex", &"🚀".repeat(128)).is_ok());
+    assert_eq!(
+        crate::validate_custom_model_input(&s, "codex", &"🚀".repeat(129)),
+        Err("Model slugs must be 256 characters or less.".to_string())
+    );
+
+    crate::custom_model_input_mut(&mut s, "codex").amend_text(" custom-runtime ".to_string());
+    crate::add_custom_model(&mut s, "codex");
+    assert_eq!(
+        s.custom_models_by_provider.get("codex"),
+        Some(&vec!["custom-runtime".to_string()])
+    );
+    assert_eq!(
+        crate::validate_custom_model_input(&s, "codex", "custom-runtime"),
+        Err("That custom model is already saved.".to_string())
+    );
+    assert!(s.custom_model_inputs["codex"].text.is_empty());
+
+    crate::remove_custom_model(&mut s, "codex", "custom-runtime");
+    assert!(s
+        .custom_models_by_provider
+        .get("codex")
+        .is_some_and(Vec::is_empty));
+
+    s.disabled_providers = vec!["cursor".to_string(), "droid".to_string()];
+    let providers = crate::custom_model_editor_providers(&s);
+    assert!(!providers.contains(&"cursor"));
+    assert!(!providers.contains(&"droid"));
+    assert_eq!(providers.first(), Some(&"codex"));
 }
 
 #[test]

@@ -9,6 +9,7 @@ mod provider_icons;
 mod rail_icons;
 mod logo;
 mod composer;
+mod model_metadata;
 mod design_canvas;
 mod motion;
 mod mods_ui;
@@ -1583,6 +1584,12 @@ mod state {
         pub providers_failed: Vec<String>,
         pub provider_rows: Vec<ProviderRow>,
         pub provider_account_options: Vec<ProviderAccountOption>,
+        pub custom_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
+        pub custom_model_inputs: std::collections::BTreeMap<String, TextEdit>,
+        pub custom_model_errors: std::collections::BTreeMap<String, String>,
+        pub custom_model_provider: String,
+        pub custom_model_provider_menu_open: bool,
+        pub custom_models_show_all: bool,
         pub codex_selected_account_id: String,
         pub default_provider: String,
         pub default_provider_instance_id: String,
@@ -2177,6 +2184,16 @@ mod state {
                 providers_failed: Vec::new(),
                 provider_rows: Vec::new(),
                 provider_account_options: crate::derive_provider_account_options(&serde_json::json!({}), &[]),
+                custom_models_by_provider: std::collections::BTreeMap::new(),
+                custom_model_inputs: crate::USER_PROVIDER_KINDS
+                    .iter()
+                    .filter(|provider| **provider != "droid")
+                    .map(|provider| (provider.to_string(), TextEdit::default()))
+                    .collect(),
+                custom_model_errors: std::collections::BTreeMap::new(),
+                custom_model_provider: "codex".into(),
+                custom_model_provider_menu_open: false,
+                custom_models_show_all: false,
                 codex_selected_account_id: String::new(),
                 default_provider: crate::DEFAULT_NEW_CHAT_PROVIDER.into(),
                 default_provider_instance_id: String::new(),
@@ -9883,6 +9900,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("providers", "Providers", "OpenCode", "opencode cli agent provider", "Configure OpenCode."),
         settings_entry!("providers", "Providers", "Command Code", "command code cli agent provider", "Configure Command Code."),
         settings_entry!("models", "Models", "Add Synara attribution", "created with synara pull requests commits attribution", "Add Synara attribution to pull requests and commits."),
+        settings_entry!("models", "Models", "Saved model slugs", "custom models provider model slug add remove reset", "Add custom model slugs for supported providers."),
         settings_entry!("usage", "Usage", "Usage popovers", "usage summary provider composer model picker", "Show a usage summary when opening a provider or the composer model picker."),
         settings_entry!("usage", "Usage", "Show details by default", "usage details default popovers", "Show usage details by default in usage popovers."),
         settings_entry!("usage", "Usage", "Show banked resets", "banked resets usage quota", "Show banked resets in usage popovers."),
@@ -9987,6 +10005,301 @@ fn settings_section_icon(section: &str) -> &'static rune::Icon {
         "about" => &crate::central_icons::CI_CIRCLE_INFO,
         _ => &crate::central_icons::CI_SETTINGS_GEAR_4,
     }
+}
+
+fn custom_model_slug_font() -> rune::TextStyle {
+    // `<code>` rows upstream use text-ui-lg: 13px × 1.08, rounded to 14px.
+    rune::TextStyle::new(14.0, 400.0)
+        .lh(21.0)
+        .family(rune::Family::SystemMono)
+}
+
+fn custom_model_key_fragment(value: &str) -> String {
+    // Keep element keys readable while encoding every other UTF-8 byte
+    // collision-free (`/` becomes `_2F`, a literal `_` becomes `_5F`).
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("_{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn custom_models_settings_row(s: &ShellState, k: &Kit) -> El {
+    let providers = custom_model_editor_providers(s);
+    let active_provider = providers
+        .iter()
+        .copied()
+        .find(|provider| *provider == s.custom_model_provider)
+        .or_else(|| providers.first().copied());
+    let mut saved_rows = Vec::new();
+    for provider in &providers {
+        if let Some(models) = s.custom_models_by_provider.get(*provider) {
+            for slug in models {
+                saved_rows.push((*provider, slug.clone()));
+            }
+        }
+    }
+
+    let mut title = row().key("custom-models-title-row")
+        .gap(4.0)
+        .items_center()
+        .child(text("Saved model slugs".to_string()).font(type_::LABEL).color(k.c.text_base));
+    if !saved_rows.is_empty() {
+        title = title.child(
+            el().key("custom-models-reset")
+                .role("button")
+                .label("Reset custom models")
+                .focusable(true)
+                .press_on_return()
+                .tab_always(true)
+                .size(20.0, 20.0)
+                .radius(6.0)
+                .center()
+                .hover_fill(k.c.layer_02)
+                .child(rune::icon(&rune_theme_opencode::icons::RESET, 10.0).color(k.c.text_muted))
+                .on_press(|s: &mut ShellState| reset_custom_models(s)),
+        );
+    }
+
+    let mut content = col().key("custom-models-content")
+        .w_full()
+        .mt(16.0)
+        .gap(8.0)
+        .child(
+            el().key("custom-models-top-divider")
+                .w_full()
+                .h(1.0)
+                .mb(8.0)
+                .fill(k.c.border_base),
+        );
+
+    if let Some(active) = active_provider {
+        let active_string = active.to_string();
+        let provider_label = provider_display_name(active);
+        let trigger_fill = if s.custom_model_provider_menu_open { k.c.layer_02 } else { k.c.bg_base };
+        let trigger = row().key("custom-model-provider-select")
+            .role("button")
+            .label("Custom model provider")
+            .focusable(true)
+            .press_on_return()
+            .tab_always(true)
+            .w(160.0)
+            .h(28.0)
+            .px(9.0)
+            .gap(6.0)
+            .radius(6.0)
+            .items_center()
+            .fill(trigger_fill)
+            .border(1.0, k.c.border_base)
+            .hover_fill(k.c.layer_02)
+            .child(
+                el().key("custom-model-provider-value-wrap")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(provider_label.to_string())
+                            .font(type_::LABEL)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    ),
+            )
+            .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 16.0).color(k.c.text_muted))
+            .on_press(|s: &mut ShellState| {
+                s.custom_model_provider_menu_open = !s.custom_model_provider_menu_open;
+            });
+
+        let empty_input = TextEdit::default();
+        let input_state = s
+            .custom_model_inputs
+            .get(active)
+            .unwrap_or(&empty_input);
+        let edit_provider = active_string.clone();
+        let change_provider = active_string.clone();
+        let submit_provider = active_string.clone();
+        let input = rune::text_input(input_state, type_::UI_SM)
+            .key("custom-model-slug-input")
+            .single_line()
+            .label("Custom model slug")
+            .placeholder(custom_model_example(active), k.c.text_faint)
+            .grow(1.0)
+            .color(k.c.text_base)
+            .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+            .on_edit(move |s: &mut ShellState| custom_model_input_mut(s, &edit_provider))
+            .on_input_change(move |s: &mut ShellState, _tx| {
+                s.custom_model_errors.remove(&change_provider);
+            })
+            .on_submit(move |s: &mut ShellState, _tx| {
+                add_custom_model(s, &submit_provider);
+            });
+        let input_shell = el().key("custom-model-input-shell")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(28.0)
+            .px(10.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(
+                1.0,
+                if input_state.focused { k.c.border_focus } else { k.c.border_base },
+            )
+            .child(input);
+        let add_provider = active_string.clone();
+        let add_button = row().key("custom-model-add")
+            .role("button")
+            .label("Add custom model")
+            .focusable(true)
+            .press_on_return()
+            .tab_always(true)
+            .h(32.0)
+            .px(11.0)
+            .gap(8.0)
+            .radius(8.0)
+            .items_center()
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_base)
+            .hover_fill(k.c.layer_02)
+            .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(k.c.text_base))
+            .child(text("Add".to_string()).font(type_::LABEL_MEDIUM).color(k.c.text_base))
+            .on_press(move |s: &mut ShellState| add_custom_model(s, &add_provider));
+
+        content = content.child(
+            row().key("custom-model-editor-row")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(trigger)
+                .child(input_shell)
+                .child(add_button),
+        );
+    } else {
+        content = content.child(
+            text("Enable a provider in Settings → Providers to add custom models.".to_string())
+                .font(type_::LABEL)
+                .color(k.c.text_muted),
+        );
+    }
+
+    if let Some(active) = active_provider {
+        if let Some(error) = s.custom_model_errors.get(active) {
+            content = content.child(
+                text(error.clone())
+                    .key("custom-model-error")
+                    .font(type_::LABEL)
+                    .color(crate::theme::c("#e5484d")),
+            );
+        }
+    }
+
+    if !saved_rows.is_empty() {
+        let visible_count = if s.custom_models_show_all { saved_rows.len() } else { saved_rows.len().min(5) };
+        let mut list = col().key("custom-models-list")
+            .w_full()
+            .mt(4.0)
+            .radius(8.0)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_01);
+        for (index, (provider, slug)) in saved_rows.iter().take(visible_count).enumerate() {
+            let provider = *provider;
+            let slug = slug.clone();
+            let row_key = custom_model_key_fragment(&format!("{provider}-{slug}"));
+            let remove_slug = slug.clone();
+            if index > 0 {
+                list = list.child(
+                    el().key(format!("custom-model-divider-{row_key}"))
+                        .w_full()
+                        .h(1.0)
+                        .fill(k.c.border_base),
+                );
+            }
+            list = list.child(
+                row().key(format!("custom-model-row-{row_key}"))
+                    .w_full()
+                    .px(16.0)
+                    .py(8.0)
+                    .gap(12.0)
+                    .items_center()
+                    .child(
+                        el().key(format!("custom-model-provider-{row_key}"))
+                            .w(88.0)
+                            .child(
+                                text(provider_display_name(provider).to_string())
+                                    .font(type_::LABEL)
+                                    .color(k.c.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("custom-model-slug-{row_key}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(slug.clone())
+                                    .font(custom_model_slug_font())
+                                    .color(k.c.text_base)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("custom-model-remove-{row_key}"))
+                            .role("button")
+                            .label(format!("Remove {slug}"))
+                            .focusable(true)
+                            .press_on_return()
+                            .tab_always(true)
+                            .size(22.0, 22.0)
+                            .radius(6.0)
+                            .center()
+                            .hover_fill(k.c.layer_02)
+                            .child(rune::icon(&rune_theme_opencode::icons::CLOSE, 14.0).color(k.c.text_muted))
+                            .on_press(move |s: &mut ShellState| {
+                                remove_custom_model(s, provider, &remove_slug);
+                            }),
+                    ),
+            );
+        }
+        content = content.child(list);
+        let hidden = saved_rows.len().saturating_sub(visible_count);
+        if hidden > 0 || (s.custom_models_show_all && saved_rows.len() > 5) {
+            let label = if s.custom_models_show_all {
+                "Show less".to_string()
+            } else {
+                format!("Show more ({hidden})")
+            };
+            content = content.child(
+                el().key("custom-models-show-toggle")
+                    .role("button")
+                    .label(&label)
+                    .focusable(true)
+                    .press_on_return()
+                    .tab_always(true)
+                    .px(2.0)
+                    .py(2.0)
+                    .child(text(label).font(type_::LABEL).color(k.c.text_muted))
+                    .on_press(|s: &mut ShellState| {
+                        s.custom_models_show_all = !s.custom_models_show_all;
+                    }),
+            );
+        }
+    }
+
+    col().key(setting_row_anchor_id("Saved model slugs"))
+        .w_full()
+        .py(6.0)
+        .gap(4.0)
+        .child(title)
+        .child(
+            text("Add custom model slugs for supported providers.".to_string())
+                .w(480.0)
+                .wrap()
+                .font(type_::MONO_CAPTION)
+                .color(k.c.text_muted),
+        )
+        .child(content)
+        .into()
 }
 
 fn settings_surface(s: &ShellState, k: &Kit) -> El {
@@ -11216,6 +11529,143 @@ fn keybindings_file_row(s: &ShellState, k: &Kit) -> El {
                 }),
         )
         .into()
+}
+
+fn custom_model_editor_providers(s: &ShellState) -> Vec<&'static str> {
+    // Upstream `MODEL_PROVIDER_SETTINGS` insertion order, minus Droid. Command
+    // Code is a Rune-only provider extension and stays next to the other local CLI agents.
+    const EDITOR_ORDER: [&str; 10] = [
+        "codex",
+        "claudeAgent",
+        "cursor",
+        "devin",
+        "antigravity",
+        "grok",
+        "opencode",
+        "pi",
+        "commandcode",
+        "omp",
+    ];
+    EDITOR_ORDER
+        .iter()
+        .copied()
+        .filter(|provider| !s.disabled_providers.iter().any(|disabled| disabled == provider))
+        .collect()
+}
+
+fn custom_model_example(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "gpt-6.7-codex-ultra-preview",
+        "claudeAgent" => "claude-custom-model",
+        "cursor" => "composer-2",
+        "devin" => "adaptive",
+        "antigravity" => "Gemini 4 Pro",
+        "grok" => "grok-4.6",
+        "opencode" => "openai/gpt-5",
+        "pi" => "anthropic/claude-sonnet-4-5",
+        "omp" => "anthropic/claude-sonnet-4-5",
+        "commandcode" => "command-code-model",
+        _ => "provider/model",
+    }
+}
+
+fn validate_custom_model_input(
+    s: &ShellState,
+    provider: &str,
+    value: &str,
+) -> Result<String, String> {
+    let normalized = crate::model_metadata::normalize_model_slug(value, provider);
+    if normalized.is_empty() {
+        return Err("Enter a model slug.".to_string());
+    }
+    if crate::model_metadata::is_built_in_model_slug(provider, &normalized) {
+        return Err("That model is already built in.".to_string());
+    }
+    if crate::model_metadata::model_slug_length(&normalized) > crate::bridge::MAX_CUSTOM_MODEL_LENGTH {
+        return Err(format!(
+            "Model slugs must be {} characters or less.",
+            crate::bridge::MAX_CUSTOM_MODEL_LENGTH
+        ));
+    }
+    if s.custom_models_by_provider
+        .get(provider)
+        .is_some_and(|models| models.iter().any(|model| model == &normalized))
+    {
+        return Err("That custom model is already saved.".to_string());
+    }
+    Ok(normalized)
+}
+
+fn custom_model_input_mut<'a>(s: &'a mut ShellState, provider: &str) -> &'a mut TextEdit {
+    s.custom_model_inputs
+        .entry(provider.to_string())
+        .or_insert_with(TextEdit::default)
+}
+
+fn push_custom_model_update(s: &mut ShellState, provider: &str, models: Vec<String>) {
+    let rollback = s
+        .custom_models_by_provider
+        .get(provider)
+        .cloned()
+        .unwrap_or_default();
+    s.custom_models_by_provider
+        .insert(provider.to_string(), models.clone());
+    crate::commands::send(crate::commands::ShellCommand::UpdateCustomModels(vec![
+        (provider.to_string(), models, rollback),
+    ]));
+}
+
+fn add_custom_model(s: &mut ShellState, provider: &str) {
+    let value = custom_model_input_mut(s, provider).text.clone();
+    match validate_custom_model_input(s, provider, &value) {
+        Ok(model) => {
+            let mut models = s
+                .custom_models_by_provider
+                .get(provider)
+                .cloned()
+                .unwrap_or_default();
+            models.push(model);
+            push_custom_model_update(s, provider, models);
+            custom_model_input_mut(s, provider).amend_text(String::new());
+            s.custom_model_errors.remove(provider);
+        }
+        Err(error) => {
+            s.custom_model_errors.insert(provider.to_string(), error);
+        }
+    }
+}
+
+fn remove_custom_model(s: &mut ShellState, provider: &str, slug: &str) {
+    let mut models = s
+        .custom_models_by_provider
+        .get(provider)
+        .cloned()
+        .unwrap_or_default();
+    models.retain(|model| model != slug);
+    push_custom_model_update(s, provider, models);
+    s.custom_model_errors.remove(provider);
+}
+
+fn reset_custom_models(s: &mut ShellState) {
+    let updates = custom_model_editor_providers(s)
+        .into_iter()
+        .map(|provider| {
+            let rollback = s
+                .custom_models_by_provider
+                .get(provider)
+                .cloned()
+                .unwrap_or_default();
+            s.custom_models_by_provider
+                .insert(provider.to_string(), Vec::new());
+            (provider.to_string(), Vec::new(), rollback)
+        })
+        .collect::<Vec<_>>();
+    if updates.is_empty() {
+        return;
+    }
+    s.custom_model_errors.clear();
+    s.custom_models_show_all = false;
+    crate::commands::send(crate::commands::ShellCommand::UpdateCustomModels(updates));
 }
 
 fn default_new_chat_account_row(s: &ShellState, k: &Kit) -> El {
@@ -12824,7 +13274,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 ]))
                 .child(set_subhead("Custom models", k))
                 .child(set_card("sb-models-custom", k, density_scale, vec![
-                    set_row_control("Saved model slugs", "Add custom model slugs for supported providers.", "+ Add", k),
+                    custom_models_settings_row(s, k),
                 ]))
                 .child(set_subhead("Available models", k))
                 .child(set_card("sb-models-card", k, density_scale, rows))
@@ -14245,6 +14695,68 @@ fn default_account_menu_overlay(s: &ShellState, k: &Kit) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_press(|s: &mut ShellState| {
             s.default_account_menu_open = false;
+        })
+        .child(menu)
+        .into()
+}
+
+fn custom_model_provider_menu_overlay(s: &ShellState, k: &Kit) -> El {
+    if !s.custom_model_provider_menu_open {
+        return el().key("custom-model-provider-menu-none");
+    }
+    let providers = custom_model_editor_providers(s);
+    let active_provider = providers
+        .iter()
+        .copied()
+        .find(|provider| *provider == s.custom_model_provider)
+        .or_else(|| providers.first().copied());
+    let mut panel = motion::popover_motion(
+        col().key("custom-model-provider-menu")
+            .w(180.0)
+            .max_h(300.0)
+            .scroll(rune::ScrollSpec::default())
+            .py(4.0)
+            .px(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+    );
+    for provider in providers {
+        let label = provider_display_name(provider).to_string();
+        let selected = Some(provider) == active_provider;
+        panel = panel.child(
+            row().key(format!("custom-model-provider-option-{provider}"))
+                .role("button")
+                .label(&label)
+                .focusable(true)
+                .press_on_return()
+                .tab_always(true)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .items_center()
+                .fill(if selected { k.c.layer_02 } else { rune::Color::TRANSPARENT })
+                .hover_fill(k.c.layer_02)
+                .child(text(label).font(type_::LABEL).color(k.c.text_base))
+                .on_press(move |s: &mut ShellState| {
+                    s.custom_model_provider = provider.to_string();
+                    s.custom_model_provider_menu_open = false;
+                }),
+        );
+    }
+    let menu = rune_kit::popover::anchored(
+        k,
+        panel,
+        "custom-model-provider-select",
+        rune_kit::Placement::BottomStart,
+        4.0,
+    );
+    el().key("custom-model-provider-menu-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut ShellState| {
+            s.custom_model_provider_menu_open = false;
         })
         .child(menu)
         .into()
@@ -17796,6 +18308,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     }
     if s.default_account_menu_open {
         overlays.push(default_account_menu_overlay(s, &k));
+    }
+    if s.custom_model_provider_menu_open {
+        overlays.push(custom_model_provider_menu_overlay(s, &k));
     }
     if s.extras_menu_open {
         overlays.push(extras_menu_overlay(s, &k));
@@ -22296,6 +22811,7 @@ fn main() {
             if s.sidebar_search_open { s.sidebar_search_open = false; closed = true; }
             if s.runtime_menu_open { s.runtime_menu_open = false; closed = true; }
             if s.default_account_menu_open { s.default_account_menu_open = false; closed = true; }
+            if s.custom_model_provider_menu_open { s.custom_model_provider_menu_open = false; closed = true; }
             if s.extras_menu_open { s.extras_menu_open = false; closed = true; }
             if s.account_popover_open { s.account_popover_open = false; closed = true; }
             if s.thread_menu.is_some() { s.thread_menu = None; closed = true; }

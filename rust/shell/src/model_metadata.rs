@@ -1,0 +1,247 @@
+//! Provider model metadata mirrored from the upstream contracts. The Rust
+//! normalization/control flow here is original; the slug and alias data are
+//! product metadata needed for behavior parity.
+#![allow(dead_code)]
+
+pub(crate) fn built_in_model_slugs(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "codex" => &["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2-codex", "gpt-5.2"],
+        "claudeAgent" => &["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5"],
+        "cursor" => &["auto", "composer-2.5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5", "claude-fable-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4", "claude-haiku-4-5", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.3-codex", "gpt-5.2", "gpt-5.1", "gpt-5-mini", "grok-4.5", "grok-4.6", "gemini-3.1-pro", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash", "gemini-2.5-flash", "kimi-k2.7-code", "glm-5.2"],
+        "antigravity" => &[],
+        "grok" => &["grok-4.6"],
+        "droid" => &["auto", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-8-fast", "claude-opus-4-7", "claude-opus-4-7-fast", "claude-opus-4-6", "claude-sonnet-5", "claude-sonnet-4-6", "claude-opus-4-5-20251101", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.5-fast", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-fast", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.3-codex-fast", "gpt-5.2", "gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-3-flash-preview", "glm-5.2", "glm-5.2-fast", "glm-5.1", "nemotron-3-ultra", "kimi-k2.7-code", "kimi-k2.6", "deepseek-v4-pro", "minimax-m3", "minimax-m2.7"],
+        "opencode" => &["openai/gpt-5"],
+        "pi" => &[],
+        "devin" => &["adaptive", "swe-1-6", "swe-1-7"],
+        "omp" => &[],
+        _ => &[],
+    }
+}
+
+fn aliased_model_slug(provider: &str, key: &str) -> Option<&'static str> {
+    match provider {
+        "codex" => match key {
+            "sol" => Some("gpt-6-sol"),
+            "luna" => Some("gpt-6-luna"),
+            "astra" => Some("gpt-6-astra"),
+            "6" => Some("gpt-6-astra"),
+            "gpt-6" => Some("gpt-6-astra"),
+            "5.5" => Some("gpt-5.5"),
+            "5.4" => Some("gpt-5.4"),
+            "5.3" => Some("gpt-5.3-codex"),
+            "gpt-5.3" => Some("gpt-5.3-codex"),
+            "5.3-spark" => Some("gpt-5.3-codex-spark"),
+            "gpt-5.3-spark" => Some("gpt-5.3-codex-spark"),
+            _ => None,
+        },
+        "claudeAgent" => match key {
+            "fable" => Some("claude-fable-5-2"),
+            "fable-5.2" => Some("claude-fable-5-2"),
+            "claude-fable-5.2" => Some("claude-fable-5-2"),
+            "claude-fable-5-2" => Some("claude-fable-5-2"),
+            "fable-5.1" => Some("claude-fable-5-1"),
+            "claude-fable-5.1" => Some("claude-fable-5-1"),
+            "claude-fable-5-1" => Some("claude-fable-5-1"),
+            "fable-5" => Some("claude-fable-5"),
+            "claude-fable-5" => Some("claude-fable-5"),
+            "opus" => Some("claude-opus-5-5"),
+            "opus-5.5" => Some("claude-opus-5-5"),
+            "claude-opus-5.5" => Some("claude-opus-5-5"),
+            "claude-opus-5-5" => Some("claude-opus-5-5"),
+            "opus-5" => Some("claude-opus-5"),
+            "claude-opus-5" => Some("claude-opus-5"),
+            "opus-4.8" => Some("claude-opus-4-8"),
+            "claude-opus-4.8" => Some("claude-opus-4-8"),
+            "claude-opus-4-8-20260528" => Some("claude-opus-4-8"),
+            "opus-4.7" => Some("claude-opus-4-7"),
+            "claude-opus-4.7" => Some("claude-opus-4-7"),
+            "claude-opus-4-7-20260416" => Some("claude-opus-4-7"),
+            "opus-4.6" => Some("claude-opus-4-6"),
+            "claude-opus-4.6" => Some("claude-opus-4-6"),
+            "claude-opus-4-6-20251117" => Some("claude-opus-4-6"),
+            "opus-4.5" => Some("claude-opus-4-5"),
+            "claude-opus-4.5" => Some("claude-opus-4-5"),
+            "claude-opus-4-5-20250120" => Some("claude-opus-4-5"),
+            "sonnet" => Some("claude-sonnet-5-5"),
+            "sonnet-5.5" => Some("claude-sonnet-5-5"),
+            "claude-sonnet-5.5" => Some("claude-sonnet-5-5"),
+            "claude-sonnet-5-5" => Some("claude-sonnet-5-5"),
+            "sonnet-5" => Some("claude-sonnet-5"),
+            "claude-sonnet-5" => Some("claude-sonnet-5"),
+            "sonnet-4.6" => Some("claude-sonnet-4-6"),
+            "claude-sonnet-4.6" => Some("claude-sonnet-4-6"),
+            "claude-sonnet-4-6-20251117" => Some("claude-sonnet-4-6"),
+            "haiku" => Some("claude-haiku-5-5"),
+            "haiku-5.5" => Some("claude-haiku-5-5"),
+            "claude-haiku-5.5" => Some("claude-haiku-5-5"),
+            "claude-haiku-5-5" => Some("claude-haiku-5-5"),
+            "haiku-4.5" => Some("claude-haiku-4-5"),
+            "claude-haiku-4.5" => Some("claude-haiku-4-5"),
+            "claude-haiku-4-5-20251001" => Some("claude-haiku-4-5"),
+            _ => None,
+        },
+        "cursor" => match key {
+            "auto" => Some("auto"),
+            "default" => Some("auto"),
+            "composer" => Some("composer-2.5"),
+            "composer-2.5" => Some("composer-2.5"),
+            "composer-2" => Some("composer-2.5"),
+            "opus" => Some("claude-opus-5"),
+            "opus-5" => Some("claude-opus-5"),
+            "opus-4.8" => Some("claude-opus-4-8"),
+            "opus-4.7" => Some("claude-opus-4-7"),
+            "opus-4.6" => Some("claude-opus-4-6"),
+            "opus-4.6-thinking" => Some("claude-opus-4-6"),
+            "sonnet" => Some("claude-sonnet-5"),
+            "sonnet-5" => Some("claude-sonnet-5"),
+            "sonnet-4.6" => Some("claude-sonnet-4-6"),
+            "fable" => Some("claude-fable-5"),
+            "fable-5" => Some("claude-fable-5"),
+            "sol" => Some("gpt-5.6-sol"),
+            "5.6" => Some("gpt-5.6-sol"),
+            "gpt-5.3" => Some("gpt-5.3-codex"),
+            "codex-5.3" => Some("gpt-5.3-codex"),
+            "grok" => Some("grok-4.6"),
+            "grok-4.5" => Some("grok-4.5"),
+            "grok-4.6" => Some("grok-4.6"),
+            "cursor-grok-4.5" => Some("grok-4.5"),
+            "cursor-grok-4.6" => Some("grok-4.6"),
+            "gemini" => Some("gemini-3.1-pro"),
+            "gemini-3" => Some("gemini-3.1-pro"),
+            "gemini-3-pro" => Some("gemini-3.1-pro"),
+            "gemini-3.1-pro-preview" => Some("gemini-3.1-pro"),
+            "glm" => Some("glm-5.2"),
+            "kimi" => Some("kimi-k2.7-code"),
+            _ => None,
+        },
+        "grok" => match key {
+            "grok" => Some("grok-build-0.1"),
+            "build" => Some("grok-build-0.1"),
+            "grok-build-0.1" => Some("grok-build-0.1"),
+            "grok-build" => Some("grok-build"),
+            "4.3" => Some("grok-build"),
+            "grok-4" => Some("grok-build"),
+            "grok-4.3" => Some("grok-build"),
+            "grok-latest" => Some("grok-build"),
+            "grok-code-fast" => Some("grok-build-0.1"),
+            "grok-code-fast-1" => Some("grok-build-0.1"),
+            "grok-code-fast-1-0825" => Some("grok-build-0.1"),
+            "code-fast" => Some("grok-build-0.1"),
+            "4.5" => Some("grok-4.5"),
+            "grok-4.5" => Some("grok-4.5"),
+            "4.6" => Some("grok-4.6"),
+            "grok-4.6" => Some("grok-4.6"),
+            _ => None,
+        },
+        "droid" => match key {
+            "droid" => Some("claude-opus-4-8"),
+            "factory" => Some("claude-opus-4-8"),
+            "opus" => Some("claude-opus-4-8"),
+            "opus-4.8" => Some("claude-opus-4-8"),
+            "opus-fast" => Some("claude-opus-4-8-fast"),
+            "opus-4.8-fast" => Some("claude-opus-4-8-fast"),
+            "opus-4.7" => Some("claude-opus-4-7"),
+            "opus-4.7-fast" => Some("claude-opus-4-7-fast"),
+            "opus-4.6" => Some("claude-opus-4-6"),
+            "sonnet" => Some("claude-sonnet-5"),
+            "sonnet-5" => Some("claude-sonnet-5"),
+            "sonnet-4.6" => Some("claude-sonnet-4-6"),
+            "sonnet-4.5" => Some("claude-sonnet-4-5-20250929"),
+            "fable" => Some("claude-fable-5"),
+            "haiku" => Some("claude-haiku-4-5-20251001"),
+            "5.5" => Some("gpt-5.5"),
+            "5.5-fast" => Some("gpt-5.5-fast"),
+            "5.5-pro" => Some("gpt-5.5-pro"),
+            "5.4" => Some("gpt-5.4"),
+            "5.4-fast" => Some("gpt-5.4-fast"),
+            "5.4-mini" => Some("gpt-5.4-mini"),
+            "5.3" => Some("gpt-5.3-codex"),
+            "5.3-fast" => Some("gpt-5.3-codex-fast"),
+            "gpt-5.3" => Some("gpt-5.3-codex"),
+            "gemini-3-pro" => Some("gemini-3.1-pro-preview"),
+            "gemini-3.1-pro" => Some("gemini-3.1-pro-preview"),
+            "gemini-3.5-flash" => Some("gemini-3.5-flash"),
+            "gemini-3-flash" => Some("gemini-3-flash-preview"),
+            "glm" => Some("glm-5.2"),
+            "glm-5.2" => Some("glm-5.2"),
+            "glm-5.1" => Some("glm-5.1"),
+            "nemotron" => Some("nemotron-3-ultra"),
+            "kimi" => Some("kimi-k2.7-code"),
+            "kimi-code" => Some("kimi-k2.7-code"),
+            "deepseek" => Some("deepseek-v4-pro"),
+            "minimax" => Some("minimax-m3"),
+            _ => None,
+        },
+        "devin" => match key {
+            "adaptive" => Some("adaptive"),
+            "auto" => Some("adaptive"),
+            "fast" => Some("swe-1-6"),
+            "swe-1.6-fast" => Some("swe-1-6"),
+            "swe-1.6" => Some("swe-1-6"),
+            "swe-1.7" => Some("swe-1-7"),
+            "swe" => Some("swe-1-6"),
+            "swe-1-6" => Some("swe-1-6"),
+            "swe-1-7" => Some("swe-1-7"),
+            "opus" => Some("claude-opus-4-8"),
+            "sonnet" => Some("claude-sonnet-5"),
+            "fable" => Some("claude-fable-5"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn strip_claude_context_window_suffix(value: &str) -> (&str, Option<String>) {
+    if !value.ends_with(']') {
+        return (value, None);
+    }
+    let Some(open) = value.rfind('[') else {
+        return (value, None);
+    };
+    if open == 0 || value[open + 1..value.len() - 1].is_empty() {
+        return (value, None);
+    }
+    (
+        &value[..open],
+        Some(value[open + 1..value.len() - 1].to_lowercase()),
+    )
+}
+
+/// Rust port of upstream `normalizeModelSlug`: trim, Claude context suffix,
+/// Devin `-medium` compatibility suffix, then case-insensitive provider aliases.
+pub(crate) fn normalize_model_slug(value: &str, provider: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (provider_scoped, claude_suffix) = if provider == "claudeAgent" {
+        strip_claude_context_window_suffix(trimmed)
+    } else if provider == "devin"
+        && trimmed == trimmed.to_lowercase()
+        && trimmed.ends_with("-medium")
+    {
+        (&trimmed[..trimmed.len() - "-medium".len()], None)
+    } else {
+        (trimmed, None)
+    };
+    let alias_key = provider_scoped.to_lowercase();
+    let normalized = aliased_model_slug(provider, &alias_key)
+        .map(str::to_string)
+        .unwrap_or_else(|| provider_scoped.to_string());
+    if provider == "claudeAgent" && claude_suffix.as_deref() == Some("1m") {
+        format!("{normalized}[1m]")
+    } else {
+        normalized
+    }
+}
+
+pub(crate) fn is_built_in_model_slug(provider: &str, slug: &str) -> bool {
+    built_in_model_slugs(provider).iter().any(|built_in| *built_in == slug)
+}
+
+/// JavaScript string length is measured in UTF-16 code units; upstream uses
+/// `slug.length` for the custom-model limit.
+pub(crate) fn model_slug_length(value: &str) -> usize {
+    value.encode_utf16().count()
+}

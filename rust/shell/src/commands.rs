@@ -32,6 +32,7 @@ pub enum ShellCommand {
     UpdateProvider(String),
     SetProviderEnabled(String, bool),
     ResetProviderEnablement(Vec<String>, Vec<String>),
+    UpdateCustomModels(Vec<(String, Vec<String>, Vec<String>)>),
     RefreshProviders,
     FetchRecap,
     FetchTodos,
@@ -1303,6 +1304,28 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             s.disabled_providers = rollback_disabled;
                             crate::save_disabled_providers(&s.disabled_providers);
                             push_error_toast(s, "Provider update failed", &error);
+                        }),
+                    }
+                }
+                ShellCommand::UpdateCustomModels(updates) => {
+                    let mut providers_patch = Map::new();
+                    for (provider, models, _) in &updates {
+                        providers_patch.insert(
+                            provider.clone(),
+                            json!({"customModels": models}),
+                        );
+                    }
+                    let patch = json!({"providers": Value::Object(providers_patch)});
+                    match client.call_result("server.updateSettings", patch) {
+                        Ok(_) => {
+                            crate::bridge::fetch_model_catalog(&client, &handle);
+                        }
+                        Err(error) => handle.update(move |s, _tx| {
+                            for (provider, _, rollback) in &updates {
+                                s.custom_models_by_provider
+                                    .insert(provider.clone(), rollback.clone());
+                            }
+                            push_error_toast(s, "Custom model update failed", &error);
                         }),
                     }
                 }

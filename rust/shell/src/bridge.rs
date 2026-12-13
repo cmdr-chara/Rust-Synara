@@ -52,12 +52,14 @@ pub(crate) fn apply_server_provider_settings(
 ) -> bool {
     let disabled = disabled_providers_from_settings(settings);
     let account_options = crate::derive_provider_account_options(settings, &disabled);
+    let custom_models = custom_models_by_provider(settings);
     let codex_selected_account_id = crate::resolve_selected_codex_account_id(settings);
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
         s.disabled_providers = disabled;
         s.provider_account_options = account_options;
+        s.custom_models_by_provider = custom_models;
         s.codex_selected_account_id = codex_selected_account_id;
         if s.selected_thread.is_none() && !crate::apply_sticky_model_selection(s) {
             crate::apply_default_or_available_model_selection(s);
@@ -106,19 +108,24 @@ pub(crate) fn model_catalog_targets(
 pub(crate) const MAX_CUSTOM_MODEL_COUNT: usize = 32;
 pub(crate) const MAX_CUSTOM_MODEL_LENGTH: usize = 256;
 
-fn normalized_custom_models(values: &serde_json::Value) -> Vec<String> {
+fn normalized_custom_models(values: &serde_json::Value, provider: &str) -> Vec<String> {
     let mut out = Vec::new();
     let Some(rows) = values.as_array() else {
         return out;
     };
     for row in rows {
-        let Some(slug) = row.as_str().map(str::trim) else {
+        let Some(raw) = row.as_str() else {
             continue;
         };
-        if slug.is_empty() || slug.len() > MAX_CUSTOM_MODEL_LENGTH || out.iter().any(|existing| existing == slug) {
+        let slug = crate::model_metadata::normalize_model_slug(raw, provider);
+        if slug.is_empty()
+            || crate::model_metadata::model_slug_length(&slug) > MAX_CUSTOM_MODEL_LENGTH
+            || crate::model_metadata::is_built_in_model_slug(provider, &slug)
+            || out.iter().any(|existing| existing == &slug)
+        {
             continue;
         }
-        out.push(slug.to_string());
+        out.push(slug);
         if out.len() >= MAX_CUSTOM_MODEL_COUNT {
             break;
         }
@@ -142,6 +149,25 @@ fn is_derived_codex_account(settings: &serde_json::Value, instance_id: &str) -> 
         })
 }
 
+/// Provider-level custom model lists used by the Settings editor. Droid stays
+/// editable nowhere upstream, but its persisted list still participates in the
+/// catalog through `custom_models_for_account`.
+pub(crate) fn custom_models_by_provider(
+    settings: &serde_json::Value,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for provider in crate::USER_PROVIDER_KINDS {
+        let models = settings
+            .get("providers")
+            .and_then(|providers| providers.get(provider))
+            .and_then(|provider_settings| provider_settings.get("customModels"))
+            .map(|models| normalized_custom_models(models, provider))
+            .unwrap_or_default();
+        out.insert(provider.to_string(), models);
+    }
+    out
+}
+
 /// Upstream `getCustomModelsForProviderInstance`: an explicit instance array
 /// wins even when empty; default instances and derived legacy Codex accounts
 /// inherit the provider list, while other non-default instances start empty.
@@ -156,7 +182,7 @@ pub(crate) fn custom_models_for_account(
         .and_then(|config| config.get("customModels"))
         .filter(|models| models.is_array())
     {
-        return normalized_custom_models(instance_models);
+        return normalized_custom_models(instance_models, &account.provider);
     }
     if account.is_default
         || (account.provider == "codex"
@@ -166,7 +192,7 @@ pub(crate) fn custom_models_for_account(
             .get("providers")
             .and_then(|providers| providers.get(&account.provider))
             .and_then(|provider| provider.get("customModels"))
-            .map(normalized_custom_models)
+            .map(|models| normalized_custom_models(models, &account.provider))
             .unwrap_or_default();
     }
     Vec::new()
