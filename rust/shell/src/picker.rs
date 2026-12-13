@@ -331,17 +331,6 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
     if !row.selectable {
         return;
     }
-    if let Some(index) = row.preset_index {
-        if let Some(preset) = s.starred.get(index).cloned() {
-            if let Some(effort) = preset.effort {
-                s.effort = Some(effort);
-            }
-            if let Some(fast_mode) = preset.fast_mode {
-                s.fast_mode = fast_mode;
-                s.fast_mode_explicit = true;
-            }
-        }
-    }
     crate::commit_model_selection_for_instance(
         s,
         &row.provider,
@@ -349,6 +338,45 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
         &row.slug,
         &row.display,
     );
+    if let Some(index) = row.preset_index {
+        if let Some(preset) = s.starred.get(index).cloned() {
+            let descriptor = crate::model_traits::runtime_descriptor_for_model(
+                &s.model_runtime_descriptors,
+                &row.instance_id,
+                &row.provider,
+                &row.slug,
+            );
+            let mut patch = Vec::new();
+            if let Some(effort) = preset.effort {
+                let levels = crate::model_traits::effort_levels_for_model(
+                    &row.provider,
+                    &row.slug,
+                    descriptor,
+                );
+                if levels.iter().any(|level| level.value == effort) {
+                    patch.push((
+                        crate::model_options::primary_effort_key(&row.provider, descriptor),
+                        Some(serde_json::Value::String(effort)),
+                    ));
+                }
+            }
+            if let Some(fast_mode) = preset.fast_mode {
+                if crate::model_traits::supports_fast_mode(
+                    &row.provider,
+                    &row.slug,
+                    descriptor,
+                ) {
+                    patch.push((
+                        "fastMode".to_string(),
+                        Some(serde_json::Value::Bool(fast_mode)),
+                    ));
+                }
+            }
+            if !patch.is_empty() {
+                crate::commit_model_options_patch(s, patch);
+            }
+        }
+    }
     s.picker_open = false;
 }
 
@@ -584,13 +612,15 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
     let kbd_font = TextStyle::new(10.0, 500.0).lh(12.0);
     let levels = current_effort_levels(s);
     let runtime_effort = current_runtime_effort(s);
+    let stored_effort = crate::model_options::current_effort(s);
     let current_effort = levels
         .get(crate::model_traits::selected_effort_index(
             &levels,
-            s.effort.as_deref().or(runtime_effort.as_deref()),
+            stored_effort.as_deref().or(runtime_effort.as_deref()),
         ))
         .map(|level| level.value.as_str());
-    let current_fast_enabled = current_supports_fast_mode(s) && s.fast_mode;
+    let current_fast_enabled =
+        current_supports_fast_mode(s) && crate::model_options::current_fast_mode_enabled(s);
     let current_provider = crate::selected_model_runtime_context(s)
         .map(|(provider, _, _, _)| provider);
     for (row_index, picker_row) in visible_models(s).into_iter().enumerate() {
@@ -771,9 +801,10 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     }
     let steps = levels.len();
     let runtime_effort = current_runtime_effort(s);
+    let stored_effort = crate::model_options::current_effort(s);
     let active = crate::model_traits::selected_effort_index(
         &levels,
-        s.effort.as_deref().or(runtime_effort.as_deref()),
+        stored_effort.as_deref().or(runtime_effort.as_deref()),
     );
     let travel = TRACK_W - THUMB_D;
     let denominator = steps.saturating_sub(1).max(1) as f32;
@@ -821,7 +852,17 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
                 .w(seg_w)
                 .h(THUMB_D)
                 .on_press(move |s: &mut ShellState| {
-                    s.effort = Some(value.clone());
+                    if let Some((provider, _, _, descriptor)) =
+                        crate::selected_model_runtime_context(s)
+                    {
+                        crate::commit_model_options_patch(
+                            s,
+                            vec![(
+                                crate::model_options::primary_effort_key(&provider, descriptor),
+                                Some(serde_json::Value::String(value.clone())),
+                            )],
+                        );
+                    }
                 }),
         );
     }
@@ -879,9 +920,10 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
     // effort label, reset button right (dimmed when at default), chunky 24px stepped slider below.
     let levels = current_effort_levels(s);
     let runtime_effort = current_runtime_effort(s);
+    let stored_effort = crate::model_options::current_effort(s);
     let active = crate::model_traits::selected_effort_index(
         &levels,
-        s.effort.as_deref().or(runtime_effort.as_deref()),
+        stored_effort.as_deref().or(runtime_effort.as_deref()),
     );
     let default_index = crate::model_traits::default_effort_index(&levels);
     let label = levels
@@ -889,12 +931,13 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
         .map(|level| level.label.as_str())
         .unwrap_or("Effort");
     let supports_fast_mode = current_supports_fast_mode(s);
-    let can_reset = active != default_index || s.fast_mode;
+    let fast_enabled = crate::model_options::current_fast_mode_enabled(s);
+    let can_reset = active != default_index || fast_enabled;
     let fast_control = if supports_fast_mode {
         crate::motion::interactive_button(
             el().key("effort-fast-mode")
                 .role("button")
-                .label(if s.fast_mode {
+                .label(if fast_enabled {
                     "Disable fast mode"
                 } else {
                     "Enable fast mode"
@@ -902,12 +945,12 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
                 .size(24.0, 24.0)
                 .radius(8.0)
                 .center()
-                .fill(if s.fast_mode {
+                .fill(if fast_enabled {
                     t.chip_fill
                 } else {
                     Color::TRANSPARENT
                 })
-                .child(rune::icon(ICON_ZAP, 14.0).color(if s.fast_mode {
+                .child(rune::icon(ICON_ZAP, 14.0).color(if fast_enabled {
                     t.accent_orange
                 } else {
                     t.muted_foreground.alpha(0.75)
@@ -915,8 +958,14 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
             t.button_secondary_hover,
         )
         .on_press(|s: &mut ShellState| {
-            s.fast_mode = !s.fast_mode;
-            s.fast_mode_explicit = true;
+            let next = !crate::model_options::current_fast_mode_enabled(s);
+            crate::commit_model_options_patch(
+                s,
+                vec![(
+                    "fastMode".to_string(),
+                    Some(serde_json::Value::Bool(next)),
+                )],
+            );
         })
     } else {
         el().key("effort-fast-spacer").size(24.0, 24.0)
@@ -965,10 +1014,29 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
                             .get(default_index)
                             .map(|level| level.value.clone());
                         move |s: &mut ShellState| {
-                            s.effort = default_value.clone();
-                            let fast_was_enabled = s.fast_mode;
-                            s.fast_mode = false;
-                            s.fast_mode_explicit |= fast_was_enabled;
+                            let mut patch = Vec::new();
+                            if let Some((provider, _, _, descriptor)) =
+                                crate::selected_model_runtime_context(s)
+                            {
+                                if let Some(value) = default_value.clone() {
+                                    patch.push((
+                                        crate::model_options::primary_effort_key(
+                                            &provider,
+                                            descriptor,
+                                        ),
+                                        Some(serde_json::Value::String(value)),
+                                    ));
+                                }
+                            }
+                            if crate::model_options::current_fast_mode_enabled(s) {
+                                patch.push((
+                                    "fastMode".to_string(),
+                                    Some(serde_json::Value::Bool(false)),
+                                ));
+                            }
+                            if !patch.is_empty() {
+                                crate::commit_model_options_patch(s, patch);
+                            }
                         }
                     }),
                 ),

@@ -829,7 +829,6 @@ fn prop_motion_builders_and_headless_frame_layout() {
     s.tour_step = -1;
     s.onboarding_step = -1;
     s.picker_open = true;
-    s.fast_mode = true;
     s.working = true;
     s.selected_thread = Some("t1".into());
     s.projects = vec![crate::state::ProjectRow {
@@ -2087,6 +2086,7 @@ fn sticky_model_selection_settings_persist_upstream_keys_without_clobbering() {
             provider: "codex".into(),
             instance_id: "codex_work".into(),
             slug: "gpt-5.3-codex".into(),
+            options: None,
         },
     );
     crate::insert_sticky_model_selections_into_object(&mut object, &selections, "codex_work");
@@ -2147,6 +2147,7 @@ fn sticky_model_selection_drives_new_chat_instance_and_availability() {
             provider: "codex".into(),
             instance_id: "codex_work".into(),
             slug: "gpt-5.3-codex".into(),
+            options: None,
         },
     );
     s.sticky_active_instance_id = "codex_work".into();
@@ -2192,6 +2193,7 @@ fn runtime_context_uses_sticky_instance_when_slugs_collide() {
             provider: "codex".into(),
             instance_id: "codex_work".into(),
             slug: "shared-model".into(),
+            options: None,
         },
     );
     s.sticky_active_instance_id = "codex_work".into();
@@ -2276,6 +2278,7 @@ fn new_chat_landing_seeds_sticky_model_selection() {
             provider: "codex".into(),
             instance_id: "codex_work".into(),
             slug: "gpt-5.3-codex".into(),
+            options: None,
         },
     );
     s.sticky_active_instance_id = "codex_work".into();
@@ -2366,8 +2369,22 @@ fn starred_toggle_pins_account_and_traits_then_removes_whole_slot() {
     s.default_provider = "codex".into();
     s.default_provider_instance_id = "codex_work".into();
     s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
-    s.effort = Some("high".to_string());
-    s.fast_mode = true;
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.model_slug = "gpt-5.3-codex".into();
+    s.sticky_model_selections.insert(
+        "codex_work".into(),
+        crate::state::StickyModelSelection {
+            provider: "codex".into(),
+            instance_id: "codex_work".into(),
+            slug: "gpt-5.3-codex".into(),
+            options: Some(json!({"reasoningEffort":"high","fastMode":true})),
+        },
+    );
+    s.sticky_active_instance_id = "codex_work".into();
 
     crate::toggle_starred_model(&mut s, "codex", "gpt-5.3-codex");
     assert_eq!(s.starred.len(), 1);
@@ -2382,6 +2399,165 @@ fn starred_toggle_pins_account_and_traits_then_removes_whole_slot() {
     });
     crate::toggle_starred_model(&mut s, "codex", "gpt-5.3-codex");
     assert!(s.starred.is_empty());
+}
+
+#[test]
+fn composer_model_options_are_scoped_by_provider_instance() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.default_provider = "codex".into();
+    s.default_provider_instance_id = "codex".into();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![
+            ("reasoningEffort".into(), Some(json!("high"))),
+            ("fastMode".into(), Some(json!(true))),
+        ],
+    ));
+    assert_eq!(crate::model_options::current_effort(&s).as_deref(), Some("high"));
+    assert_eq!(crate::model_options::current_fast_mode(&s), Some(true));
+
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex_work",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+    assert_eq!(crate::model_options::current_effort(&s), None);
+    assert_eq!(crate::model_options::current_fast_mode(&s), None);
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("reasoningEffort".into(), Some(json!("low")))],
+    ));
+
+    assert_eq!(
+        s.sticky_model_selections["codex"].options.as_ref().unwrap()["reasoningEffort"].as_str(),
+        Some("high")
+    );
+    assert_eq!(
+        s.sticky_model_selections["codex_work"].options.as_ref().unwrap()["reasoningEffort"].as_str(),
+        Some("low")
+    );
+}
+
+#[test]
+fn thread_model_options_override_thread_selection_and_persist_sticky() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.model_slug = "gpt-5.3-codex".into();
+    s.selected_thread = Some("thread-1".into());
+    s.threads = vec![crate::state::ThreadRow {
+        id: "thread-1".into(),
+        provider: "codex".into(),
+        model_selection: json!({
+            "provider":"codex",
+            "instanceId":"codex",
+            "model":"gpt-5.3-codex",
+            "options":{"reasoningEffort":"low","fastMode":true}
+        }),
+        ..Default::default()
+    }];
+
+    assert_eq!(crate::model_options::current_effort(&s).as_deref(), Some("low"));
+    assert_eq!(crate::model_options::current_fast_mode(&s), Some(true));
+
+    s.thread_model_options
+        .entry("thread-1".into())
+        .or_default()
+        .insert("codex".into(), json!({"reasoningEffort":"high","fastMode":false}));
+    assert_eq!(crate::model_options::current_effort(&s).as_deref(), Some("high"));
+    assert_eq!(crate::model_options::current_fast_mode(&s), Some(false));
+
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![
+            ("reasoningEffort".into(), Some(json!("xhigh"))),
+            ("fastMode".into(), Some(json!(true))),
+        ],
+    ));
+    assert_eq!(
+        s.thread_model_options["thread-1"]["codex"]["reasoningEffort"].as_str(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        s.sticky_model_selections["codex"].options.as_ref().unwrap()["fastMode"].as_bool(),
+        Some(true)
+    );
+}
+
+#[test]
+fn model_option_settings_roundtrip_and_strip_claude_context_from_sticky() {
+    let mut object = serde_json::Map::new();
+    let mut selections = std::collections::BTreeMap::new();
+    selections.insert(
+        "claudeAgent".to_string(),
+        crate::state::StickyModelSelection {
+            provider: "claudeAgent".into(),
+            instance_id: "claudeAgent".into(),
+            slug: "claude-opus-5".into(),
+            options: Some(json!({
+                "effort":"high",
+                "thinking":false,
+                "contextWindow":"1m",
+                "autoCompactWindow":"400k"
+            })),
+        },
+    );
+    crate::insert_sticky_model_selections_into_object(&mut object, &selections, "claudeAgent");
+    let sticky_options = object["stickyModelSelectionByProvider"]["claudeAgent"]["options"]
+        .as_object()
+        .expect("sticky options persisted");
+    assert_eq!(sticky_options["effort"].as_str(), Some("high"));
+    assert_eq!(sticky_options["thinking"].as_bool(), Some(false));
+    assert!(!sticky_options.contains_key("contextWindow"));
+    assert!(!sticky_options.contains_key("autoCompactWindow"));
+
+    let mut thread_options = std::collections::BTreeMap::new();
+    thread_options.insert(
+        "thread-1".to_string(),
+        std::collections::BTreeMap::from([(
+            "claudeAgent".to_string(),
+            json!({"effort":"max","autoCompactWindow":"400k"}),
+        )]),
+    );
+    crate::insert_thread_model_options_into_object(&mut object, &thread_options);
+    let loaded_threads = crate::read_thread_model_options_from_object(&object);
+    assert_eq!(
+        loaded_threads["thread-1"]["claudeAgent"]["autoCompactWindow"].as_str(),
+        Some("400k")
+    );
+    let (loaded_sticky, active) = crate::read_sticky_model_selections_from_object(&object);
+    assert_eq!(active, "claudeAgent");
+    assert_eq!(
+        loaded_sticky["claudeAgent"].options.as_ref().unwrap()["effort"].as_str(),
+        Some("high")
+    );
 }
 
 #[test]
@@ -2475,7 +2651,7 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
         provider: "codex".into(),
         instance_id: "codex_work".into(),
         slug: "gpt-5.3-codex".into(),
-        effort: Some("minimal".to_string()),
+        effort: Some("low".to_string()),
         fast_mode: Some(true),
     }];
     s.picker_tab = "starred".into();
@@ -2487,12 +2663,16 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
     let rows = crate::picker::visible_models(&s);
     assert_eq!(rows.len(), 1);
     assert!(rows[0].selectable);
-    assert_eq!(rows[0].detail, "Work · Minimal · Fast");
+    assert_eq!(rows[0].detail, "Work · Low · Fast");
 
     crate::picker::select_row(&mut s, &rows[0]);
     assert!(!s.picker_open);
-    assert_eq!(s.effort, Some("minimal".to_string()));
-    assert!(s.fast_mode);
+    let options = s.sticky_model_selections["codex_work"]
+        .options
+        .as_ref()
+        .expect("starred traits persist in sticky options");
+    assert_eq!(options["reasoningEffort"].as_str(), Some("low"));
+    assert_eq!(options["fastMode"].as_bool(), Some(true));
     assert_eq!(s.model_slug, "gpt-5.3-codex");
     assert_eq!(s.sticky_active_instance_id, "codex_work");
     assert_eq!(s.sticky_model_selections["codex_work"].slug, "gpt-5.3-codex");

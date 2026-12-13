@@ -10,6 +10,7 @@ mod rail_icons;
 mod logo;
 mod composer;
 mod model_metadata;
+mod model_options;
 mod model_traits;
 mod design_canvas;
 mod motion;
@@ -295,6 +296,7 @@ fn apply_startup_appearance(s: &mut ShellState) {
     let (sticky_model_selections, sticky_active_instance_id) = load_sticky_model_selections();
     s.sticky_model_selections = sticky_model_selections;
     s.sticky_active_instance_id = sticky_active_instance_id;
+    s.thread_model_options = load_thread_model_options();
     s.starred = load_starred_models();
 }
 
@@ -1116,6 +1118,57 @@ pub(crate) fn model_selection_instance_for_new_pick(s: &ShellState, provider: &s
         .unwrap_or_else(|| model_selection_instance_id_for_provider(s, provider))
 }
 
+pub(crate) fn commit_model_options_patch(
+    s: &mut ShellState,
+    patch: Vec<(String, Option<serde_json::Value>)>,
+) -> bool {
+    let Some((provider, instance_id, slug, _descriptor)) = selected_model_runtime_context(s)
+    else {
+        return false;
+    };
+    let existing = crate::model_options::effective_options_for_instance(s, &instance_id).cloned();
+    let next_options = crate::model_options::merge_option_patch(existing.as_ref(), patch);
+
+    if let Some(thread_id) = s.selected_thread.clone() {
+        let by_instance = s.thread_model_options.entry(thread_id).or_default();
+        if let Some(options) = next_options.clone() {
+            by_instance.insert(instance_id.clone(), options);
+        } else {
+            by_instance.remove(&instance_id);
+        }
+    }
+
+    // upstream persists every trait commit as the sticky choice for the same
+    // provider instance, while keeping the sticky model already chosen there.
+    let sticky_base = s.sticky_model_selections.get(&instance_id).cloned();
+    let sticky_provider = sticky_base
+        .as_ref()
+        .map(|selection| selection.provider.clone())
+        .unwrap_or_else(|| provider.clone());
+    let sticky_slug = sticky_base
+        .as_ref()
+        .map(|selection| selection.slug.clone())
+        .unwrap_or(slug);
+    let sticky_options = crate::model_options::strip_nonsticky_options(
+        &provider,
+        next_options.as_ref(),
+    );
+    s.sticky_model_selections.insert(
+        instance_id.clone(),
+        state::StickyModelSelection {
+            provider: sticky_provider,
+            instance_id: instance_id.clone(),
+            slug: sticky_slug,
+            options: sticky_options,
+        },
+    );
+    s.sticky_active_instance_id = instance_id;
+    if !cfg!(test) {
+        save_sticky_model_selections(s);
+    }
+    true
+}
+
 pub(crate) fn commit_model_selection_for_instance(
     s: &mut ShellState,
     provider: &str,
@@ -1141,6 +1194,10 @@ pub(crate) fn commit_model_selection_for_instance(
             provider: provider.to_string(),
             instance_id,
             slug: slug.to_string(),
+            options: s
+                .sticky_model_selections
+                .get(&key)
+                .and_then(|selection| selection.options.clone()),
         },
     );
     s.sticky_active_instance_id = key;
@@ -1211,15 +1268,16 @@ pub(crate) fn toggle_starred_model_for_instance(
         );
         let levels = crate::model_traits::effort_levels_for_model(provider, slug, descriptor);
         let runtime_effort = descriptor.and_then(crate::model_traits::descriptor_current_effort);
+        let stored_effort = crate::model_options::current_effort(s);
         let effort = (!levels.is_empty()).then(|| {
             let index = crate::model_traits::selected_effort_index(
                 &levels,
-                s.effort.as_deref().or(runtime_effort.as_deref()),
+                stored_effort.as_deref().or(runtime_effort.as_deref()),
             );
             levels[index].value.clone()
         });
         let fast_mode = crate::model_traits::supports_fast_mode(provider, slug, descriptor)
-            .then_some(s.fast_mode);
+            .then_some(crate::model_options::current_fast_mode_enabled(s));
         s.starred.push(state::StarredModelPreset {
             provider: provider.to_string(),
             instance_id,
@@ -1506,7 +1564,6 @@ mod state {
         pub archive_delete_confirm: Option<String>,
         pub window_focused: bool,
         pub extras_view: String,
-        pub fast_mode: bool,
         pub settings_toggles: std::collections::HashMap<String, bool>,
         pub appearance_density: usize,
         pub appearance_chat_width: usize,
@@ -1636,8 +1693,11 @@ mod state {
         pub model_slug: String,
         pub sticky_model_selections: std::collections::BTreeMap<String, StickyModelSelection>,
         pub sticky_active_instance_id: String,
-        pub effort: Option<String>,
-        pub fast_mode_explicit: bool,
+        /// thread id -> provider instance id -> provider-shaped model options.
+        /// This is Rune's persisted equivalent of upstream per-thread composer
+        /// draft model selections.
+        pub thread_model_options:
+            std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
         pub picker_open: bool,
         pub picker_search: TextEdit,
         pub models: Vec<ModelOption>,
@@ -1799,6 +1859,9 @@ mod state {
         pub provider: String,
         pub instance_id: String,
         pub slug: String,
+        /// Provider-shaped model options (`reasoningEffort`, `fastMode`, …),
+        /// matching the upstream `ModelSelection.options` object.
+        pub options: Option<serde_json::Value>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2113,7 +2176,6 @@ mod state {
                 archive_delete_confirm: None,
                 window_focused: true,
             extras_view: "main".to_string(),
-                fast_mode: false,
                 settings_toggles: crate::default_layout_toggles(),
             appearance_density: 1,
             appearance_chat_width: 0,
@@ -2237,8 +2299,6 @@ mod state {
             hover_user_msg: None,
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
-                effort: None,
-                fast_mode_explicit: false,
                 picker_open: std::env::var("SYNARA_PICKER_OPEN").is_ok(),
                 picker_search: TextEdit::new(""),
                 models: Vec::new(),
@@ -2249,6 +2309,7 @@ mod state {
                 model_slug: String::new(),
                 sticky_model_selections: std::collections::BTreeMap::new(),
                 sticky_active_instance_id: String::new(),
+                thread_model_options: std::collections::BTreeMap::new(),
                 picker_tab: "starred".to_string(),
                 picker_tabs_scroll_x: rune::Live::new(0.0),
                 working: false,
@@ -9560,12 +9621,17 @@ fn read_sticky_model_selections_from_object(
             if slug.is_empty() || instance_id.is_empty() || instance_id != key.trim() {
                 continue;
             }
+            let options = raw
+                .get("options")
+                .filter(|value| value.is_object())
+                .cloned();
             selections.insert(
                 instance_id.clone(),
                 state::StickyModelSelection {
                     provider: provider.to_string(),
                     instance_id,
                     slug,
+                    options,
                 },
             );
         }
@@ -9591,14 +9657,18 @@ fn insert_sticky_model_selections_into_object(
     }
     let mut persisted = serde_json::Map::new();
     for (key, selection) in selections {
-        persisted.insert(
-            key.clone(),
-            serde_json::json!({
-                "provider": selection.provider,
-                "instanceId": selection.instance_id,
-                "model": selection.slug,
-            }),
-        );
+        let mut row = serde_json::json!({
+            "provider": selection.provider,
+            "instanceId": selection.instance_id,
+            "model": selection.slug,
+        });
+        if let Some(options) = crate::model_options::strip_nonsticky_options(
+            &selection.provider,
+            selection.options.as_ref(),
+        ) {
+            row["options"] = options;
+        }
+        persisted.insert(key.clone(), row);
     }
     object.insert(
         "stickyModelSelectionByProvider".to_string(),
@@ -9731,13 +9801,89 @@ fn save_starred_models(s: &ShellState) {
     write_settings_file_object(object);
 }
 
-fn save_sticky_model_selections(s: &ShellState) {
+fn read_thread_model_options_from_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<String, serde_json::Value>,
+> {
+    let mut result = std::collections::BTreeMap::new();
+    let Some(by_thread) = object
+        .get("threadModelOptionsByThreadId")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return result;
+    };
+    for (thread_id, instances) in by_thread {
+        let thread_id = thread_id.trim().to_string();
+        let Some(instances) = instances.as_object() else {
+            continue;
+        };
+        if thread_id.is_empty() {
+            continue;
+        }
+        let mut by_instance = std::collections::BTreeMap::new();
+        for (instance_id, options) in instances {
+            let instance_id = instance_id.trim().to_string();
+            if !instance_id.is_empty() && options.is_object() {
+                by_instance.insert(instance_id, options.clone());
+            }
+        }
+        if !by_instance.is_empty() {
+            result.insert(thread_id, by_instance);
+        }
+    }
+    result
+}
+
+fn insert_thread_model_options_into_object(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    thread_options: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, serde_json::Value>,
+    >,
+) {
+    if thread_options.is_empty() {
+        object.remove("threadModelOptionsByThreadId");
+        return;
+    }
+    let rows = thread_options
+        .iter()
+        .map(|(thread_id, instances)| {
+            (
+                thread_id.clone(),
+                serde_json::Value::Object(
+                    instances
+                        .iter()
+                        .map(|(instance_id, options)| {
+                            (instance_id.clone(), options.clone())
+                        })
+                        .collect(),
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    object.insert(
+        "threadModelOptionsByThreadId".to_string(),
+        serde_json::Value::Object(rows),
+    );
+}
+
+fn load_thread_model_options() -> std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<String, serde_json::Value>,
+> {
+    read_thread_model_options_from_object(&read_settings_file_object())
+}
+
+pub(crate) fn save_sticky_model_selections(s: &ShellState) {
     let mut object = read_settings_file_object();
     insert_sticky_model_selections_into_object(
         &mut object,
         &s.sticky_model_selections,
         &s.sticky_active_instance_id,
     );
+    insert_thread_model_options_into_object(&mut object, &s.thread_model_options);
     write_settings_file_object(object);
 }
 
@@ -22413,7 +22559,6 @@ fn main() {
         s_thread.model_explicit = true;
         s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
         s_thread.model_name = "DeepSeek V4.1 Flash".into();
-        s_thread.fast_mode = true;
         save("thread-dark", s_thread);
         let mut s_picker = base(true);
         s_picker.picker_open = true;
@@ -22421,7 +22566,6 @@ fn main() {
         s_picker.model_explicit = true;
         s_picker.model_slug = "opencode/deepseek-v4.1-flash".into();
         s_picker.model_name = "DeepSeek V4.1 Flash".into();
-        s_picker.fast_mode = true;
         save("picker-dark", s_picker);
         for surf in ["inbox", "tasks", "codereview", "automations", "synbot", "design", "settings"] {
             let mut st = base(true);

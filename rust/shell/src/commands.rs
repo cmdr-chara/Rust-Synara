@@ -1397,6 +1397,18 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
         let tid = tid.clone();
         move |s, _tx| {
             s.selected_thread = Some(tid.clone());
+            if let Some(thread) = s.threads.iter().find(|thread| thread.id == tid) {
+                let model = thread
+                    .model_selection
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !model.is_empty() {
+                    s.model_slug = model.to_string();
+                    s.model_name = crate::composer::display_name(model);
+                    s.model_explicit = true;
+                }
+            }
             s.sidechat_thread_id.clear();
             s.sidechat_messages.clear();
             s.sidechat_loading = false;
@@ -2139,12 +2151,22 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                     &provider,
                     &slug,
                 );
+                let stored_options = crate::model_options::effective_options_for_instance(
+                    s,
+                    &instance_id,
+                );
+                let effort_key = crate::model_options::primary_effort_key(
+                    &provider,
+                    runtime_descriptor,
+                );
+                let effort = crate::model_options::option_string(stored_options, &effort_key);
+                let fast_mode = crate::model_options::option_bool(stored_options, "fastMode");
                 if let Some(options) = model_selection_options(
                     &provider,
                     &slug,
-                    s.effort.as_deref(),
-                    s.fast_mode,
-                    s.fast_mode_explicit,
+                    effort,
+                    fast_mode == Some(true),
+                    fast_mode.is_some(),
                     runtime_descriptor,
                 ) {
                     selection["options"] = options;
@@ -2153,13 +2175,20 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
             }
             _ if s.models.is_empty() => {
                 let mut selection = json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"});
+                let stored_options = crate::model_options::effective_options_for_instance(
+                    s,
+                    "commandcode",
+                );
+                let effort_key = crate::model_options::primary_effort_key("commandcode", None);
+                let effort = crate::model_options::option_string(stored_options, &effort_key);
+                let fast_mode = crate::model_options::option_bool(stored_options, "fastMode");
                 if let Some(options) =
                     model_selection_options(
                         "commandcode",
                         "deepseek/deepseek-v4.1-flash",
-                        s.effort.as_deref(),
-                        s.fast_mode,
-                        s.fast_mode_explicit,
+                        effort,
+                        fast_mode == Some(true),
+                        fast_mode.is_some(),
                         None,
                     )
                 {
