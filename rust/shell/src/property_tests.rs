@@ -4720,3 +4720,184 @@ fn fast_mode_notice_is_claude_only_and_requires_requested_supported_fast_mode() 
     ));
     assert!(crate::picker::composer_fast_mode_notice(&s).is_none());
 }
+
+
+#[test]
+fn composer_chip_display_names_strip_only_upstream_family_prefixes() {
+    assert_eq!(
+        crate::composer::composer_model_display_name("claudeAgent", "Claude Opus 5"),
+        "Opus 5"
+    );
+    assert_eq!(
+        crate::composer::composer_model_display_name("claudeAgent", "claude\tsonnet 5"),
+        "sonnet 5"
+    );
+    assert_eq!(
+        crate::composer::composer_model_display_name("claudeAgent", "Claude"),
+        "Claude"
+    );
+    assert_eq!(
+        crate::composer::composer_model_display_name("codex", "GPT-5.3 Codex"),
+        "5.3 Codex"
+    );
+    assert_eq!(
+        crate::composer::composer_model_display_name("cursor", "GPT-5.3 Codex"),
+        "GPT-5.3 Codex"
+    );
+    assert_eq!(
+        crate::composer::composer_model_display_name("opencode", "OpenAI GPT-5"),
+        "OpenAI GPT-5"
+    );
+}
+
+#[test]
+fn composer_chip_summary_includes_account_status_and_speed_badges() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work","accentColor":"#ff3366"}]
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.model_runtime_descriptors.insert(
+        ("codex_work".into(), "codex".into(), "gpt-5.3-codex".into()),
+        json!({
+            "supportsFastMode":true,
+            "supportsUltrafastMode":true,
+            "optionDescriptors":[{
+                "id":"reasoningEffort",
+                "type":"select",
+                "currentValue":"low",
+                "options":[
+                    {"id":"low","label":"Low"},
+                    {"id":"medium","label":"Medium","isDefault":true},
+                    {"id":"high","label":"High"}
+                ]
+            }]
+        }),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex_work",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+
+    let descriptor_key = ("codex_work".into(), "codex".into(), "gpt-5.3-codex".into());
+    let descriptor = s.model_runtime_descriptors.get(&descriptor_key).expect("runtime descriptor");
+    let levels = crate::model_traits::effort_levels_for_model("codex", "gpt-5.3-codex", Some(descriptor));
+    assert_eq!(levels.iter().map(|level| level.value.as_str()).collect::<Vec<_>>(), vec!["low", "medium", "high"]);
+    assert_eq!(crate::model_traits::descriptor_current_effort(descriptor).as_deref(), Some("low"));
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.model_label, "5.3 Codex");
+    assert_eq!(summary.account_name.as_deref(), Some("Work"));
+    assert_eq!(summary.account_accent_color.as_deref(), Some("#ff3366"));
+    assert_eq!(summary.status_label.as_deref(), Some("Low"));
+    assert!(!summary.shows_fast_badge);
+    assert!(!summary.shows_ultrafast_badge);
+
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("fastMode".into(), Some(json!(true)))],
+    ));
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert!(summary.shows_fast_badge);
+    assert!(!summary.shows_ultrafast_badge);
+
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("serviceTier".into(), Some(json!("ultrafast")))],
+    ));
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert!(!summary.shows_fast_badge);
+    assert!(summary.shows_ultrafast_badge);
+}
+
+#[test]
+fn composer_chip_summary_matches_claude_status_and_context_rules() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "claudeAgent".into(),
+        slug: "claude-opus-5".into(),
+        name: "Claude Opus 5".into(),
+    }];
+    s.model_runtime_descriptors.insert(
+        ("claudeAgent".into(), "claudeAgent".into(), "claude-opus-5".into()),
+        json!({
+            "supportsFastMode":true,
+            "supportsThinkingToggle":true,
+            "optionDescriptors":[
+                {
+                    "id":"effort",
+                    "type":"select",
+                    "currentValue":"medium",
+                    "promptInjectedValues":["ultrathink"],
+                    "options":[
+                        {"id":"low","label":"Low"},
+                        {"id":"medium","label":"Medium","isDefault":true},
+                        {"id":"high","label":"High"},
+                        {"id":"ultrathink","label":"Ultrathink"}
+                    ]
+                },
+                {"id":"thinking","type":"boolean","currentValue":true},
+                {"id":"fastMode","type":"boolean","currentValue":false},
+                {
+                    "id":"autoCompactWindow",
+                    "type":"select",
+                    "options":[
+                        {"id":"auto","label":"Auto","isDefault":true},
+                        {"id":"200k","label":"200k"},
+                        {"id":"1m","label":"1M"}
+                    ]
+                }
+            ]
+        }),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "claudeAgent",
+        "claudeAgent",
+        "claude-opus-5",
+        "Claude Opus 5",
+    );
+
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.model_label, "Opus 5");
+    assert_eq!(summary.status_label.as_deref(), Some("Medium"));
+    assert_eq!(summary.context_window_label, None);
+
+    s.sticky_model_selections
+        .get_mut("claudeAgent")
+        .expect("sticky claude selection")
+        .options = Some(json!({"effort":"ultrathink"}));
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.status_label.as_deref(), Some("Medium"));
+
+    s.sticky_model_selections
+        .get_mut("claudeAgent")
+        .expect("sticky claude selection")
+        .options = Some(json!({"effort":"provider-custom"}));
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.status_label.as_deref(), Some("provider-custom"));
+
+    s.prompt = rune::TextEdit::new("ultrathink fix the chip");
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.status_label.as_deref(), Some("Ultrathink"));
+    s.prompt = rune::TextEdit::new("");
+
+    s.selected_thread = Some("thread-1".into());
+    s.thread_model_options
+        .entry("thread-1".into())
+        .or_default()
+        .insert("claudeAgent".into(), json!({"autoCompactWindow":"1m"}));
+    let summary = crate::composer::composer_model_chip_summary(&s);
+    assert_eq!(summary.context_window_label.as_deref(), Some("(1M next)"));
+}

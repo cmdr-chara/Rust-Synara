@@ -27,6 +27,174 @@ pub fn display_name(name_or_slug: &str) -> String {
     let short = name_or_slug.rsplit('/').next().unwrap_or(name_or_slug);
     short.to_string()
 }
+
+pub(crate) fn composer_model_display_name(provider: &str, name: &str) -> String {
+    if provider == "claudeAgent"
+        && name
+            .get(.."claude".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude"))
+    {
+        let rest = &name["claude".len()..];
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            let trimmed = rest.trim_start();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if provider == "codex"
+        && name.len() > "gpt-".len()
+        && name
+            .get(.."gpt-".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-"))
+    {
+        let rest = &name["gpt-".len()..];
+        if rest.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+            return rest.to_string();
+        }
+    }
+    name.to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerModelChipSummary {
+    pub(crate) provider: String,
+    pub(crate) instance_id: String,
+    pub(crate) model_label: String,
+    pub(crate) account_name: Option<String>,
+    pub(crate) account_accent_color: Option<String>,
+    pub(crate) status_label: Option<String>,
+    pub(crate) context_window_label: Option<String>,
+    pub(crate) shows_fast_badge: bool,
+    pub(crate) shows_ultrafast_badge: bool,
+}
+
+fn normalize_provider_accent_color(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        Some(trimmed.to_lowercase())
+    } else {
+        None
+    }
+}
+
+fn context_window_short_label(value: &str) -> Option<String> {
+    let normalized = value.trim().to_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized == "auto" {
+        return Some("Auto".to_string());
+    }
+    if normalized == "1m" {
+        return Some("1M".to_string());
+    }
+    if normalized == "200k" {
+        return Some("200k".to_string());
+    }
+    if let Some(prefix) = normalized.strip_suffix('m') {
+        return Some(format!("{prefix}M"));
+    }
+    Some(normalized)
+}
+
+pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSummary {
+    let fallback_label = display_name(&s.model_name);
+    let Some((provider, instance_id, slug, descriptor)) = crate::selected_model_runtime_context(s) else {
+        return ComposerModelChipSummary {
+            provider: String::new(),
+            instance_id: String::new(),
+            model_label: fallback_label,
+            account_name: None,
+            account_accent_color: None,
+            status_label: None,
+            context_window_label: None,
+            shows_fast_badge: false,
+            shows_ultrafast_badge: false,
+        };
+    };
+
+    let account = crate::picker::account_tabs(s)
+        .into_iter()
+        .find(|tab| tab.instance_id == instance_id);
+    let account_name = account
+        .as_ref()
+        .filter(|tab| tab.dotted && !tab.name.is_empty())
+        .map(|tab| tab.name.clone());
+    let account_accent_color = account
+        .as_ref()
+        .and_then(|tab| normalize_provider_accent_color(&tab.accent_color));
+
+    let levels = crate::model_traits::effort_levels_for_model(&provider, &slug, descriptor);
+    let status_label = if crate::picker::ultrathink_prompt_controlled(s) {
+        Some("Ultrathink".to_string())
+    } else if !levels.is_empty() {
+        let runtime_effort = descriptor.and_then(crate::model_traits::descriptor_current_effort);
+        let mut selected_effort = crate::model_options::current_effort(s).or(runtime_effort);
+        if selected_effort.as_deref().is_some_and(|value| {
+            levels.iter().any(|level| {
+                level.value == value
+                    && level.control == crate::model_metadata::StaticEffortControl::PromptPrefix
+            })
+        }) {
+            selected_effort = None;
+        }
+        if let Some(selected) = selected_effort {
+            levels
+                .iter()
+                .find(|level| level.value == selected)
+                .map(|level| level.label.clone())
+                .or(Some(selected))
+        } else {
+            let index = crate::model_traits::selected_effort_index(&levels, None);
+            levels.get(index).map(|level| level.label.clone())
+        }
+    } else {
+        crate::model_options::current_thinking_enabled(s)
+            .map(|enabled| if enabled { "Thinking On".to_string() } else { "Thinking Off".to_string() })
+    };
+
+    let shows_ultrafast_badge = crate::model_options::current_ultrafast_supported(s)
+        && crate::model_options::current_ultrafast_enabled(s);
+    let shows_fast_badge = !shows_ultrafast_badge
+        && crate::model_options::effective_fast_mode_enabled(s)
+        && crate::model_traits::supports_fast_control(&provider, &slug, descriptor);
+
+    let context_window_label = if provider == "claudeAgent" {
+        let options = crate::model_options::current_model_options(s);
+        let explicit = crate::model_options::option_string(options, "autoCompactWindow")
+            .or_else(|| crate::model_options::option_string(options, "contextWindow"))
+            .map(str::to_string);
+        crate::model_traits::context_window_trait_for_model(&provider, &slug, descriptor)
+            .and_then(|trait_| {
+                explicit
+                    .or(trait_.runtime_current.clone())
+                    .or_else(|| crate::model_traits::select_trait_default(&trait_))
+            })
+            .as_deref()
+            .and_then(context_window_short_label)
+            .filter(|label| label != "Auto")
+            .map(|label| format!("({label} next)"))
+    } else {
+        None
+    };
+
+    ComposerModelChipSummary {
+        model_label: composer_model_display_name(&provider, &fallback_label),
+        provider,
+        instance_id,
+        account_name,
+        account_accent_color,
+        status_label,
+        context_window_label,
+        shows_fast_badge,
+        shows_ultrafast_badge,
+    }
+}
+
 const CAPSULE_H: f32 = 28.0;
 
 
@@ -194,8 +362,9 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
 }
 
 fn model_chip(s: &ShellState, t: &Synara) -> El {
+    let summary = composer_model_chip_summary(s);
     let model_label = if s.model_explicit {
-        display_name(&s.model_name)
+        summary.model_label.clone()
     } else {
         "Adaptive".to_string()
     };
@@ -204,113 +373,125 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     } else {
         "model-label-adaptive".to_string()
     };
-    let active_prov_icon = s.models.iter()
-        .find(|m| m.slug == s.model_slug && crate::provider_enabled(s, &m.provider))
-        .and_then(|m| crate::provider_icons::named(&m.provider));
-    // Electron ComposerModelMenuTrigger.tsx: variant="chrome" size="sm"
-    // (borderless h-7 px-2.5 rounded-lg gap-1.5, hover elevated-secondary).
-    crate::motion::interactive_button(
-        row().key("model-chip")
-            .role("button")
-            .label("Model picker")
-            .h(CAPSULE_H)
-            .px(10.0)
-            .gap(6.0)
-            .radius(8.0)
-            .items_center()
-            .child(if s.model_explicit {
-                if let Some(ic) = active_prov_icon {
-                    el().key("model-chip-provider-icon")
-                        .center()
-                        .child(rune::icon(ic, 14.0).color(t.foreground))
-                        .into()
-                } else {
-                    el().key("model-chip-name-explicit").into()
-                }
-            } else {
-                el().key("model-chip-adaptive-icon")
-                    .center()
-                    .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 14.0).color(t.foreground))
-                    .into()
-            })
-            .child(
-                crate::motion::composer_label_enter(
-                    el().key(label_key).child(
-                        text(model_label)
-                            .font(type_::LABEL)
-                            .color(t.foreground),
-                    ),
-                ),
-            )
-            .child(if crate::model_options::effective_fast_mode_enabled(s)
-                && crate::selected_model_runtime_context(s)
-                    .map(|(provider, _, slug, descriptor)| {
-                        crate::model_traits::supports_fast_mode(&provider, &slug, descriptor)
-                    })
-                    .unwrap_or(false)
-            {
-                let notice = crate::picker::composer_fast_mode_notice(s);
-                let (fast_color, fast_icon) = if notice.is_some() {
-                    (t.muted_foreground.alpha(0.7), crate::picker::ICON_ZAP)
-                } else {
-                    (t.foreground, crate::picker::ICON_ZAP_FILLED)
-                };
-                el().key("model-chip-fast-icon")
-                    .center()
-                    .child(rune::icon(fast_icon, 14.0).color(fast_color))
-                    .into()
-            } else {
-                el().key("model-chip-fast-none").w(0.0).into()
-            })
-            .child(if s.model_explicit {
-                let label = crate::selected_model_runtime_context(s)
-                    .map(|(provider, _, slug, descriptor)| {
-                        let levels = crate::model_traits::effort_levels_for_model(&provider, &slug, descriptor);
-                        let runtime_effort = descriptor
-                            .and_then(crate::model_traits::descriptor_current_effort);
-                        let stored_effort = crate::model_options::current_effort(s);
-                        let index = crate::model_traits::selected_effort_index(
-                            &levels,
-                            stored_effort.as_deref().or(runtime_effort.as_deref()),
-                        );
-                        levels
-                            .get(index)
-                            .map(|level| level.label.clone())
-                            .or_else(|| {
-                                if provider == "opencode" {
-                                    let stored_agent = crate::model_options::option_string(
-                                        crate::model_options::current_model_options(s),
-                                        "agent",
-                                    )
-                                    .unwrap_or("build");
-                                    Some(crate::picker::agent_display_label_pub(s, stored_agent))
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or_else(|| "Medium".to_string())
-                    })
-                    .unwrap_or_else(|| "Medium".to_string());
-                text(label)
-                    .font(type_::LABEL)
-                    .color(t.muted_foreground)
-                    .into()
-            } else {
-                el().key("model-chip-effort-none").w(0.0).into()
-            })
-            .child(
-                rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0)
-                    .color(t.muted_foreground),
-            ),
-        t.chip_fill,
-    )
-    .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
-        s.picker_open = !s.picker_open;
-        if s.picker_open {
-            crate::picker::prepare_open(s);
-            crate::picker::reveal_active_tab(s, tx);
+    let active_prov_icon = if summary.provider.is_empty() {
+        None
+    } else {
+        crate::provider_icons::named(&summary.provider)
+    };
+
+    let mut content = row().key("model-chip")
+        .role("button")
+        .label("Change model and reasoning")
+        .h(CAPSULE_H)
+        .px(10.0)
+        .gap(6.0)
+        .radius(9999.0)
+        .items_center();
+
+    if s.model_explicit {
+        if let Some(ic) = active_prov_icon {
+            let has_account_dot = summary.account_accent_color.is_some();
+            let mut icon_box = el().key("model-chip-provider-icon")
+                .size(if has_account_dot { 16.0 } else { 14.0 }, 14.0)
+                .child(rune::icon(ic, 14.0).color(t.foreground));
+            if let Some(accent) = summary.account_accent_color.as_deref() {
+                icon_box = icon_box.child(
+                    el().key("model-chip-account-dot")
+                        .pin(Some(10.0), Some(0.0), None, None)
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(crate::theme::c(accent)),
+                );
+            }
+            content = content.child(icon_box);
         }
-    })
+    } else {
+        content = content.child(
+            el().key("model-chip-adaptive-icon")
+                .center()
+                .child(rune::icon(&crate::rail_icons::ADAPTIVE_DOTS, 14.0).color(t.foreground)),
+        );
+    }
+
+    if s.model_explicit {
+        if let Some(account_name) = summary.account_name.as_ref() {
+            content = content.child(
+                el().key("model-chip-account-name")
+                    .max_w(96.0)
+                    .child(
+                        text(account_name.clone())
+                            .font(type_::UI_SM)
+                            .color(t.muted_foreground)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    content = content.child(
+        crate::motion::composer_label_enter(
+            el().key(label_key).child(
+                text(model_label)
+                    .font(type_::UI_SM)
+                    .color(t.foreground)
+                    .truncate(),
+            ),
+        ),
+    );
+
+    if s.model_explicit && summary.shows_ultrafast_badge {
+        content = content.child(
+            el().key("model-chip-ultrafast-icon")
+                .center()
+                .child(crate::picker::ultrafast_glyph("model-chip-ultrafast-glyph", t.foreground)),
+        );
+    } else if s.model_explicit && summary.shows_fast_badge {
+        let notice = crate::picker::composer_fast_mode_notice(s);
+        let (fast_color, fast_icon) = if notice.is_some() {
+            (t.muted_foreground.alpha(0.7), crate::picker::ICON_ZAP)
+        } else {
+            (t.foreground, crate::picker::ICON_ZAP_FILLED)
+        };
+        content = content.child(
+            el().key("model-chip-fast-icon")
+                .center()
+                .child(rune::icon(fast_icon, 14.0).color(fast_color)),
+        );
+    }
+
+    if s.model_explicit {
+        if let Some(status_label) = summary.status_label.as_ref() {
+            content = content.child(
+                el().key("model-chip-status")
+                    .child(
+                        text(status_label.clone())
+                            .font(type_::UI_SM)
+                            .color(t.muted_foreground),
+                    ),
+            );
+        }
+    }
+    if s.model_explicit {
+        if let Some(context_label) = summary.context_window_label.as_ref() {
+            content = content.child(
+                el().key("model-chip-context")
+                    .child(
+                        text(context_label.clone())
+                            .font(type_::UI_SM)
+                            .color(t.muted_foreground),
+                    ),
+            );
+        }
+    }
+
+    crate::motion::interactive_button(content, t.chip_fill)
+        .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
+            s.picker_open = !s.picker_open;
+            if s.picker_open {
+                crate::picker::prepare_open(s);
+                crate::picker::reveal_active_tab(s, tx);
+            }
+        })
 }
 
 fn send_button(s: &ShellState, t: &Synara) -> El {

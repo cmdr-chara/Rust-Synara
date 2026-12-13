@@ -39,6 +39,21 @@ pub(crate) static ICON_ZAP_FILLED: &rune::Icon = &rune::Icon {
     body: r##"<path fill="currentColor" d="M13.9992 2.35561C13.9992 1.12899 12.4165 0.636187 11.7202 1.64595L3.17236 14.0403C2.60048 14.8695 3.19407 15.9999 4.20137 15.9999H9.99917V21.6442C9.99917 22.8708 11.5818 23.3637 12.2782 22.3539L20.826 9.95958C21.3979 9.13036 20.8043 7.99992 19.797 7.99992H13.9992V2.35561Z" />"##,
 };
 
+pub(crate) fn ultrafast_glyph(key: &str, color: Color) -> El {
+    el().key(key.to_string())
+        .size(18.0, 16.0)
+        .child(
+            el().key(format!("{key}-echo"))
+                .pin(Some(4.0), Some(1.0), None, None)
+                .child(rune::icon(ICON_ZAP_FILLED, 14.0).color(color.alpha(0.55))),
+        )
+        .child(
+            el().key(format!("{key}-front"))
+                .pin(Some(0.0), Some(1.0), None, None)
+                .child(rune::icon(ICON_ZAP_FILLED, 14.0).color(color)),
+        )
+}
+
 static ICON_CHECK: &rune::Icon = &rune::Icon {
     name: "check",
     view: 24.0,
@@ -895,10 +910,6 @@ fn agent_display_label(s: &ShellState, value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-pub(crate) fn agent_display_label_pub(s: &ShellState, value: &str) -> String {
-    agent_display_label(s, value)
-}
-
 fn composer_effort_slider_enabled(s: &ShellState) -> bool {
     s.settings_toggles
         .get("chats-effort-slider")
@@ -1096,7 +1107,7 @@ fn contains_ultrathink_word(text: &str) -> bool {
     })
 }
 
-fn ultrathink_prompt_controlled(s: &ShellState) -> bool {
+pub(crate) fn ultrathink_prompt_controlled(s: &ShellState) -> bool {
     let Some((provider, _, slug, descriptor)) = crate::selected_model_runtime_context(s) else {
         return false;
     };
@@ -1443,19 +1454,7 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
         t.muted_foreground
     };
     let speed_glyph: El = if ultrafast_enabled {
-        el().key("effort-ultrafast-glyph")
-            .size(18.0, 14.0)
-            .child(
-                el().key("effort-ultrafast-echo")
-                    .pin(Some(0.0), Some(0.0), None, None)
-                    .child(rune::icon(ICON_ZAP, 12.0).color(speed_color.alpha(0.55))),
-            )
-            .child(
-                el().key("effort-ultrafast-front")
-                    .pin(Some(5.0), Some(1.0), None, None)
-                    .child(rune::icon(ICON_ZAP, 13.0).color(speed_color)),
-            )
-            .into()
+        ultrafast_glyph("effort-ultrafast-glyph", speed_color).into()
     } else {
         let icon = if speed_serving { ICON_ZAP_FILLED } else { ICON_ZAP };
         rune::icon(icon, 14.0).color(speed_color).into()
