@@ -298,6 +298,78 @@ pub(crate) fn normalize_model_slug(value: &str, provider: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClaudeFamilyModelVersion {
+    family: &'static str,
+    major: u32,
+    minor: u32,
+}
+
+fn parse_claude_family_model_version(slug: &str) -> Option<ClaudeFamilyModelVersion> {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let normalized_slug = slug.trim().to_lowercase();
+    let captures = PATTERN
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"^claude-(fable|opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$",
+            )
+            .unwrap()
+        })
+        .captures(normalized_slug.as_str())?;
+    let family = match captures.get(1)?.as_str() {
+        "fable" => "fable",
+        "opus" => "opus",
+        "sonnet" => "sonnet",
+        "haiku" => "haiku",
+        _ => return None,
+    };
+    Some(ClaudeFamilyModelVersion {
+        family,
+        major: captures.get(2)?.as_str().parse().ok()?,
+        minor: captures
+            .get(3)
+            .and_then(|value| value.as_str().parse().ok())
+            .unwrap_or(0),
+    })
+}
+
+fn newest_claude_catalog_model_by_family(
+) -> std::collections::BTreeMap<&'static str, (&'static str, ClaudeFamilyModelVersion)> {
+    let mut newest = std::collections::BTreeMap::new();
+    for (slug, _) in built_in_model_options("claudeAgent") {
+        let Some(version) = parse_claude_family_model_version(slug) else {
+            continue;
+        };
+        let replace = newest
+            .get(version.family)
+            .is_none_or(|(_, current): &(&'static str, ClaudeFamilyModelVersion)| {
+                (version.major, version.minor) > (current.major, current.minor)
+            });
+        if replace {
+            newest.insert(version.family, (*slug, version));
+        }
+    }
+    newest
+}
+
+/// Rust port of upstream `resolveNewestKnownClaudeFamilyModel`. Catalog and
+/// older ids return `None`; only a newer versioned id in a known Claude family
+/// borrows that family's newest catalog model.
+pub(crate) fn resolve_newest_known_claude_family_model(model: &str) -> Option<&'static str> {
+    let normalized = normalize_model_slug(model, "claudeAgent");
+    if normalized.is_empty() {
+        return None;
+    }
+    let (base, _) = strip_claude_context_window_suffix(&normalized);
+    if is_built_in_model_slug("claudeAgent", base) {
+        return None;
+    }
+    let version = parse_claude_family_model_version(base)?;
+    let newest_by_family = newest_claude_catalog_model_by_family();
+    let (slug, newest) = newest_by_family.get(version.family)?;
+    ((version.major, version.minor) > (newest.major, newest.minor)).then_some(*slug)
+}
+
 pub(crate) fn is_built_in_model_slug(provider: &str, slug: &str) -> bool {
     built_in_model_options(provider).iter().any(|(built_in, _)| *built_in == slug)
 }

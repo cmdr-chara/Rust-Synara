@@ -319,7 +319,9 @@ fn normalize_discovered_model_slug(provider: &str, slug: &str, resolved: Option<
     };
     if let Some(resolved) = resolved.filter(|value| !value.trim().is_empty()) {
         let resolved = normalize_claude(resolved);
-        if resolved.starts_with("claude-") {
+        if crate::model_metadata::is_built_in_model_slug("claudeAgent", &resolved)
+            || crate::model_metadata::resolve_newest_known_claude_family_model(&resolved).is_some()
+        {
             return resolved;
         }
     }
@@ -465,12 +467,28 @@ pub(crate) fn merge_model_catalog_results(
             }
         }
         if provider == "claudeAgent" && !rows.is_empty() {
-            let rank = |slug: &str| {
-                crate::model_metadata::built_in_model_options("claudeAgent")
+            // Unit ranks are doubled so a newer family release can sit exactly
+            // half a static-catalog position before its family's newest model,
+            // as upstream's `claudeModelRank` does.
+            let rank = |slug: &str| -> isize {
+                let options = crate::model_metadata::built_in_model_options("claudeAgent");
+                if let Some(index) = options
                     .iter()
                     .position(|(built_in, _)| *built_in == slug)
-                    .map(|index| index + 1)
-                    .unwrap_or(0)
+                {
+                    return (index as isize) * 2;
+                }
+                if let Some(newest) =
+                    crate::model_metadata::resolve_newest_known_claude_family_model(slug)
+                {
+                    if let Some(index) = options
+                        .iter()
+                        .position(|(built_in, _)| *built_in == newest)
+                    {
+                        return (index as isize) * 2 - 1;
+                    }
+                }
+                -2
             };
             instance_rows.sort_by_key(|model| rank(&model.slug));
         }

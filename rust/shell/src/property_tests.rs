@@ -2536,6 +2536,62 @@ fn cursor_dynamic_variants_normalize_to_catalog_base_rows() {
 }
 
 #[test]
+fn claude_new_family_resolution_and_catalog_order_follow_upstream() {
+    assert_eq!(
+        crate::model_metadata::resolve_newest_known_claude_family_model("claude-opus-6[1m]"),
+        Some("claude-opus-5-5")
+    );
+    assert_eq!(
+        crate::model_metadata::resolve_newest_known_claude_family_model("claude-opus-5-5"),
+        None
+    );
+    assert_eq!(
+        crate::model_metadata::resolve_newest_known_claude_family_model("claude-opus-4"),
+        None
+    );
+    assert_eq!(
+        crate::model_metadata::resolve_newest_known_claude_family_model("claude-unknown-7"),
+        None
+    );
+
+    let merged = crate::bridge::merge_model_catalog_results(vec![(
+        ("claudeAgent".to_string(), "claudeAgent".to_string()),
+        Some(json!({"models":[
+            {"slug":"future-opus","resolvedModel":"claude-opus-6","name":"Future Opus"},
+            {"slug":"legacy-alias","resolvedModel":"claude-opus-4","name":"Legacy Alias"},
+            {"slug":"known-alias","resolvedModel":"claude-opus-5","name":"Known Alias"}
+        ]})),
+    )]);
+    assert!(merged
+        .options
+        .iter()
+        .any(|model| model.slug == "claude-opus-6"));
+    assert!(!merged
+        .options
+        .iter()
+        .any(|model| model.slug == "claude-opus-4"));
+    assert!(merged
+        .options
+        .iter()
+        .any(|model| model.slug == "legacy-alias"));
+    assert!(!merged
+        .options
+        .iter()
+        .any(|model| model.slug == "known-alias"));
+
+    let position = |slug: &str| {
+        merged
+            .options
+            .iter()
+            .position(|model| model.provider == "claudeAgent" && model.slug == slug)
+            .unwrap_or_else(|| panic!("missing {slug}"))
+    };
+    assert!(position("legacy-alias") < position("claude-fable-5-2"));
+    assert!(position("claude-fable-5-2") < position("claude-opus-6"));
+    assert!(position("claude-opus-6") < position("claude-opus-5-5"));
+}
+
+#[test]
 fn picker_rows_follow_instance_specific_catalog_order() {
     let crate::bridge::MergedModelCatalog {
         options,
