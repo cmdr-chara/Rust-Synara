@@ -1549,6 +1549,8 @@ mod state {
         pub models: Vec<ModelOption>,
         pub model_instances: std::collections::BTreeMap<(String, String), Vec<String>>,
         pub model_instance_order: std::collections::BTreeMap<(String, String, String), usize>,
+        pub model_runtime_descriptors:
+            std::collections::BTreeMap<(String, String, String), serde_json::Value>,
         pub starred: Vec<StarredModelPreset>,
         pub picker_tab: String,
         pub picker_tabs_scroll_x: rune::Live<f32>,
@@ -2147,6 +2149,7 @@ mod state {
                 models: Vec::new(),
                 model_instances: std::collections::BTreeMap::new(),
                 model_instance_order: std::collections::BTreeMap::new(),
+                model_runtime_descriptors: std::collections::BTreeMap::new(),
                 starred: Vec::new(),
                 model_slug: String::new(),
                 sticky_model_selections: std::collections::BTreeMap::new(),

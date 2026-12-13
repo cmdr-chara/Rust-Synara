@@ -2568,6 +2568,112 @@ fn cursor_dynamic_variants_normalize_to_catalog_base_rows() {
 }
 
 #[test]
+fn cursor_variant_collapse_unions_runtime_capabilities() {
+    let collapsed = crate::bridge::collapse_cursor_model_variants(&[
+        json!({
+            "slug":"gpt-5.5-medium",
+            "name":"GPT-5.5 1M",
+            "upstreamProviderId":"openai",
+            "upstreamProviderName":"OpenAI",
+            "supportedReasoningEfforts":[{"value":"medium","label":"Medium"}],
+            "defaultReasoningEffort":"medium",
+            "contextWindowOptions":[{"value":"1m","label":"1M","isDefault":true}],
+            "defaultContextWindow":"1m"
+        }),
+        json!({
+            "slug":"gpt-5.5-extra-high",
+            "name":"GPT-5.5 1M Extra High",
+            "upstreamProviderId":"openai",
+            "upstreamProviderName":"OpenAI",
+            "supportedReasoningEfforts":[{"value":"xhigh","label":"Extra High"}],
+            "defaultReasoningEffort":"xhigh",
+            "contextWindowOptions":[{"value":"1m","label":"1M","isDefault":true}],
+            "defaultContextWindow":"1m"
+        }),
+    ]);
+    assert_eq!(
+        collapsed,
+        vec![json!({
+            "slug":"gpt-5.5",
+            "name":"GPT-5.5",
+            "upstreamProviderId":"openai",
+            "upstreamProviderName":"OpenAI",
+            "supportedReasoningEfforts":[
+                {"value":"medium","label":"Medium","isDefault":true},
+                {"value":"xhigh","label":"Extra High"}
+            ],
+            "defaultReasoningEffort":"medium",
+            "contextWindowOptions":[
+                {"value":"272k","label":"272K","isDefault":true},
+                {"value":"1m","label":"1M"}
+            ],
+            "defaultContextWindow":"272k"
+        })]
+    );
+
+    let grok = crate::bridge::collapse_cursor_model_variants(&[
+        json!({"slug":"grok-4.6-low","name":"Cursor Grok 4.6 Low","supportedReasoningEfforts":[{"value":"low","label":"Low"}],"defaultReasoningEffort":"low"}),
+        json!({"slug":"grok-4.6-high","name":"Cursor Grok 4.6 High","supportedReasoningEfforts":[{"value":"high","label":"High"}],"defaultReasoningEffort":"high"}),
+        json!({"slug":"grok-4.6-low-fast","name":"Cursor Grok 4.6 Low Fast","supportedReasoningEfforts":[{"value":"low","label":"Low"}],"defaultReasoningEffort":"low","supportsFastMode":true}),
+    ]);
+    assert_eq!(
+        grok,
+        vec![json!({
+            "slug":"grok-4.6",
+            "name":"Cursor Grok 4.6",
+            "supportedReasoningEfforts":[
+                {"value":"low","label":"Low"},
+                {"value":"high","label":"High","isDefault":true}
+            ],
+            "defaultReasoningEffort":"high",
+            "supportsFastMode":true
+        })]
+    );
+}
+
+#[test]
+fn merge_catalog_preserves_runtime_descriptors_by_instance() {
+    let merged = crate::bridge::merge_model_catalog_results(vec![
+        (
+            ("cursor".to_string(), "cursor".to_string()),
+            Some(json!({"models":[
+                {"slug":"grok-4.6-low","name":"Cursor Grok 4.6 Low","supportedReasoningEfforts":[{"value":"low","label":"Low"}]},
+                {"slug":"grok-4.6-low-fast","name":"Cursor Grok 4.6 Low Fast","supportsFastMode":true}
+            ]})),
+        ),
+        (
+            ("codex_work".to_string(), "codex".to_string()),
+            Some(json!({"models":[
+                {"slug":"gpt-5.5","name":"GPT-5.5","supportedReasoningEfforts":[{"value":"high","label":"High"}]}
+            ]})),
+        ),
+    ]);
+    let cursor_descriptor = &merged.runtime_descriptors[&(
+        "cursor".to_string(),
+        "cursor".to_string(),
+        "grok-4.6".to_string(),
+    )];
+    assert_eq!(cursor_descriptor["supportsFastMode"], json!(true));
+    assert_eq!(
+        cursor_descriptor["supportedReasoningEfforts"][0]["value"],
+        json!("low")
+    );
+    assert!(!merged.runtime_descriptors.contains_key(&(
+        "cursor".to_string(),
+        "cursor".to_string(),
+        "grok-4.6-low-fast".to_string()
+    )));
+    assert_eq!(
+        merged.runtime_descriptors[&(
+            "codex_work".to_string(),
+            "codex".to_string(),
+            "gpt-5.5".to_string()
+        )]["supportedReasoningEfforts"][0]["value"],
+        json!("high")
+    );
+}
+
+#[test]
 fn claude_new_family_resolution_and_catalog_order_follow_upstream() {
     assert_eq!(
         crate::model_metadata::resolve_newest_known_claude_family_model("claude-opus-6[1m]"),

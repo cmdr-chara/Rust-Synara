@@ -335,6 +335,298 @@ fn static_model_name(provider: &str, slug: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
+fn cursor_default_effort_for_group(base_slug: &str, efforts: &[String]) -> Option<String> {
+    if efforts.is_empty() {
+        return None;
+    }
+    if base_slug.contains("gpt") || base_slug.contains("codex") {
+        return efforts
+            .iter()
+            .find(|effort| effort.as_str() == "medium")
+            .cloned()
+            .or_else(|| efforts.first().cloned());
+    }
+    if efforts.iter().any(|effort| effort == "high") {
+        return Some("high".to_string());
+    }
+    efforts.first().cloned()
+}
+
+fn cursor_model_is_one_million_variant(model: &serde_json::Value) -> bool {
+    if model
+        .get("defaultContextWindow")
+        .and_then(serde_json::Value::as_str)
+        == Some("1m")
+    {
+        return true;
+    }
+    if model
+        .get("contextWindowOptions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|options| {
+            options.iter().any(|option| {
+                option.get("value").and_then(serde_json::Value::as_str) == Some("1m")
+                    && option.get("isDefault").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        })
+    {
+        return true;
+    }
+    static ONE_M: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    model
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| {
+            ONE_M
+                .get_or_init(|| regex::Regex::new(r"\b1M\b").unwrap())
+                .is_match(name)
+        })
+}
+
+fn cursor_fallback_context_window_options(
+    base_slug: &str,
+    variants: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    if !variants.iter().any(cursor_model_is_one_million_variant) {
+        return Vec::new();
+    }
+    let context = if base_slug == "gpt-5.5" || base_slug == "gpt-5.4" {
+        Some(("272k", "272K"))
+    } else if matches!(
+        base_slug,
+        "claude-fable-5-1"
+            | "claude-fable-5"
+            | "claude-sonnet-5"
+            | "claude-opus-4-8"
+            | "claude-opus-4-7"
+    ) {
+        Some(("300k", "300K"))
+    } else if base_slug == "claude-opus-4-6" || base_slug == "claude-sonnet-4-6" {
+        Some(("200k", "200K"))
+    } else {
+        None
+    };
+    let Some((value, label)) = context else {
+        return Vec::new();
+    };
+    vec![
+        json!({"value": value, "label": label, "isDefault": true}),
+        json!({"value": "1m", "label": "1M"}),
+    ]
+}
+
+/// Rust port of upstream `collapseCursorModelVariants`: one picker row per base
+/// model, with runtime capability metadata unioned from its transport variants.
+pub(crate) fn collapse_cursor_model_variants(
+    models: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut groups: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
+    let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for model in models {
+        let raw_slug = model
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let base_slug = crate::model_metadata::normalize_cursor_model_variant_base_id(raw_slug)
+            .unwrap_or_else(|| raw_slug.to_string());
+        if let Some(index) = positions.get(&base_slug).copied() {
+            groups[index].1.push(model.clone());
+        } else {
+            positions.insert(base_slug.clone(), groups.len());
+            groups.push((base_slug, vec![model.clone()]));
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(base_slug, variants)| {
+            let preferred_name = variants
+                .iter()
+                .find(|variant| {
+                    variant.get("slug").and_then(serde_json::Value::as_str) == Some(base_slug.as_str())
+                })
+                .and_then(|variant| variant.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    variants
+                        .iter()
+                        .find(|variant| {
+                            !variant
+                                .get("slug")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .ends_with("-fast")
+                        })
+                        .and_then(|variant| variant.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    variants
+                        .first()
+                        .and_then(|variant| variant.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or(base_slug.as_str());
+
+            let mut seen_efforts = std::collections::HashSet::new();
+            let mut efforts: Vec<(String, String)> = Vec::new();
+            for variant in &variants {
+                if let Some(rows) = variant
+                    .get("supportedReasoningEfforts")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for row in rows {
+                        let Some(value) = row.get("value").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if value.is_empty() || !seen_efforts.insert(value.to_string()) {
+                            continue;
+                        }
+                        let label = row
+                            .get("label")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|label| !label.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                crate::model_metadata::cursor_reasoning_label(value)
+                            });
+                        efforts.push((value.to_string(), label));
+                    }
+                }
+                if let Some(value) = variant
+                    .get("slug")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(crate::model_metadata::parse_cursor_cli_reasoning_effort)
+                {
+                    if seen_efforts.insert(value.clone()) {
+                        let label = crate::model_metadata::cursor_reasoning_label(&value);
+                        efforts.push((value, label));
+                    }
+                }
+            }
+
+            let effort_values = efforts
+                .iter()
+                .map(|(value, _)| value.clone())
+                .collect::<Vec<_>>();
+            let default_effort = variants
+                .iter()
+                .find(|variant| {
+                    let slug = variant
+                        .get("slug")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    crate::model_metadata::normalize_cursor_model_variant_base_id(slug)
+                        .is_some_and(|normalized| normalized == slug)
+                })
+                .and_then(|variant| variant.get("defaultReasoningEffort"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| cursor_default_effort_for_group(&base_slug, &effort_values));
+
+            let mut context_window_options =
+                cursor_fallback_context_window_options(&base_slug, &variants);
+            let mut seen_contexts = context_window_options
+                .iter()
+                .filter_map(|option| {
+                    option
+                        .get("value")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect::<std::collections::HashSet<_>>();
+            for variant in &variants {
+                let Some(rows) = variant
+                    .get("contextWindowOptions")
+                    .and_then(serde_json::Value::as_array)
+                else {
+                    continue;
+                };
+                for row in rows {
+                    let Some(value) = row.get("value").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if value.is_empty() || !seen_contexts.insert(value.to_string()) {
+                        continue;
+                    }
+                    context_window_options.push(row.clone());
+                }
+            }
+
+            let mut out = serde_json::Map::new();
+            out.insert("slug".to_string(), json!(base_slug));
+            out.insert(
+                "name".to_string(),
+                json!(crate::model_metadata::remove_cursor_variant_name_suffix(
+                    preferred_name
+                )),
+            );
+            for key in ["upstreamProviderId", "upstreamProviderName"] {
+                if let Some(value) = variants
+                    .first()
+                    .and_then(|variant| variant.get(key))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    out.insert(key.to_string(), json!(value));
+                }
+            }
+            if !efforts.is_empty() {
+                let effort_rows = efforts
+                    .iter()
+                    .map(|(value, label)| {
+                        let mut row = json!({"value": value, "label": label});
+                        if default_effort.as_deref() == Some(value.as_str()) {
+                            row["isDefault"] = json!(true);
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                out.insert("supportedReasoningEfforts".to_string(), json!(effort_rows));
+                if let Some(default_effort) = default_effort {
+                    out.insert("defaultReasoningEffort".to_string(), json!(default_effort));
+                }
+            }
+            if variants.iter().any(|variant| {
+                variant
+                    .get("supportsFastMode")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }) {
+                out.insert("supportsFastMode".to_string(), json!(true));
+            }
+            if variants.iter().any(|variant| {
+                variant
+                    .get("supportsThinkingToggle")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }) {
+                out.insert("supportsThinkingToggle".to_string(), json!(true));
+            }
+            if !context_window_options.is_empty() {
+                let default_context = context_window_options
+                    .iter()
+                    .find(|option| {
+                        option.get("isDefault").and_then(serde_json::Value::as_bool) == Some(true)
+                    })
+                    .or_else(|| context_window_options.first())
+                    .and_then(|option| option.get("value"))
+                    .and_then(serde_json::Value::as_str);
+                out.insert(
+                    "contextWindowOptions".to_string(),
+                    json!(context_window_options),
+                );
+                if let Some(default_context) = default_context {
+                    out.insert("defaultContextWindow".to_string(), json!(default_context));
+                }
+            }
+            serde_json::Value::Object(out)
+        })
+        .collect()
+}
+
 pub(crate) struct MergedModelCatalog {
     pub(crate) options: Vec<crate::state::ModelOption>,
     pub(crate) instances: std::collections::BTreeMap<(String, String), Vec<String>>,
@@ -347,6 +639,8 @@ pub(crate) struct MergedModelCatalog {
         std::collections::BTreeMap<String, usize>,
     >,
     pub(crate) dynamic_slugs_by_instance: std::collections::BTreeMap<(String, String), Vec<String>>,
+    pub(crate) runtime_descriptors:
+        std::collections::BTreeMap<(String, String, String), serde_json::Value>,
 }
 
 pub(crate) fn merge_model_catalog_results(
@@ -364,6 +658,10 @@ pub(crate) fn merge_model_catalog_results(
     > = std::collections::BTreeMap::new();
     let mut dynamic_slugs_by_instance: std::collections::BTreeMap<(String, String), Vec<String>> =
         std::collections::BTreeMap::new();
+    let mut runtime_descriptors: std::collections::BTreeMap<
+        (String, String, String),
+        serde_json::Value,
+    > = std::collections::BTreeMap::new();
     let mut attempted_providers = std::collections::BTreeSet::new();
     let mut successful_providers = std::collections::BTreeSet::new();
     let attempted = results.len();
@@ -393,9 +691,14 @@ pub(crate) fn merge_model_catalog_results(
             successful_providers.insert(provider.clone());
         }
 
+        let catalog_rows = if provider == "cursor" {
+            collapse_cursor_model_variants(&rows)
+        } else {
+            rows.clone()
+        };
         let mut instance_rows = Vec::new();
         let mut seen_slugs = std::collections::HashSet::new();
-        for model in &rows {
+        for model in &catalog_rows {
             let raw_slug = model
                 .get("slug")
                 .and_then(serde_json::Value::as_str)
@@ -421,6 +724,10 @@ pub(crate) fn merge_model_catalog_results(
                         raw_name.to_string()
                     }
                 });
+            runtime_descriptors.insert(
+                (instance_id.clone(), provider.clone(), slug.clone()),
+                model.clone(),
+            );
             instance_rows.push(crate::state::ModelOption {
                 provider: provider.clone(),
                 slug,
@@ -521,6 +828,7 @@ pub(crate) fn merge_model_catalog_results(
         instance_order,
         scoped_dynamic_id_counts,
         dynamic_slugs_by_instance,
+        runtime_descriptors,
     }
 }
 
@@ -593,6 +901,7 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
     let attempted = merged.attempted;
     let failed_attempts = merged.failed_attempts;
     let mut instance_order = merged.instance_order;
+    let runtime_descriptors = merged.runtime_descriptors;
     append_custom_model_options(
         &mut options,
         &mut instances,
@@ -610,6 +919,7 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
             s.models = options;
             s.model_instances = instances;
             s.model_instance_order = instance_order;
+            s.model_runtime_descriptors = runtime_descriptors;
         }
         if crate::apply_sticky_model_selection(s) {
             return;

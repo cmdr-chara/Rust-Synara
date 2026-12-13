@@ -270,6 +270,62 @@ pub(crate) fn normalize_cursor_model_variant_base_id(model: &str) -> Option<Stri
     Some(base)
 }
 
+/// Rust port of upstream `parseCursorCliReasoningEffort`.
+pub(crate) fn parse_cursor_cli_reasoning_effort(model: &str) -> Option<String> {
+    let tokens = model
+        .trim()
+        .to_lowercase()
+        .split('-')
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    for index in (0..tokens.len()).rev() {
+        let token = tokens[index].as_str();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "xhigh" {
+            return Some("xhigh".to_string());
+        }
+        if token == "high" && index > 0 && tokens[index - 1] == "extra" {
+            return Some("xhigh".to_string());
+        }
+        if matches!(token, "max" | "none" | "low" | "medium" | "high") {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn cursor_reasoning_label(value: &str) -> String {
+    match value {
+        "xhigh" => "Extra High".to_string(),
+        "max" => "Max".to_string(),
+        _ => {
+            let mut chars = value.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn strip_cursor_name_pattern(value: &str, pattern: &str) -> String {
+    regex::Regex::new(pattern)
+        .unwrap()
+        .replace(value, "")
+        .into_owned()
+}
+
+/// Rust port of upstream `removeVariantNameSuffix`.
+pub(crate) fn remove_cursor_variant_name_suffix(name: &str) -> String {
+    let out = strip_cursor_name_pattern(name, r"(?i)\s+Fast$");
+    let out = strip_cursor_name_pattern(&out, r"(?i)\s+Thinking$");
+    let out = strip_cursor_name_pattern(&out, r"(?i)\s+Fast$");
+    let out = strip_cursor_name_pattern(&out, r"(?i)\s+(?:None|Low|Medium|High|Extra High)$");
+    strip_cursor_name_pattern(&out, r"\s+1M$").trim().to_string()
+}
+
 /// Rust port of upstream `normalizeModelSlug`: trim, Claude context suffix,
 /// Devin `-medium` compatibility suffix, then case-insensitive provider aliases.
 pub(crate) fn normalize_model_slug(value: &str, provider: &str) -> String {
