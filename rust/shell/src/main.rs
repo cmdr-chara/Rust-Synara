@@ -1747,6 +1747,10 @@ mod state {
         pub effort_bars_hover_due_clock: f64,
         /// Whether the compact effort ladder tooltip is open.
         pub effort_bars_ladder_open: bool,
+        /// Hover deadline for the fast-badge detail tooltip, in shell clock seconds.
+        pub fast_badge_hover_due_clock: f64,
+        /// Whether the fast-badge detail tooltip is open.
+        pub fast_badge_tooltip_open: bool,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2391,6 +2395,8 @@ mod state {
                 effort_bars_preview_index: None,
                 effort_bars_hover_due_clock: 0.0,
                 effort_bars_ladder_open: false,
+                fast_badge_hover_due_clock: 0.0,
+                fast_badge_tooltip_open: false,
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -18810,6 +18816,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.effort_bars_ladder_open {
         overlays.push(composer::effort_ladder_overlay(s, &th, &k));
     }
+    if s.fast_badge_tooltip_open {
+        overlays.push(composer::fast_badge_tooltip_overlay(s, &th, &k));
+    }
     let trimmed_prompt = s.prompt.text.trim_start();
     if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
         overlays.push(composer::slash_overlay(s, &th, &k));
@@ -19219,6 +19228,29 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
+    changed |= fast_badge_tooltip_poll(s, clock, tx);
+    changed
+}
+
+fn fast_badge_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = false;
+    if s.fast_badge_hover_due_clock > 0.0 {
+        let due = s.fast_badge_hover_due_clock;
+        if due <= clock {
+            s.fast_badge_hover_due_clock = 0.0;
+            if crate::picker::composer_fast_mode_notice(s).is_some() {
+                s.fast_badge_tooltip_open = true;
+            }
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
+    }
+    if s.fast_badge_tooltip_open && crate::picker::composer_fast_mode_notice(s).is_none() {
+        s.fast_badge_tooltip_open = false;
+        s.fast_badge_hover_due_clock = 0.0;
+        changed = true;
+    }
     changed
 }
 

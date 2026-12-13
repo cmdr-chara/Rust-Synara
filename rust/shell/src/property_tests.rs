@@ -5547,3 +5547,84 @@ fn effort_display_radio_group_uses_roving_focus_and_wrapping_arrows() {
     assert_eq!(rt.state.settings_toggles.get("chats-effort-bars"), Some(&true));
     assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&true));
 }
+
+fn fast_badge_tooltip_test_state() -> crate::state::ShellState {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    s.models = vec![crate::state::ModelOption {
+        provider: "claudeAgent".into(),
+        slug: "claude-opus-5".into(),
+        name: "Claude Opus 5".into(),
+    }];
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "claudeAgent",
+        "claudeAgent",
+        "claude-opus-5",
+        "Claude Opus 5",
+    );
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("fastMode".into(), Some(json!(true)))],
+    ));
+    s.selected_thread = Some("thread-fast".into());
+    s.fast_mode_notice_thread_id = "thread-fast".into();
+    s.fast_mode_notice = Some(crate::state::FastModeNotice {
+        kind: "blocked".into(),
+        label: "Fast unavailable".into(),
+        detail: "Fast mode is not active: this Claude plan does not include it. Requests run at standard speed.".into(),
+    });
+    s
+}
+
+#[test]
+fn fast_badge_detail_tooltip_follows_hover_delay_and_leave() {
+    let state = fast_badge_tooltip_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let icon = rt.presented("model-chip-fast-icon").expect("fast badge").0;
+    let x = icon[0] + icon[2] * 0.5;
+    let y = icon[1] + icon[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.frame(0.016);
+    assert!(rt.state.fast_badge_hover_due_clock > 0.0);
+    assert!(!rt.state.fast_badge_tooltip_open);
+
+    let due = rt.state.fast_badge_hover_due_clock;
+    rt.update(|s, tx| {
+        crate::fast_badge_tooltip_poll(s, due - 0.01, tx);
+    });
+    assert!(!rt.state.fast_badge_tooltip_open, "detail stays closed before 600ms");
+    rt.update(|s, tx| {
+        crate::fast_badge_tooltip_poll(s, due + 0.01, tx);
+    });
+    assert!(rt.state.fast_badge_tooltip_open, "detail opens after 600ms");
+    rt.frame(0.016);
+    let tooltip = rt.presented("model-chip-fast-tooltip").expect("fast detail tooltip").0;
+    assert_eq!(tooltip[2], 320.0, "detail uses a fixed readable tooltip width");
+    assert!(tooltip[3] > 30.0, "detail wraps instead of overflowing its surface");
+
+    rt.pointer_move(8.0, 8.0);
+    rt.frame(0.016);
+    assert!(!rt.state.fast_badge_tooltip_open, "pointer leave closes the detail");
+    assert_eq!(rt.state.fast_badge_hover_due_clock, 0.0);
+}
+
+#[test]
+fn fast_badge_without_notice_still_has_accessible_name_but_no_detail_tooltip() {
+    let mut state = fast_badge_tooltip_test_state();
+    state.fast_mode_notice = None;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let icon = rt.presented("model-chip-fast-icon").expect("fast badge").0;
+    rt.pointer_move(icon[0] + icon[2] * 0.5, icon[1] + icon[3] * 0.5);
+    rt.frame(0.016);
+    assert_eq!(rt.state.fast_badge_hover_due_clock, 0.0);
+    rt.update(|s, tx| {
+        crate::fast_badge_tooltip_poll(s, 1.0, tx);
+    });
+    assert!(!rt.state.fast_badge_tooltip_open);
+}

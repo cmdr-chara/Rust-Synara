@@ -568,6 +568,35 @@ pub fn effort_ladder_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> E
     )
 }
 
+/// Native-title equivalent for a refused/paused fast badge. Upstream relies on the
+/// browser's `title` chrome; Rune uses a small popup anchored above the badge.
+pub fn fast_badge_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+    if !s.fast_badge_tooltip_open {
+        return el().key("model-chip-fast-tooltip-none");
+    }
+    let Some(notice) = crate::picker::composer_fast_mode_notice(s) else {
+        return el().key("model-chip-fast-tooltip-none");
+    };
+    let panel = el().key("model-chip-fast-tooltip")
+        .w(320.0)
+        .px(8.0)
+        .py(4.0)
+        .child(
+            text(notice.detail)
+                .font(type_::UI_SM)
+                .color(t.foreground)
+                .w(304.0)
+                .wrap(),
+        );
+    rune_kit::popover::anchored(
+        k,
+        rune_kit::popover::raised(k, panel, 6.0),
+        "model-chip-fast-icon",
+        rune_kit::Placement::TopStart,
+        6.0,
+    )
+}
+
 fn model_chip(s: &ShellState, t: &Synara) -> El {
     let summary = composer_model_chip_summary(s);
     let frozen_label = if s.picker_open {
@@ -677,6 +706,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     if shows_ultrafast_badge {
         label_content = label_content.child(
             el().key("model-chip-ultrafast-icon")
+                .role("img")
+                .label("Ultrafast")
                 .center()
                 .child(crate::picker::ultrafast_glyph("model-chip-ultrafast-glyph", t.foreground)),
         );
@@ -687,9 +718,28 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         } else {
             (t.foreground, crate::picker::ICON_ZAP_FILLED)
         };
+        let has_fast_notice = notice.is_some();
+        let fast_a11y_label = notice
+            .as_ref()
+            .map(|notice| notice.label.clone())
+            .unwrap_or_else(|| "Fast mode".to_string());
         label_content = label_content.child(
             el().key("model-chip-fast-icon")
+                .role("img")
+                .label(fast_a11y_label)
+                .size(14.0, 14.0)
                 .center()
+                .on_hover_change(move |s: &mut ShellState, inside: bool, tx: &mut rune::Tx| {
+                    if inside && has_fast_notice {
+                        // Browser `title` tooltips are platform-timed; 600ms matches the
+                        // app tooltip primitive used elsewhere in upstream composer chrome.
+                        s.fast_badge_hover_due_clock = tx.clock() + 0.6;
+                        tx.wake_after(std::time::Duration::from_millis(600));
+                    } else {
+                        s.fast_badge_hover_due_clock = 0.0;
+                        s.fast_badge_tooltip_open = false;
+                    }
+                })
                 .child(rune::icon(fast_icon, 14.0).color(fast_color)),
         );
     }
@@ -750,6 +800,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 
     crate::motion::interactive_button(content, t.chip_fill)
         .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
+            s.fast_badge_hover_due_clock = 0.0;
+            s.fast_badge_tooltip_open = false;
             if s.picker_open {
                 crate::picker::close_picker(s);
             } else {
