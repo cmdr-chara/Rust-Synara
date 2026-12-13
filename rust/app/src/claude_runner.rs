@@ -775,6 +775,199 @@ fn selected_claude_model(model_selection: &Value) -> Option<String> {
     Some(model)
 }
 
+fn positive_json_number(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite() && *number > 0.0)
+}
+
+fn nonnegative_json_number_option(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite() && *number >= 0.0)
+}
+
+fn nonnegative_json_number(value: Option<&Value>) -> f64 {
+    nonnegative_json_number_option(value).unwrap_or(0.0)
+}
+
+fn json_token_number(value: f64) -> Value {
+    if value.fract() == 0.0 && value >= 0.0 && value <= i64::MAX as f64 {
+        json!(value as i64)
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn claude_model_suffix_context_window(model: Option<&str>) -> Option<f64> {
+    let model = model?.trim();
+    if !model.ends_with(']') {
+        return None;
+    }
+    let start = model[..model.len().saturating_sub(1)].rfind('[')?;
+    claude_window_tokens(&model[start + 1..model.len() - 1]).map(|tokens| tokens as f64)
+}
+
+fn max_context_window_from_model_usage(model_usage: Option<&Value>) -> Option<f64> {
+    model_usage
+        .and_then(Value::as_object)?
+        .values()
+        .filter_map(|usage| positive_json_number(usage.get("contextWindow")))
+        .reduce(f64::max)
+}
+
+fn effective_claude_context_budget(
+    model_usage: Option<&Value>,
+    selected_settings: &Value,
+    selected_model: Option<&str>,
+) -> f64 {
+    let context_capacity = [
+        max_context_window_from_model_usage(model_usage),
+        claude_model_suffix_context_window(selected_model),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f64::max)
+    .unwrap_or(200_000.0);
+    match positive_json_number(selected_settings.get("autoCompactWindow")) {
+        Some(auto_budget) => auto_budget.min(context_capacity),
+        None => context_capacity,
+    }
+}
+
+fn context_window_configured_payload(selected_settings: &Value) -> Value {
+    if let Some(max_tokens) = positive_json_number(selected_settings.get("autoCompactWindow")) {
+        json!({"maxTokens": json_token_number(max_tokens)})
+    } else {
+        json!({"cleared": true})
+    }
+}
+
+fn normalize_claude_context_usage(usage: Option<&Value>, max_tokens: f64) -> Option<Value> {
+    let usage = usage?.as_object()?;
+    let count = |key: &str| nonnegative_json_number(usage.get(key));
+    let input_tokens = count("input_tokens")
+        + count("cache_creation_input_tokens")
+        + count("cache_read_input_tokens");
+    let output_tokens = count("output_tokens");
+    let explicit_total = positive_json_number(usage.get("total_tokens"));
+    let total_processed = explicit_total.or_else(|| {
+        let derived = input_tokens + output_tokens;
+        (derived > 0.0).then_some(derived)
+    })?;
+    if total_processed <= 0.0 {
+        return None;
+    }
+    let used_tokens = total_processed.min(max_tokens);
+    let mut payload = serde_json::Map::new();
+    payload.insert("usedTokens".to_string(), json_token_number(used_tokens));
+    payload.insert("lastUsedTokens".to_string(), json_token_number(used_tokens));
+    if total_processed > used_tokens {
+        payload.insert(
+            "totalProcessedTokens".to_string(),
+            json_token_number(total_processed),
+        );
+    }
+    if input_tokens > 0.0 {
+        payload.insert("inputTokens".to_string(), json_token_number(input_tokens));
+    }
+    if output_tokens > 0.0 {
+        payload.insert("outputTokens".to_string(), json_token_number(output_tokens));
+    }
+    payload.insert("maxTokens".to_string(), json_token_number(max_tokens));
+    if let Some(tool_uses) = nonnegative_json_number_option(usage.get("tool_uses")) {
+        payload.insert("toolUses".to_string(), json_token_number(tool_uses));
+    }
+    if let Some(duration_ms) = nonnegative_json_number_option(usage.get("duration_ms")) {
+        payload.insert("durationMs".to_string(), json_token_number(duration_ms));
+    }
+    Some(Value::Object(payload))
+}
+
+fn claude_cache_observation(
+    model: Option<&str>,
+    session_id: Option<&str>,
+    assistant_message_id: Option<&str>,
+    assistant_usage: Option<&Value>,
+) -> Value {
+    let mut cache = serde_json::Map::new();
+    if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
+        cache.insert("nativeSessionId".to_string(), json!(session_id));
+    }
+    if let Some(model) = model.filter(|value| !value.trim().is_empty()) {
+        cache.insert("model".to_string(), json!(model));
+    }
+    cache.insert("observedAt".to_string(), json!(iso_now_ms()));
+    cache.insert("state".to_string(), json!("unknown"));
+    cache.insert("source".to_string(), json!("request-usage"));
+    if let Some(message_id) = assistant_message_id.filter(|value| !value.trim().is_empty()) {
+        let mut last_request = serde_json::Map::new();
+        last_request.insert("messageId".to_string(), json!(message_id));
+        if let Some(usage) = assistant_usage.and_then(Value::as_object) {
+            for (raw_key, key) in [
+                ("input_tokens", "inputTokens"),
+                ("cache_read_input_tokens", "cacheReadInputTokens"),
+                ("cache_creation_input_tokens", "cacheCreationInputTokens"),
+            ] {
+                if let Some(value) = nonnegative_json_number_option(usage.get(raw_key)) {
+                    last_request.insert(key.to_string(), json_token_number(value));
+                }
+            }
+        }
+        cache.insert("lastRequest".to_string(), Value::Object(last_request));
+    }
+    Value::Object(cache)
+}
+
+fn append_context_window_usage_activity(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    turn_id: &str,
+    result: &Value,
+    selected_settings: &Value,
+    selected_model: Option<&str>,
+    session_id: Option<&str>,
+    assistant_model: Option<&str>,
+    assistant_message_id: Option<&str>,
+    assistant_usage: Option<&Value>,
+) {
+    let usage = result.get("usage").filter(|value| value.is_object());
+    let Some(mut payload) = normalize_claude_context_usage(
+        usage,
+        effective_claude_context_budget(
+            result.get("modelUsage"),
+            selected_settings,
+            selected_model,
+        ),
+    ) else {
+        return;
+    };
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    object.insert("provider".to_string(), json!("claudeAgent"));
+    object.insert(
+        "claudeCache".to_string(),
+        claude_cache_observation(
+            assistant_model.or(selected_model),
+            session_id,
+            assistant_message_id,
+            assistant_usage,
+        ),
+    );
+    let _ = append_activity(
+        conn,
+        thread_id,
+        turn_id,
+        "info",
+        "context-window.updated",
+        "Context window updated",
+        &payload,
+    );
+}
+
 fn selected_claude_effort(model_selection: &Value) -> Option<String> {
     let effort = model_selection
         .pointer("/options/effort")
@@ -1459,6 +1652,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut subagent_threads: HashMap<String, (String, String)> = HashMap::new();
     let mut final_usage: Option<Value> = None;
+    let mut latest_assistant_model: Option<String> = None;
+    let mut latest_assistant_message_id: Option<String> = None;
+    let mut latest_assistant_usage: Option<Value> = None;
     let mut streamed_text_in_msg = false;
     let result = (|| -> Result<String, WsErr> {
         loop {
@@ -1549,6 +1745,16 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         // upstream resets the dedupe signature here even when init
                         // carries no fast-mode fields.
                         last_fast_mode_signature = None;
+                        let configured = context_window_configured_payload(&selected_settings);
+                        let _ = append_activity(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            "info",
+                            "context-window.configured",
+                            "Context window configured",
+                            &configured,
+                        );
                         if let Some((signature, payload)) = fast_mode_state_report(&v) {
                             last_fast_mode_signature = Some(signature);
                             append_fast_mode_state_activity(thread_id, &turn_id, &payload);
@@ -1644,6 +1850,64 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     }
                 }
                 "assistant" => {
+                    let subagent_frame = v
+                        .get("parent_tool_use_id")
+                        .is_some_and(|parent| !parent.is_null());
+                    if !subagent_frame {
+                        if let Some(model) = v
+                            .pointer("/message/model")
+                            .and_then(Value::as_str)
+                            .filter(|model| !model.trim().is_empty())
+                        {
+                            latest_assistant_model = Some(model.trim().to_string());
+                        }
+                        if let Some(message_id) = v
+                            .pointer("/message/id")
+                            .and_then(Value::as_str)
+                            .filter(|message_id| !message_id.trim().is_empty())
+                        {
+                            latest_assistant_message_id = Some(message_id.trim().to_string());
+                        }
+                        if let Some(usage) = v
+                            .pointer("/message/usage")
+                            .filter(|usage| usage.is_object())
+                        {
+                            latest_assistant_usage = Some(usage.clone());
+                            if let Some(mut payload) = normalize_claude_context_usage(
+                                Some(usage),
+                                effective_claude_context_budget(
+                                    None,
+                                    &selected_settings,
+                                    selected_model.as_deref(),
+                                ),
+                            ) {
+                                if let Some(object) = payload.as_object_mut() {
+                                    object.insert("provider".to_string(), json!("claudeAgent"));
+                                    object.insert("tokenAccountingVersion".to_string(), json!(1));
+                                    object.insert(
+                                        "claudeCache".to_string(),
+                                        claude_cache_observation(
+                                            latest_assistant_model
+                                                .as_deref()
+                                                .or(selected_model.as_deref()),
+                                            session_id.as_deref(),
+                                            latest_assistant_message_id.as_deref(),
+                                            Some(usage),
+                                        ),
+                                    );
+                                }
+                                let _ = append_activity(
+                                    &conn,
+                                    thread_id,
+                                    &turn_id,
+                                    "info",
+                                    "context-window.updated",
+                                    "Context window updated",
+                                    &payload,
+                                );
+                            }
+                        }
+                    }
                     let parts = v.pointer("/message/content").and_then(Value::as_array);
                     let text_out: String = parts
                         .map(|parts| {
@@ -1923,6 +2187,18 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         "totalCostUsd": v.get("total_cost_usd").cloned().unwrap_or(Value::Null),
                         "usage": v.get("usage").cloned().unwrap_or(Value::Null),
                     }));
+                    append_context_window_usage_activity(
+                        &conn,
+                        thread_id,
+                        &turn_id,
+                        &v,
+                        &selected_settings,
+                        selected_model.as_deref(),
+                        session_id.as_deref(),
+                        latest_assistant_model.as_deref(),
+                        latest_assistant_message_id.as_deref(),
+                        latest_assistant_usage.as_ref(),
+                    );
                     // Results carry the fast mode state that actually served the
                     // request. Claude can refuse a requested speed, so publish
                     // each changed state/reason pair for the composer notice.
@@ -2179,6 +2455,94 @@ mod subagent_tests {
         );
     }
 
+    #[test]
+    fn context_window_usage_normalization_matches_upstream_shape() {
+        let usage = serde_json::json!({
+            "input_tokens": 1000,
+            "cache_creation_input_tokens": 2000,
+            "cache_read_input_tokens": 3000,
+            "output_tokens": 1000,
+            "total_tokens": 1_200_000,
+            "tool_uses": 2,
+            "duration_ms": 1200,
+        });
+        let normalized = super::normalize_claude_context_usage(Some(&usage), 1_000_000.0)
+            .expect("usage snapshot");
+        assert_eq!(normalized["usedTokens"], serde_json::json!(1_000_000));
+        assert_eq!(normalized["lastUsedTokens"], serde_json::json!(1_000_000));
+        assert_eq!(normalized["totalProcessedTokens"], serde_json::json!(1_200_000));
+        assert_eq!(normalized["inputTokens"], serde_json::json!(6_000));
+        assert_eq!(normalized["outputTokens"], serde_json::json!(1_000));
+        assert_eq!(normalized["maxTokens"], serde_json::json!(1_000_000));
+        assert_eq!(normalized["toolUses"], serde_json::json!(2));
+        assert_eq!(normalized["durationMs"], serde_json::json!(1_200));
+        assert!(super::normalize_claude_context_usage(
+            Some(&serde_json::json!({"input_tokens":0,"output_tokens":0})),
+            200_000.0,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn context_window_budget_uses_model_usage_and_selected_auto_window() {
+        let model_usage = serde_json::json!({
+            "claude-opus-5": {"contextWindow": 1_000_000}
+        });
+        assert_eq!(
+            super::effective_claude_context_budget(
+                Some(&model_usage),
+                &serde_json::json!({}),
+                Some("claude-opus-5"),
+            ),
+            1_000_000.0,
+        );
+        assert_eq!(
+            super::effective_claude_context_budget(
+                Some(&model_usage),
+                &serde_json::json!({"autoCompactWindow":400_000}),
+                Some("claude-opus-5[1m]"),
+            ),
+            400_000.0,
+        );
+        assert_eq!(
+            super::effective_claude_context_budget(
+                None,
+                &serde_json::json!({"autoCompactWindow":1_000_000}),
+                Some("claude-opus-5[1m]"),
+            ),
+            1_000_000.0,
+        );
+        let stale_report = serde_json::json!({
+            "claude-opus-5": {"contextWindow": 200_000}
+        });
+        assert_eq!(
+            super::effective_claude_context_budget(
+                Some(&stale_report),
+                &serde_json::json!({"autoCompactWindow":1_000_000}),
+                Some("claude-opus-5[1m]"),
+            ),
+            1_000_000.0,
+        );
+        assert_eq!(
+            super::effective_claude_context_budget(
+                None,
+                &serde_json::json!({}),
+                Some("claude-opus-5"),
+            ),
+            200_000.0,
+        );
+        assert_eq!(
+            super::context_window_configured_payload(
+                &serde_json::json!({"autoCompactWindow":400_000}),
+            ),
+            serde_json::json!({"maxTokens":400_000}),
+        );
+        assert_eq!(
+            super::context_window_configured_payload(&serde_json::json!({})),
+            serde_json::json!({"cleared":true}),
+        );
+    }
+
     /// End-to-end verification of claude subagent mirroring: a fake `claude`
     /// CLI speaks just enough of the stream-json control protocol to emit a
     /// Task tool_use plus task_progress/notification events; the runner must
@@ -2241,7 +2605,10 @@ for line in sys.stdin:
         emit({"type": "system", "subtype": "init", "session_id": "claude-root-1"})
         emit({
             "type": "assistant",
-            "message": {"content": [
+            "message": {"id": "msg_1", "model": "claude-opus-5",
+                "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 2000,
+                          "cache_read_input_tokens": 3000, "output_tokens": 1000},
+                "content": [
                 {"type": "text", "text": "Let me delegate that. "},
                 {"type": "tool_use", "id": "toolu_1", "name": "Task",
                  "input": {"description": "Research the auth flow", "subagent_type": "explore", "prompt": "go"}},
@@ -2255,7 +2622,11 @@ for line in sys.stdin:
               "task_id": "task-1", "status": "completed", "summary": "Auth flow mapped"})
         emit({"type": "assistant", "message": {"content": [
             {"type": "text", "text": "The subagent finished."}]}})
-        emit({"type": "result", "subtype": "success", "session_id": "claude-root-1"})
+        emit({"type": "result", "subtype": "success", "session_id": "claude-root-1",
+              "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 2000,
+                        "cache_read_input_tokens": 3000, "output_tokens": 1000,
+                        "total_tokens": 1200000, "tool_uses": 2, "duration_ms": 1200},
+              "modelUsage": {"claude-opus-5": {"contextWindow": 1000000}}})
 "#,
         )
         .unwrap();
@@ -2361,6 +2732,60 @@ for line in sys.stdin:
         assert!(
             child_text.contains("Checking token storage"),
             "missing second progress: {child_text:?}"
+        );
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        let configured: Option<String> = conn
+            .query_row(
+                concat!(
+                    "SELECT payload_json FROM projection_thread_activities ",
+                    "WHERE thread_id = 'claude-parent-1' AND kind = 'context-window.configured' ",
+                    "ORDER BY sequence DESC LIMIT 1"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(
+            configured.and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()),
+            Some(serde_json::json!({"cleared": true})),
+        );
+        let updated: Option<String> = conn
+            .query_row(
+                concat!(
+                    "SELECT payload_json FROM projection_thread_activities ",
+                    "WHERE thread_id = 'claude-parent-1' AND kind = 'context-window.updated' ",
+                    "ORDER BY sequence DESC LIMIT 1"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let updated = updated
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .expect("context usage activity");
+        assert_eq!(updated["usedTokens"], serde_json::json!(1_000_000));
+        assert_eq!(updated["totalProcessedTokens"], serde_json::json!(1_200_000));
+        assert_eq!(updated["maxTokens"], serde_json::json!(1_000_000));
+        assert_eq!(updated["provider"], serde_json::json!("claudeAgent"));
+        assert_eq!(updated["claudeCache"]["model"], serde_json::json!("claude-opus-5"));
+        assert_eq!(
+            updated["claudeCache"]["lastRequest"]["messageId"],
+            serde_json::json!("msg_1")
+        );
+        let update_count: i64 = conn
+            .query_row(
+                concat!(
+                    "SELECT COUNT(*) FROM projection_thread_activities ",
+                    "WHERE thread_id = 'claude-parent-1' AND kind = 'context-window.updated'"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert!(
+            update_count >= 2,
+            "assistant and result usage should both project: {update_count}"
         );
         unsafe {
             std::env::remove_var("SYNARA_CLAUDE_CLI");
