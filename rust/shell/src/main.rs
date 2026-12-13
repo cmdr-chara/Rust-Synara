@@ -1127,7 +1127,7 @@ pub(crate) fn commit_model_options_patch(
         return false;
     };
     let existing = crate::model_options::effective_options_for_instance(s, &instance_id).cloned();
-    let next_options = crate::model_options::merge_option_patch(existing.as_ref(), patch);
+    let next_options = crate::model_options::merge_option_patch(&provider, existing.as_ref(), patch);
 
     if let Some(thread_id) = s.selected_thread.clone() {
         let by_instance = s.thread_model_options.entry(thread_id).or_default();
@@ -1136,6 +1136,10 @@ pub(crate) fn commit_model_options_patch(
         } else {
             by_instance.remove(&instance_id);
         }
+    } else if let Some(options) = next_options.clone() {
+        s.landing_model_options.insert(instance_id.clone(), options);
+    } else {
+        s.landing_model_options.remove(&instance_id);
     }
 
     // upstream persists every trait commit as the sticky choice for the same
@@ -1276,14 +1280,20 @@ pub(crate) fn toggle_starred_model_for_instance(
             );
             levels[index].value.clone()
         });
-        let fast_mode = crate::model_traits::supports_fast_mode(provider, slug, descriptor)
-            .then_some(crate::model_options::current_fast_mode_enabled(s));
+        let fast_mode = (crate::model_traits::supports_fast_control(provider, slug, descriptor)
+            || crate::model_traits::supports_ultrafast_mode(provider, descriptor))
+        .then_some(crate::model_options::effective_fast_mode_enabled(s));
+        let service_tier = crate::model_options::current_ultrafast_enabled(s)
+            .then(|| "ultrafast".to_string());
+        let thinking = crate::model_options::current_thinking_enabled(s);
         s.starred.push(state::StarredModelPreset {
             provider: provider.to_string(),
             instance_id,
             slug: slug.to_string(),
             effort,
             fast_mode,
+            service_tier,
+            thinking,
         });
     }
     if !cfg!(test) {
@@ -1698,6 +1708,9 @@ mod state {
         /// draft model selections.
         pub thread_model_options:
             std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
+        /// Ephemeral provider-instance options for the not-yet-created landing
+        /// draft. Unlike sticky state, this keeps thread-local Claude context.
+        pub landing_model_options: std::collections::BTreeMap<String, serde_json::Value>,
         pub picker_open: bool,
         pub picker_search: TextEdit,
         pub models: Vec<ModelOption>,
@@ -1708,6 +1721,8 @@ mod state {
         pub starred: Vec<StarredModelPreset>,
         pub picker_tab: String,
         pub picker_tabs_scroll_x: rune::Live<f32>,
+        /// Open footer trait submenu (`thinking`, `context`, or `speed`).
+        pub picker_trait_menu: String,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -1871,6 +1886,8 @@ mod state {
         pub slug: String,
         pub effort: Option<String>,
         pub fast_mode: Option<bool>,
+        pub service_tier: Option<String>,
+        pub thinking: Option<bool>,
     }
 
     pub struct ProviderRow {
@@ -2310,8 +2327,10 @@ mod state {
                 sticky_model_selections: std::collections::BTreeMap::new(),
                 sticky_active_instance_id: String::new(),
                 thread_model_options: std::collections::BTreeMap::new(),
+                landing_model_options: std::collections::BTreeMap::new(),
                 picker_tab: "starred".to_string(),
                 picker_tabs_scroll_x: rune::Live::new(0.0),
+                picker_trait_menu: String::new(),
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -9696,6 +9715,8 @@ fn same_starred_preset(
         && left.slug == right.slug
         && left.effort == right.effort
         && left.fast_mode == right.fast_mode
+        && left.service_tier == right.service_tier
+        && left.thinking == right.thinking
 }
 
 fn read_starred_models_from_object(
@@ -9739,12 +9760,20 @@ fn read_starred_models_from_object(
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         let fast_mode = raw.get("fastMode").and_then(serde_json::Value::as_bool);
+        let service_tier = raw
+            .get("serviceTier")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| *value == "ultrafast")
+            .map(str::to_string);
+        let thinking = raw.get("thinking").and_then(serde_json::Value::as_bool);
         let preset = state::StarredModelPreset {
             provider: provider.to_string(),
             instance_id,
             slug,
             effort,
             fast_mode,
+            service_tier,
+            thinking,
         };
         if !presets.iter().any(|existing| same_starred_preset(existing, &preset)) {
             presets.push(preset);
@@ -9782,6 +9811,16 @@ fn insert_starred_models_into_object(
                 "fastMode".into(),
                 preset
                     .fast_mode
+                    .map(serde_json::Value::Bool)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            if let Some(service_tier) = preset.service_tier.as_deref() {
+                row.insert("serviceTier".into(), serde_json::json!(service_tier));
+            }
+            row.insert(
+                "thinking".into(),
+                preset
+                    .thinking
                     .map(serde_json::Value::Bool)
                     .unwrap_or(serde_json::Value::Null),
             );
@@ -18521,6 +18560,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.picker_open {
         overlays.push(picker::picker_overlay(s, &th, &k));
     }
+    if s.picker_open && !s.picker_trait_menu.is_empty() {
+        overlays.push(picker::trait_menu_overlay(s, &th, &k));
+    }
     let trimmed_prompt = s.prompt.text.trim_start();
     if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
         overlays.push(composer::slash_overlay(s, &th, &k));
@@ -22519,6 +22561,8 @@ fn main() {
                     slug: "opencode/deepseek-v4.1-flash".into(),
                     effort: Some("medium".to_string()),
                     fast_mode: Some(false),
+                    service_tier: None,
+                    thinking: None,
                 },
                 state::StarredModelPreset {
                     provider: "claude".into(),
@@ -22526,6 +22570,8 @@ fn main() {
                     slug: "claude/claude-sonnet-4-6".into(),
                     effort: Some("medium".to_string()),
                     fast_mode: Some(false),
+                    service_tier: None,
+                    thinking: None,
                 },
             ];
             s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into(), ..Default::default() }];
@@ -23030,7 +23076,7 @@ fn main() {
         }
         if ev.key == rune::Key::Escape {
             let mut closed = false;
-            if s.picker_open { s.picker_open = false; closed = true; }
+            if s.picker_open { s.picker_open = false; s.picker_trait_menu.clear(); closed = true; }
             if s.more_menu_open { s.more_menu_open = false; closed = true; }
             if s.sidebar_surface_menu_open { s.sidebar_surface_menu_open = false; closed = true; }
             if s.sidebar_palette_open { close_sidebar_palette(s); closed = true; }

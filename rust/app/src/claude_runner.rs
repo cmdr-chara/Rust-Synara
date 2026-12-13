@@ -768,7 +768,7 @@ fn selected_claude_model(model_selection: &Value) -> Option<String> {
         .unwrap_or("");
     let has_suffix =
         model.ends_with(']') && model.rfind('[').is_some_and(|pos| pos < model.len() - 1);
-    if context_window == "1m" && !has_suffix {
+    if matches!(context_window, "400k" | "1m") && !has_suffix {
         return Some(format!("{model}[1m]"));
     }
     Some(model)
@@ -2093,6 +2093,36 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
 #[cfg(test)]
 mod subagent_tests {
+    #[test]
+    fn claude_extended_context_windows_use_1m_api_model_suffix() {
+        for window in ["400k", "1m"] {
+            let selection = serde_json::json!({
+                "model":"claude-opus-4-6",
+                "options":{"autoCompactWindow":window}
+            });
+            assert_eq!(
+                super::selected_claude_model(&selection).as_deref(),
+                Some("claude-opus-4-6[1m]")
+            );
+        }
+        let suffixed = serde_json::json!({
+            "model":"claude-opus-4-6[1m]",
+            "options":{"autoCompactWindow":"1m"}
+        });
+        assert_eq!(
+            super::selected_claude_model(&suffixed).as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        let standard = serde_json::json!({
+            "model":"claude-opus-4-6",
+            "options":{"autoCompactWindow":"200k"}
+        });
+        assert_eq!(
+            super::selected_claude_model(&standard).as_deref(),
+            Some("claude-opus-4-6")
+        );
+    }
+
     /// End-to-end verification of claude subagent mirroring: a fake `claude`
     /// CLI speaks just enough of the stream-json control protocol to emit a
     /// Task tool_use plus task_progress/notification events; the runner must

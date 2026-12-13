@@ -2042,12 +2042,14 @@ pub(crate) fn locked_disabled_thread_model_selection(s: &ShellState) -> Option<V
 /// Build the provider-specific transport options for the selected traits.
 /// Runtime-discovered effort ladders use their exact values and defaults;
 /// models without discovery use the static capability table as upstream.
-pub(crate) fn model_selection_options(
+fn valid_effort_value(levels: &[crate::model_traits::ModelEffortLevel], value: &str) -> bool {
+    levels.iter().any(|level| level.value == value)
+}
+
+pub(crate) fn model_selection_options_from_draft(
     provider: &str,
     model: &str,
-    effort: Option<&str>,
-    fast_mode: bool,
-    fast_mode_explicit: bool,
+    stored_options: Option<&Value>,
     runtime_descriptor: Option<&Value>,
 ) -> Option<Value> {
     let mut options = serde_json::Map::new();
@@ -2059,25 +2061,59 @@ pub(crate) fn model_selection_options(
             _ => "reasoningEffort",
         }
         .to_string());
+    let effort = crate::model_options::option_string(stored_options, &key);
     let levels = crate::model_traits::effort_levels_for_model(provider, model, runtime_descriptor);
-    if !levels.is_empty() {
+    let valid_pi_omp_level = |value: &str| {
+        match provider {
+            "pi" => matches!(value, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"),
+            "omp" => matches!(
+                value,
+                "off" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ),
+            _ => false,
+        }
+    };
+    if provider == "pi" || provider == "omp" {
+        // Pi/OMP normalization validates against the fixed provider enums, not
+        // the currently discovered model ladder.
+        if let Some(value) = effort.filter(|value| valid_pi_omp_level(value)) {
+            options.insert(key.clone(), json!(value));
+        }
+    } else if provider == "codex" && effort.is_some() && levels.is_empty() {
+        // Codex validates exact efforts when either runtime or static metadata
+        // knows a ladder. A genuinely unknown model stays forward-compatible
+        // with runtime-only values before discovery arrives.
+        if let Some(value) = effort {
+            options.insert(key.clone(), json!(value));
+        }
+    } else if provider == "antigravity"
+        && effort.is_some()
+        && (runtime_descriptor
+            .and_then(|descriptor| descriptor.get("supportedReasoningEfforts"))
+            .is_none()
+            || model.trim().eq_ignore_ascii_case("orchestrator"))
+    {
+        // Antigravity discovery owns its planner ladder; before discovery (and
+        // always for Orchestrator) upstream preserves the raw saved option.
+        if let Some(value) = effort {
+            options.insert(key.clone(), json!(value));
+        }
+    } else if !levels.is_empty() {
         let valid = |value: &str| levels.iter().any(|level| level.value == value);
         let selected = effort.filter(|selected| !selected.trim().is_empty() && valid(selected));
         let default = levels
             .iter()
             .find(|level| level.is_default)
             .map(|level| level.value.as_str());
-        let runtime_current = runtime_descriptor
-            .and_then(crate::model_traits::descriptor_current_effort)
-            .filter(|value| valid(value));
         let transport_value = match provider {
             // Cursor's fast variants change the implicit default, so upstream
-            // always sends the effective UI effort, including provider-reported
-            // current values and the default.
-            "cursor" => selected.or(runtime_current.as_deref()).or(default),
+            // always sends the selected effort or the capability default.
+            // Provider-reported current values are display state, not implicit
+            // user choices.
+            "cursor" => selected.or(default),
             // Droid's advertised default is mutable CLI state; explicit user
             // choices are always transported, even when they equal it.
-            "droid" | "pi" | "omp" | "opencode" => selected,
+            "droid" | "opencode" => selected,
             _ => selected.filter(|selected| Some(*selected) != default),
         };
         if let Some(value) = transport_value {
@@ -2092,18 +2128,159 @@ pub(crate) fn model_selection_options(
             }
         }
     }
-    if crate::model_traits::supports_fast_mode(provider, model, runtime_descriptor) {
-        if provider == "cursor" {
-            // Cursor needs the standard/fast lane pinned explicitly; upstream
-            // transports false even when the user only accepted the default.
-            options.insert("fastMode".to_string(), json!(fast_mode));
-        } else if fast_mode {
+
+    if provider == "opencode" {
+        if levels.is_empty() {
+            if let Some(variant) = crate::model_options::option_string(stored_options, "variant") {
+                options.insert("variant".to_string(), json!(variant));
+            }
+        }
+        if let Some(agent) = crate::model_options::option_string(stored_options, "agent") {
+            options.insert("agent".to_string(), json!(agent));
+        }
+    }
+
+    let fast_mode = crate::model_options::option_bool(stored_options, "fastMode");
+    if provider == "codex" {
+        let ultrafast_requested = crate::model_options::option_string(stored_options, "serviceTier")
+            == Some("ultrafast");
+        if ultrafast_requested {
+            if crate::model_traits::supports_ultrafast_mode(provider, runtime_descriptor) {
+                options.insert("serviceTier".to_string(), json!("ultrafast"));
+            } else {
+                // Older Codex builds cannot use the ultrafast lane; upstream
+                // still pins the request out of fast mode instead of silently
+                // upgrading it to fast.
+                options.insert("fastMode".to_string(), json!(false));
+            }
+        } else if fast_mode == Some(true)
+            && crate::model_traits::supports_fast_mode(provider, model, runtime_descriptor)
+        {
             options.insert("fastMode".to_string(), json!(true));
-        } else if fast_mode_explicit && provider == "codex" {
+        } else if fast_mode == Some(false) {
             options.insert("fastMode".to_string(), json!(false));
+        }
+    } else if crate::model_traits::supports_fast_mode(provider, model, runtime_descriptor) {
+        if provider == "cursor" {
+            // Cursor round-trips explicit Standard/Fast choices in either
+            // direction, but an untouched draft stays implicit.
+            if let Some(value) = fast_mode {
+                options.insert("fastMode".to_string(), json!(value));
+            }
+        } else if fast_mode == Some(true) {
+            options.insert("fastMode".to_string(), json!(true));
+        }
+    }
+
+    if let Some(thinking) = crate::model_options::option_bool(stored_options, "thinking") {
+        let supported = crate::model_traits::supports_thinking_toggle(
+            provider,
+            model,
+            runtime_descriptor,
+        );
+        match provider {
+            // Claude only transports the non-default Off state.
+            "claudeAgent" if supported && !thinking => {
+                options.insert("thinking".to_string(), json!(false));
+            }
+            // Cursor and Devin round-trip the explicit boolean in both directions.
+            "cursor" | "devin" if supported => {
+                options.insert("thinking".to_string(), json!(thinking));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(trait_) = crate::model_traits::context_window_trait_for_model(
+        provider,
+        model,
+        runtime_descriptor,
+    ) {
+        let raw = if provider == "claudeAgent" {
+            crate::model_options::option_string(stored_options, "autoCompactWindow")
+                .or_else(|| crate::model_options::option_string(stored_options, "contextWindow"))
+        } else {
+            crate::model_options::option_string(stored_options, &trait_.id)
+        };
+        let default = crate::model_traits::select_trait_default(&trait_);
+        if let Some(value) = raw.filter(|value| {
+            trait_.options.iter().any(|choice| choice.value == *value)
+                && default.as_deref() != Some(*value)
+        }) {
+            options.insert(trait_.id, json!(value));
+        }
+    }
+
+    if provider == "devin" {
+        let raw_effort = effort.filter(|value| valid_effort_value(&levels, value));
+        let raw_context = crate::model_options::option_string(stored_options, "contextWindow")
+            .filter(|value| {
+                crate::model_traits::context_window_trait_for_model(
+                    provider,
+                    model,
+                    runtime_descriptor,
+                )
+                .is_some_and(|trait_| trait_.options.iter().any(|choice| choice.value == *value))
+            });
+        let requested_thinking = crate::model_options::option_bool(stored_options, "thinking")
+            .filter(|_| {
+                crate::model_traits::supports_thinking_toggle(provider, model, runtime_descriptor)
+            });
+        let fast_input = crate::model_traits::supports_fast_mode(provider, model, runtime_descriptor)
+            .then_some(fast_mode)
+            .flatten();
+        let explicit_variant = crate::model_options::option_string(stored_options, "modelVariant");
+        let model_variant = crate::model_traits::resolve_devin_model_variant(
+            model,
+            runtime_descriptor,
+            explicit_variant,
+            raw_effort,
+            fast_input,
+            requested_thinking,
+            raw_context,
+        );
+        let include_variant = model_variant.is_some()
+            && (options.get("reasoningEffort").is_some()
+                || options.get("fastMode").and_then(Value::as_bool) == Some(true)
+                || options.get("thinking").is_some()
+                || options.get("contextWindow").is_some()
+                || explicit_variant.is_some());
+        if include_variant {
+            if let Some(model_variant) = model_variant {
+                options.insert("modelVariant".to_string(), json!(model_variant));
+            }
         }
     }
     (!options.is_empty()).then_some(Value::Object(options))
+}
+
+/// Compatibility wrapper used by focused transport tests. Production passes
+/// the whole provider-shaped draft to `model_selection_options_from_draft`.
+pub(crate) fn model_selection_options(
+    provider: &str,
+    model: &str,
+    effort: Option<&str>,
+    fast_mode: bool,
+    fast_mode_explicit: bool,
+    runtime_descriptor: Option<&Value>,
+) -> Option<Value> {
+    let key = crate::model_traits::runtime_primary_select_key(runtime_descriptor)
+        .unwrap_or_else(|| match provider {
+            "claudeAgent" => "effort",
+            "pi" | "omp" => "thinkingLevel",
+            "opencode" => "variant",
+            _ => "reasoningEffort",
+        }
+        .to_string());
+    let mut stored = serde_json::Map::new();
+    if let Some(effort) = effort {
+        stored.insert(key, json!(effort));
+    }
+    if fast_mode || fast_mode_explicit {
+        stored.insert("fastMode".to_string(), json!(fast_mode));
+    }
+    let stored = (!stored.is_empty()).then_some(Value::Object(stored));
+    model_selection_options_from_draft(provider, model, stored.as_ref(), runtime_descriptor)
 }
 
 fn model_selection_provider_enabled(handle: &AppHandle<ShellState>, selection: &Value) -> bool {
@@ -2155,18 +2332,10 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                     s,
                     &instance_id,
                 );
-                let effort_key = crate::model_options::primary_effort_key(
-                    &provider,
-                    runtime_descriptor,
-                );
-                let effort = crate::model_options::option_string(stored_options, &effort_key);
-                let fast_mode = crate::model_options::option_bool(stored_options, "fastMode");
-                if let Some(options) = model_selection_options(
+                if let Some(options) = model_selection_options_from_draft(
                     &provider,
                     &slug,
-                    effort,
-                    fast_mode == Some(true),
-                    fast_mode.is_some(),
+                    stored_options,
                     runtime_descriptor,
                 ) {
                     selection["options"] = options;
@@ -2179,19 +2348,12 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                     s,
                     "commandcode",
                 );
-                let effort_key = crate::model_options::primary_effort_key("commandcode", None);
-                let effort = crate::model_options::option_string(stored_options, &effort_key);
-                let fast_mode = crate::model_options::option_bool(stored_options, "fastMode");
-                if let Some(options) =
-                    model_selection_options(
-                        "commandcode",
-                        "deepseek/deepseek-v4.1-flash",
-                        effort,
-                        fast_mode == Some(true),
-                        fast_mode.is_some(),
-                        None,
-                    )
-                {
+                if let Some(options) = model_selection_options_from_draft(
+                    "commandcode",
+                    "deepseek/deepseek-v4.1-flash",
+                    stored_options,
+                    None,
+                ) {
                     selection["options"] = options;
                 }
                 selection

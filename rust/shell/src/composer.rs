@@ -242,7 +242,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                     ),
                 ),
             )
-            .child(if crate::model_options::current_fast_mode_enabled(s)
+            .child(if crate::model_options::effective_fast_mode_enabled(s)
                 && crate::selected_model_runtime_context(s)
                     .map(|(provider, _, slug, descriptor)| {
                         crate::model_traits::supports_fast_mode(&provider, &slug, descriptor)

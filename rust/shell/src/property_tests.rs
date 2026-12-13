@@ -53,6 +53,8 @@ fn starred_test_preset(provider: &str, slug: &str) -> crate::state::StarredModel
         slug: slug.into(),
         effort: Some("medium".to_string()),
         fast_mode: Some(false),
+                    service_tier: None,
+                    thinking: None,
     }
 }
 
@@ -1871,7 +1873,7 @@ fn model_selection_options_use_provider_transport_keys() {
     );
     assert_eq!(
         crate::commands::model_selection_options("pi", "pi-model", Some("minimal"), true, false, None),
-        None
+        Some(json!({"thinkingLevel":"minimal"}))
     );
     assert_eq!(
         crate::commands::model_selection_options("grok", "grok-4.6", Some("low"), false, false, None),
@@ -1883,7 +1885,7 @@ fn model_selection_options_use_provider_transport_keys() {
     );
     assert_eq!(
         crate::commands::model_selection_options("opencode", "openai/gpt-5", Some("xhigh"), true, false, None),
-        None
+        Some(json!({"variant":"xhigh"}))
     );
     assert_eq!(
         crate::commands::model_selection_options("commandcode", "deepseek/deepseek-v4.1-flash", Some("low"), true, false, None),
@@ -1954,8 +1956,8 @@ fn runtime_model_capabilities_drive_exact_transport_options() {
             false,
             Some(&fast_descriptor),
         ),
-        Some(json!({"reasoningEffort":"low","fastMode":false})),
-        "Cursor pins the standard lane even without an explicit fast-mode choice"
+        Some(json!({"reasoningEffort":"low"})),
+        "an untouched Cursor draft keeps the fast lane implicit"
     );
 
     assert_eq!(
@@ -2309,6 +2311,8 @@ fn starred_model_settings_persist_presets_without_clobbering() {
             slug: "gpt-5.3-codex".into(),
             effort: Some("high".to_string()),
             fast_mode: Some(true),
+                    service_tier: None,
+                    thinking: None,
         },
         crate::state::StarredModelPreset {
             provider: "claudeAgent".into(),
@@ -2316,6 +2320,8 @@ fn starred_model_settings_persist_presets_without_clobbering() {
             slug: "claude-sonnet".into(),
             effort: None,
             fast_mode: None,
+                    service_tier: None,
+                    thinking: None,
         },
     ];
 
@@ -2395,6 +2401,8 @@ fn starred_toggle_pins_account_and_traits_then_removes_whole_slot() {
     s.starred.push(crate::state::StarredModelPreset {
         effort: Some("low".to_string()),
         fast_mode: Some(false),
+                    service_tier: None,
+                    thinking: None,
         ..s.starred[0].clone()
     });
     crate::toggle_starred_model(&mut s, "codex", "gpt-5.3-codex");
@@ -2653,6 +2661,8 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
         slug: "gpt-5.3-codex".into(),
         effort: Some("low".to_string()),
         fast_mode: Some(true),
+                    service_tier: None,
+                    thinking: None,
     }];
     s.picker_tab = "starred".into();
     s.picker_open = true;
@@ -2740,6 +2750,8 @@ fn picker_star_state_and_fallback_are_account_scoped() {
         slug: "gpt-5.3-mini".into(),
         effort: Some("medium".to_string()),
         fast_mode: Some(false),
+                    service_tier: None,
+                    thinking: None,
     }];
 
     s.picker_tab = "codex".into();
@@ -2785,6 +2797,8 @@ fn starred_tab_hides_removed_accounts_but_keeps_missing_models_unavailable() {
             slug: "gpt-5.3-codex".into(),
             effort: None,
             fast_mode: None,
+                    service_tier: None,
+                    thinking: None,
         },
         crate::state::StarredModelPreset {
             provider: "codex".into(),
@@ -2792,6 +2806,8 @@ fn starred_tab_hides_removed_accounts_but_keeps_missing_models_unavailable() {
             slug: "gpt-5.3-missing".into(),
             effort: None,
             fast_mode: None,
+                    service_tier: None,
+                    thinking: None,
         },
     ];
     s.picker_tab = "starred".into();
@@ -3488,6 +3504,8 @@ fn picker_rows_and_starred_availability_are_exact_to_instance_catalogs() {
         slug: "gpt-b".into(),
         effort: None,
         fast_mode: None,
+                    service_tier: None,
+                    thinking: None,
     }];
     s.picker_tab = "starred".into();
     let rows = crate::picker::visible_models(&s);
@@ -3634,7 +3652,7 @@ fn static_model_capabilities_drive_fallback_ladders_fast_mode_and_transport() {
     );
     assert_eq!(
         crate::commands::model_selection_options("cursor", "gpt-5.5", None, false, false, None),
-        Some(json!({"reasoningEffort":"medium","fastMode":false}))
+        Some(json!({"reasoningEffort":"medium"}))
     );
 
     let no_default = json!({"supportedReasoningEfforts":[{"value":"low","label":"Low"},{"value":"high","label":"High"}]});
@@ -3818,6 +3836,565 @@ fn runtime_empty_ladders_and_defaults_merge_with_static_capabilities_upstream() 
             false,
             false,
             Some(&descriptor_prompt_runtime),
+        ),
+        None
+    );
+}
+
+
+#[test]
+fn composer_context_traits_resolve_static_runtime_and_rich_descriptors() {
+    let static_trait = crate::model_traits::context_window_trait_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        None,
+    )
+    .expect("static Claude auto-compact trait");
+    assert_eq!(static_trait.id, "autoCompactWindow");
+    assert_eq!(static_trait.label, "Auto-compact");
+    assert_eq!(
+        static_trait.options.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(),
+        vec!["auto", "200k", "400k", "1m"]
+    );
+    assert_eq!(
+        crate::model_traits::select_trait_default(&static_trait).as_deref(),
+        Some("auto")
+    );
+    assert_eq!(
+        crate::model_traits::select_trait_value(&static_trait, Some("1m")).as_deref(),
+        Some("1m")
+    );
+
+    let rich = json!({
+        "optionDescriptors":[{
+            "id":"contextWindow",
+            "label":"Context Window",
+            "type":"select",
+            "currentValue":"extended",
+            "options":[
+                {"id":"standard","label":"Standard","isDefault":true},
+                {"id":"extended","label":"Extended"}
+            ]
+        }]
+    });
+    let rich_trait = crate::model_traits::context_window_trait_for_model(
+        "claudeAgent",
+        "claude-opus-4-8",
+        Some(&rich),
+    )
+    .expect("rich context trait");
+    assert_eq!(rich_trait.id, "contextWindow");
+    assert_eq!(rich_trait.runtime_current.as_deref(), Some("extended"));
+    assert_eq!(
+        crate::model_traits::select_trait_value(&rich_trait, Some("invalid")).as_deref(),
+        Some("extended")
+    );
+
+    let legacy = json!({
+        "contextWindowOptions":[
+            {"value":"256k","label":"256k","isDefault":true},
+            {"value":"1m","label":"1M"}
+        ],
+        "defaultContextWindow":"256k"
+    });
+    let legacy_trait = crate::model_traits::context_window_trait_for_model(
+        "cursor",
+        "gpt-5.5",
+        Some(&legacy),
+    )
+    .expect("legacy runtime context trait");
+    assert_eq!(legacy_trait.id, "contextWindow");
+    assert_eq!(
+        crate::model_traits::select_trait_value(&legacy_trait, None).as_deref(),
+        Some("256k")
+    );
+}
+
+#[test]
+fn thinking_context_and_ultrafast_transport_follow_provider_contracts() {
+    let claude_context = json!({"contextWindow":"1m"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "claudeAgent",
+            "claude-opus-4-8",
+            Some(&claude_context),
+            None,
+        ),
+        Some(json!({"autoCompactWindow":"1m"}))
+    );
+    let claude_default_context = json!({"autoCompactWindow":"auto"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "claudeAgent",
+            "claude-opus-4-8",
+            Some(&claude_default_context),
+            None,
+        ),
+        None
+    );
+
+    let thinking_off = json!({"thinking":false});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "claudeAgent",
+            "claude-haiku-4-5",
+            Some(&thinking_off),
+            None,
+        ),
+        Some(json!({"thinking":false}))
+    );
+    let thinking_on = json!({"thinking":true});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "claudeAgent",
+            "claude-haiku-4-5",
+            Some(&thinking_on),
+            None,
+        ),
+        None
+    );
+
+    let cursor_runtime = json!({
+        "supportsThinkingToggle":true,
+        "supportsFastMode":true,
+        "contextWindowOptions":[
+            {"value":"256k","label":"256k","isDefault":true},
+            {"value":"1m","label":"1M"}
+        ]
+    });
+    let cursor_options = json!({
+        "thinking":false,
+        "contextWindow":"1m",
+        "fastMode":false
+    });
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "cursor",
+            "claude-opus-4-8",
+            Some(&cursor_options),
+            Some(&cursor_runtime),
+        ),
+        Some(json!({
+            "reasoningEffort":"high",
+            "thinking":false,
+            "contextWindow":"1m",
+            "fastMode":false
+        }))
+    );
+    let untouched_cursor = json!({"thinking":false,"contextWindow":"1m"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "cursor",
+            "claude-opus-4-8",
+            Some(&untouched_cursor),
+            Some(&cursor_runtime),
+        ),
+        Some(json!({
+            "reasoningEffort":"high",
+            "thinking":false,
+            "contextWindow":"1m"
+        }))
+    );
+
+    let rich_without_thinking = json!({
+        "supportsThinkingToggle":true,
+        "optionDescriptors":[{"id":"effort","label":"Reasoning","type":"select","options":[
+            {"id":"low","label":"Low"},{"id":"high","label":"High","isDefault":true}
+        ]}]
+    });
+    assert!(
+        !crate::model_traits::supports_thinking_control(
+            "cursor",
+            "claude-opus-4-8",
+            Some(&rich_without_thinking),
+        ),
+        "rich runtime descriptors own the visible Thinking row as a set"
+    );
+
+    let ultrafast_runtime = json!({"supportsUltrafastMode":true});
+    let ultrafast_options = json!({"serviceTier":"ultrafast"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "codex",
+            "zz-no-efforts",
+            Some(&ultrafast_options),
+            Some(&ultrafast_runtime),
+        ),
+        Some(json!({"serviceTier":"ultrafast"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "codex",
+            "zz-no-efforts",
+            Some(&ultrafast_options),
+            None,
+        ),
+        Some(json!({"fastMode":false}))
+    );
+}
+
+#[test]
+fn codex_speed_option_conflicts_match_upstream_merge_rules() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "zz-speed".into(),
+        name: "Speed test".into(),
+    }];
+    s.model_slug = "zz-speed".into();
+
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![(
+            "serviceTier".into(),
+            Some(json!("ultrafast")),
+        )],
+    ));
+    let options = s.sticky_model_selections["codex"].options.as_ref().expect("ultrafast options");
+    assert_eq!(options.get("serviceTier").and_then(serde_json::Value::as_str), Some("ultrafast"));
+    assert!(options.get("fastMode").is_none());
+
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![("fastMode".into(), Some(json!(true)))],
+    ));
+    let options = s.sticky_model_selections["codex"].options.as_ref().expect("fast options");
+    assert_eq!(options.get("fastMode").and_then(serde_json::Value::as_bool), Some(true));
+    assert!(options.get("serviceTier").is_none());
+}
+
+#[test]
+fn effective_trait_state_reads_scoped_options_and_runtime_current_values() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "cursor".into(),
+        slug: "claude-opus-4-8".into(),
+        name: "Claude Opus 4.8".into(),
+    }];
+    s.model_slug = "claude-opus-4-8".into();
+    s.model_runtime_descriptors.insert(
+        ("cursor".into(), "cursor".into(), "claude-opus-4-8".into()),
+        json!({
+            "supportsThinkingToggle":true,
+            "optionDescriptors":[
+                {"id":"thinking","label":"Thinking","type":"boolean","currentValue":false},
+                {"id":"fastMode","label":"Fast Mode","type":"boolean","currentValue":true}
+            ]
+        }),
+    );
+    assert_eq!(crate::model_options::current_thinking_enabled(&s), Some(false));
+    assert!(crate::model_options::effective_fast_mode_enabled(&s));
+
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![
+            ("thinking".into(), Some(json!(true))),
+            ("fastMode".into(), Some(json!(false))),
+        ],
+    ));
+    assert_eq!(crate::model_options::current_thinking_enabled(&s), Some(true));
+    assert!(!crate::model_options::effective_fast_mode_enabled(&s));
+}
+
+
+#[test]
+fn starred_presets_roundtrip_and_apply_thinking_and_ultrafast() {
+    let preset = crate::state::StarredModelPreset {
+        provider: "codex".into(),
+        instance_id: "codex".into(),
+        slug: "zz-speed".into(),
+        effort: None,
+        fast_mode: Some(false),
+        service_tier: Some("ultrafast".into()),
+        thinking: Some(false),
+    };
+    let mut object = serde_json::Map::new();
+    crate::insert_starred_models_into_object(&mut object, std::slice::from_ref(&preset));
+    let row = object["starredModels"][0].as_object().expect("starred row");
+    assert_eq!(row.get("serviceTier").and_then(serde_json::Value::as_str), Some("ultrafast"));
+    assert_eq!(row.get("thinking").and_then(serde_json::Value::as_bool), Some(false));
+    assert_eq!(crate::read_starred_models_from_object(&object), vec![preset.clone()]);
+
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "zz-speed".into(),
+        name: "Speed test".into(),
+    }];
+    s.starred = vec![preset.clone()];
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "zz-speed".into()),
+        json!({"supportsUltrafastMode":true}),
+    );
+    crate::picker::select_row(
+        &mut s,
+        &crate::picker::PickerModelRow {
+            key: "row-starred-0".into(),
+            provider: "codex".into(),
+            instance_id: "codex".into(),
+            slug: "zz-speed".into(),
+            display: "Speed test".into(),
+            detail: String::new(),
+            selectable: true,
+            preset_index: Some(0),
+        },
+    );
+    let options = s.sticky_model_selections["codex"].options.as_ref().expect("applied starred options");
+    assert_eq!(options.get("serviceTier").and_then(serde_json::Value::as_str), Some("ultrafast"));
+
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "zz-speed".into()),
+        json!({}),
+    );
+    crate::picker::select_row(
+        &mut s,
+        &crate::picker::PickerModelRow {
+            key: "row-starred-0".into(),
+            provider: "codex".into(),
+            instance_id: "codex".into(),
+            slug: "zz-speed".into(),
+            display: "Speed test".into(),
+            detail: String::new(),
+            selectable: true,
+            preset_index: Some(0),
+        },
+    );
+    let options = s.sticky_model_selections["codex"].options.as_ref().expect("fallback starred options");
+    assert_eq!(options.get("fastMode").and_then(serde_json::Value::as_bool), Some(false));
+    assert!(options.get("serviceTier").is_none());
+}
+
+
+#[test]
+fn claude_context_stays_in_landing_draft_but_not_sticky_persistence() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "claudeAgent".into(),
+        slug: "claude-opus-4-8".into(),
+        name: "Claude Opus 4.8".into(),
+    }];
+    s.model_slug = "claude-opus-4-8".into();
+    assert!(crate::commit_model_options_patch(
+        &mut s,
+        vec![(
+            "autoCompactWindow".into(),
+            Some(json!("1m")),
+        )],
+    ));
+    let landing = s.landing_model_options.get("claudeAgent").expect("landing Claude options");
+    assert_eq!(landing.get("autoCompactWindow").and_then(serde_json::Value::as_str), Some("1m"));
+    assert!(s.sticky_model_selections["claudeAgent"].options.is_none());
+    let effective = crate::model_options::current_model_options(&s);
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "claudeAgent",
+            "claude-opus-4-8",
+            effective,
+            None,
+        ),
+        Some(json!({"autoCompactWindow":"1m"}))
+    );
+}
+
+
+#[test]
+fn devin_transport_resolves_runtime_and_static_model_variants() {
+    let fast = json!({"fastMode":true});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "devin",
+            "swe-1-6",
+            Some(&fast),
+            None,
+        ),
+        Some(json!({"fastMode":true,"modelVariant":"swe-1-6-fast"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "devin",
+            "swe-1-7",
+            Some(&fast),
+            None,
+        ),
+        Some(json!({"fastMode":true,"modelVariant":"swe-1-7-lightning"}))
+    );
+
+    let runtime = json!({
+        "defaultReasoningEffort":"medium",
+        "supportedReasoningEfforts":[
+            {"value":"low","label":"Low"},
+            {"value":"medium","label":"Medium","isDefault":true},
+            {"value":"high","label":"High"}
+        ],
+        "modelVariants":[
+            {"model":"gpt-5-6-sol-low","reasoningEffort":"low","fastMode":false},
+            {"model":"gpt-5-6-sol-high","reasoningEffort":"high","fastMode":false}
+        ]
+    });
+    let low = json!({"reasoningEffort":"low","modelVariant":"gpt-5-6-sol-high"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "devin",
+            "gpt-5.6-sol",
+            Some(&low),
+            Some(&runtime),
+        ),
+        Some(json!({"reasoningEffort":"low","modelVariant":"gpt-5-6-sol-low"}))
+    );
+
+    let unmapped = json!({
+        "supportsThinkingToggle":true,
+        "modelVariants":[{"model":"custom-concrete-model"}]
+    });
+    let thinking_off = json!({"thinking":false,"modelVariant":"custom-concrete-model"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "devin",
+            "custom-family",
+            Some(&thinking_off),
+            Some(&unmapped),
+        ),
+        Some(json!({"thinking":false,"modelVariant":"custom-concrete-model"}))
+    );
+
+    let empty_runtime = json!({"supportsFastMode":true,"modelVariants":[]});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "devin",
+            "swe-1-6",
+            Some(&fast),
+            Some(&empty_runtime),
+        ),
+        Some(json!({"fastMode":true}))
+    );
+
+    let all_fast = json!({
+        "supportsFastMode":true,
+        "modelVariants":[
+            {"model":"devin-fast-1","reasoningEffort":"medium","fastMode":true},
+            {"model":"devin-fast-2","reasoningEffort":"high","fastMode":true}
+        ]
+    });
+    let standard = json!({"fastMode":false});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "devin",
+            "devin",
+            Some(&standard),
+            Some(&all_fast),
+        ),
+        None
+    );
+}
+
+
+#[test]
+fn opencode_transport_passes_agent_and_unvalidated_variant_without_runtime_ladder() {
+    let stored = json!({"variant":"freeform-high","agent":"build"});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "opencode",
+            "openai/gpt-5",
+            Some(&stored),
+            None,
+        ),
+        Some(json!({"variant":"freeform-high","agent":"build"}))
+    );
+    let runtime = json!({"optionDescriptors":[{
+        "id":"variant",
+        "type":"select",
+        "options":[{"id":"low","label":"Low"},{"id":"high","label":"High"}]
+    }]});
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "opencode",
+            "openai/gpt-5",
+            Some(&stored),
+            Some(&runtime),
+        ),
+        Some(json!({"agent":"build"}))
+    );
+}
+
+
+#[test]
+fn pi_omp_and_antigravity_transport_follow_provider_specific_normalization() {
+    assert_eq!(
+        crate::commands::model_selection_options("omp", "openai/gpt-5", Some("auto"), false, false, None),
+        Some(json!({"thinkingLevel":"auto"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("pi", "pi-model", Some("invalid"), false, false, None),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "antigravity",
+            "orchestrator",
+            Some("planner-alpha"),
+            false,
+            false,
+            Some(&json!({"supportedReasoningEfforts":[{"value":"low","label":"Low"}]})),
+        ),
+        Some(json!({"reasoningEffort":"planner-alpha"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "antigravity",
+            "unknown-model",
+            Some("raw-before-discovery"),
+            false,
+            false,
+            None,
+        ),
+        Some(json!({"reasoningEffort":"raw-before-discovery"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "antigravity",
+            "unknown-model",
+            Some("invalid-after-discovery"),
+            false,
+            false,
+            Some(&json!({"supportedReasoningEfforts":[{"value":"low","label":"Low"}]})),
+        ),
+        None
+    );
+}
+
+
+#[test]
+fn codex_unknown_model_preserves_forward_compatible_effort_before_discovery() {
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "codex",
+            "future-runtime-only-model",
+            Some("future-effort"),
+            false,
+            false,
+            None,
+        ),
+        Some(json!({"reasoningEffort":"future-effort"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "codex",
+            "gpt-5.3-codex",
+            Some("future-invalid"),
+            false,
+            false,
+            None,
+        ),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "codex",
+            "future-runtime-only-model",
+            Some("future-invalid"),
+            false,
+            false,
+            Some(&json!({"supportedReasoningEfforts":[{"value":"low","label":"Low"}]})),
         ),
         None
     );

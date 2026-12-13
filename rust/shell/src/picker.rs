@@ -33,6 +33,12 @@ pub(crate) static ICON_ZAP: &rune::Icon = &rune::Icon {
     body: r##"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13 2L4 14h7l-1 8 10-12h-7l0-8z" />"##,
 };
 
+static ICON_CHECK: &rune::Icon = &rune::Icon {
+    name: "check",
+    view: 24.0,
+    body: r##"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5.252 12.7 10.2 18.63 18.748 5.37" />"##,
+};
+
 fn star_icon(filled: bool, t: &Synara) -> El {
     if filled {
         rune::icon(ICON_STAR_FILLED, 13.0).color(t.accent_blue).into()
@@ -117,6 +123,7 @@ pub fn provider_tabs(s: &ShellState) -> Vec<String> {
 
 pub fn prepare_open(s: &mut ShellState) {
     s.picker_tabs_scroll_x.snap(0.0);
+    s.picker_trait_menu.clear();
     let current_provider = s
         .models
         .iter()
@@ -163,8 +170,12 @@ fn starred_traits_label(preset: &crate::state::StarredModelPreset) -> String {
     let mut parts = Vec::new();
     if let Some(effort) = preset.effort.as_deref() {
         parts.push(crate::model_traits::runtime_effort_label(effort));
+    } else if let Some(thinking) = preset.thinking {
+        parts.push(format!("Thinking {}", if thinking { "On" } else { "Off" }));
     }
-    if preset.fast_mode == Some(true) {
+    if preset.service_tier.as_deref() == Some("ultrafast") {
+        parts.push("Ultrafast".to_string());
+    } else if preset.fast_mode == Some(true) {
         parts.push("Fast".to_string());
     }
     parts.join(" · ")
@@ -360,15 +371,38 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
                     ));
                 }
             }
-            if let Some(fast_mode) = preset.fast_mode {
-                if crate::model_traits::supports_fast_mode(
+            if row.provider == "codex" && preset.service_tier.as_deref() == Some("ultrafast") {
+                if crate::model_traits::supports_ultrafast_mode(&row.provider, descriptor) {
+                    patch.push((
+                        "serviceTier".to_string(),
+                        Some(serde_json::Value::String("ultrafast".to_string())),
+                    ));
+                } else {
+                    patch.push(("fastMode".to_string(), Some(serde_json::Value::Bool(false))));
+                }
+            } else if let Some(fast_mode) = preset.fast_mode {
+                if crate::model_traits::supports_fast_control(
+                    &row.provider,
+                    &row.slug,
+                    descriptor,
+                ) || (!fast_mode
+                    && crate::model_traits::supports_ultrafast_mode(&row.provider, descriptor))
+                {
+                    patch.push((
+                        "fastMode".to_string(),
+                        Some(serde_json::Value::Bool(fast_mode)),
+                    ));
+                }
+            }
+            if let Some(thinking) = preset.thinking {
+                if crate::model_traits::supports_thinking_control(
                     &row.provider,
                     &row.slug,
                     descriptor,
                 ) {
                     patch.push((
-                        "fastMode".to_string(),
-                        Some(serde_json::Value::Bool(fast_mode)),
+                        "thinking".to_string(),
+                        Some(serde_json::Value::Bool(thinking)),
                     ));
                 }
             }
@@ -619,8 +653,12 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
             stored_effort.as_deref().or(runtime_effort.as_deref()),
         ))
         .map(|level| level.value.as_str());
-    let current_fast_enabled =
-        current_supports_fast_mode(s) && crate::model_options::current_fast_mode_enabled(s);
+    let current_fast_enabled = (current_supports_fast_control(s)
+        || crate::model_options::current_ultrafast_supported(s))
+        .then(|| crate::model_options::effective_fast_mode_enabled(s));
+    let current_service_tier = crate::model_options::current_ultrafast_enabled(s)
+        .then(|| "ultrafast".to_string());
+    let current_thinking = crate::model_options::current_thinking_enabled(s);
     let current_provider = crate::selected_model_runtime_context(s)
         .map(|(provider, _, _, _)| provider);
     for (row_index, picker_row) in visible_models(s).into_iter().enumerate() {
@@ -637,8 +675,10 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                     .and_then(|index| s.starred.get(index))
                     .map(|preset| {
                         (preset.effort.is_none() || preset.effort.as_deref() == current_effort)
-                            && (preset.fast_mode.is_none()
-                                || preset.fast_mode == Some(current_fast_enabled))
+                            && (!(preset.service_tier.is_some() || preset.fast_mode.is_some())
+                                || (preset.service_tier == current_service_tier
+                                    && preset.fast_mode == current_fast_enabled))
+                            && (preset.thinking.is_none() || preset.thinking == current_thinking)
                     })
                     .unwrap_or(false)
         } else {
@@ -780,12 +820,225 @@ fn current_runtime_effort(s: &ShellState) -> Option<String> {
         .and_then(crate::model_traits::descriptor_current_effort)
 }
 
-fn current_supports_fast_mode(s: &ShellState) -> bool {
+fn current_supports_fast_control(s: &ShellState) -> bool {
     crate::selected_model_runtime_context(s)
         .map(|(provider, _, slug, descriptor)| {
-            crate::model_traits::supports_fast_mode(&provider, &slug, descriptor)
+            crate::model_traits::supports_fast_control(&provider, &slug, descriptor)
         })
         .unwrap_or(false)
+}
+
+fn current_supports_ultrafast_mode(s: &ShellState) -> bool {
+    crate::selected_model_runtime_context(s)
+        .map(|(provider, _, _, descriptor)| {
+            crate::model_traits::supports_ultrafast_mode(&provider, descriptor)
+        })
+        .unwrap_or(false)
+}
+
+fn current_supports_thinking_control(s: &ShellState) -> bool {
+    crate::selected_model_runtime_context(s)
+        .map(|(provider, _, slug, descriptor)| {
+            crate::model_traits::supports_thinking_control(&provider, &slug, descriptor)
+        })
+        .unwrap_or(false)
+}
+
+fn composer_effort_slider_enabled(s: &ShellState) -> bool {
+    s.settings_toggles
+        .get("chats-effort-slider")
+        .copied()
+        .unwrap_or(true)
+}
+
+fn composer_uses_effort_slider(s: &ShellState) -> bool {
+    composer_effort_slider_enabled(s) && !current_effort_levels(s).is_empty()
+}
+
+fn trait_row(
+    s: &ShellState,
+    t: &Synara,
+    id: &'static str,
+    label: &str,
+    value_label: String,
+    disabled: bool,
+) -> El {
+    let open = s.picker_trait_menu == id;
+    let foreground = if disabled { t.muted_foreground.alpha(0.62) } else { t.foreground };
+    crate::motion::interactive_row(
+        row().key(format!("trait-row-{id}"))
+            .role("button")
+            .label(format!("{label}: {value_label}"))
+            .w_full()
+            .h(ROW_H)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .radius(8.0)
+            .fill(if open { t.button_secondary_hover } else { Color::TRANSPARENT })
+            .child(
+                el().key(format!("trait-label-{id}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(label.to_string())
+                            .font(type_::BODY)
+                            .color(foreground)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                el().key(format!("trait-value-{id}"))
+                    .shrink()
+                    .max_w(128.0)
+                    .child(
+                        text(value_label)
+                            .font(type_::BODY)
+                            .color(t.muted_foreground)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                rune::icon(&crate::central_icons::CI_CHEVRON_RIGHT_SMALL, 14.0)
+                    .color(t.muted_foreground.alpha(0.75)),
+            ),
+        t.button_secondary_hover,
+    )
+    .on_press(move |s: &mut ShellState| {
+        if disabled {
+            return;
+        }
+        s.picker_trait_menu = if s.picker_trait_menu == id { String::new() } else { id.to_string() };
+    })
+}
+
+fn trait_rows(s: &ShellState, t: &Synara) -> El {
+    let mut rows = col().key("picker-trait-rows").w_full().px(4.0).pb(4.0).gap(1.0);
+    if current_supports_thinking_control(s) {
+        let enabled = crate::model_options::current_thinking_enabled(s).unwrap_or(true);
+        rows = rows.child(trait_row(
+            s,
+            t,
+            "thinking",
+            "Thinking",
+            if enabled { "On" } else { "Off" }.to_string(),
+            false,
+        ));
+    }
+    if let Some((trait_, value)) = crate::model_options::current_context_window_selection(s) {
+        if trait_.options.len() > 1 {
+            let value_label = trait_
+                .options
+                .iter()
+                .find(|choice| choice.value == value)
+                .map(|choice| choice.label.clone())
+                .unwrap_or(value);
+            rows = rows.child(trait_row(s, t, "context", &trait_.label, value_label, false));
+        }
+    }
+    let uses_slider = composer_uses_effort_slider(s);
+    let levels = current_effort_levels(s);
+    if !levels.is_empty() && !uses_slider {
+        let stored_effort = crate::model_options::current_effort(s);
+        let runtime_effort = current_runtime_effort(s);
+        let prompt_controlled = ultrathink_prompt_controlled(s);
+        let active = if prompt_controlled {
+            levels
+                .iter()
+                .position(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
+                .unwrap_or_else(|| {
+                    crate::model_traits::selected_effort_index(
+                        &levels,
+                        stored_effort.as_deref().or(runtime_effort.as_deref()),
+                    )
+                })
+        } else {
+            crate::model_traits::selected_effort_index(
+                &levels,
+                stored_effort.as_deref().or(runtime_effort.as_deref()),
+            )
+        };
+        let label = levels
+            .get(active)
+            .map(|level| level.label.clone())
+            .unwrap_or_else(|| "Effort".to_string());
+        let row_label = if crate::selected_model_runtime_context(s)
+            .is_some_and(|(provider, _, _, _)| provider == "opencode")
+        {
+            "Variant"
+        } else {
+            "Effort"
+        };
+        rows = rows.child(trait_row(s, t, "effort", row_label, label, prompt_controlled));
+    }
+    if !uses_slider && current_supports_ultrafast_mode(s) {
+        let value_label = if crate::model_options::current_ultrafast_enabled(s) {
+            "Ultrafast"
+        } else if crate::model_options::effective_fast_mode_enabled(s) {
+            "Fast"
+        } else {
+            "Standard"
+        };
+        rows = rows.child(trait_row(s, t, "speed", "Speed", value_label.to_string(), false));
+    } else if !uses_slider && current_supports_fast_control(s) {
+        let value_label = if crate::model_options::effective_fast_mode_enabled(s) {
+            "Fast"
+        } else {
+            "Standard"
+        };
+        rows = rows.child(trait_row(s, t, "speed", "Speed", value_label.to_string(), false));
+    }
+    rows
+}
+
+fn has_trait_footer(s: &ShellState) -> bool {
+    !current_effort_levels(s).is_empty()
+        || current_supports_thinking_control(s)
+        || crate::model_options::current_context_window_selection(s)
+            .is_some_and(|(trait_, _)| trait_.options.len() > 1)
+        || current_supports_fast_control(s)
+        || current_supports_ultrafast_mode(s)
+}
+
+fn contains_ultrathink_word(text: &str) -> bool {
+    // JavaScript's `\bultrathink\b` uses ASCII word characters for its
+    // boundaries; underscores and non-ASCII letters do not split the match.
+    fn ascii_word(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+    let bytes = text.as_bytes();
+    let needle = b"ultrathink";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    (0..=bytes.len() - needle.len()).any(|start| {
+        bytes[start..start + needle.len()].eq_ignore_ascii_case(needle)
+            && (start == 0 || !ascii_word(bytes[start - 1]))
+            && (start + needle.len() == bytes.len() || !ascii_word(bytes[start + needle.len()]))
+    })
+}
+
+fn ultrathink_prompt_controlled(s: &ShellState) -> bool {
+    let Some((provider, _, slug, descriptor)) = crate::selected_model_runtime_context(s) else {
+        return false;
+    };
+    provider == "claudeAgent"
+        && crate::model_traits::effort_levels_for_model(&provider, &slug, descriptor)
+            .iter()
+            .any(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
+        && contains_ultrathink_word(&s.prompt.text)
+}
+
+fn apply_ultrathink_prompt_prefix(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.starts_with("Ultrathink:") {
+        return trimmed.to_string();
+    }
+    if trimmed.is_empty() {
+        "Ultrathink:\n".to_string()
+    } else {
+        format!("Ultrathink:\n{trimmed}")
+    }
 }
 
 fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
@@ -802,10 +1055,23 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     let steps = levels.len();
     let runtime_effort = current_runtime_effort(s);
     let stored_effort = crate::model_options::current_effort(s);
-    let active = crate::model_traits::selected_effort_index(
-        &levels,
-        stored_effort.as_deref().or(runtime_effort.as_deref()),
-    );
+    let prompt_controlled = ultrathink_prompt_controlled(s);
+    let active = if prompt_controlled {
+        levels
+            .iter()
+            .position(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
+            .unwrap_or_else(|| {
+                crate::model_traits::selected_effort_index(
+                    &levels,
+                    stored_effort.as_deref().or(runtime_effort.as_deref()),
+                )
+            })
+    } else {
+        crate::model_traits::selected_effort_index(
+            &levels,
+            stored_effort.as_deref().or(runtime_effort.as_deref()),
+        )
+    };
     let travel = TRACK_W - THUMB_D;
     let denominator = steps.saturating_sub(1).max(1) as f32;
     let frac = active as f32 / denominator;
@@ -845,6 +1111,7 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     for i in 0..steps {
         let lbl = levels[i].label.clone();
         let value = levels[i].value.clone();
+        let prompt_injected = levels[i].control == crate::model_metadata::StaticEffortControl::PromptPrefix;
         hits = hits.child(
             el().key(format!("effort-stop-{i}"))
                 .role("button")
@@ -852,9 +1119,17 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
                 .w(seg_w)
                 .h(THUMB_D)
                 .on_press(move |s: &mut ShellState| {
+                    if ultrathink_prompt_controlled(s) {
+                        return;
+                    }
                     if let Some((provider, _, _, descriptor)) =
                         crate::selected_model_runtime_context(s)
                     {
+                        if provider == "claudeAgent" && prompt_injected
+                        {
+                            s.prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&s.prompt.text));
+                            return;
+                        }
                         crate::commit_model_options_patch(
                             s,
                             vec![(
@@ -921,19 +1196,86 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
     let levels = current_effort_levels(s);
     let runtime_effort = current_runtime_effort(s);
     let stored_effort = crate::model_options::current_effort(s);
-    let active = crate::model_traits::selected_effort_index(
-        &levels,
-        stored_effort.as_deref().or(runtime_effort.as_deref()),
-    );
+    let prompt_controlled = ultrathink_prompt_controlled(s);
+    let active = if prompt_controlled {
+        levels
+            .iter()
+            .position(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
+            .unwrap_or_else(|| {
+                crate::model_traits::selected_effort_index(
+                    &levels,
+                    stored_effort.as_deref().or(runtime_effort.as_deref()),
+                )
+            })
+    } else {
+        crate::model_traits::selected_effort_index(
+            &levels,
+            stored_effort.as_deref().or(runtime_effort.as_deref()),
+        )
+    };
     let default_index = crate::model_traits::default_effort_index(&levels);
     let label = levels
         .get(active)
         .map(|level| level.label.as_str())
         .unwrap_or("Effort");
-    let supports_fast_mode = current_supports_fast_mode(s);
-    let fast_enabled = crate::model_options::current_fast_mode_enabled(s);
-    let can_reset = active != default_index || fast_enabled;
-    let fast_control = if supports_fast_mode {
+    let supports_fast_mode = current_supports_fast_control(s);
+    let supports_ultrafast = current_supports_ultrafast_mode(s);
+    let fast_enabled = crate::model_options::effective_fast_mode_enabled(s);
+    let ultrafast_enabled = crate::model_options::current_ultrafast_enabled(s);
+    let speed_enabled = fast_enabled || ultrafast_enabled;
+    let can_reset = (!prompt_controlled && active != default_index) || speed_enabled;
+    let speed_color = if speed_enabled {
+        t.accent_orange
+    } else {
+        t.muted_foreground.alpha(0.75)
+    };
+    let speed_glyph: El = if ultrafast_enabled {
+        el().key("effort-ultrafast-glyph")
+            .size(18.0, 14.0)
+            .child(
+                el().key("effort-ultrafast-echo")
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .child(rune::icon(ICON_ZAP, 12.0).color(speed_color.alpha(0.55))),
+            )
+            .child(
+                el().key("effort-ultrafast-front")
+                    .pin(Some(5.0), Some(1.0), None, None)
+                    .child(rune::icon(ICON_ZAP, 13.0).color(speed_color)),
+            )
+            .into()
+    } else {
+        rune::icon(ICON_ZAP, 14.0).color(speed_color).into()
+    };
+    let fast_control = if supports_ultrafast {
+        crate::motion::interactive_button(
+            el().key("effort-speed-menu")
+                .role("button")
+                .label(if ultrafast_enabled {
+                    "Speed: Ultrafast"
+                } else if fast_enabled {
+                    "Speed: Fast"
+                } else {
+                    "Speed: Standard"
+                })
+                .size(24.0, 24.0)
+                .radius(8.0)
+                .center()
+                .fill(if speed_enabled {
+                    t.chip_fill
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(speed_glyph),
+            t.button_secondary_hover,
+        )
+        .on_press(|s: &mut ShellState| {
+            s.picker_trait_menu = if s.picker_trait_menu == "speed" {
+                String::new()
+            } else {
+                "speed".to_string()
+            };
+        })
+    } else if supports_fast_mode {
         crate::motion::interactive_button(
             el().key("effort-fast-mode")
                 .role("button")
@@ -950,15 +1292,11 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .child(rune::icon(ICON_ZAP, 14.0).color(if fast_enabled {
-                    t.accent_orange
-                } else {
-                    t.muted_foreground.alpha(0.75)
-                })),
+                .child(speed_glyph),
             t.button_secondary_hover,
         )
         .on_press(|s: &mut ShellState| {
-            let next = !crate::model_options::current_fast_mode_enabled(s);
+            let next = !crate::model_options::effective_fast_mode_enabled(s);
             crate::commit_model_options_patch(
                 s,
                 vec![(
@@ -1015,20 +1353,22 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
                             .map(|level| level.value.clone());
                         move |s: &mut ShellState| {
                             let mut patch = Vec::new();
-                            if let Some((provider, _, _, descriptor)) =
-                                crate::selected_model_runtime_context(s)
-                            {
-                                if let Some(value) = default_value.clone() {
-                                    patch.push((
-                                        crate::model_options::primary_effort_key(
-                                            &provider,
-                                            descriptor,
-                                        ),
-                                        Some(serde_json::Value::String(value)),
-                                    ));
+                            if !ultrathink_prompt_controlled(s) {
+                                if let Some((provider, _, _, descriptor)) =
+                                    crate::selected_model_runtime_context(s)
+                                {
+                                    if let Some(value) = default_value.clone() {
+                                        patch.push((
+                                            crate::model_options::primary_effort_key(
+                                                &provider,
+                                                descriptor,
+                                            ),
+                                            Some(serde_json::Value::String(value)),
+                                        ));
+                                    }
                                 }
                             }
-                            if crate::model_options::current_fast_mode_enabled(s) {
+                            if crate::model_options::effective_fast_mode_enabled(s) || crate::model_options::current_ultrafast_enabled(s) {
                                 patch.push((
                                     "fastMode".to_string(),
                                     Some(serde_json::Value::Bool(false)),
@@ -1082,9 +1422,322 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
                 .fill(t.border),
         )
         .child(model_rows(s, t))
-        .child(el().key("picker-divider").w_full().h(1.0).fill(t.border))
-        .child(effort_footer(s, t));
+        .child(if has_trait_footer(s) {
+            el().key("picker-divider").w_full().h(1.0).fill(t.border)
+        } else {
+            el().key("picker-divider-none").w_full().h(0.0)
+        })
+        .child(composer_trait_footer(s, t));
     crate::motion::popover_motion(rune_kit::popover::raised(k, body, 12.0))
+}
+
+fn composer_trait_footer(s: &ShellState, t: &Synara) -> El {
+    if !has_trait_footer(s) {
+        return el().key("picker-trait-footer-none").w_full().h(0.0);
+    }
+    let uses_slider = composer_uses_effort_slider(s);
+    let mut footer = col().key("picker-trait-footer").w_full();
+    if uses_slider {
+        footer = footer.child(effort_footer(s, t));
+    }
+    footer.child(trait_rows(s, t))
+}
+
+
+#[derive(Clone, Debug)]
+struct TraitMenuOption {
+    value: String,
+    label: String,
+    description: String,
+    selected: bool,
+}
+
+fn runtime_description(s: &ShellState, key: &str) -> Option<String> {
+    crate::selected_model_runtime_context(s)
+        .and_then(|(_, _, _, descriptor)| descriptor)
+        .and_then(|descriptor| descriptor.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn trait_menu_options(s: &ShellState, kind: &str) -> Vec<TraitMenuOption> {
+    match kind {
+        "thinking" => {
+            let enabled = crate::model_options::current_thinking_enabled(s).unwrap_or(true);
+            vec![
+                TraitMenuOption {
+                    value: "on".to_string(),
+                    label: "On (default)".to_string(),
+                    description: String::new(),
+                    selected: enabled,
+                },
+                TraitMenuOption {
+                    value: "off".to_string(),
+                    label: "Off".to_string(),
+                    description: String::new(),
+                    selected: !enabled,
+                },
+            ]
+        }
+        "context" => {
+            let Some((trait_, selected_value)) = crate::model_options::current_context_window_selection(s)
+            else {
+                return Vec::new();
+            };
+            let default = crate::model_traits::select_trait_default(&trait_);
+            trait_
+                .options
+                .iter()
+                .map(|choice| {
+                    let is_default = default.as_deref() == Some(choice.value.as_str());
+                    TraitMenuOption {
+                        value: choice.value.clone(),
+                        label: format!("{}{}", choice.label, if is_default { " (default)" } else { "" }),
+                        description: String::new(),
+                        selected: choice.value == selected_value,
+                    }
+                })
+                .collect()
+        }
+        "effort" => {
+            let levels = current_effort_levels(s);
+            let stored_effort = crate::model_options::current_effort(s);
+            let runtime_effort = current_runtime_effort(s);
+            let prompt_controlled = ultrathink_prompt_controlled(s);
+            let selected_index = if prompt_controlled {
+                levels
+                    .iter()
+                    .position(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
+                    .unwrap_or_else(|| {
+                        crate::model_traits::selected_effort_index(
+                            &levels,
+                            stored_effort.as_deref().or(runtime_effort.as_deref()),
+                        )
+                    })
+            } else {
+                crate::model_traits::selected_effort_index(
+                    &levels,
+                    stored_effort.as_deref().or(runtime_effort.as_deref()),
+                )
+            };
+            let selected = levels.get(selected_index).map(|level| level.value.as_str());
+            let default = levels
+                .iter()
+                .find(|level| level.is_default)
+                .map(|level| level.value.as_str());
+            levels
+                .iter()
+                .map(|level| TraitMenuOption {
+                    value: level.value.clone(),
+                    label: format!(
+                        "{}{}",
+                        level.label,
+                        if Some(level.value.as_str()) == default { " (default)" } else { "" }
+                    ),
+                    description: String::new(),
+                    selected: Some(level.value.as_str()) == selected,
+                })
+                .collect()
+        }
+        "speed" => {
+            let ultrafast = crate::model_options::current_ultrafast_enabled(s);
+            let fast = !ultrafast && crate::model_options::effective_fast_mode_enabled(s);
+            let standard = !ultrafast && !fast;
+            let ultrafast_supported = current_supports_ultrafast_mode(s);
+            let mut options = vec![TraitMenuOption {
+                value: "default".to_string(),
+                label: if ultrafast_supported { "Standard".to_string() } else { "Standard (default)".to_string() },
+                description: if ultrafast_supported { "Default speed".to_string() } else { String::new() },
+                selected: standard,
+            }];
+            if current_supports_fast_control(s) {
+                options.push(TraitMenuOption {
+                    value: "fast".to_string(),
+                    label: "Fast".to_string(),
+                    description: if ultrafast_supported {
+                        runtime_description(s, "fastModeDescription")
+                            .unwrap_or_else(|| "Faster responses, more usage".to_string())
+                    } else {
+                        String::new()
+                    },
+                    selected: fast,
+                });
+            }
+            if ultrafast_supported {
+                options.push(TraitMenuOption {
+                    value: "ultrafast".to_string(),
+                    label: "Ultrafast".to_string(),
+                    description: runtime_description(s, "ultrafastModeDescription").unwrap_or_else(|| {
+                        "The fastest available responses for latency-sensitive work.".to_string()
+                    }),
+                    selected: ultrafast,
+                });
+            }
+            options
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn commit_trait_menu_value(s: &mut ShellState, kind: &str, value: &str) {
+    if kind == "effort" {
+        if ultrathink_prompt_controlled(s) {
+            return;
+        }
+        let levels = current_effort_levels(s);
+        let Some(level) = levels.iter().find(|level| level.value == value) else {
+            return;
+        };
+        if level.control == crate::model_metadata::StaticEffortControl::PromptPrefix {
+            s.prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&s.prompt.text));
+            s.picker_trait_menu.clear();
+            return;
+        }
+        let Some((provider, _, _, descriptor)) = crate::selected_model_runtime_context(s) else {
+            return;
+        };
+        crate::commit_model_options_patch(
+            s,
+            vec![(
+                crate::model_options::primary_effort_key(&provider, descriptor),
+                Some(serde_json::Value::String(value.to_string())),
+            )],
+        );
+        s.picker_trait_menu.clear();
+        return;
+    }
+    let patch = match kind {
+        "thinking" => vec![(
+            "thinking".to_string(),
+            Some(serde_json::Value::Bool(value == "on")),
+        )],
+        "context" => {
+            let Some((trait_, _)) = crate::model_options::current_context_window_selection(s) else {
+                return;
+            };
+            vec![(
+                trait_.id,
+                Some(serde_json::Value::String(value.to_string())),
+            )]
+        }
+        "speed" => {
+            if value == "ultrafast" {
+                vec![(
+                    "serviceTier".to_string(),
+                    Some(serde_json::Value::String("ultrafast".to_string())),
+                )]
+            } else {
+                vec![(
+                    "fastMode".to_string(),
+                    Some(serde_json::Value::Bool(value == "fast")),
+                )]
+            }
+        }
+        _ => return,
+    };
+    crate::commit_model_options_patch(s, patch);
+    s.picker_trait_menu.clear();
+}
+
+fn trait_key_fragment(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
+}
+
+pub fn trait_menu_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
+    if !s.picker_open || s.picker_trait_menu.is_empty() {
+        return el().key("picker-trait-menu-none");
+    }
+    let kind = s.picker_trait_menu.clone();
+    let options = trait_menu_options(s, &kind);
+    if options.is_empty() {
+        return el().key("picker-trait-menu-none");
+    }
+    let width = match kind.as_str() {
+        "speed" if current_supports_ultrafast_mode(s) => 232.0,
+        "context" => 188.0,
+        "effort" => 168.0,
+        _ => 136.0,
+    };
+    let mut panel = crate::motion::popover_motion(
+        col().key(format!("trait-menu-{kind}"))
+            .w(width)
+            .py(4.0)
+            .px(4.0)
+            .gap(1.0)
+            .radius(10.0)
+            .fill(t.card)
+            .border(1.0, t.border),
+    );
+    for option in options {
+        let value = option.value.clone();
+        let selected = option.selected;
+        let description = option.description.clone();
+        let has_description = !description.is_empty();
+        let label = option.label.clone();
+        let option_key = trait_key_fragment(&option.value);
+        let mut content = col().key(format!("trait-option-text-{kind}-{option_key}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(
+                text(label.clone())
+                    .font(type_::BODY)
+                    .color(t.foreground)
+                    .truncate(),
+            );
+        if has_description {
+            content = content.child(
+                text(description)
+                    .font(type_::UI_SM)
+                    .color(t.muted_foreground)
+                    .wrap(),
+            );
+        }
+        let mut item = row().key(format!("trait-option-{kind}-{option_key}"))
+            .role("button")
+            .label(label)
+            .w_full()
+            .px(8.0)
+            .py(if has_description { 6.0 } else { 3.0 })
+            .gap(8.0)
+            .items_center()
+            .radius(7.0)
+            .hover_fill(t.button_secondary_hover)
+            .child(content);
+        if selected {
+            item = item.child(rune::icon(ICON_CHECK, 12.0).color(t.foreground));
+        } else {
+            item = item.child(el().key(format!("trait-option-check-spacer-{kind}-{option_key}")).size(12.0, 12.0));
+        }
+        panel = panel.child(item.on_press({
+            let kind = kind.clone();
+            move |s: &mut ShellState| commit_trait_menu_value(s, &kind, &value)
+        }));
+    }
+    let anchor = if kind == "speed" && composer_uses_effort_slider(s) {
+        "effort-speed-menu".to_string()
+    } else {
+        format!("trait-row-{kind}")
+    };
+    let menu = rune_kit::popover::anchored(
+        k,
+        rune_kit::popover::raised(k, panel, 10.0),
+        &anchor,
+        rune_kit::Placement::RightStart,
+        0.0,
+    );
+    el().key("picker-trait-menu-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut ShellState| {
+            s.picker_trait_menu.clear();
+        })
+        .child(menu)
+        .into()
 }
 
 pub fn picker_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
