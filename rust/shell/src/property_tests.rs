@@ -2126,6 +2126,94 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
 }
 
 #[test]
+fn model_picker_tabs_are_instance_aware() {
+    let settings = json!({
+        "providerInstances": {
+            "codex": {"driver":"codex","displayName":"Codex"},
+            "codex_work": {"driver":"codex","displayName":"Work","accentColor":"#22c55e"}
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-5.3-mini".into(), name: "GPT-5.3 Mini".into() },
+    ];
+    s.default_provider = "codex".into();
+    s.default_provider_instance_id = "codex_work".into();
+    s.model_slug = "gpt-5.3-mini".into();
+
+    let tabs = crate::picker::account_tabs(&s);
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].instance_id, "codex");
+    assert_eq!(tabs[0].label, "Codex");
+    assert!(!tabs[0].dotted);
+    assert_eq!(tabs[1].instance_id, "codex_work");
+    assert_eq!(tabs[1].label, "Codex · Work");
+    assert_eq!(tabs[1].name, "Work");
+    assert!(tabs[1].dotted);
+    assert_eq!(tabs[1].accent_color, "#22c55e");
+    assert_eq!(crate::picker::provider_tabs(&s), vec!["starred", "codex", "codex_work"]);
+
+    crate::picker::prepare_open(&mut s);
+    assert_eq!(s.picker_tab, "codex_work");
+    let rows = crate::picker::visible_models(&s);
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row.instance_id == "codex_work"));
+
+    crate::picker::select_row(&mut s, &rows[0]);
+    assert_eq!(s.sticky_active_instance_id, "codex_work");
+    assert_eq!(s.sticky_model_selections["codex_work"].slug, rows[0].slug);
+}
+
+#[test]
+fn picker_star_state_and_fallback_are_account_scoped() {
+    let settings = json!({
+        "providerInstances": {
+            "codex": {"driver":"codex","displayName":"Codex"},
+            "codex_work": {"driver":"codex","displayName":"Work"}
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-mini".into(),
+        name: "GPT-5.3 Mini".into(),
+    }];
+    s.starred = vec![crate::state::StarredModelPreset {
+        provider: "codex".into(),
+        instance_id: "codex".into(),
+        slug: "gpt-5.3-mini".into(),
+        effort: Some(2),
+        fast_mode: Some(false),
+    }];
+
+    s.picker_tab = "codex".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].instance_id, "codex");
+    assert!(crate::starred_model_is_starred(&s, &rows[0].provider, &rows[0].instance_id, &rows[0].slug));
+
+    s.picker_tab = "codex_work".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].instance_id, "codex_work");
+    assert!(!crate::starred_model_is_starred(&s, &rows[0].provider, &rows[0].instance_id, &rows[0].slug));
+
+    crate::toggle_starred_model_for_instance(&mut s, "codex", "codex_work", "gpt-5.3-mini");
+    assert_eq!(s.starred.len(), 2);
+    crate::toggle_starred_model_for_instance(&mut s, "codex", "codex", "gpt-5.3-mini");
+    assert_eq!(s.starred.len(), 1);
+    assert_eq!(s.starred[0].instance_id, "codex_work");
+
+    s.picker_tab = "codex_removed".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].instance_id, "codex");
+}
+
+#[test]
 fn starred_tab_hides_removed_accounts_but_keeps_missing_models_unavailable() {
     let settings = json!({
         "providers": {

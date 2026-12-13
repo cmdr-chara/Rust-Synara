@@ -43,16 +43,75 @@ fn star_icon(filled: bool, t: &Synara) -> El {
     }
 }
 
-pub fn provider_tabs(s: &ShellState) -> Vec<String> {
-    let mut tabs = vec!["starred".to_string()];
-    for m in &s.models {
-        if !crate::provider_enabled(s, &m.provider) {
-            continue;
-        }
-        if !tabs.contains(&m.provider) {
-            tabs.push(m.provider.clone());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerAccountTab {
+    pub provider: String,
+    pub instance_id: String,
+    pub label: String,
+    pub name: String,
+    pub dotted: bool,
+    pub accent_color: String,
+}
+
+fn provider_account_qualified_label(provider_label: &str, account_label: &str) -> String {
+    if account_label.to_lowercase().contains(&provider_label.to_lowercase()) {
+        account_label.to_string()
+    } else {
+        format!("{provider_label} · {account_label}")
+    }
+}
+
+pub fn account_tabs(s: &ShellState) -> Vec<PickerAccountTab> {
+    let mut providers: Vec<String> = Vec::new();
+    for model in &s.models {
+        if crate::provider_enabled(s, &model.provider) && !providers.contains(&model.provider) {
+            providers.push(model.provider.clone());
         }
     }
+    let mut tabs = Vec::new();
+    for provider in providers {
+        let accounts = s
+            .provider_account_options
+            .iter()
+            .filter(|account| account.provider == provider && account.enabled)
+            .collect::<Vec<_>>();
+        let has_siblings = accounts.len() > 1;
+        if accounts.is_empty() {
+            tabs.push(PickerAccountTab {
+                instance_id: provider.clone(),
+                label: crate::provider_display_name(&provider).to_string(),
+                provider,
+                name: String::new(),
+                dotted: false,
+                accent_color: String::new(),
+            });
+            continue;
+        }
+        for account in accounts {
+            let provider_label = crate::provider_display_name(&provider);
+            let label = if has_siblings {
+                provider_account_qualified_label(provider_label, &account.label)
+            } else if account.is_default {
+                provider_label.to_string()
+            } else {
+                account.label.clone()
+            };
+            tabs.push(PickerAccountTab {
+                provider: provider.clone(),
+                instance_id: account.instance_id.clone(),
+                label,
+                name: if has_siblings { account.label.clone() } else { String::new() },
+                dotted: has_siblings && !account.is_default,
+                accent_color: account.accent_color.clone(),
+            });
+        }
+    }
+    tabs
+}
+
+pub fn provider_tabs(s: &ShellState) -> Vec<String> {
+    let mut tabs = vec!["starred".to_string()];
+    tabs.extend(account_tabs(s).into_iter().map(|tab| tab.instance_id));
     tabs
 }
 
@@ -66,18 +125,22 @@ pub fn prepare_open(s: &mut ShellState) {
     let starred_usable = s.starred.iter().any(|preset| {
         crate::provider_enabled(s, &preset.provider) && starred_account_usable(s, preset)
     });
-    let tabs = provider_tabs(s);
+    let tabs = account_tabs(s);
+    let active_instance_id = if current_provider.is_empty() {
+        String::new()
+    } else {
+        crate::model_selection_instance_for_new_pick(s, &current_provider)
+    };
     s.picker_tab = if starred_usable {
         "starred".to_string()
-    } else if !current_provider.is_empty()
-        && crate::provider_enabled(s, &current_provider)
-        && tabs.iter().any(|tab| tab == &current_provider)
+    } else if !active_instance_id.is_empty()
+        && tabs.iter().any(|tab| tab.instance_id == active_instance_id)
     {
-        current_provider
+        active_instance_id
     } else {
-        tabs.iter()
-            .find(|tab| tab.as_str() != "starred")
-            .cloned()
+        tabs
+            .first()
+            .map(|tab| tab.instance_id.clone())
             .unwrap_or_else(|| "starred".to_string())
     };
     s.picker_search = rune::TextEdit::default();
@@ -195,8 +258,16 @@ pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
         return out;
     }
 
+    let tabs = account_tabs(s);
+    let Some(tab) = tabs
+        .iter()
+        .find(|tab| tab.instance_id == s.picker_tab)
+        .or_else(|| tabs.first())
+    else {
+        return out;
+    };
     for m in &s.models {
-        if !crate::provider_enabled(s, &m.provider) || m.provider != s.picker_tab {
+        if !crate::provider_enabled(s, &m.provider) || m.provider != tab.provider {
             continue;
         }
         if !query.is_empty()
@@ -210,11 +281,10 @@ pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
         } else {
             m.name.clone()
         };
-        let instance_id = crate::model_selection_instance_for_new_pick(s, &m.provider);
         out.push(PickerModelRow {
             key: format!("row-{}", m.slug),
             provider: m.provider.clone(),
-            instance_id,
+            instance_id: tab.instance_id.clone(),
             slug: m.slug.clone(),
             display: crate::composer::display_name(&raw),
             detail: String::new(),
@@ -308,30 +378,68 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
         }),
     );
 
-    let mut providers: Vec<String> = Vec::new();
-    for m in &s.models {
-        if !crate::provider_enabled(s, &m.provider) {
-            continue;
-        }
-        if !providers.contains(&m.provider) {
-            providers.push(m.provider.clone());
-        }
-    }
-    for p in providers {
-        let active = s.picker_tab == p;
-        let p2 = p.clone();
+    for tab in account_tabs(s) {
+        let active = s.picker_tab == tab.instance_id;
+        let instance_id = tab.instance_id.clone();
         let ic_color = if active {
             t.foreground
         } else {
             t.muted_foreground.alpha(0.70)
         };
-        let glyph: El = if let Some(icon) = crate::provider_icons::named(&p) {
+        let glyph: El = if let Some(icon) = crate::provider_icons::named(&tab.provider) {
             rune::icon(icon, 14.0).color(ic_color).into()
         } else {
-            text(p.chars().next().unwrap_or('?').to_uppercase().to_string())
+            text(tab.provider.chars().next().unwrap_or('?').to_uppercase().to_string())
                 .font(type_::LABEL)
                 .color(ic_color)
                 .into()
+        };
+        let accent = if tab.accent_color.is_empty() {
+            Color::TRANSPARENT
+        } else {
+            crate::theme::c(&tab.accent_color)
+        };
+        let mut icon_box = el()
+            .key(format!("tabic-{}", tab.instance_id))
+            .size(22.0, 20.0)
+            .center()
+            .child(glyph);
+        if tab.dotted || !tab.accent_color.is_empty() {
+            icon_box = icon_box.child(
+                el().key(format!("tabdot-{}", tab.instance_id))
+                    .pin(Some(14.0), Some(1.0), None, None)
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(if tab.accent_color.is_empty() {
+                        t.muted_foreground
+                    } else {
+                        accent
+                    })
+                    .border(1.0, t.card),
+            );
+        }
+        let mut glyph_row = row()
+            .key(format!("tabglyph-{}", tab.instance_id))
+            .items_center()
+            .gap(4.0)
+            .child(icon_box);
+        if active && !tab.name.is_empty() {
+            glyph_row = glyph_row.child(
+                el().key(format!("tabname-{}", tab.instance_id))
+                    .max_w(80.0)
+                    .shrink()
+                    .child(
+                        text(tab.name.clone())
+                            .font(type_::UI_SM)
+                            .color(t.foreground)
+                            .truncate(),
+                    ),
+            );
+        }
+        let bar_color = if tab.accent_color.is_empty() {
+            t.accent_orange
+        } else {
+            accent
         };
         let bar: El = if active {
             crate::motion::sliding_indicator(
@@ -339,37 +447,33 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
                     .w(16.0)
                     .h(2.0)
                     .radius(1.0)
-                    .fill(t.accent_orange),
+                    .fill(bar_color),
                 "picker-active-tab",
             )
         } else {
-            el().key(format!("tabbar-off-{p}")).w(16.0).h(2.0)
+            el().key(format!("tabbar-off-{}", tab.instance_id)).w(16.0).h(2.0)
         };
         strip = strip.child(
             crate::motion::interactive_button(
-                el().key(format!("tab-{p}"))
+                el().key(format!("tab-{}", tab.instance_id))
                     .role("button")
-                    .label(format!("{p} models"))
-                    .w(28.0)
+                    .label(tab.label.clone())
+                    .min_w(28.0)
                     .h(28.0)
+                    .px(4.0)
                     .radius(8.0)
                     .center()
                     .child(
-                        col().key(format!("tabcol-{p}"))
+                        col().key(format!("tabcol-{}", tab.instance_id))
                             .items_center()
                             .gap(3.0)
-                            .child(
-                                el().key(format!("tabic-{p}"))
-                                    .size(22.0, 20.0)
-                                    .center()
-                                    .child(glyph),
-                            )
+                            .child(glyph_row)
                             .child(bar),
                     ),
                 t.button_secondary_hover,
             )
             .on_press(move |s: &mut ShellState| {
-                s.picker_tab = p2.clone();
+                s.picker_tab = instance_id.clone();
             }),
         );
     }
@@ -425,6 +529,8 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
                     .unwrap_or(false)
         } else {
             s.model_slug == picker_row.slug
+                && picker_row.instance_id
+                    == crate::model_selection_instance_for_new_pick(s, &picker_row.provider)
         };
         let starred = if picker_row.preset_index.is_some() {
             true
@@ -517,13 +623,19 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
             )
             .on_press({
                 let provider = picker_row.provider.clone();
+                let picker_row_instance = picker_row.instance_id.clone();
                 let slug2 = picker_row.slug.clone();
                 let preset_index = picker_row.preset_index;
                 move |s: &mut ShellState| {
                     if let Some(index) = preset_index {
                         crate::remove_starred_preset(s, index);
                     } else {
-                        crate::toggle_starred_model(s, &provider, &slug2);
+                        crate::toggle_starred_model_for_instance(
+                            s,
+                            &provider,
+                            &picker_row_instance,
+                            &slug2,
+                        );
                     }
                 }
             }),

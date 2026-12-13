@@ -719,6 +719,7 @@ pub(crate) fn derive_provider_account_options(
                 label: provider_display_name(provider).to_string(),
                 enabled: !disabled,
                 is_default: true,
+                accent_color: String::new(),
             },
         );
     }
@@ -753,6 +754,11 @@ pub(crate) fn derive_provider_account_options(
                     label,
                     enabled: !disabled_providers.iter().any(|entry| entry == "codex"),
                     is_default: false,
+                    accent_color: account
+                        .get("accentColor")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                 },
             );
         }
@@ -804,6 +810,13 @@ pub(crate) fn derive_provider_account_options(
                     label,
                     enabled,
                     is_default,
+                    accent_color: raw
+                        .get("accentColor")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|color| !color.is_empty())
+                        .unwrap_or("")
+                        .to_string(),
                 },
             );
         }
@@ -1091,11 +1104,20 @@ pub(crate) fn starred_model_is_starred(
         .any(|preset| starred_slot_matches(preset, provider, instance_id, slug))
 }
 
-pub(crate) fn toggle_starred_model(s: &mut ShellState, provider: &str, slug: &str) {
+pub(crate) fn toggle_starred_model_for_instance(
+    s: &mut ShellState,
+    provider: &str,
+    instance_id: &str,
+    slug: &str,
+) {
     if !USER_PROVIDER_KINDS.contains(&provider) || slug.trim().is_empty() {
         return;
     }
-    let instance_id = model_selection_instance_for_new_pick(s, provider);
+    let instance_id = if instance_id.trim().is_empty() {
+        model_selection_instance_for_new_pick(s, provider)
+    } else {
+        instance_id.trim().to_string()
+    };
     if s
         .starred
         .iter()
@@ -1115,6 +1137,12 @@ pub(crate) fn toggle_starred_model(s: &mut ShellState, provider: &str, slug: &st
     if !cfg!(test) {
         save_starred_models(s);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn toggle_starred_model(s: &mut ShellState, provider: &str, slug: &str) {
+    let instance_id = model_selection_instance_for_new_pick(s, provider);
+    toggle_starred_model_for_instance(s, provider, &instance_id, slug);
 }
 
 pub(crate) fn remove_starred_preset(s: &mut ShellState, index: usize) {
@@ -1657,6 +1685,7 @@ mod state {
         pub label: String,
         pub enabled: bool,
         pub is_default: bool,
+        pub accent_color: String,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
