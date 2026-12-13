@@ -1751,6 +1751,14 @@ mod state {
         pub fast_badge_hover_due_clock: f64,
         /// Whether the fast-badge detail tooltip is open.
         pub fast_badge_tooltip_open: bool,
+        /// Hover deadline for the model-chip shortcut tooltip, in shell clock seconds.
+        pub model_chip_tooltip_due_clock: f64,
+        /// Whether the model-chip shortcut tooltip is open.
+        pub model_chip_tooltip_open: bool,
+        /// Whether the model chip currently owns keyboard focus.
+        pub model_chip_focused: bool,
+        /// Last significant pointer position inside the model chip, local points.
+        pub model_chip_hover_point: [f32; 2],
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2397,6 +2405,10 @@ mod state {
                 effort_bars_ladder_open: false,
                 fast_badge_hover_due_clock: 0.0,
                 fast_badge_tooltip_open: false,
+                model_chip_tooltip_due_clock: 0.0,
+                model_chip_tooltip_open: false,
+                model_chip_focused: false,
+                model_chip_hover_point: [f32::NAN, f32::NAN],
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -18819,6 +18831,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.fast_badge_tooltip_open {
         overlays.push(composer::fast_badge_tooltip_overlay(s, &th, &k));
     }
+    if s.model_chip_tooltip_open {
+        overlays.push(composer::model_chip_tooltip_overlay(s, &th, &k));
+    }
     let trimmed_prompt = s.prompt.text.trim_start();
     if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
         overlays.push(composer::slash_overlay(s, &th, &k));
@@ -19229,6 +19244,29 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     let mut changed = terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
     changed |= fast_badge_tooltip_poll(s, clock, tx);
+    changed |= model_chip_tooltip_poll(s, clock, tx);
+    changed
+}
+
+fn model_chip_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = false;
+    if s.model_chip_tooltip_due_clock > 0.0 {
+        let due = s.model_chip_tooltip_due_clock;
+        if due <= clock {
+            s.model_chip_tooltip_due_clock = 0.0;
+            if !s.picker_open {
+                s.model_chip_tooltip_open = true;
+            }
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
+    }
+    if s.picker_open && (s.model_chip_tooltip_open || s.model_chip_tooltip_due_clock > 0.0) {
+        s.model_chip_tooltip_open = false;
+        s.model_chip_tooltip_due_clock = 0.0;
+        changed = true;
+    }
     changed
 }
 

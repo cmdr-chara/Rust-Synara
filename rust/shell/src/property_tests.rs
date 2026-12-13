@@ -5628,3 +5628,117 @@ fn fast_badge_without_notice_still_has_accessible_name_but_no_detail_tooltip() {
     });
     assert!(!rt.state.fast_badge_tooltip_open);
 }
+
+fn model_chip_tooltip_test_state() -> crate::state::ShellState {
+    let mut s = fast_badge_tooltip_test_state();
+    s.fast_mode_notice = None;
+    s.keybindings = vec![json!({
+        "command": "modelPicker.toggle",
+        "shortcut": {
+            "key": "p",
+            "ctrlKey": true,
+            "altKey": true,
+            "shiftKey": false,
+            "metaKey": false,
+            "modKey": false,
+        }
+    })];
+    s
+}
+
+#[test]
+fn model_chip_shortcut_label_uses_custom_binding_and_upstream_fallback() {
+    let state = model_chip_tooltip_test_state();
+    assert_eq!(crate::composer::model_picker_shortcut_label(&state), "Ctrl+Alt+P");
+
+    let empty = crate::state::ShellState::default();
+    let expected = if cfg!(target_os = "macos") { "⇧⌘M" } else { "Ctrl+Shift+M" };
+    assert_eq!(crate::composer::model_picker_shortcut_label(&empty), expected);
+}
+
+#[test]
+fn model_chip_shortcut_tooltip_follows_hover_delay_and_leave() {
+    let state = model_chip_tooltip_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let chip = rt.presented("model-chip").expect("model chip").0;
+    let x = chip[0] + chip[2] * 0.5;
+    let y = chip[1] + chip[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.frame(0.016);
+    assert!(rt.state.model_chip_tooltip_due_clock > 0.0);
+    assert!(!rt.state.model_chip_tooltip_open);
+    let first_due = rt.state.model_chip_tooltip_due_clock;
+
+    rt.pointer_move(x + 12.0, y);
+    rt.frame(0.016);
+    let rearmed_due = rt.state.model_chip_tooltip_due_clock;
+    assert!(rearmed_due > first_due, "significant movement re-arms the rest timer");
+    rt.pointer_move(x + 12.5, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.model_chip_tooltip_due_clock, rearmed_due, "sub-pixel jitter does not re-arm the rest timer");
+
+    let due = rt.state.model_chip_tooltip_due_clock;
+    rt.update(|s, tx| {
+        crate::model_chip_tooltip_poll(s, due - 0.01, tx);
+    });
+    assert!(!rt.state.model_chip_tooltip_open, "shortcut tooltip stays closed before 600ms");
+    rt.update(|s, tx| {
+        crate::model_chip_tooltip_poll(s, due + 0.01, tx);
+    });
+    assert!(rt.state.model_chip_tooltip_open, "shortcut tooltip opens after 600ms");
+    rt.frame(0.016);
+
+    let tooltip = rt.presented("model-chip-shortcut-tooltip").expect("shortcut tooltip").0;
+    assert!(tooltip[3] >= 28.0 && tooltip[3] <= 32.0, "tooltip uses upstream compact single-line height");
+    assert!(tooltip[2] > 100.0, "tooltip fits Change model plus the shortcut capsule");
+    let chip = rt.presented("model-chip").expect("model chip").0;
+    assert!(tooltip[1] + tooltip[3] <= chip[1] - 4.0, "tooltip sits above the chip with upstream offset");
+    let center_delta = (tooltip[0] + tooltip[2] * 0.5 - (chip[0] + chip[2] * 0.5)).abs();
+    assert!(center_delta <= 2.0, "tooltip centers on the chip, delta {center_delta}");
+    assert!(rt.presented("model-chip-shortcut-kbd").is_some());
+
+    rt.pointer_move(8.0, 8.0);
+    rt.frame(0.016);
+    assert!(!rt.state.model_chip_tooltip_open, "pointer leave closes the shortcut tooltip");
+    assert_eq!(rt.state.model_chip_tooltip_due_clock, 0.0);
+}
+
+#[test]
+fn model_chip_keyboard_focus_opens_tooltip_and_enter_suppresses_it_while_picker_open() {
+    let state = model_chip_tooltip_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|_s, tx| tx.focus("model-chip", true));
+    rt.frame(0.016);
+    assert_eq!(rt.presented_focus_key(), Some("model-chip"));
+    assert!(rt.state.model_chip_tooltip_open, "keyboard focus opens immediately");
+    assert!(rt.presented("model-chip-shortcut-tooltip").is_some());
+
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert!(rt.state.picker_open, "Enter activates the model chip");
+    assert!(!rt.state.model_chip_tooltip_open, "opening the picker suppresses the shortcut tooltip");
+    assert_eq!(rt.presented_focus_key(), Some("model-chip"), "button activation keeps focus in place");
+
+    rt.update(|s, tx| {
+        crate::picker::close_picker(s);
+        tx.focus("prompt", true);
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.model_chip_tooltip_open, "focus leaving the chip keeps the tooltip closed");
+}
+
+#[test]
+fn model_chip_hover_does_not_schedule_tooltip_while_picker_is_open() {
+    let mut state = model_chip_tooltip_test_state();
+    state.picker_open = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let chip = rt.presented("model-chip").expect("model chip").0;
+    rt.pointer_move(chip[0] + chip[2] * 0.5, chip[1] + chip[3] * 0.5);
+    rt.frame(0.016);
+    assert_eq!(rt.state.model_chip_tooltip_due_clock, 0.0);
+    assert!(!rt.state.model_chip_tooltip_open);
+}

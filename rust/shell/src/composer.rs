@@ -568,6 +568,63 @@ pub fn effort_ladder_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> E
     )
 }
 
+pub(crate) fn model_picker_shortcut_label(s: &ShellState) -> String {
+    crate::keybindings::label_for_command(&s.keybindings, "modelPicker.toggle", &|_| true)
+        .or_else(|| {
+            crate::keybindings::label_for_command(&s.default_keybindings, "modelPicker.toggle", &|_| true)
+        })
+        .unwrap_or_else(|| crate::platform_shortcut_label("⇧⌘M", "Ctrl+Shift+M").to_string())
+}
+
+/// Base UI tooltip attached to the model chip: picker chrome, top-centered,
+/// “Change model” plus the active shortcut capsule.
+pub fn model_chip_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+    if !s.model_chip_tooltip_open || s.picker_open {
+        return el().key("model-chip-shortcut-tooltip-none");
+    }
+    let shortcut = model_picker_shortcut_label(s);
+    if shortcut.is_empty() {
+        return el().key("model-chip-shortcut-tooltip-none");
+    }
+    let shortcut_fill = t.foreground.alpha(if s.ui_dark_theme() { 0.12 } else { 0.05 });
+    let panel = el().key("model-chip-shortcut-tooltip")
+        .px(8.0)
+        .py(4.0)
+        .child(
+            row().key("model-chip-shortcut-tooltip-content")
+                .gap(8.0)
+                .px(4.0)
+                .py(2.0)
+                .items_center()
+                .child(
+                    text("Change model".to_string())
+                        .font(type_::UI_SM)
+                        .color(t.foreground),
+                )
+                .child(
+                    el().key("model-chip-shortcut-kbd")
+                        .label(shortcut.clone())
+                        .h(16.0)
+                        .px(8.0)
+                        .radius(9999.0)
+                        .center()
+                        .fill(shortcut_fill)
+                        .child(
+                            text(shortcut)
+                                .font(rune::TextStyle::new(10.0, 500.0).lh(13.75))
+                                .color(t.muted_foreground),
+                        ),
+                ),
+        );
+    rune_kit::popover::anchored(
+        k,
+        rune_kit::popover::raised(k, panel, 14.0),
+        "model-chip",
+        rune_kit::Placement::Top,
+        6.0,
+    )
+}
+
 /// Native-title equivalent for a refused/paused fast badge. Upstream relies on the
 /// browser's `title` chrome; Rune uses a small popup anchored above the badge.
 pub fn fast_badge_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
@@ -799,9 +856,50 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .child(label_wrap);
 
     crate::motion::interactive_button(content, t.chip_fill)
+        .focusable(true)
+        .focus_on_press()
+        .press_on_return()
+        .focus_ring(2.0, 0.0, t.accent_orange)
+        .on_focus_change(|s: &mut ShellState, focused: bool, tx: &mut rune::Tx| {
+            s.model_chip_focused = focused;
+            if focused {
+                s.model_chip_tooltip_due_clock = 0.0;
+                s.model_chip_tooltip_open = tx.focus_visible() && !s.picker_open;
+            } else {
+                s.model_chip_tooltip_due_clock = 0.0;
+                s.model_chip_tooltip_open = false;
+            }
+        })
+        .on_pointer_move_local(|s: &mut ShellState, point: rune::PointerEvent, tx: &mut rune::Tx| {
+            if s.picker_open || s.model_chip_tooltip_open {
+                return;
+            }
+            let last = s.model_chip_hover_point;
+            let dx = point.x - last[0];
+            let dy = point.y - last[1];
+            let moved = !last[0].is_finite() || dx * dx + dy * dy >= 2.0;
+            if moved {
+                // Base UI uses restMs for this tooltip: movement re-arms the 600ms
+                // rest timer; sub-pixel jitter below movementX/Y² < 2 does not.
+                s.model_chip_hover_point = [point.x, point.y];
+                s.model_chip_tooltip_due_clock = tx.clock() + 0.6;
+                tx.wake_after(std::time::Duration::from_millis(600));
+            }
+        })
+        .on_hover_change(|s: &mut ShellState, inside: bool, _tx: &mut rune::Tx| {
+            if !inside {
+                s.model_chip_hover_point = [f32::NAN, f32::NAN];
+                s.model_chip_tooltip_due_clock = 0.0;
+                if !s.model_chip_focused {
+                    s.model_chip_tooltip_open = false;
+                }
+            }
+        })
         .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
             s.fast_badge_hover_due_clock = 0.0;
             s.fast_badge_tooltip_open = false;
+            s.model_chip_tooltip_due_clock = 0.0;
+            s.model_chip_tooltip_open = false;
             if s.picker_open {
                 crate::picker::close_picker(s);
             } else {
