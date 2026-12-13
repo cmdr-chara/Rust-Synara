@@ -5483,3 +5483,67 @@ fn effort_ladder_wheel_opens_immediately_and_clears_preview() {
     assert!(rt.state.effort_bars_ladder_open, "wheel stepping opens the ladder without the hover delay");
     assert_eq!(rt.state.effort_bars_preview_index, None);
 }
+
+#[test]
+fn effort_display_radio_group_uses_roving_focus_and_wrapping_arrows() {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "settings".into();
+    state.settings_section = "chats".into();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 1200.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("effort-display-both").is_some());
+    assert!(rt.presented("effort-display-bars").is_some());
+    assert!(rt.presented("effort-display-name").is_some());
+
+    rt.update(|_s, tx| tx.focus("effort-display-both", true));
+    rt.frame(0.016);
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-both"));
+
+    rt.key(rune::KeyEvent { key: rune::Key::Right, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-bars"), Some(&true));
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&false));
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-bars"), "arrow selection moves focus");
+
+    rt.key(rune::KeyEvent { key: rune::Key::Left, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&true));
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-both"));
+
+    rt.key(rune::KeyEvent { key: rune::Key::Left, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-bars"), Some(&false));
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&true));
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-name"), "left from the first option wraps to the last");
+
+    rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-bars"), Some(&true));
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&true));
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-both"), "down from the last option wraps to the first");
+
+    rt.update(|_s, tx| tx.focus("effort-display-bars", false));
+    rt.frame(0.016);
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-bars"), "inactive radios remain programmatically focusable");
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&false), "Enter activates the focused radio");
+    assert_eq!(rt.presented_focus_key(), Some("effort-display-bars"), "button activation keeps focus in place");
+
+    rt.key(rune::KeyEvent { key: rune::Key::Left, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    rt.update(|_s, tx| tx.focus("effort-display-name", false));
+    rt.frame(0.016);
+    rt.key(rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-bars"), Some(&false), "Space activates the focused radio");
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&true));
+
+    rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-bars"), Some(&true));
+    assert_eq!(rt.state.settings_toggles.get("chats-effort-label"), Some(&true));
+}

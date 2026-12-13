@@ -11395,6 +11395,11 @@ fn set_effort_display_row(k: &Kit, toggles: &std::collections::HashMap<String, b
                 .role("radio")
                 .label(option.to_string())
                 .checked(active)
+                .focusable(true)
+                .focus_on_press()
+                .press_on_return()
+                .tab_index(if active { 0 } else { -1 })
+                .focus_ring(2.0, if active { 1.0 } else { 0.0 }, k.c.border_focus)
                 .h(28.0)
                 .px(10.0)
                 .radius(8.0)
@@ -11406,6 +11411,24 @@ fn set_effort_display_row(k: &Kit, toggles: &std::collections::HashMap<String, b
                         .font(type_::LABEL)
                         .color(if active { k.c.text_base } else { k.c.text_muted }),
                 )
+                .on_key(move |s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    let delta = match ev.key {
+                        rune::Key::Right | rune::Key::Down => 1isize,
+                        rune::Key::Left | rune::Key::Up => -1isize,
+                        _ => return false,
+                    };
+                    const OPTION_KEYS: [&str; 3] = [
+                        "effort-display-both",
+                        "effort-display-bars",
+                        "effort-display-name",
+                    ];
+                    let next = (index as isize + delta).rem_euclid(OPTION_KEYS.len() as isize) as usize;
+                    if next != index {
+                        set_effort_display_mode(s, next);
+                    }
+                    tx.focus(OPTION_KEYS[next], true);
+                    true
+                })
                 .on_press(move |s: &mut ShellState| set_effort_display_mode(s, index)),
         );
     }
