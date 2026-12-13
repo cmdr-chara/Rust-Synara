@@ -1857,6 +1857,38 @@ fn new_chat_default_settings_persist_upstream_keys_without_clobbering() {
 }
 
 #[test]
+fn model_selection_options_use_provider_transport_keys() {
+    assert_eq!(
+        crate::commands::model_selection_options("codex", 2, false),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("codex", 4, true),
+        Some(json!({"reasoningEffort":"xhigh","fastMode":true}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("claudeAgent", 4, true),
+        Some(json!({"effort":"max","fastMode":true}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("pi", 0, true),
+        Some(json!({"thinkingLevel":"minimal"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("grok", 0, false),
+        Some(json!({"reasoningEffort":"none"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("opencode", 4, true),
+        None
+    );
+    assert_eq!(
+        crate::commands::model_selection_options("commandcode", 1, true),
+        Some(json!({"reasoningEffort":"low"}))
+    );
+}
+
+#[test]
 fn sticky_model_selection_settings_persist_upstream_keys_without_clobbering() {
     let mut object = serde_json::Map::new();
     object.insert("uiDensity".into(), json!("compact"));

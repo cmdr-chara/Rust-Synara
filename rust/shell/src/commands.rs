@@ -2027,6 +2027,42 @@ pub(crate) fn locked_disabled_thread_model_selection(s: &ShellState) -> Option<V
     locked_disabled_thread_model_selection_for(s, s.selected_thread.as_deref()?)
 }
 
+/// Map the current Rune effort ladder onto the provider-specific transport
+/// key. The picker does not expose per-model runtime capabilities yet, so the
+/// two ends are coerced onto the closest broadly supported ladder entries;
+/// provider-aware dynamic options replace this approximation in a later port.
+pub(crate) fn model_selection_options(
+    provider: &str,
+    effort: usize,
+    fast_mode: bool,
+) -> Option<Value> {
+    let mut options = serde_json::Map::new();
+    if effort != 2 {
+        let index = effort.min(4);
+        let value = match provider {
+            "codex" | "cursor" | "commandcode" | "antigravity" | "droid" | "devin" => {
+                ["low", "low", "medium", "high", "xhigh"][index]
+            }
+            "claudeAgent" => ["low", "low", "medium", "high", "max"][index],
+            "grok" => ["none", "low", "medium", "high", "xhigh"][index],
+            "pi" | "omp" => ["minimal", "low", "medium", "high", "max"][index],
+            _ => "",
+        };
+        if !value.is_empty() {
+            let key = match provider {
+                "claudeAgent" => "effort",
+                "pi" | "omp" => "thinkingLevel",
+                _ => "reasoningEffort",
+            };
+            options.insert(key.to_string(), json!(value));
+        }
+    }
+    if fast_mode && matches!(provider, "codex" | "claudeAgent" | "cursor" | "devin") {
+        options.insert("fastMode".to_string(), json!(true));
+    }
+    (!options.is_empty()).then_some(Value::Object(options))
+}
+
 fn model_selection_provider_enabled(handle: &AppHandle<ShellState>, selection: &Value) -> bool {
     let provider = selection
         .get("provider")
@@ -2064,9 +2100,20 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                     s.model_name = name;
                 }
                 let instance_id = crate::model_selection_instance_id_for_model(s, &provider, &slug);
-                json!({"provider": provider.clone(), "instanceId": instance_id, "model": slug})
+                let mut selection =
+                    json!({"provider": provider.clone(), "instanceId": instance_id, "model": slug});
+                if let Some(options) = model_selection_options(&provider, s.effort, s.fast_mode) {
+                    selection["options"] = options;
+                }
+                selection
             }
-            _ if s.models.is_empty() => json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
+            _ if s.models.is_empty() => {
+                let mut selection = json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"});
+                if let Some(options) = model_selection_options("commandcode", s.effort, s.fast_mode) {
+                    selection["options"] = options;
+                }
+                selection
+            }
             _ => json!({"provider": "", "model": ""}),
         };
         let _ = tx.send(v);
