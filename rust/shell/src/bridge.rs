@@ -205,9 +205,16 @@ pub(crate) fn append_custom_model_options(
     options: &mut Vec<crate::state::ModelOption>,
     instances: &mut std::collections::BTreeMap<(String, String), Vec<String>>,
     instance_order: &mut std::collections::BTreeMap<(String, String, String), usize>,
+    scoped_dynamic_id_counts: &std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeMap<String, usize>,
+    >,
     custom_rows: Vec<(String, String, Vec<String>)>,
 ) {
     for (instance_id, provider, models) in custom_rows {
+        let scoped_counts = matches!(provider.as_str(), "omp" | "pi" | "opencode")
+            .then(|| scoped_dynamic_id_counts.get(&(instance_id.clone(), provider.clone())))
+            .flatten();
         let mut next_index = instance_order
             .iter()
             .filter(|((row_instance, row_provider, _), _)| {
@@ -217,6 +224,14 @@ pub(crate) fn append_custom_model_options(
             .max()
             .unwrap_or(0);
         for slug in models {
+            let normalized_custom_slug =
+                crate::model_metadata::normalize_model_slug(&slug, &provider);
+            if scoped_counts.is_some_and(|counts| {
+                !normalized_custom_slug.contains('/')
+                    && counts.get(&normalized_custom_slug).copied() == Some(1)
+            }) {
+                continue;
+            }
             let key = (provider.clone(), slug.clone());
             let instance_list = instances.entry(key.clone()).or_default();
             if !instance_list.contains(&instance_id) {
@@ -284,22 +299,32 @@ fn static_model_name(provider: &str, slug: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
+pub(crate) struct MergedModelCatalog {
+    pub(crate) options: Vec<crate::state::ModelOption>,
+    pub(crate) instances: std::collections::BTreeMap<(String, String), Vec<String>>,
+    pub(crate) failed_providers: Vec<String>,
+    pub(crate) attempted: usize,
+    pub(crate) failed_attempts: usize,
+    pub(crate) instance_order: std::collections::BTreeMap<(String, String, String), usize>,
+    pub(crate) scoped_dynamic_id_counts: std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeMap<String, usize>,
+    >,
+}
+
 pub(crate) fn merge_model_catalog_results(
     results: Vec<(ModelCatalogTarget, Option<serde_json::Value>)>,
-) -> (
-    Vec<crate::state::ModelOption>,
-    std::collections::BTreeMap<(String, String), Vec<String>>,
-    Vec<String>,
-    usize,
-    usize,
-    std::collections::BTreeMap<(String, String, String), usize>,
-) {
+) -> MergedModelCatalog {
     let mut options = Vec::new();
     let mut option_keys = std::collections::HashSet::new();
     let mut instances: std::collections::BTreeMap<(String, String), Vec<String>> =
         std::collections::BTreeMap::new();
     let mut instance_order: std::collections::BTreeMap<(String, String, String), usize> =
         std::collections::BTreeMap::new();
+    let mut scoped_dynamic_id_counts: std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeMap<String, usize>,
+    > = std::collections::BTreeMap::new();
     let mut attempted_providers = std::collections::BTreeSet::new();
     let mut successful_providers = std::collections::BTreeSet::new();
     let attempted = results.len();
@@ -364,6 +389,15 @@ pub(crate) fn merge_model_catalog_results(
             });
         }
 
+        if matches!(provider.as_str(), "omp" | "pi" | "opencode") {
+            let mut counts = std::collections::BTreeMap::new();
+            for row in &instance_rows {
+                let id_part = row.slug.rsplit('/').next().unwrap_or(row.slug.as_str());
+                *counts.entry(id_part.to_string()).or_insert(0usize) += 1;
+            }
+            scoped_dynamic_id_counts.insert((instance_id.clone(), provider.clone()), counts);
+        }
+
         // Upstream starts from the static catalog. A successful authoritative
         // catalog replaces those rows (Codex owns even a successful empty list),
         // while failed or unavailable discovery keeps the built-ins selectable.
@@ -416,14 +450,15 @@ pub(crate) fn merge_model_catalog_results(
         .difference(&successful_providers)
         .cloned()
         .collect();
-    (
+    MergedModelCatalog {
         options,
         instances,
         failed_providers,
         attempted,
         failed_attempts,
         instance_order,
-    )
+        scoped_dynamic_id_counts,
+    }
 }
 
 /// Refresh the picker model catalog. Disabled providers are not probed at all,
@@ -488,9 +523,20 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
             })
             .collect::<Vec<_>>()
     });
-    let (mut options, mut instances, failed, attempted, failed_attempts, mut instance_order) =
-        merge_model_catalog_results(results);
-    append_custom_model_options(&mut options, &mut instances, &mut instance_order, custom_rows);
+    let merged = merge_model_catalog_results(results);
+    let mut options = merged.options;
+    let mut instances = merged.instances;
+    let failed = merged.failed_providers;
+    let attempted = merged.attempted;
+    let failed_attempts = merged.failed_attempts;
+    let mut instance_order = merged.instance_order;
+    append_custom_model_options(
+        &mut options,
+        &mut instances,
+        &mut instance_order,
+        &merged.scoped_dynamic_id_counts,
+        custom_rows,
+    );
     let replace_catalog = attempted == 0 || !options.is_empty() || failed_attempts < attempted;
     handle.update(move |s, _tx| {
         // upstream never toasts about unavailable CLIs: the state is visible on

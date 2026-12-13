@@ -2357,8 +2357,14 @@ fn model_catalog_targets_cover_enabled_user_provider_instances() {
 
 #[test]
 fn model_catalog_merge_dedupes_models_but_keeps_instance_availability() {
-    let (options, instances, failed, attempted, failed_attempts, _) =
-        crate::bridge::merge_model_catalog_results(vec![
+    let crate::bridge::MergedModelCatalog {
+        options,
+        instances,
+        failed_providers: failed,
+        attempted,
+        failed_attempts,
+        ..
+    } = crate::bridge::merge_model_catalog_results(vec![
             (
                 ("codex".to_string(), "codex".to_string()),
                 Some(json!({"models":[
@@ -2419,7 +2425,9 @@ fn static_model_fallback_respects_authoritative_dynamic_catalogs() {
         "droid",
         "deepseek-v4-flash-0731"
     ));
-    let (options, instances, _, _, _, _) = crate::bridge::merge_model_catalog_results(vec![
+    let crate::bridge::MergedModelCatalog {
+        options, instances, ..
+    } = crate::bridge::merge_model_catalog_results(vec![
         (
             ("codex".to_string(), "codex".to_string()),
             Some(json!({"models":[], "source":"app-server", "cached":false})),
@@ -2459,7 +2467,12 @@ fn static_model_fallback_respects_authoritative_dynamic_catalogs() {
 
 #[test]
 fn picker_rows_follow_instance_specific_catalog_order() {
-    let (options, instances, _, _, _, instance_order) = crate::bridge::merge_model_catalog_results(
+    let crate::bridge::MergedModelCatalog {
+        options,
+        instances,
+        instance_order,
+        ..
+    } = crate::bridge::merge_model_catalog_results(
         vec![
             (("codex".to_string(), "codex".to_string()), None),
             (
@@ -2574,10 +2587,12 @@ fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
         vec!["codex".to_string()],
     );
     let mut instance_order = std::collections::BTreeMap::new();
+    let scoped_dynamic_id_counts = std::collections::BTreeMap::new();
     crate::bridge::append_custom_model_options(
         &mut options,
         &mut instances,
         &mut instance_order,
+        &scoped_dynamic_id_counts,
         vec![
             ("codex".to_string(), "codex".to_string(), vec!["shared-codex".to_string()]),
             ("codex_work".to_string(), "codex".to_string(), vec!["shared-codex".to_string(), "work-only".to_string()]),
@@ -2593,6 +2608,57 @@ fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
         instances[&("codex".to_string(), "work-only".to_string())],
         vec!["codex_work".to_string()]
     );
+}
+
+
+#[test]
+fn scoped_custom_models_dedupe_only_unambiguous_dynamic_ids() {
+    let unambiguous = crate::bridge::merge_model_catalog_results(vec![(
+        ("opencode".to_string(), "opencode".to_string()),
+        Some(json!({"models":[{"slug":"openai/gpt-5","name":"OpenAI GPT-5"}]})),
+    )]);
+    let mut options = unambiguous.options;
+    let mut instances = unambiguous.instances;
+    let mut instance_order = unambiguous.instance_order;
+    crate::bridge::append_custom_model_options(
+        &mut options,
+        &mut instances,
+        &mut instance_order,
+        &unambiguous.scoped_dynamic_id_counts,
+        vec![(
+            "opencode".to_string(),
+            "opencode".to_string(),
+            vec!["gpt-5".to_string(), "custom-alone".to_string()],
+        )],
+    );
+    assert!(!instances.contains_key(&("opencode".to_string(), "gpt-5".to_string())));
+    assert!(instances.contains_key(&(
+        "opencode".to_string(),
+        "custom-alone".to_string()
+    )));
+
+    let ambiguous = crate::bridge::merge_model_catalog_results(vec![(
+        ("opencode".to_string(), "opencode".to_string()),
+        Some(json!({"models":[
+            {"slug":"openai/gpt-5","name":"OpenAI GPT-5"},
+            {"slug":"azure/gpt-5","name":"Azure GPT-5"}
+        ]})),
+    )]);
+    let mut options = ambiguous.options;
+    let mut instances = ambiguous.instances;
+    let mut instance_order = ambiguous.instance_order;
+    crate::bridge::append_custom_model_options(
+        &mut options,
+        &mut instances,
+        &mut instance_order,
+        &ambiguous.scoped_dynamic_id_counts,
+        vec![(
+            "opencode".to_string(),
+            "opencode".to_string(),
+            vec!["gpt-5".to_string()],
+        )],
+    );
+    assert!(instances.contains_key(&("opencode".to_string(), "gpt-5".to_string())));
 }
 
 #[test]
