@@ -85,7 +85,7 @@ pub fn prepare_open(s: &mut ShellState) {
     s.picker_search = rune::TextEdit::default();
 }
 
-pub fn visible_models(s: &ShellState) -> Vec<(String, String)> {
+pub fn visible_models(s: &ShellState) -> Vec<(String, String, String)> {
     let query = s.picker_search.text.trim().to_lowercase();
     let mut out = Vec::new();
     for m in &s.models {
@@ -110,7 +110,11 @@ pub fn visible_models(s: &ShellState) -> Vec<(String, String)> {
         } else {
             m.name.clone()
         };
-        out.push((m.slug.clone(), crate::composer::display_name(&raw)));
+        out.push((
+            m.provider.clone(),
+            m.slug.clone(),
+            crate::composer::display_name(&raw),
+        ));
     }
     out
 }
@@ -374,12 +378,11 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         );
         rows = rows.child(
             crate::motion::interactive_row(r, t.button_secondary_hover).on_press({
+                let provider = m.provider.clone();
                 let slug3 = slug.clone();
                 let display = name.clone();
                 move |s: &mut ShellState| {
-                    s.model_explicit = true;
-                    s.model_slug = slug3.clone();
-                    s.model_name = display.clone();
+                    crate::commit_model_selection(s, &provider, &slug3, &display);
                     s.picker_open = false;
                 }
             }),

@@ -679,16 +679,16 @@ fn prop_picker_tabs_and_visible_models_invariants() {
 
     s.picker_tab = "starred".into();
     let vis_starred = crate::picker::visible_models(&s);
-    assert_eq!(vis_starred, vec![("claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]);
+    assert_eq!(vis_starred, vec![("claude".into(), "claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]);
 
     s.picker_tab = "codex".into();
     let vis_codex = crate::picker::visible_models(&s);
     assert_eq!(vis_codex.len(), 2);
-    assert_eq!(vis_codex[0].1, "GPT-5.3 Codex");
+    assert_eq!(vis_codex[0].2, "GPT-5.3 Codex");
 
     s.picker_search = rune::TextEdit::new("mini");
     let vis_filtered = crate::picker::visible_models(&s);
-    assert_eq!(vis_filtered, vec![("codex/gpt-5.3-mini".into(), "GPT-5.3 Mini".into())]);
+    assert_eq!(vis_filtered, vec![("codex".into(), "codex/gpt-5.3-mini".into(), "GPT-5.3 Mini".into())]);
 }
 
 #[test]
@@ -724,7 +724,7 @@ fn picker_hides_disabled_provider_tabs_and_starred_models() {
     s.picker_tab = "starred".into();
     assert_eq!(
         crate::picker::visible_models(&s),
-        vec![("claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]
+        vec![("claudeAgent".into(), "claude/sonnet-4.6".into(), "Claude Sonnet 4.6".into())]
     );
 
     s.picker_search = rune::TextEdit::new("stale query");
@@ -1834,6 +1834,174 @@ fn new_chat_default_settings_persist_upstream_keys_without_clobbering() {
     assert_eq!(object.get("defaultProvider").and_then(serde_json::Value::as_str), Some("codex"));
     assert_eq!(object.get("defaultProviderInstanceId").and_then(serde_json::Value::as_str), Some(""));
     assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+}
+
+#[test]
+fn sticky_model_selection_settings_persist_upstream_keys_without_clobbering() {
+    let mut object = serde_json::Map::new();
+    object.insert("uiDensity".into(), json!("compact"));
+    let mut selections = std::collections::BTreeMap::new();
+    selections.insert(
+        "codex_work".to_string(),
+        crate::state::StickyModelSelection {
+            provider: "codex".into(),
+            instance_id: "codex_work".into(),
+            slug: "gpt-5.3-codex".into(),
+        },
+    );
+    crate::insert_sticky_model_selections_into_object(&mut object, &selections, "codex_work");
+    assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+    assert_eq!(object.get("stickyActiveProvider").and_then(serde_json::Value::as_str), Some("codex_work"));
+    let persisted = object
+        .get("stickyModelSelectionByProvider")
+        .and_then(serde_json::Value::as_object)
+        .expect("sticky map persisted");
+    assert_eq!(
+        persisted["codex_work"],
+        json!({"provider":"codex","instanceId":"codex_work","model":"gpt-5.3-codex"})
+    );
+
+    let (loaded, active) = crate::read_sticky_model_selections_from_object(&object);
+    assert_eq!(active, "codex_work");
+    assert_eq!(loaded["codex_work"].slug, "gpt-5.3-codex");
+
+    let mut legacy = serde_json::Map::new();
+    legacy.insert(
+        "stickyModelSelectionByProvider".into(),
+        json!({
+            "antigravity": {"provider":"gemini","model":"gemini-3-pro"},
+            "wrong_key": {"provider":"codex","instanceId":"codex_work","model":"gpt"}
+        }),
+    );
+    let (loaded, _) = crate::read_sticky_model_selections_from_object(&legacy);
+    assert_eq!(loaded["antigravity"].provider, "antigravity");
+    assert!(!loaded.contains_key("wrong_key"));
+
+    crate::insert_sticky_model_selections_into_object(&mut object, &std::collections::BTreeMap::new(), "");
+    assert!(!object.contains_key("stickyModelSelectionByProvider"));
+    assert!(!object.contains_key("stickyActiveProvider"));
+    assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
+}
+
+#[test]
+fn sticky_model_selection_drives_new_chat_instance_and_availability() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.default_provider = "codex".into();
+    s.codex_selected_account_id = "work".into();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![
+        crate::state::ModelOption { provider: "codex".into(), slug: "gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into() },
+        crate::state::ModelOption { provider: "claudeAgent".into(), slug: "claude-sonnet".into(), name: "Claude Sonnet".into() },
+    ];
+    s.sticky_model_selections.insert(
+        "codex_work".into(),
+        crate::state::StickyModelSelection {
+            provider: "codex".into(),
+            instance_id: "codex_work".into(),
+            slug: "gpt-5.3-codex".into(),
+        },
+    );
+    s.sticky_active_instance_id = "codex_work".into();
+
+    assert!(crate::apply_sticky_model_selection(&mut s));
+    assert!(s.model_explicit);
+    assert_eq!(s.model_slug, "gpt-5.3-codex");
+    assert_eq!(s.model_name, "GPT-5.3 Codex");
+    assert_eq!(
+        crate::model_selection_instance_id_for_model(&s, "codex", "gpt-5.3-codex"),
+        "codex_work"
+    );
+
+    s.disabled_providers = vec!["codex".into()];
+    assert!(crate::sticky_model_selection_for_new_chat(&s).is_none());
+    assert!(!crate::apply_sticky_model_selection(&mut s));
+    assert!(!s.model_explicit);
+    s.disabled_providers.clear();
+    s.selected_thread = Some("thread".into());
+    assert!(crate::sticky_model_selection_for_new_chat(&s).is_none());
+    s.model_explicit = true;
+    assert!(!crate::apply_sticky_model_selection(&mut s));
+    assert!(s.model_explicit);
+}
+
+#[test]
+fn new_chat_landing_seeds_sticky_model_selection() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.sticky_model_selections.insert(
+        "codex_work".into(),
+        crate::state::StickyModelSelection {
+            provider: "codex".into(),
+            instance_id: "codex_work".into(),
+            slug: "gpt-5.3-codex".into(),
+        },
+    );
+    s.sticky_active_instance_id = "codex_work".into();
+    s.selected_thread = Some("thread".into());
+    s.messages.push(crate::state::MessageRow {
+        role: "user".into(),
+        body: "existing".into(),
+        created_at: String::new(),
+    });
+
+    crate::open_new_chat_landing(&mut s);
+
+    assert_eq!(s.selected_thread, None);
+    assert!(s.messages.is_empty());
+    assert!(s.model_explicit);
+    assert_eq!(s.model_slug, "gpt-5.3-codex");
+    assert_eq!(s.model_name, "GPT-5.3 Codex");
+}
+
+#[test]
+fn commit_model_selection_tracks_provider_instance_keys() {
+    let settings = json!({
+        "providers": {
+            "codex": {
+                "accounts": [{"id":"work","label":"Work"}],
+                "selectedAccountId": "work"
+            }
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.default_provider = "codex".into();
+    s.codex_selected_account_id = "work".into();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+
+    crate::commit_model_selection(&mut s, "codex", "gpt-5.3-codex", "GPT-5.3 Codex");
+    assert_eq!(s.sticky_active_instance_id, "codex_work");
+    assert_eq!(s.sticky_model_selections["codex_work"].slug, "gpt-5.3-codex");
+
+    s.codex_selected_account_id = "default".into();
+    crate::commit_model_selection(&mut s, "codex", "gpt-5.3-mini", "GPT-5.3 Mini");
+    assert_eq!(s.sticky_active_instance_id, "codex_work");
+    assert_eq!(s.sticky_model_selections["codex_work"].slug, "gpt-5.3-mini");
+
+    crate::commit_model_selection(&mut s, "claudeAgent", "claude-sonnet", "Claude Sonnet");
+    assert_eq!(s.sticky_active_instance_id, "claudeAgent");
+    assert_eq!(s.sticky_model_selections["claudeAgent"].provider, "claudeAgent");
+    assert_eq!(s.model_slug, "claude-sonnet");
 }
 
 #[test]

@@ -59,6 +59,9 @@ pub(crate) fn apply_server_provider_settings(
         s.disabled_providers = disabled;
         s.provider_account_options = account_options;
         s.codex_selected_account_id = codex_selected_account_id;
+        if s.selected_thread.is_none() && !crate::apply_sticky_model_selection(s) {
+            crate::apply_default_or_available_model_selection(s);
+        }
     });
     changed
 }
@@ -117,37 +120,10 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
         if replace_catalog {
             s.models = options;
         }
-        let adaptive_default = (!s.model_explicit)
-            .then(|| {
-                s.models
-                    .iter()
-                    .filter(|m| crate::provider_enabled(s, &m.provider))
-                    .find(|m| m.provider == s.default_provider)
-                    .map(|model| (model.slug.clone(), model.name.clone()))
-            })
-            .flatten();
-        if let Some((slug, name)) = adaptive_default {
-            if s.model_slug != slug {
-                s.model_slug = slug;
-                s.model_name = name;
-            }
-        } else {
-            let current_valid = s
-                .models
-                .iter()
-                .any(|m| m.slug == s.model_slug && crate::provider_enabled(s, &m.provider));
-            if !current_valid {
-                let selected = s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.slug == "deepseek/deepseek-v4.1-flash")
-                    .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode" && m.slug.contains("flash")))
-                    .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).find(|m| m.provider == "commandcode"))
-                    .or_else(|| s.models.iter().filter(|m| crate::provider_enabled(s, &m.provider)).next())
-                    .map(|first| (first.slug.clone(), first.name.clone()));
-                if let Some((slug, name)) = selected {
-                    s.model_slug = slug;
-                    s.model_name = name;
-                }
-            }
+        if crate::apply_sticky_model_selection(s) {
+            return;
         }
+        crate::apply_default_or_available_model_selection(s);
     });
 }
 

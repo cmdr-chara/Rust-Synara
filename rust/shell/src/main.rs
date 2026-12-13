@@ -290,6 +290,9 @@ fn apply_startup_appearance(s: &mut ShellState) {
     let (default_provider, default_provider_instance_id) = load_new_chat_default();
     s.default_provider = default_provider;
     s.default_provider_instance_id = default_provider_instance_id;
+    let (sticky_model_selections, sticky_active_instance_id) = load_sticky_model_selections();
+    s.sticky_model_selections = sticky_model_selections;
+    s.sticky_active_instance_id = sticky_active_instance_id;
 }
 
 fn startup_theme_mode() -> String {
@@ -904,6 +907,150 @@ pub(crate) fn model_selection_instance_id_for_provider(s: &ShellState, provider:
     }
 }
 
+pub(crate) fn sticky_model_selection_for_new_chat(
+    s: &ShellState,
+) -> Option<state::StickyModelSelection> {
+    if s.selected_thread.is_some() {
+        return None;
+    }
+    let selection = s
+        .sticky_model_selections
+        .get(s.sticky_active_instance_id.trim())?
+        .clone();
+    if !USER_PROVIDER_KINDS.contains(&selection.provider.as_str())
+        || !provider_enabled(s, &selection.provider)
+    {
+        return None;
+    }
+    if !s.provider_account_options.iter().any(|account| {
+        account.instance_id == selection.instance_id
+            && account.provider == selection.provider
+            && account.enabled
+    }) {
+        return None;
+    }
+    Some(selection)
+}
+
+pub(crate) fn apply_sticky_model_selection(s: &mut ShellState) -> bool {
+    let Some(selection) = sticky_model_selection_for_new_chat(s) else {
+        if s.selected_thread.is_none() && !s.sticky_active_instance_id.trim().is_empty() {
+            s.model_explicit = false;
+        }
+        return false;
+    };
+    let name = s
+        .models
+        .iter()
+        .find(|model| model.provider == selection.provider && model.slug == selection.slug)
+        .map(|model| model.name.clone())
+        .unwrap_or_else(|| crate::composer::display_name(&selection.slug));
+    s.model_slug = selection.slug;
+    s.model_name = name;
+    s.model_explicit = true;
+    true
+}
+
+pub(crate) fn apply_default_or_available_model_selection(s: &mut ShellState) {
+    let adaptive_default = (!s.model_explicit)
+        .then(|| {
+            s.models
+                .iter()
+                .filter(|model| provider_enabled(s, &model.provider))
+                .find(|model| model.provider == s.default_provider)
+                .map(|model| (model.slug.clone(), model.name.clone()))
+        })
+        .flatten();
+    if let Some((slug, name)) = adaptive_default {
+        if s.model_slug != slug {
+            s.model_slug = slug;
+            s.model_name = name;
+        }
+        return;
+    }
+    let current_valid = s
+        .models
+        .iter()
+        .any(|model| model.slug == s.model_slug && provider_enabled(s, &model.provider));
+    if current_valid {
+        return;
+    }
+    let selected = s
+        .models
+        .iter()
+        .filter(|model| provider_enabled(s, &model.provider))
+        .find(|model| model.slug == "deepseek/deepseek-v4.1-flash")
+        .or_else(|| {
+            s.models
+                .iter()
+                .filter(|model| provider_enabled(s, &model.provider))
+                .find(|model| model.provider == "commandcode" && model.slug.contains("flash"))
+        })
+        .or_else(|| {
+            s.models
+                .iter()
+                .filter(|model| provider_enabled(s, &model.provider))
+                .find(|model| model.provider == "commandcode")
+        })
+        .or_else(|| {
+            s.models
+                .iter()
+                .filter(|model| provider_enabled(s, &model.provider))
+                .next()
+        })
+        .map(|first| (first.slug.clone(), first.name.clone()));
+    if let Some((slug, name)) = selected {
+        s.model_slug = slug;
+        s.model_name = name;
+    }
+}
+
+pub(crate) fn model_selection_instance_id_for_model(
+    s: &ShellState,
+    provider: &str,
+    slug: &str,
+) -> String {
+    if let Some(selection) = sticky_model_selection_for_new_chat(s) {
+        if selection.provider == provider && selection.slug == slug {
+            return selection.instance_id;
+        }
+    }
+    model_selection_instance_id_for_provider(s, provider)
+}
+
+pub(crate) fn commit_model_selection(
+    s: &mut ShellState,
+    provider: &str,
+    slug: &str,
+    display_name: &str,
+) {
+    s.model_explicit = true;
+    s.model_slug = slug.to_string();
+    s.model_name = display_name.to_string();
+    if !USER_PROVIDER_KINDS.contains(&provider) || slug.trim().is_empty() {
+        return;
+    }
+    let instance_id = sticky_model_selection_for_new_chat(s)
+        .filter(|selection| selection.provider == provider)
+        .map(|selection| selection.instance_id)
+        .unwrap_or_else(|| model_selection_instance_id_for_provider(s, provider));
+    let key = instance_id.clone();
+    s.sticky_model_selections.insert(
+        key.clone(),
+        state::StickyModelSelection {
+            provider: provider.to_string(),
+            instance_id,
+            slug: slug.to_string(),
+        },
+    );
+    s.sticky_active_instance_id = key;
+    // Unit/headless tests share the developer home; the object serialization
+    // tests cover persistence and the packaged app writes through this path.
+    if !cfg!(test) {
+        save_sticky_model_selections(s);
+    }
+}
+
 fn set_default_new_chat_account(s: &mut ShellState, provider: &str, instance_id: &str) {
     s.default_provider = provider.to_string();
     s.default_provider_instance_id = instance_id.to_string();
@@ -1290,6 +1437,8 @@ mod state {
         pub prompt: TextEdit,
         pub model_name: String,
         pub model_slug: String,
+        pub sticky_model_selections: std::collections::BTreeMap<String, StickyModelSelection>,
+        pub sticky_active_instance_id: String,
         pub effort: usize,
         pub picker_open: bool,
         pub picker_search: TextEdit,
@@ -1433,6 +1582,13 @@ mod state {
         pub label: String,
         pub enabled: bool,
         pub is_default: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct StickyModelSelection {
+        pub provider: String,
+        pub instance_id: String,
+        pub slug: String,
     }
 
     pub struct ProviderRow {
@@ -1868,6 +2024,8 @@ mod state {
                 models: Vec::new(),
                 starred: Vec::new(),
                 model_slug: String::new(),
+                sticky_model_selections: std::collections::BTreeMap::new(),
+                sticky_active_instance_id: String::new(),
                 picker_tab: "starred".to_string(),
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
@@ -3055,6 +3213,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                                 s.surface = "chat".into();
                                 s.selected_thread = None;
                                 s.messages.clear();
+                                if !apply_sticky_model_selection(s) {
+                                    apply_default_or_available_model_selection(s);
+                                }
                             }),
                     ),
             );
@@ -9119,6 +9280,118 @@ fn save_new_chat_default(provider: &str, instance_id: &str) {
     write_settings_file_object(object);
 }
 
+fn normalize_sticky_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "gemini" => Some("antigravity"),
+        "kilo" => Some("opencode"),
+        provider => USER_PROVIDER_KINDS
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == provider),
+    }
+}
+
+fn read_sticky_model_selections_from_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (
+    std::collections::BTreeMap<String, state::StickyModelSelection>,
+    String,
+) {
+    let mut selections = std::collections::BTreeMap::new();
+    if let Some(map) = object
+        .get("stickyModelSelectionByProvider")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (key, raw) in map {
+            let Some(provider) = raw
+                .get("provider")
+                .and_then(serde_json::Value::as_str)
+                .and_then(normalize_sticky_provider)
+            else {
+                continue;
+            };
+            let slug = raw
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let instance_id = raw
+                .get("instanceId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(key)
+                .trim()
+                .to_string();
+            if slug.is_empty() || instance_id.is_empty() || instance_id != key.trim() {
+                continue;
+            }
+            selections.insert(
+                instance_id.clone(),
+                state::StickyModelSelection {
+                    provider: provider.to_string(),
+                    instance_id,
+                    slug,
+                },
+            );
+        }
+    }
+    let active = object
+        .get("stickyActiveProvider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    (selections, active)
+}
+
+fn insert_sticky_model_selections_into_object(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    selections: &std::collections::BTreeMap<String, state::StickyModelSelection>,
+    active_instance_id: &str,
+) {
+    if selections.is_empty() {
+        object.remove("stickyModelSelectionByProvider");
+        object.remove("stickyActiveProvider");
+        return;
+    }
+    let mut persisted = serde_json::Map::new();
+    for (key, selection) in selections {
+        persisted.insert(
+            key.clone(),
+            serde_json::json!({
+                "provider": selection.provider,
+                "instanceId": selection.instance_id,
+                "model": selection.slug,
+            }),
+        );
+    }
+    object.insert(
+        "stickyModelSelectionByProvider".to_string(),
+        serde_json::Value::Object(persisted),
+    );
+    object.insert(
+        "stickyActiveProvider".to_string(),
+        serde_json::json!(active_instance_id),
+    );
+}
+
+fn load_sticky_model_selections() -> (
+    std::collections::BTreeMap<String, state::StickyModelSelection>,
+    String,
+) {
+    read_sticky_model_selections_from_object(&read_settings_file_object())
+}
+
+fn save_sticky_model_selections(s: &ShellState) {
+    let mut object = read_settings_file_object();
+    insert_sticky_model_selections_into_object(
+        &mut object,
+        &s.sticky_model_selections,
+        &s.sticky_active_instance_id,
+    );
+    write_settings_file_object(object);
+}
+
 fn merge_settings_toggles_from_object(
     toggles: &mut std::collections::HashMap<String, bool>,
     object: &serde_json::Map<String, serde_json::Value>,
@@ -14700,6 +14973,9 @@ fn activate_sidebar_palette_target_inner(
                 s.selected_thread = None;
                 s.messages.clear();
                 s.transcript_visible_limit = 80;
+                if !apply_sticky_model_selection(s) {
+                    apply_default_or_available_model_selection(s);
+                }
             }
         }
         SidebarPaletteTarget::Settings(entry) => {
@@ -20902,27 +21178,25 @@ fn cycle_model(s: &mut ShellState, direction: isize) -> bool {
         .find(|model| model.slug == s.model_slug)
         .map(|model| model.provider.clone())
         .unwrap_or_default();
-    let models: Vec<(String, String)> = s
+    let models: Vec<(String, String, String)> = s
         .models
         .iter()
         .filter(|model| {
             provider_enabled(s, &model.provider)
                 && (current_provider.is_empty() || model.provider == current_provider)
         })
-        .map(|model| (model.slug.clone(), model.name.clone()))
+        .map(|model| (model.provider.clone(), model.slug.clone(), model.name.clone()))
         .collect();
     if models.is_empty() {
         return false;
     }
     let current = models
         .iter()
-        .position(|(slug, _)| slug == &s.model_slug)
+        .position(|(_, slug, _)| slug == &s.model_slug)
         .unwrap_or(0);
     let len = models.len() as isize;
-    let (slug, name) = &models[(current as isize + direction).rem_euclid(len) as usize];
-    s.model_explicit = true;
-    s.model_slug = slug.clone();
-    s.model_name = name.clone();
+    let (provider, slug, name) = models[(current as isize + direction).rem_euclid(len) as usize].clone();
+    commit_model_selection(s, &provider, &slug, &name);
     true
 }
 
@@ -20931,6 +21205,9 @@ fn open_new_chat_landing(s: &mut ShellState) {
     s.selected_thread = None;
     s.messages.clear();
     s.transcript_visible_limit = 80;
+    if !apply_sticky_model_selection(s) {
+        apply_default_or_available_model_selection(s);
+    }
 }
 
 fn new_chat_with_provider(s: &mut ShellState, provider: &str) -> bool {
@@ -20946,9 +21223,7 @@ fn new_chat_with_provider(s: &mut ShellState, provider: &str) -> bool {
         else {
             return false;
         };
-        s.model_explicit = true;
-        s.model_slug = model.0;
-        s.model_name = model.1;
+        commit_model_selection(s, provider, &model.0, &model.1);
     }
     crate::commands::send(crate::commands::ShellCommand::NewThread);
     true
@@ -21790,10 +22065,8 @@ fn main() {
             for (idx, digit) in ('1'..='9').enumerate() {
                 if ev.is_command(digit) {
                     let visible = picker::visible_models(s);
-                    if let Some((slug, display)) = visible.get(idx) {
-                        s.model_explicit = true;
-                        s.model_slug = slug.clone();
-                        s.model_name = display.clone();
+                    if let Some((provider, slug, display)) = visible.get(idx) {
+                        commit_model_selection(s, provider, slug, display);
                         s.picker_open = false;
                         return true;
                     }
