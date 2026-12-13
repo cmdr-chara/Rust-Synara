@@ -208,6 +208,68 @@ fn strip_claude_context_window_suffix(value: &str) -> (&str, Option<String>) {
     )
 }
 
+fn strip_cursor_parameterized_suffix(value: &str) -> String {
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PATTERN
+        .get_or_init(|| regex::Regex::new(r"\[[^\]]*\]$").unwrap())
+        .replace(value, "")
+        .into_owned()
+}
+
+fn strip_cursor_effort_suffix(value: String) -> String {
+    for suffix in ["-extra-high", "-none", "-low", "-medium", "-high", "-xhigh"] {
+        if let Some(stripped) = value.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    value
+}
+
+fn strip_cursor_suffix(value: String, suffix: &str) -> String {
+    value
+        .strip_suffix(suffix)
+        .map(str::to_string)
+        .unwrap_or(value)
+}
+
+/// Rust port of upstream `normalizeCursorModelVariantBaseId`. Cursor reports
+/// effort/fast/thinking/context variants as separate rows; this canonicalizes
+/// them to the base model id before catalog dedupe.
+pub(crate) fn normalize_cursor_model_variant_base_id(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut base = strip_cursor_parameterized_suffix(trimmed);
+    base = strip_cursor_suffix(base, "-fast");
+    base = strip_cursor_effort_suffix(base);
+    base = strip_cursor_suffix(base, "-thinking");
+    base = strip_cursor_suffix(base, "-fast");
+    base = strip_cursor_effort_suffix(base);
+
+    if base.ends_with("-max") && !base.contains("codex-max") {
+        base.truncate(base.len() - "-max".len());
+    }
+
+    static CLAUDE_MAX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    base = CLAUDE_MAX
+        .get_or_init(|| regex::Regex::new(r"^claude-(\d+(?:\.\d+)?)-([a-z]+)-max$").unwrap())
+        .replace_all(&base, "claude-$1-$2")
+        .into_owned();
+    base = strip_cursor_suffix(base, "-preview");
+
+    static CLAUDE_REORDERED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if let Some(captures) = CLAUDE_REORDERED
+        .get_or_init(|| regex::Regex::new(r"^claude-(\d+(?:\.\d+)?)-([a-z]+)$").unwrap())
+        .captures(&base)
+    {
+        let version = captures.get(1)?.as_str().replacen('.', "-", 1);
+        let family = captures.get(2)?.as_str();
+        return Some(format!("claude-{family}-{version}"));
+    }
+    Some(base)
+}
+
 /// Rust port of upstream `normalizeModelSlug`: trim, Claude context suffix,
 /// Devin `-medium` compatibility suffix, then case-insensitive provider aliases.
 pub(crate) fn normalize_model_slug(value: &str, provider: &str) -> String {

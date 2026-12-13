@@ -198,6 +198,23 @@ pub(crate) fn custom_models_for_account(
     Vec::new()
 }
 
+fn normalize_custom_slug_for_dynamic_merge(provider: &str, slug: &str) -> String {
+    if provider == "grok" {
+        return slug.trim().to_string();
+    }
+    if provider == "cursor" {
+        return crate::model_metadata::normalize_cursor_model_variant_base_id(slug)
+            .unwrap_or_else(|| slug.trim().to_string());
+    }
+    if provider == "claudeAgent" {
+        return crate::model_metadata::normalize_model_slug(
+            strip_trailing_bracket_suffix(slug),
+            provider,
+        );
+    }
+    crate::model_metadata::normalize_model_slug(slug, provider)
+}
+
 /// Merge custom slugs into the flattened catalog without losing which account
 /// exposes them. A duplicate row is not needed for availability: one shared
 /// model option can be exposed by different instances through `instances`.
@@ -209,6 +226,7 @@ pub(crate) fn append_custom_model_options(
         (String, String),
         std::collections::BTreeMap<String, usize>,
     >,
+    dynamic_slugs_by_instance: &std::collections::BTreeMap<(String, String), Vec<String>>,
     custom_rows: Vec<(String, String, Vec<String>)>,
 ) {
     for (instance_id, provider, models) in custom_rows {
@@ -223,9 +241,21 @@ pub(crate) fn append_custom_model_options(
             .map(|(_, index)| *index + 1)
             .max()
             .unwrap_or(0);
+        let dynamic_slugs = dynamic_slugs_by_instance.get(&(instance_id.clone(), provider.clone()));
         for slug in models {
-            let normalized_custom_slug =
-                crate::model_metadata::normalize_model_slug(&slug, &provider);
+            let normalized_custom_slug = normalize_custom_slug_for_dynamic_merge(&provider, &slug);
+            if dynamic_slugs.is_some_and(|slugs| {
+                slugs
+                    .iter()
+                    .any(|dynamic_slug| dynamic_slug == &normalized_custom_slug)
+            }) {
+                let key = (provider.clone(), normalized_custom_slug.clone());
+                let instance_list = instances.entry(key).or_default();
+                if !instance_list.contains(&instance_id) {
+                    instance_list.push(instance_id.clone());
+                }
+                continue;
+            }
             if scoped_counts.is_some_and(|counts| {
                 !normalized_custom_slug.contains('/')
                     && counts.get(&normalized_custom_slug).copied() == Some(1)
@@ -274,6 +304,10 @@ fn normalize_discovered_model_slug(provider: &str, slug: &str, resolved: Option<
     if provider == "grok" {
         return slug.trim().to_string();
     }
+    if provider == "cursor" {
+        return crate::model_metadata::normalize_cursor_model_variant_base_id(slug)
+            .unwrap_or_else(|| slug.trim().to_string());
+    }
     if provider != "claudeAgent" {
         return crate::model_metadata::normalize_model_slug(slug, provider);
     }
@@ -310,6 +344,7 @@ pub(crate) struct MergedModelCatalog {
         (String, String),
         std::collections::BTreeMap<String, usize>,
     >,
+    pub(crate) dynamic_slugs_by_instance: std::collections::BTreeMap<(String, String), Vec<String>>,
 }
 
 pub(crate) fn merge_model_catalog_results(
@@ -325,6 +360,8 @@ pub(crate) fn merge_model_catalog_results(
         (String, String),
         std::collections::BTreeMap<String, usize>,
     > = std::collections::BTreeMap::new();
+    let mut dynamic_slugs_by_instance: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
     let mut attempted_providers = std::collections::BTreeSet::new();
     let mut successful_providers = std::collections::BTreeSet::new();
     let attempted = results.len();
@@ -389,6 +426,13 @@ pub(crate) fn merge_model_catalog_results(
             });
         }
 
+        dynamic_slugs_by_instance.insert(
+            (instance_id.clone(), provider.clone()),
+            instance_rows
+                .iter()
+                .map(|model| model.slug.clone())
+                .collect(),
+        );
         if matches!(provider.as_str(), "omp" | "pi" | "opencode") {
             let mut counts = std::collections::BTreeMap::new();
             for row in &instance_rows {
@@ -458,6 +502,7 @@ pub(crate) fn merge_model_catalog_results(
         failed_attempts,
         instance_order,
         scoped_dynamic_id_counts,
+        dynamic_slugs_by_instance,
     }
 }
 
@@ -535,6 +580,7 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
         &mut instances,
         &mut instance_order,
         &merged.scoped_dynamic_id_counts,
+        &merged.dynamic_slugs_by_instance,
         custom_rows,
     );
     let replace_catalog = attempted == 0 || !options.is_empty() || failed_attempts < attempted;

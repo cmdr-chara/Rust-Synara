@@ -2465,6 +2465,76 @@ fn static_model_fallback_respects_authoritative_dynamic_catalogs() {
 }
 
 
+
+#[test]
+fn cursor_dynamic_variants_normalize_to_catalog_base_rows() {
+    assert_eq!(
+        crate::model_metadata::normalize_cursor_model_variant_base_id(" claude-4.8-opus-high "),
+        Some("claude-opus-4-8".to_string())
+    );
+    assert_eq!(
+        crate::model_metadata::normalize_cursor_model_variant_base_id(
+            "claude-4.8-opus-high-thinking"
+        ),
+        Some("claude-opus-4-8".to_string())
+    );
+    assert_eq!(
+        crate::model_metadata::normalize_cursor_model_variant_base_id("gpt-5.5-fast-high[1m]"),
+        Some("gpt-5.5".to_string())
+    );
+    assert_eq!(
+        crate::model_metadata::normalize_cursor_model_variant_base_id("claude-4.6-sonnet-preview"),
+        Some("claude-sonnet-4-6".to_string())
+    );
+    assert_eq!(
+        crate::model_metadata::normalize_cursor_model_variant_base_id("gpt-5.3-codex-max"),
+        Some("gpt-5.3-codex-max".to_string())
+    );
+
+    let merged = crate::bridge::merge_model_catalog_results(vec![(
+        ("cursor".to_string(), "cursor".to_string()),
+        Some(json!({"models":[
+            {"slug":"claude-4.8-opus-high","name":"Claude Opus 4.8 High"},
+            {"slug":"claude-4.8-opus-low","name":"Claude Opus 4.8 Low"}
+        ]})),
+    )]);
+    let rows = merged
+        .options
+        .iter()
+        .filter(|model| model.provider == "cursor" && model.slug == "claude-opus-4-8")
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Claude Opus 4.8");
+    assert_eq!(
+        merged.instances[&("cursor".to_string(), "claude-opus-4-8".to_string())],
+        vec!["cursor".to_string()]
+    );
+    assert!(!merged
+        .options
+        .iter()
+        .any(|model| model.slug == "claude-4.8-opus-high"));
+
+    let mut options = merged.options;
+    let mut instances = merged.instances;
+    let mut instance_order = merged.instance_order;
+    crate::bridge::append_custom_model_options(
+        &mut options,
+        &mut instances,
+        &mut instance_order,
+        &merged.scoped_dynamic_id_counts,
+        &merged.dynamic_slugs_by_instance,
+        vec![(
+            "cursor".to_string(),
+            "cursor".to_string(),
+            vec!["claude-4.8-opus-high".to_string()],
+        )],
+    );
+    assert!(!instances.contains_key(&(
+        "cursor".to_string(),
+        "claude-4.8-opus-high".to_string()
+    )));
+}
+
 #[test]
 fn picker_rows_follow_instance_specific_catalog_order() {
     let crate::bridge::MergedModelCatalog {
@@ -2588,11 +2658,13 @@ fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
     );
     let mut instance_order = std::collections::BTreeMap::new();
     let scoped_dynamic_id_counts = std::collections::BTreeMap::new();
+    let dynamic_slugs_by_instance = std::collections::BTreeMap::new();
     crate::bridge::append_custom_model_options(
         &mut options,
         &mut instances,
         &mut instance_order,
         &scoped_dynamic_id_counts,
+        &dynamic_slugs_by_instance,
         vec![
             ("codex".to_string(), "codex".to_string(), vec!["shared-codex".to_string()]),
             ("codex_work".to_string(), "codex".to_string(), vec!["shared-codex".to_string(), "work-only".to_string()]),
@@ -2625,6 +2697,7 @@ fn scoped_custom_models_dedupe_only_unambiguous_dynamic_ids() {
         &mut instances,
         &mut instance_order,
         &unambiguous.scoped_dynamic_id_counts,
+        &unambiguous.dynamic_slugs_by_instance,
         vec![(
             "opencode".to_string(),
             "opencode".to_string(),
@@ -2652,6 +2725,7 @@ fn scoped_custom_models_dedupe_only_unambiguous_dynamic_ids() {
         &mut instances,
         &mut instance_order,
         &ambiguous.scoped_dynamic_id_counts,
+        &ambiguous.dynamic_slugs_by_instance,
         vec![(
             "opencode".to_string(),
             "opencode".to_string(),
