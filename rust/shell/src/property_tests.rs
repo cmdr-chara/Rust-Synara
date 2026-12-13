@@ -2357,7 +2357,7 @@ fn model_catalog_targets_cover_enabled_user_provider_instances() {
 
 #[test]
 fn model_catalog_merge_dedupes_models_but_keeps_instance_availability() {
-    let (options, instances, failed, attempted, failed_attempts) =
+    let (options, instances, failed, attempted, failed_attempts, _) =
         crate::bridge::merge_model_catalog_results(vec![
             (
                 ("codex".to_string(), "codex".to_string()),
@@ -2419,7 +2419,7 @@ fn static_model_fallback_respects_authoritative_dynamic_catalogs() {
         "droid",
         "deepseek-v4-flash-0731"
     ));
-    let (options, instances, _, _, _) = crate::bridge::merge_model_catalog_results(vec![
+    let (options, instances, _, _, _, _) = crate::bridge::merge_model_catalog_results(vec![
         (
             ("codex".to_string(), "codex".to_string()),
             Some(json!({"models":[], "source":"app-server", "cached":false})),
@@ -2454,6 +2454,52 @@ fn static_model_fallback_respects_authoritative_dynamic_catalogs() {
         "claudeAgent".to_string(),
         "opus".to_string()
     )));
+}
+
+
+#[test]
+fn picker_rows_follow_instance_specific_catalog_order() {
+    let (options, instances, _, _, _, instance_order) = crate::bridge::merge_model_catalog_results(
+        vec![
+            (("codex".to_string(), "codex".to_string()), None),
+            (
+                ("codex_work".to_string(), "codex".to_string()),
+                Some(json!({"models":[{"slug":"gpt-runtime","name":"Runtime"}]})),
+            ),
+        ],
+    );
+    assert!(
+        options
+            .iter()
+            .position(|model| model.slug == "gpt-6-astra")
+            .unwrap()
+            < options
+                .iter()
+                .position(|model| model.slug == "gpt-runtime")
+                .unwrap(),
+        "the flattened union intentionally does not encode per-instance order"
+    );
+
+    let settings = json!({
+        "providerInstances": {
+            "codex": {"driver":"codex","displayName":"Codex"},
+            "codex_work": {"driver":"codex","displayName":"Work"}
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = options;
+    s.model_instances = instances;
+    s.model_instance_order = instance_order;
+
+    s.picker_tab = "codex_work".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.first().map(|row| row.slug.as_str()), Some("gpt-runtime"));
+
+    s.picker_tab = "codex".into();
+    let rows = crate::picker::visible_models(&s);
+    assert_eq!(rows.first().map(|row| row.slug.as_str()), Some("gpt-6-astra"));
+    assert!(!rows.iter().any(|row| row.slug == "gpt-runtime"));
 }
 
 #[test]
@@ -2527,9 +2573,11 @@ fn custom_models_follow_instance_inheritance_and_merge_into_exact_catalogs() {
         ("codex".to_string(), "shared-codex".to_string()),
         vec!["codex".to_string()],
     );
+    let mut instance_order = std::collections::BTreeMap::new();
     crate::bridge::append_custom_model_options(
         &mut options,
         &mut instances,
+        &mut instance_order,
         vec![
             ("codex".to_string(), "codex".to_string(), vec!["shared-codex".to_string()]),
             ("codex_work".to_string(), "codex".to_string(), vec!["shared-codex".to_string(), "work-only".to_string()]),

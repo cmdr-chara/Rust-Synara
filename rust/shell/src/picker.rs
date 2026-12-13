@@ -314,6 +314,16 @@ pub fn visible_models(s: &ShellState) -> Vec<PickerModelRow> {
             preset_index: None,
         });
     }
+    out.sort_by_key(|row| {
+        s.model_instance_order
+            .get(&(
+                row.instance_id.clone(),
+                row.provider.clone(),
+                row.slug.clone(),
+            ))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
     out
 }
 

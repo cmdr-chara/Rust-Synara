@@ -204,14 +204,28 @@ pub(crate) fn custom_models_for_account(
 pub(crate) fn append_custom_model_options(
     options: &mut Vec<crate::state::ModelOption>,
     instances: &mut std::collections::BTreeMap<(String, String), Vec<String>>,
+    instance_order: &mut std::collections::BTreeMap<(String, String, String), usize>,
     custom_rows: Vec<(String, String, Vec<String>)>,
 ) {
     for (instance_id, provider, models) in custom_rows {
+        let mut next_index = instance_order
+            .iter()
+            .filter(|((row_instance, row_provider, _), _)| {
+                row_instance == &instance_id && row_provider == &provider
+            })
+            .map(|(_, index)| *index + 1)
+            .max()
+            .unwrap_or(0);
         for slug in models {
             let key = (provider.clone(), slug.clone());
             let instance_list = instances.entry(key.clone()).or_default();
             if !instance_list.contains(&instance_id) {
                 instance_list.push(instance_id.clone());
+            }
+            let order_key = (instance_id.clone(), provider.clone(), slug.clone());
+            if !instance_order.contains_key(&order_key) {
+                instance_order.insert(order_key, next_index);
+                next_index += 1;
             }
             if !options
                 .iter()
@@ -278,10 +292,13 @@ pub(crate) fn merge_model_catalog_results(
     Vec<String>,
     usize,
     usize,
+    std::collections::BTreeMap<(String, String, String), usize>,
 ) {
     let mut options = Vec::new();
     let mut option_keys = std::collections::HashSet::new();
     let mut instances: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut instance_order: std::collections::BTreeMap<(String, String, String), usize> =
         std::collections::BTreeMap::new();
     let mut attempted_providers = std::collections::BTreeSet::new();
     let mut successful_providers = std::collections::BTreeSet::new();
@@ -380,7 +397,11 @@ pub(crate) fn merge_model_catalog_results(
             instance_rows.sort_by_key(|model| rank(&model.slug));
         }
 
-        for model in instance_rows {
+        for (row_index, model) in instance_rows.into_iter().enumerate() {
+            instance_order.insert(
+                (instance_id.clone(), provider.clone(), model.slug.clone()),
+                row_index,
+            );
             let key = (provider.clone(), model.slug.clone());
             let instance_list = instances.entry(key.clone()).or_default();
             if !instance_list.contains(&instance_id) {
@@ -395,7 +416,14 @@ pub(crate) fn merge_model_catalog_results(
         .difference(&successful_providers)
         .cloned()
         .collect();
-    (options, instances, failed_providers, attempted, failed_attempts)
+    (
+        options,
+        instances,
+        failed_providers,
+        attempted,
+        failed_attempts,
+        instance_order,
+    )
 }
 
 /// Refresh the picker model catalog. Disabled providers are not probed at all,
@@ -460,9 +488,9 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
             })
             .collect::<Vec<_>>()
     });
-    let (mut options, mut instances, failed, attempted, failed_attempts) =
+    let (mut options, mut instances, failed, attempted, failed_attempts, mut instance_order) =
         merge_model_catalog_results(results);
-    append_custom_model_options(&mut options, &mut instances, custom_rows);
+    append_custom_model_options(&mut options, &mut instances, &mut instance_order, custom_rows);
     let replace_catalog = attempted == 0 || !options.is_empty() || failed_attempts < attempted;
     handle.update(move |s, _tx| {
         // upstream never toasts about unavailable CLIs: the state is visible on
@@ -471,6 +499,7 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
         if replace_catalog {
             s.models = options;
             s.model_instances = instances;
+            s.model_instance_order = instance_order;
         }
         if crate::apply_sticky_model_selection(s) {
             return;
