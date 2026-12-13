@@ -93,6 +93,36 @@ pub(crate) fn composer_effort_bars_summary(s: &ShellState) -> Option<ComposerEff
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerEffortLadderRow {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    pub(crate) index: usize,
+    pub(crate) active: bool,
+    pub(crate) highlighted: bool,
+}
+
+/// Tooltip rows are highest-effort first, matching wheel-up raising effort.
+pub(crate) fn composer_effort_ladder_rows(s: &ShellState) -> Option<Vec<ComposerEffortLadderRow>> {
+    let summary = composer_effort_bars_summary(s)?;
+    let preview = s.effort_bars_preview_index;
+    let mut rows = summary
+        .values
+        .iter()
+        .zip(summary.labels.iter())
+        .enumerate()
+        .map(|(index, (value, label))| ComposerEffortLadderRow {
+            value: value.clone(),
+            label: label.clone(),
+            index,
+            active: index == summary.active_index,
+            highlighted: preview == Some(index),
+        })
+        .collect::<Vec<_>>();
+    rows.reverse();
+    Some(rows)
+}
+
 fn normalize_provider_accent_color(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.len() == 7
@@ -461,11 +491,81 @@ fn effort_bars(s: &ShellState, t: &Synara) -> El {
         })
         .h(CAPSULE_H)
         .px(2.0)
+        .ml(-8.5)
+        .mr(-3.5)
         .radius(6.0)
         .focus_ring_for("composer-effort-bars", 1.0, 0.0, t.accent_orange.alpha(0.4))
-        .on_wheel(|s: &mut ShellState, wheel, _tx| crate::picker::ordered_effort_wheel(s, wheel))
+        .on_hover_change(|s: &mut ShellState, inside: bool, tx: &mut rune::Tx| {
+            if inside {
+                s.effort_bars_hover_due_clock = tx.clock() + 0.15;
+                tx.wake_after(std::time::Duration::from_millis(150));
+            } else {
+                s.effort_bars_hover_due_clock = 0.0;
+                s.effort_bars_ladder_open = false;
+                s.effort_bars_preview_index = None;
+            }
+        })
+        .on_wheel(|s: &mut ShellState, wheel, _tx| {
+            let handled = crate::picker::ordered_effort_wheel(s, wheel);
+            if handled {
+                s.effort_bars_hover_due_clock = 0.0;
+                s.effort_bars_preview_index = None;
+                s.effort_bars_ladder_open = true;
+            }
+            handled
+        })
         .child(hits)
         .into()
+}
+
+/// Compact effort ladder tooltip, highest level first like upstream
+/// `ComposerEffortBars`; anchored centered above the bars with picker chrome.
+pub fn effort_ladder_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+    if !s.effort_bars_ladder_open {
+        return el().key("composer-effort-ladder-none");
+    }
+    let Some(rows) = composer_effort_ladder_rows(s) else {
+        return el().key("composer-effort-ladder-none");
+    };
+    let longest = rows.iter().map(|row| row.label.chars().count()).max().unwrap_or(0);
+    let width = (42.0 + longest as f32 * 6.0).clamp(72.0, 180.0);
+    let mut panel = col().key("composer-effort-ladder")
+        .w(width)
+        .px(4.0)
+        .py(6.0)
+        .gap(1.0);
+    for ladder_row in rows {
+        let row_key = format!("composer-effort-ladder-row-{}", ladder_row.index);
+        let check_key = format!("composer-effort-ladder-check-{}", ladder_row.index);
+        let foreground = if ladder_row.active || ladder_row.highlighted {
+            t.foreground
+        } else {
+            t.muted_foreground
+        };
+        panel = panel.child(
+            row().key(row_key)
+                .h(20.0)
+                .pl(4.0)
+                .pr(8.0)
+                .gap(6.0)
+                .items_center()
+                .radius(10.0)
+                .fill(if ladder_row.highlighted { t.button_secondary_hover } else { Color::TRANSPARENT })
+                .child(if ladder_row.active {
+                    rune::icon(crate::picker::ICON_CHECK, 12.0).color(t.foreground).key(check_key)
+                } else {
+                    el().key(check_key).size(12.0, 12.0)
+                })
+                .child(text(ladder_row.label).font(type_::UI_SM).color(foreground)),
+        );
+    }
+    rune_kit::popover::anchored(
+        k,
+        rune_kit::popover::raised(k, panel, 14.0),
+        "composer-effort-bars",
+        rune_kit::Placement::Top,
+        6.0,
+    )
 }
 
 fn model_chip(s: &ShellState, t: &Synara) -> El {

@@ -1743,6 +1743,10 @@ mod state {
         pub effort_wheel_last_at: Option<std::time::Instant>,
         /// Hovered composer effort bar preview, visual only like upstream.
         pub effort_bars_preview_index: Option<usize>,
+        /// Hover deadline for the compact effort ladder tooltip, in shell clock seconds.
+        pub effort_bars_hover_due_clock: f64,
+        /// Whether the compact effort ladder tooltip is open.
+        pub effort_bars_ladder_open: bool,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2385,6 +2389,8 @@ mod state {
                 effort_wheel_accumulated_px: 0.0,
                 effort_wheel_last_at: None,
                 effort_bars_preview_index: None,
+                effort_bars_hover_due_clock: 0.0,
+                effort_bars_ladder_open: false,
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -18778,6 +18784,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.picker_open && !s.picker_trait_menu.is_empty() {
         overlays.push(picker::trait_menu_overlay(s, &th, &k));
     }
+    if s.effort_bars_ladder_open {
+        overlays.push(composer::effort_ladder_overlay(s, &th, &k));
+    }
     let trimmed_prompt = s.prompt.text.trim_start();
     if trimmed_prompt.starts_with('/') && !trimmed_prompt.contains([' ', '\n']) {
         overlays.push(composer::slash_overlay(s, &th, &k));
@@ -19159,6 +19168,35 @@ fn schedule_terminal_search_refresh(s: &mut ShellState, key: &str, tx: &mut rune
         .or_default()
         .pending_due_clock = due;
     tx.wake_after(std::time::Duration::from_millis(90));
+}
+
+fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = false;
+    if s.effort_bars_hover_due_clock > 0.0 {
+        let due = s.effort_bars_hover_due_clock;
+        if due <= clock {
+            s.effort_bars_hover_due_clock = 0.0;
+            if crate::composer::composer_effort_bars_summary(s).is_some() {
+                s.effort_bars_ladder_open = true;
+            }
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
+    }
+    if s.effort_bars_ladder_open && crate::composer::composer_effort_bars_summary(s).is_none() {
+        s.effort_bars_ladder_open = false;
+        s.effort_bars_hover_due_clock = 0.0;
+        s.effort_bars_preview_index = None;
+        changed = true;
+    }
+    changed
+}
+
+fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = terminal_search_poll(s, clock, tx);
+    changed |= effort_bars_ladder_poll(s, clock, tx);
+    changed
 }
 
 fn terminal_search_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
@@ -23013,7 +23051,7 @@ fn main() {
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
         fonts,
         families: (".AppleSystemUIFont", "ui-monospace"),
-        poll: Some(terminal_search_poll),
+        poll: Some(shell_poll),
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {

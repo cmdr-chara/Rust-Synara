@@ -5412,3 +5412,74 @@ fn ordered_effort_ladder_commits_only_ordered_values() {
     assert!(!crate::picker::commit_ordered_effort_ladder_index(&mut s, 2));
     assert!(!crate::picker::commit_ordered_effort_ladder_index(&mut s, 99));
 }
+
+#[test]
+fn effort_ladder_rows_are_reversed_with_active_and_preview_state() {
+    let mut s = effort_bars_test_state();
+    s.effort_bars_preview_index = Some(2);
+    let rows = crate::composer::composer_effort_ladder_rows(&s).expect("ladder rows");
+    assert_eq!(
+        rows.iter().map(|row| row.value.as_str()).collect::<Vec<_>>(),
+        vec!["high", "medium", "low"],
+    );
+    assert!(rows[0].highlighted, "hovered highest bar lights the top row");
+    assert!(!rows[0].active);
+    assert!(rows[2].active, "committed lowest effort keeps the check row");
+    assert!(!rows[2].highlighted);
+}
+
+#[test]
+fn effort_ladder_tooltip_opens_after_hover_delay_and_closes_on_leave() {
+    let mut state = effort_bars_test_state();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let bars = rt.presented("composer-effort-bars").expect("compact bars").0;
+    assert!(rt.presented("composer-effort-ladder").is_none());
+
+    let x = bars[0] + 5.0;
+    let y = bars[1] + bars[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.frame(0.01);
+    assert!(rt.state.effort_bars_hover_due_clock > 0.0, "hover arms the upstream 150ms delay");
+    assert!(!rt.state.effort_bars_ladder_open);
+    rt.update(|s, tx| {
+        crate::effort_bars_ladder_poll(s, 0.10, tx);
+    });
+    assert!(!rt.state.effort_bars_ladder_open, "tooltip stays closed before 150ms");
+    rt.update(|s, tx| {
+        crate::effort_bars_ladder_poll(s, 0.16, tx);
+    });
+    assert!(rt.state.effort_bars_ladder_open, "tooltip opens after 150ms");
+    rt.pointer_move(bars[0] + 17.0, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.effort_bars_preview_index, Some(2), "hovering the highest bar previews it");
+    let high = rt.presented("composer-effort-ladder-row-2").expect("high row").0;
+    let low = rt.presented("composer-effort-ladder-row-0").expect("low row").0;
+    assert!(high[1] < low[1], "highest effort must be visually on top");
+
+    rt.pointer_move(8.0, 8.0);
+    rt.frame(0.016);
+    assert!(!rt.state.effort_bars_ladder_open, "pointer leave closes the tooltip");
+    assert_eq!(rt.state.effort_bars_preview_index, None);
+}
+
+#[test]
+fn effort_ladder_wheel_opens_immediately_and_clears_preview() {
+    let mut state = effort_bars_test_state();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    state.effort_bars_preview_index = Some(0);
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let bars = rt.presented("composer-effort-bars").expect("compact bars").0;
+    rt.wheel_xy(bars[0] + bars[2] * 0.5, bars[1] + bars[3] * 0.5, 0.0, 120.0);
+    rt.frame(0.016);
+    assert!(rt.state.effort_bars_ladder_open, "wheel stepping opens the ladder without the hover delay");
+    assert_eq!(rt.state.effort_bars_preview_index, None);
+}
