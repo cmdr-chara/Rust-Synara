@@ -1548,6 +1548,7 @@ mod state {
         pub models: Vec<ModelOption>,
         pub starred: Vec<StarredModelPreset>,
         pub picker_tab: String,
+        pub picker_tabs_scroll_x: rune::Live<f32>,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2140,6 +2141,7 @@ mod state {
                 sticky_model_selections: std::collections::BTreeMap::new(),
                 sticky_active_instance_id: String::new(),
                 picker_tab: "starred".to_string(),
+                picker_tabs_scroll_x: rune::Live::new(0.0),
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -4347,10 +4349,11 @@ fn tab_bar(s: &ShellState, k: &Kit, caption_trailing: f32) -> El {
                 .px(6.0)
                 .center()
                 .radius(6.0)
-                .on_press(|s: &mut ShellState| {
+                .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
                     s.picker_open = !s.picker_open;
                     if s.picker_open {
                         crate::picker::prepare_open(s);
+                        crate::picker::reveal_active_tab(s, tx);
                     }
                 })
                 .child(
@@ -21595,6 +21598,7 @@ fn dispatch_keybinding_command(s: &mut ShellState, command: &str, tx: &mut rune:
         "modelPicker.toggle" => {
             s.picker_open = true;
             crate::picker::prepare_open(s);
+            crate::picker::reveal_active_tab(s, tx);
             true
         }
         "model.next" => cycle_model(s, 1),
@@ -22319,6 +22323,7 @@ fn main() {
                         (cur + 1) % tabs.len()
                     };
                     s.picker_tab = tabs[next].clone();
+                    crate::picker::reveal_active_tab(s, tx);
                     return true;
                 }
             }
@@ -22354,6 +22359,7 @@ fn main() {
         if use_fallback_keybindings && !terminal_chord_blocked && primary_chord('m', true, false) {
             s.picker_open = true;
             crate::picker::prepare_open(s);
+            crate::picker::reveal_active_tab(s, tx);
             return true;
         }
         if ev.is_command(',') {

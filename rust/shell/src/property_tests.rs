@@ -2083,6 +2083,77 @@ fn starred_toggle_pins_account_and_traits_then_removes_whole_slot() {
 }
 
 #[test]
+fn model_picker_tabs_scroll_horizontally_to_reveal_active_tab() {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    state.picker_open = true;
+    state.models = crate::USER_PROVIDER_KINDS
+        .iter()
+        .map(|provider| crate::state::ModelOption {
+            provider: (*provider).into(),
+            slug: format!("{provider}-model"),
+            name: format!("{provider} model"),
+        })
+        .collect();
+    state.picker_tab = "omp".into();
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let viewport = rt.presented("picker-tabs-scroll").expect("picker tab viewport").0;
+    let before = rt.presented("tab-omp").expect("omp tab before reveal").0;
+    assert!(
+        before[0] + before[2] > viewport[0] + viewport[2],
+        "last tab must begin outside the strip: tab {:?}, viewport {:?}",
+        before,
+        viewport,
+    );
+
+    rt.wheel_xy(
+        viewport[0] + viewport[2] - 24.0,
+        viewport[1] + viewport[3] * 0.5,
+        0.0,
+        -240.0,
+    );
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let scrolled_right = rt.state.picker_tabs_scroll_x.get();
+    assert!(
+        scrolled_right > 30.0,
+        "vertical wheel must scroll the horizontal strip: {scrolled_right}",
+    );
+    rt.wheel_xy(
+        viewport[0] + viewport[2] - 24.0,
+        viewport[1] + viewport[3] * 0.5,
+        0.0,
+        240.0,
+    );
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.picker_tabs_scroll_x.get() < scrolled_right,
+        "reverse wheel must scroll back left: {} vs {scrolled_right}",
+        rt.state.picker_tabs_scroll_x.get(),
+    );
+
+    rt.update(|s, tx| crate::picker::reveal_active_tab(s, tx));
+    rt.frame(0.016);
+
+    let viewport = rt.presented("picker-tabs-scroll").expect("picker tab viewport").0;
+    let after = rt.presented("tab-omp").expect("omp tab after reveal").0;
+    assert!(
+        after[0] >= viewport[0] && after[0] + after[2] <= viewport[0] + viewport[2],
+        "active tab must be revealed inside the horizontal strip: tab {:?}, viewport {:?}",
+        after,
+        viewport,
+    );
+}
+
+#[test]
 fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
     let settings = json!({
         "providers": {

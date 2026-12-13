@@ -265,10 +265,11 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
             ),
         t.chip_fill,
     )
-    .on_press(|s: &mut ShellState| {
+    .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
         s.picker_open = !s.picker_open;
         if s.picker_open {
             crate::picker::prepare_open(s);
+            crate::picker::reveal_active_tab(s, tx);
         }
     })
 }

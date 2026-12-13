@@ -116,6 +116,7 @@ pub fn provider_tabs(s: &ShellState) -> Vec<String> {
 }
 
 pub fn prepare_open(s: &mut ShellState) {
+    s.picker_tabs_scroll_x.snap(0.0);
     let current_provider = s
         .models
         .iter()
@@ -319,15 +320,25 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
     s.picker_open = false;
 }
 
+pub fn reveal_active_tab(s: &ShellState, tx: &mut rune::Tx) {
+    if s.picker_open && !s.picker_tab.is_empty() {
+        tx.scroll_into_view_in("picker-tabs-scroll", format!("tab-{}", s.picker_tab));
+    }
+}
+
 fn tab_strip(s: &ShellState, t: &Synara) -> El {
     // upstream ComposerModelPickerTabs: StarFilledIcon + provider SVG tabs + PlusIcon,
     // 28px tab buttons with 2px accent underline flush on the bottom hairline.
-    let mut strip = row()
+    let strip = row()
         .key("picker-tabs")
         .w_full()
         .px(6.0)
         .pt(4.0)
         .pb(3.0)
+        .gap(2.0)
+        .items_center();
+    let mut tabs = row()
+        .key("picker-tabs-content")
         .gap(2.0)
         .items_center();
 
@@ -344,7 +355,7 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
     } else {
         el().key("tab-starred-bar-off").w(16.0).h(2.0)
     };
-    strip = strip.child(
+    tabs = tabs.child(
         crate::motion::interactive_button(
             el().key("tab-starred")
                 .role("button")
@@ -373,8 +384,9 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
                 ),
             t.button_secondary_hover,
         )
-        .on_press(|s: &mut ShellState| {
+        .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
             s.picker_tab = "starred".to_string();
+            reveal_active_tab(s, tx);
         }),
     );
 
@@ -453,7 +465,7 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
         } else {
             el().key(format!("tabbar-off-{}", tab.instance_id)).w(16.0).h(2.0)
         };
-        strip = strip.child(
+        tabs = tabs.child(
             crate::motion::interactive_button(
                 el().key(format!("tab-{}", tab.instance_id))
                     .role("button")
@@ -472,14 +484,41 @@ fn tab_strip(s: &ShellState, t: &Synara) -> El {
                     ),
                 t.button_secondary_hover,
             )
-            .on_press(move |s: &mut ShellState| {
+            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                 s.picker_tab = instance_id.clone();
+                reveal_active_tab(s, tx);
             }),
         );
     }
 
+    let scroll_x_offset = s.picker_tabs_scroll_x.clone();
+    let wheel_x_offset = scroll_x_offset.clone();
     strip
-        .child(el().key("tabs-spacer").grow(1.0))
+        .child(
+            el().key("picker-tabs-scroll")
+                .grow(1.0)
+                .min_w(0.0)
+                .scroll_x()
+                .scroll_edge_fade(24.0)
+                .scroll_margin(24.0)
+                .on_scroll_offset(move |pos: rune::ScrollPos| {
+                    scroll_x_offset.set(pos.offset[0]);
+                })
+                .on_wheel_any(move |ev: rune::WheelEvent, tx: &mut rune::Tx| {
+                    if ev.mods.ctrl || ev.dx != 0.0 || ev.dy == 0.0 {
+                        return false;
+                    }
+                    let target = (wheel_x_offset.get() - ev.dy).max(0.0);
+                    tx.scroll_to_with_hand(
+                        "picker-tabs-scroll",
+                        target,
+                        0.0,
+                        rune::WheelCurve::FAST_START_SPRING,
+                    );
+                    true
+                })
+                .child(tabs),
+        )
         .child(
             crate::motion::interactive_button(
                 el().key("tab-add")
