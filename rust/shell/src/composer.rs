@@ -69,6 +69,30 @@ pub(crate) struct ComposerModelChipSummary {
     pub(crate) shows_ultrafast_badge: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerEffortBarsSummary {
+    pub(crate) values: Vec<String>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) active_index: usize,
+}
+
+pub(crate) fn composer_effort_bars_summary(s: &ShellState) -> Option<ComposerEffortBarsSummary> {
+    if !s
+        .settings_toggles
+        .get("chats-effort-bars")
+        .copied()
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let (levels, active_index) = crate::picker::ordered_effort_ladder(s)?;
+    Some(ComposerEffortBarsSummary {
+        values: levels.iter().map(|level| level.value.clone()).collect(),
+        labels: levels.iter().map(|level| level.label.clone()).collect(),
+        active_index,
+    })
+}
+
 fn normalize_provider_accent_color(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.len() == 7
@@ -135,6 +159,17 @@ pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSu
     } else {
         crate::model_options::current_thinking_enabled(s)
             .map(|enabled| if enabled { "Thinking On".to_string() } else { "Thinking Off".to_string() })
+    };
+
+    let effort_label_enabled = s
+        .settings_toggles
+        .get("chats-effort-label")
+        .copied()
+        .unwrap_or(true);
+    let status_label = if composer_effort_bars_summary(s).is_some() && !effort_label_enabled {
+        None
+    } else {
+        status_label
     };
 
     let shows_ultrafast_badge = crate::model_options::current_ultrafast_supported(s)
@@ -350,6 +385,89 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
     list.into()
 }
 
+fn effort_bars(s: &ShellState, t: &Synara) -> El {
+    let Some(summary) = composer_effort_bars_summary(s) else {
+        return el().key("composer-effort-bars-empty").w(0.0).h(0.0);
+    };
+    let count = summary.values.len();
+    let active = summary.active_index;
+    let filled_through = s.effort_bars_preview_index.unwrap_or(active);
+    let active_label = summary
+        .labels
+        .get(active)
+        .cloned()
+        .unwrap_or_else(|| "Effort".to_string());
+    let mut hits = row().key("composer-effort-bar-hits").items_center();
+    for index in 0..count {
+        let denominator = count.saturating_sub(1).max(1) as f32;
+        let height = 10.0 * (40.0 + 60.0 * index as f32 / denominator) / 100.0;
+        let filled = index <= filled_through;
+        hits = hits.child(
+            el().key(format!("composer-effort-bar-hit-{index}"))
+                .role("button")
+                .label(format!("Effort {}", summary.labels[index]))
+                .a11y_hidden()
+                .w(6.0)
+                .h(CAPSULE_H)
+                .center()
+                .on_hover_change(move |s: &mut ShellState, inside: bool, _tx: &mut rune::Tx| {
+                    if inside {
+                        s.effort_bars_preview_index = Some(index);
+                    } else if s.effort_bars_preview_index == Some(index) {
+                        s.effort_bars_preview_index = None;
+                    }
+                })
+                .on_press(move |s: &mut ShellState| {
+                    crate::picker::commit_ordered_effort_ladder_index(s, index);
+                })
+                .child(
+                    el().key(format!("composer-effort-bar-{index}"))
+                        .w(3.0)
+                        .h(height)
+                        .radius(1.0)
+                        .fill(t.muted_foreground.alpha(if filled { 1.0 } else { 0.25 })),
+                ),
+        );
+    }
+
+    el().key("composer-effort-bars")
+        .role("slider")
+        .label("Reasoning effort")
+        .range_value((active + 1) as f64, 1.0, count as f64)
+        .range_step(1.0)
+        .a11y_value(active_label)
+        .on_step(|s: &mut ShellState, delta, _tx| {
+            let current = composer_effort_bars_summary(s)
+                .map(|summary| summary.active_index)
+                .unwrap_or(0);
+            let next = (current as isize + delta as isize).max(0) as usize;
+            crate::picker::commit_ordered_effort_ladder_index(s, next);
+        })
+        .on_step_limit(|s: &mut ShellState, max, _tx| {
+            let Some(summary) = composer_effort_bars_summary(s) else {
+                return;
+            };
+            let index = if max { summary.values.len() - 1 } else { 0 };
+            crate::picker::commit_ordered_effort_ladder_index(s, index);
+        })
+        .on_set_value(|s: &mut ShellState, value, _tx| {
+            let Some(summary) = composer_effort_bars_summary(s) else {
+                return;
+            };
+            let index = (value - 1.0)
+                .round()
+                .clamp(0.0, summary.values.len() as f64 - 1.0) as usize;
+            crate::picker::commit_ordered_effort_ladder_index(s, index);
+        })
+        .h(CAPSULE_H)
+        .px(2.0)
+        .radius(6.0)
+        .focus_ring_for("composer-effort-bars", 1.0, 0.0, t.accent_orange.alpha(0.4))
+        .on_wheel(|s: &mut ShellState, wheel, _tx| crate::picker::ordered_effort_wheel(s, wheel))
+        .child(hits)
+        .into()
+}
+
 fn model_chip(s: &ShellState, t: &Synara) -> El {
     let summary = composer_model_chip_summary(s);
     let frozen_label = if s.picker_open {
@@ -524,7 +642,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .role("button")
         .label("Change model and reasoning")
         .h(CAPSULE_H)
-        .px(10.0)
+        .pl(10.0)
+        .pr(if composer_effort_bars_summary(s).is_some() { 4.0 } else { 10.0 })
         .radius(9999.0)
         .items_center()
         .child(label_wrap);
@@ -824,7 +943,12 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .child(el().key("footer-spacer").grow(1.0))
         .child(
             row().key("footer-right").gap(8.0).items_center()
-                .child(model_chip(s, t))
+                .child(
+                    row().key("composer-model-control")
+                        .items_center()
+                        .child(model_chip(s, t))
+                        .child(effort_bars(s, t)),
+                )
                 .child(if s.surface == "chat" && s.selected_thread.is_some() { context_meter(t) } else { el().key("context-meter-empty").into() }),
         )
         .child(send_button(s, t));

@@ -5307,3 +5307,108 @@ fn context_window_observed_budget_follows_new_epoch_and_newest_model() {
     assert_eq!(runtime.observed_model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(runtime.observed_max_tokens, Some(200_000.0));
 }
+
+fn effort_bars_test_state() -> crate::state::ShellState {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "gpt-5.3-codex".into(),
+        name: "GPT-5.3 Codex".into(),
+    }];
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "gpt-5.3-codex".into()),
+        json!({
+            "optionDescriptors":[{
+                "id":"reasoningEffort",
+                "type":"select",
+                "currentValue":"low",
+                "options":[
+                    {"id":"low","label":"Low"},
+                    {"id":"medium","label":"Medium","isDefault":true},
+                    {"id":"high","label":"High"}
+                ]
+            }]
+        }),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "codex",
+        "codex",
+        "gpt-5.3-codex",
+        "GPT-5.3 Codex",
+    );
+    s
+}
+
+#[test]
+fn effort_display_modes_control_bars_and_chip_label() {
+    let mut s = effort_bars_test_state();
+    let bars = crate::composer::composer_effort_bars_summary(&s).expect("default bars");
+    assert_eq!(bars.values, vec!["low", "medium", "high"]);
+    assert_eq!(bars.active_index, 0);
+    assert_eq!(
+        crate::composer::composer_model_chip_summary(&s).status_label.as_deref(),
+        Some("Low"),
+    );
+
+    s.settings_toggles.insert("chats-effort-label".into(), false);
+    assert!(crate::composer::composer_effort_bars_summary(&s).is_some());
+    assert_eq!(crate::composer::composer_model_chip_summary(&s).status_label, None);
+
+    s.settings_toggles.insert("chats-effort-bars".into(), false);
+    assert!(crate::composer::composer_effort_bars_summary(&s).is_none());
+    assert_eq!(
+        crate::composer::composer_model_chip_summary(&s).status_label.as_deref(),
+        Some("Low"),
+    );
+}
+
+#[test]
+fn ordered_effort_ladder_rejects_unordered_and_nonreasoning_selects() {
+    let mut s = effort_bars_test_state();
+    assert!(crate::picker::ordered_effort_ladder(&s).is_some());
+
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "gpt-5.3-codex".into()),
+        json!({
+            "optionDescriptors":[{
+                "id":"variant",
+                "type":"select",
+                "currentValue":"low",
+                "options":[
+                    {"id":"low","label":"Low"},
+                    {"id":"medium","label":"Medium"}
+                ]
+            }]
+        }),
+    );
+    assert!(crate::picker::ordered_effort_ladder(&s).is_none());
+
+    s.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "gpt-5.3-codex".into()),
+        json!({
+            "optionDescriptors":[{
+                "id":"reasoningEffort",
+                "type":"select",
+                "currentValue":"low",
+                "options":[
+                    {"id":"low","label":"Low"},
+                    {"id":"custom","label":"Custom"}
+                ]
+            }]
+        }),
+    );
+    assert!(crate::picker::ordered_effort_ladder(&s).is_none());
+}
+
+#[test]
+fn ordered_effort_ladder_commits_only_ordered_values() {
+    let mut s = effort_bars_test_state();
+    assert!(crate::picker::commit_ordered_effort_ladder_index(&mut s, 2));
+    assert_eq!(
+        crate::model_options::current_effort(&s).as_deref(),
+        Some("high"),
+    );
+    assert!(!crate::picker::commit_ordered_effort_ladder_index(&mut s, 2));
+    assert!(!crate::picker::commit_ordered_effort_ladder_index(&mut s, 99));
+}

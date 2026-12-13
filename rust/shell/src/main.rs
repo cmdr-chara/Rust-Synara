@@ -426,7 +426,6 @@ fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
         ("chats-stream", "Assistant output"),
         ("chats-fold", "Fold finished turns"),
         ("chats-effort-slider", "Effort slider"),
-        ("chats-effort-bars", "Effort display"),
         ("chats-suggestions", "Show suggestions"),
         ("usage-rate-warnings", "Rate limit warnings"),
         ("trail-sound", "Message trail sound"),
@@ -455,6 +454,9 @@ fn settings_restore_changed_labels(s: &ShellState) -> Vec<&'static str> {
         if toggle_changed(&[key]) {
             labels.push(label);
         }
+    }
+    if toggle_changed(&["chats-effort-bars", "chats-effort-label"]) {
+        labels.push("Effort in the composer");
     }
     if toggle_changed(&[
         "usage-side-codex",
@@ -1739,6 +1741,8 @@ mod state {
         /// Trackpad wheel remainder for one discrete composer effort step.
         pub effort_wheel_accumulated_px: f32,
         pub effort_wheel_last_at: Option<std::time::Instant>,
+        /// Hovered composer effort bar preview, visual only like upstream.
+        pub effort_bars_preview_index: Option<usize>,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2380,6 +2384,7 @@ mod state {
                 picker_trait_menu: String::new(),
                 effort_wheel_accumulated_px: 0.0,
                 effort_wheel_last_at: None,
+                effort_bars_preview_index: None,
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -9536,6 +9541,7 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
         ("topbar-project-actions", true),
         ("chats-effort-slider", true),
         ("chats-effort-bars", true),
+        ("chats-effort-label", true),
         ("chats-stream", true),
         ("chats-suggestions", true),
         ("chats-fold", true),
@@ -9604,6 +9610,7 @@ fn settings_toggle_persisted_key(key: &str) -> Option<&'static str> {
         "topbar-project-actions" => "showHeaderActions",
         "chats-effort-slider" => "composerEffortSlider",
         "chats-effort-bars" => "composerEffortBars",
+        "chats-effort-label" => "composerEffortLabel",
         "chats-stream" => "enableAssistantStreaming",
         "chats-suggestions" => "showComposerSuggestions",
         "chats-fold" => "collapseFinishedTurns",
@@ -10141,6 +10148,8 @@ mod settings_toggle_persistence_tests {
         insert_settings_toggles_into_object(&toggles, &mut object);
         assert_eq!(object.get("confirmThreadArchive").and_then(serde_json::Value::as_bool), Some(true));
         assert_eq!(object.get("collapseFinishedTurns").and_then(serde_json::Value::as_bool), Some(false));
+        assert_eq!(object.get("composerEffortBars").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(object.get("composerEffortLabel").and_then(serde_json::Value::as_bool), Some(true));
         assert_eq!(object.get("uiDensity").and_then(serde_json::Value::as_str), Some("compact"));
         assert!(object.contains_key("unrelatedFutureSetting"));
         assert!(!object.contains_key("chats-confirm-archive"));
@@ -10167,9 +10176,12 @@ mod settings_toggle_persistence_tests {
         assert!(settings_restore_changed_labels(&s).contains(&"Archive confirmation"));
         s.settings_toggles.insert("usage-side-codex".into(), false);
         assert!(settings_restore_changed_labels(&s).contains(&"Sidebar usage accounts"));
+        s.settings_toggles.insert("chats-effort-label".into(), false);
+        assert!(settings_restore_changed_labels(&s).contains(&"Effort in the composer"));
         apply_default_settings_state(&mut s);
         assert_eq!(s.settings_toggles.get("chats-confirm-archive"), Some(&false));
         assert_eq!(s.settings_toggles.get("usage-side-codex"), Some(&true));
+        assert_eq!(s.settings_toggles.get("chats-effort-label"), Some(&true));
     }
 }
 
@@ -10258,7 +10270,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("chats", "Chats", "Move sent messages to top", "move sent message top conversation follow replies", "Move each sent message to the top of the conversation."),
         settings_entry!("chats", "Chats", "Show suggestions", "predicted next message composer suggestions tab", "Show a predicted next message in the empty composer."),
         settings_entry!("chats", "Chats", "Show effort slider in the composer", "reasoning effort slider fast mode model picker", "Show effort as a slider at the bottom of the composer's model picker."),
-        settings_entry!("chats", "Chats", "Show effort bars in the composer", "reasoning effort bars model scroll click", "Show reasoning effort as bars next to the model."),
+        settings_entry!("chats", "Chats", "Effort in the composer", "reasoning effort bars name model scroll click", "Show reasoning effort next to the model as bars, its name, or both."),
         settings_entry!("chats", "Chats", "Confirm thread archive", "ask before archiving thread safety confirmation", "Ask before archiving a thread."),
         settings_entry!("chats", "Chats", "Confirm thread deletion", "ask before deleting thread chat history safety confirmation", "Ask before deleting a thread and its chat history."),
         settings_entry!("chats", "Chats", "Confirm terminal tab close", "ask before closing terminal tab clearing history safety confirmation", "Ask before closing a terminal tab and clearing its history."),
@@ -11322,6 +11334,95 @@ fn set_tog_slim(key: &'static str, label: &str, icon_key: &str, k: &Kit, toggles
                 })
                 .build(k),
         )
+        .into()
+}
+
+fn effort_display_mode(toggles: &std::collections::HashMap<String, bool>) -> usize {
+    let bars = toggles.get("chats-effort-bars").copied().unwrap_or(true);
+    let label = toggles.get("chats-effort-label").copied().unwrap_or(true);
+    if !bars {
+        2
+    } else if label {
+        0
+    } else {
+        1
+    }
+}
+
+fn set_effort_display_mode(s: &mut ShellState, mode: usize) {
+    s.settings_toggles
+        .insert("chats-effort-bars".to_string(), mode != 2);
+    s.settings_toggles
+        .insert("chats-effort-label".to_string(), mode != 1);
+    save_settings_toggles(&s.settings_toggles);
+}
+
+fn set_effort_display_row(k: &Kit, toggles: &std::collections::HashMap<String, bool>) -> El {
+    let label = "Effort in the composer";
+    let caption = "Show reasoning effort next to the model as bars, its name, or both. Scroll over the bars or click one to change it.";
+    let selected = effort_display_mode(toggles);
+    let changed = toggles.get("chats-effort-bars").copied().unwrap_or(true) != true
+        || toggles.get("chats-effort-label").copied().unwrap_or(true) != true;
+    let reset_base = el().key("effort-display-reset").size(20.0, 20.0);
+    let reset = if changed {
+        reset_base
+            .role("button")
+            .label("Reset Effort in the composer to default")
+            .radius(6.0)
+            .center()
+            .hover_fill(k.c.layer_02)
+            .child(rune::icon(&rune_theme_opencode::icons::RESET, 12.0).color(k.c.text_muted))
+            .on_press(|s: &mut ShellState| set_effort_display_mode(s, 0))
+    } else {
+        reset_base
+    };
+
+    let mut segmented = row().key("effort-display-segmented")
+        .role("radiogroup")
+        .label("Effort in the composer")
+        .gap(4.0)
+        .items_center();
+    for (index, option) in ["Both", "Bars", "Name"].iter().enumerate() {
+        let active = index == selected;
+        segmented = segmented.child(
+            el().key(format!("effort-display-{}", option.to_lowercase()))
+                .role("radio")
+                .label(option.to_string())
+                .checked(active)
+                .h(28.0)
+                .px(10.0)
+                .radius(8.0)
+                .center()
+                .fill(if active { k.c.layer_02 } else { rune::Color::TRANSPARENT })
+                .hover_fill(k.c.layer_02)
+                .child(
+                    text(option.to_string())
+                        .font(type_::LABEL)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                )
+                .on_press(move |s: &mut ShellState| set_effort_display_mode(s, index)),
+        );
+    }
+
+    let left = col().key("effort-display-left")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            row().key("effort-display-title-row")
+                .gap(6.0)
+                .items_center()
+                .child(text(label.to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(reset),
+        )
+        .child(text(caption.to_string()).w(430.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted));
+
+    row().key(setting_row_anchor_id(label))
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(left)
+        .child(segmented)
         .into()
 }
 
@@ -13141,7 +13242,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_subhead("Composer", k))
             .child(set_card("sb-chats-composer", k, density_scale, vec![
                 set_tog("chats-effort-slider", "Show effort slider in the composer", "Show effort as a slider at the bottom of the composer's model picker, with fast mode and reset controls.", k, toggles),
-                set_tog("chats-effort-bars", "Show effort bars in the composer", "Show reasoning effort as bars next to the model. Scroll over them or click a bar to change it.", k, toggles),
+                set_effort_display_row(k, toggles),
             ]))
             .child(set_subhead("Safety confirmations", k))
             .child(set_card("sb-chats-safety", k, density_scale, vec![

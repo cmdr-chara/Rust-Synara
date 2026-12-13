@@ -1225,7 +1225,92 @@ fn step_effort_ladder(s: &mut ShellState, direction: isize) {
     }
 }
 
-fn effort_wheel(s: &mut ShellState, wheel: rune::WheelEvent) -> bool {
+fn canonical_effort_rank(value: &str) -> Option<usize> {
+    [
+        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ]
+    .iter()
+    .position(|candidate| *candidate == value)
+}
+
+/// Strict low-to-high effort ladder shown as compact bars next to the model
+/// trigger. Prompt-injected levels and Claude modes remain picker-only, and
+/// non-reasoning selects such as OpenCode `variant` have no inherent order.
+pub(crate) fn ordered_effort_ladder(
+    s: &ShellState,
+) -> Option<(Vec<crate::model_traits::ModelEffortLevel>, usize)> {
+    if ultrathink_prompt_controlled(s) {
+        return None;
+    }
+    let (provider, _, _, descriptor) = crate::selected_model_runtime_context(s)?;
+    let key = crate::model_options::primary_effort_key(&provider, descriptor);
+    if !matches!(key.as_str(), "reasoningEffort" | "effort" | "thinkingLevel") {
+        return None;
+    }
+    let all_levels = current_effort_levels(s);
+    let levels = all_levels
+        .iter()
+        .filter(|level| {
+            level.control != crate::model_metadata::StaticEffortControl::PromptPrefix
+                && level.value != "ultracode"
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if levels.len() < 2 {
+        return None;
+    }
+    let mut previous_rank = None;
+    for level in &levels {
+        let rank = canonical_effort_rank(&level.value)?;
+        if previous_rank.is_some_and(|previous| rank <= previous) {
+            return None;
+        }
+        previous_rank = Some(rank);
+    }
+
+    let runtime_effort = current_runtime_effort(s);
+    let stored_effort = crate::model_options::current_effort(s);
+    let selected = stored_effort.or(runtime_effort);
+    let index = match selected.as_deref() {
+        Some(value)
+            if all_levels.iter().any(|level| {
+                level.value == value
+                    && level.control == crate::model_metadata::StaticEffortControl::PromptPrefix
+            }) =>
+        {
+            crate::model_traits::default_effort_index(&levels)
+        }
+        Some(value) => levels.iter().position(|level| level.value == value)?,
+        None => crate::model_traits::default_effort_index(&levels),
+    };
+    Some((levels, index))
+}
+
+pub(crate) fn commit_ordered_effort_ladder_index(s: &mut ShellState, index: usize) -> bool {
+    let Some((levels, active)) = ordered_effort_ladder(s) else {
+        return false;
+    };
+    if index == active {
+        return false;
+    }
+    let Some(level) = levels.get(index) else {
+        return false;
+    };
+    let value = level.value.clone();
+    commit_effort_value(s, &value)
+}
+
+fn step_ordered_effort_ladder(s: &mut ShellState, direction: isize) {
+    let Some((levels, active)) = ordered_effort_ladder(s) else {
+        return;
+    };
+    let next = (active as isize + direction).clamp(0, levels.len() as isize - 1) as usize;
+    if next != active {
+        commit_ordered_effort_ladder_index(s, next);
+    }
+}
+
+fn effort_wheel_inner(s: &mut ShellState, wheel: rune::WheelEvent, ordered_only: bool) -> bool {
     const STEP_PX: f32 = 40.0;
     if wheel.mods.ctrl || wheel.dy == 0.0 {
         return false;
@@ -1254,8 +1339,20 @@ fn effort_wheel(s: &mut ShellState, wheel: rune::WheelEvent) -> bool {
     // upstream maps wheel-up to one more-effort step.
     let direction = if s.effort_wheel_accumulated_px > 0.0 { 1 } else { -1 };
     s.effort_wheel_accumulated_px = 0.0;
-    step_effort_ladder(s, direction);
+    if ordered_only {
+        step_ordered_effort_ladder(s, direction);
+    } else {
+        step_effort_ladder(s, direction);
+    }
     true
+}
+
+fn effort_wheel(s: &mut ShellState, wheel: rune::WheelEvent) -> bool {
+    effort_wheel_inner(s, wheel, false)
+}
+
+pub(crate) fn ordered_effort_wheel(s: &mut ShellState, wheel: rune::WheelEvent) -> bool {
+    effort_wheel_inner(s, wheel, true)
 }
 
 fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
