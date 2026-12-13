@@ -832,6 +832,135 @@ pub(crate) fn merge_model_catalog_results(
     }
 }
 
+fn parse_provider_agent_options(result: &serde_json::Value) -> Vec<state::ProviderAgentOption> {
+    result
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+        .map(|agents| {
+            agents
+                .iter()
+                .filter_map(|agent| {
+                    let name = agent.get("name").and_then(serde_json::Value::as_str)?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let display_name = agent
+                        .get("displayName")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(name)
+                        .to_string();
+                    let description = agent
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(state::ProviderAgentOption {
+                        name: name.to_string(),
+                        display_name,
+                        description,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+
+
+pub(crate) fn provider_discovery_cwd(s: &ShellState) -> Option<String> {
+    let thread = s
+        .selected_thread
+        .as_deref()
+        .and_then(|thread_id| s.threads.iter().find(|thread| thread.id == thread_id))?;
+    let worktree = thread.worktree_path.trim();
+    if !worktree.is_empty() {
+        return Some(worktree.to_string());
+    }
+    s.projects
+        .iter()
+        .find(|project| project.id == thread.project_id)
+        .map(|project| project.root.trim())
+        .filter(|root| !root.is_empty())
+        .map(str::to_string)
+}
+
+const PROVIDER_AGENT_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+pub(crate) fn provider_agents_need_fetch(s: &ShellState, provider: &str, instance_id: &str) -> bool {
+    if provider != "opencode" {
+        return false;
+    }
+    let key = (
+        provider.to_string(),
+        instance_id.to_string(),
+        provider_discovery_cwd(s).unwrap_or_default(),
+    );
+    if s.provider_agents_pending.contains(&key) {
+        return false;
+    }
+    s.provider_agents_fetched_at
+        .get(&key)
+        .is_none_or(|fetched_at| fetched_at.elapsed() >= PROVIDER_AGENT_STALE_AFTER)
+}
+
+pub(crate) fn queue_provider_agents_fetch(s: &mut ShellState, provider: &str, instance_id: &str) {
+    if !provider_agents_need_fetch(s, provider, instance_id) {
+        return;
+    }
+    let cwd = provider_discovery_cwd(s);
+    s.provider_agents_pending.insert((
+        provider.to_string(),
+        instance_id.to_string(),
+        cwd.clone().unwrap_or_default(),
+    ));
+    crate::commands::send(crate::commands::ShellCommand::FetchProviderAgents(
+        provider.to_string(),
+        instance_id.to_string(),
+        cwd,
+    ));
+}
+
+/// Lazy composer Agent discovery. Upstream only queries agents for the selected
+/// provider/instance, so this is intentionally not part of the broad catalog
+/// prefetch fanout.
+pub(crate) fn fetch_provider_agents(
+    client: &Client,
+    handle: &AppHandle<ShellState>,
+    provider: &str,
+    instance_id: &str,
+    cwd: Option<&str>,
+) {
+    if provider != "opencode" {
+        return;
+    }
+    let provider_key = provider.to_string();
+    let instance_key = instance_id.to_string();
+    let cwd_key = cwd.unwrap_or_default().to_string();
+    let agents = client
+        .call(
+            "provider.listAgents",
+            json!({"provider": provider, "instanceId": instance_id, "cwd": cwd}),
+        )
+        .map(|result| parse_provider_agent_options(&result));
+    handle.update(move |s, _tx| {
+        let key = (
+            provider_key.clone(),
+            instance_key.clone(),
+            cwd_key.clone(),
+        );
+        s.provider_agents_pending.remove(&key);
+        if let Some(agents) = agents.clone() {
+            s.provider_agents.insert(key.clone(), agents);
+            s.provider_agents_fetched_at
+                .insert(key, std::time::Instant::now());
+        }
+    });
+}
+
 /// Refresh the picker model catalog. Disabled providers are not probed at all,
 /// matching the upstream model catalog's disabled-provider guard. Queries are
 /// per provider instance and run concurrently like the independent React Query
@@ -921,10 +1050,12 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
             s.model_instance_order = instance_order;
             s.model_runtime_descriptors = runtime_descriptors;
         }
-        if crate::apply_sticky_model_selection(s) {
-            return;
+        if !crate::apply_sticky_model_selection(s) {
+            crate::apply_default_or_available_model_selection(s);
         }
-        crate::apply_default_or_available_model_selection(s);
+        if let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) {
+            crate::bridge::queue_provider_agents_fetch(s, &provider, &instance_id);
+        }
     });
 }
 

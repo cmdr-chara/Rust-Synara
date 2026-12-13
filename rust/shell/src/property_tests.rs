@@ -4546,3 +4546,60 @@ fn codex_unknown_model_preserves_forward_compatible_effort_before_discovery() {
         None
     );
 }
+
+
+#[test]
+fn opencode_agent_trait_defaults_commits_and_transports_upstream_values() {
+    let mut s = crate::state::ShellState::default();
+    s.models = vec![crate::state::ModelOption {
+        provider: "opencode".into(),
+        slug: "openai/gpt-5".into(),
+        name: "GPT-5".into(),
+    }];
+    s.model_slug = "openai/gpt-5".into();
+    assert!(!crate::picker::has_agent_trait_control(&s));
+
+    s.provider_agents.insert(
+        ("opencode".into(), "opencode".into(), String::new()),
+        vec![
+            crate::state::ProviderAgentOption {
+                name: "build".into(),
+                display_name: "Build".into(),
+                description: "Default coding agent".into(),
+            },
+            crate::state::ProviderAgentOption {
+                name: "plan".into(),
+                display_name: "Plan".into(),
+                description: "Plan before editing".into(),
+            },
+        ],
+    );
+    assert!(crate::picker::has_agent_trait_control(&s));
+    assert_eq!(crate::picker::selected_agent_value(&s).as_deref(), Some("build"));
+
+    let options = crate::picker::trait_menu_options(&s, "agent");
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].label, "Build (default)");
+    assert!(options[0].selected);
+    assert_eq!(options[1].label, "Plan");
+    assert_eq!(options[1].description, "");
+    assert!(!options[1].selected);
+
+    crate::picker::commit_trait_menu_value(&mut s, "agent", "plan");
+    let effective = crate::model_options::current_model_options(&s).expect("agent options");
+    assert_eq!(effective.get("agent").and_then(serde_json::Value::as_str), Some("plan"));
+    assert_eq!(crate::picker::selected_agent_value(&s).as_deref(), Some("plan"));
+    assert_eq!(
+        crate::commands::model_selection_options_from_draft(
+            "opencode",
+            "openai/gpt-5",
+            Some(effective),
+            None,
+        ),
+        Some(json!({"agent":"plan"}))
+    );
+
+    crate::picker::commit_trait_menu_value(&mut s, "agent", "build");
+    assert!(crate::model_options::current_model_options(&s).is_none());
+    assert_eq!(crate::picker::selected_agent_value(&s).as_deref(), Some("build"));
+}

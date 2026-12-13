@@ -89,6 +89,7 @@ pub enum ShellCommand {
     BrowserInputKey(&'static str),
     FetchProviderUsage,
     FetchPluginLibrary,
+    FetchProviderAgents(String, String, Option<String>),
     RefreshKeybindings,
     EditKeybindings(Vec<Value>),
     ModsRefresh,
@@ -1337,6 +1338,15 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     crate::bridge::fetch_model_catalog(&client, &handle);
                 }
                 ShellCommand::FetchPluginLibrary => fetch_plugin_library(&client, &handle),
+                ShellCommand::FetchProviderAgents(provider, instance_id, cwd) => {
+                    crate::bridge::fetch_provider_agents(
+                        &client,
+                        &handle,
+                        &provider,
+                        &instance_id,
+                        cwd.as_deref(),
+                    );
+                }
             }
         }
     });

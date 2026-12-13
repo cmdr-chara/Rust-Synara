@@ -1604,8 +1604,10 @@ fn merge_opencode_models(server_models: Vec<Value>, cli_models: Vec<Value>) -> V
 
 fn opencode_discovery_result(payload: &Value) -> Result<Value, WsErr> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let instance_id = payload.get("instanceId").and_then(Value::as_str);
     let cli_result = discover_opencode_models();
-    let server_result = crate::opencode_runner::discover_server_models(cwd);
+    let server_result =
+        crate::opencode_runner::discover_server_models_for_instance(cwd, instance_id);
     match (server_result, cli_result) {
         (Ok(server_models), Ok(cli_models)) => Ok(json!({
             "models": merge_opencode_models(server_models, cli_models),
@@ -1878,7 +1880,13 @@ fn list_agents(payload: &Value) -> Result<Value, WsErr> {
                 }));
             }
         }
-        return Ok(json!({"agents": [], "source": "cold-or-unsupported", "cached": false}));
+        let instance_id = payload.get("instanceId").and_then(Value::as_str);
+        let agents = crate::opencode_runner::discover_server_agents_for_instance(cwd, instance_id)?;
+        return Ok(json!({
+            "agents": agents,
+            "source": "opencode",
+            "cached": false,
+        }));
     }
     if provider == "claudeAgent" {
         let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");

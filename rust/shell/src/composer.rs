@@ -270,7 +270,19 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                         levels
                             .get(index)
                             .map(|level| level.label.clone())
-                            .unwrap_or_else(|| "Effort".to_string())
+                            .or_else(|| {
+                                if provider == "opencode" {
+                                    let stored_agent = crate::model_options::option_string(
+                                        crate::model_options::current_model_options(s),
+                                        "agent",
+                                    )
+                                    .unwrap_or("build");
+                                    Some(crate::picker::agent_display_label_pub(s, stored_agent))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| "Medium".to_string())
                     })
                     .unwrap_or_else(|| "Medium".to_string());
                 text(label)

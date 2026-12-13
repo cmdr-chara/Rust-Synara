@@ -940,7 +940,7 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
 }
 
 fn opencode_display_name(name: &str) -> String {
-    name.split(['-', '_', ' '])
+    name.split(['-', '_', '/'])
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -953,35 +953,11 @@ fn opencode_display_name(name: &str) -> String {
         .join(" ")
 }
 
-/// List user-selectable primary agents from a warm OpenCode server.
-pub fn discover_agents(thread_id: &str, cwd: &str) -> Result<Option<Vec<Value>>, WsErr> {
-    let (port, password) = {
-        let parked_map = PARKED.lock().map_err(|_| err("parked map"))?;
-        let Some(parked) = parked_map.get(thread_id) else {
-            return Ok(None);
-        };
-        (parked.port, parked.password.clone())
-    };
-    let auth = basic_auth_header(&password);
-    let location = if cwd.is_empty() {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    } else {
-        cwd.to_string()
-    };
-    let path = format!("/api/agent?location={}", urlencode_component(&location));
-    let (status, body) = http_request(port, "GET", &path, &auth, None)?;
-    if status == 404 || status == 405 {
-        return Ok(None);
-    }
-    if status >= 400 {
-        return Err(err(format!("opencode agent list HTTP {status}: {body}")));
-    }
-    let parsed: Value =
-        serde_json::from_str(&body).map_err(|e| err(format!("opencode agent parse: {e}")))?;
+fn flatten_opencode_agent_entries(parsed: &Value) -> Vec<Value> {
     let entries = parsed
         .get("data")
         .cloned()
-        .or(Some(parsed))
+        .or(Some(parsed.clone()))
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
     let mut agents: Vec<Value> = entries
@@ -1034,6 +1010,38 @@ pub fn discover_agents(thread_id: &str, cwd: &str) -> Result<Option<Vec<Value>>,
             .unwrap_or("")
             .cmp(b.get("displayName").and_then(Value::as_str).unwrap_or(""))
     });
+    agents
+}
+
+/// List user-selectable primary agents from a warm OpenCode server.
+pub fn discover_agents(thread_id: &str, cwd: &str) -> Result<Option<Vec<Value>>, WsErr> {
+    let (port, password) = {
+        let parked_map = PARKED.lock().map_err(|_| err("parked map"))?;
+        let Some(parked) = parked_map.get(thread_id) else {
+            return Ok(None);
+        };
+        (parked.port, parked.password.clone())
+    };
+    let auth = basic_auth_header(&password);
+    let location = if cwd.is_empty() {
+        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+    } else {
+        cwd.to_string()
+    };
+    let path = format!(
+        "/api/agent?location%5Bdirectory%5D={}",
+        urlencode_component(&location)
+    );
+    let (status, body) = http_request(port, "GET", &path, &auth, None)?;
+    if status == 404 || status == 405 {
+        return Ok(None);
+    }
+    if status >= 400 {
+        return Err(err(format!("opencode agent list HTTP {status}: {body}")));
+    }
+    let parsed: Value =
+        serde_json::from_str(&body).map_err(|e| err(format!("opencode agent parse: {e}")))?;
+    let agents = flatten_opencode_agent_entries(&parsed);
     Ok(Some(agents))
 }
 
@@ -1731,10 +1739,10 @@ pub fn read_external_history(
     result
 }
 
-/// Discover the server-side model inventory through a temporary official
-/// OpenCode server. The server owns provider credentials and availability;
-/// Synara only reads its public model metadata.
-pub fn discover_server_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
+fn spawn_opencode_discovery_server(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<(std::process::Child, u16, String, String), WsErr> {
     let cwd = if !cwd.trim().is_empty() && std::path::Path::new(cwd).is_dir() {
         cwd.to_string()
     } else {
@@ -1747,7 +1755,11 @@ pub fn discover_server_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
     let password = random_token();
     let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, "opencode");
+    crate::provider_instances::apply_instance_environment_for(
+        &mut command,
+        "opencode",
+        instance_id,
+    );
     command
         .args([
             "serve",
@@ -1763,21 +1775,45 @@ pub fn discover_server_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|e| err(format!("could not launch `opencode serve`: {e}")))?;
+    Ok((child, port, password, cwd))
+}
+
+fn wait_for_opencode_discovery_server(port: u16, auth: &str) -> Result<(), WsErr> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if detect_protocol(port, auth) == OpenCodeProtocol::V2 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(err("opencode discovery server did not become ready in 20s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+fn finish_opencode_discovery_server<T>(
+    mut child: std::process::Child,
+    result: Result<T, WsErr>,
+) -> Result<T, WsErr> {
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+/// Discover the server-side model inventory through a temporary official
+/// OpenCode server. The server owns provider credentials and availability;
+/// Synara only reads its public model metadata.
+pub fn discover_server_models_for_instance(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Vec<Value>, WsErr> {
+    let (child, port, password, cwd) = spawn_opencode_discovery_server(cwd, instance_id)?;
     let auth = basic_auth_header(&password);
     let result = (|| -> Result<Vec<Value>, WsErr> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if detect_protocol(port, &auth) == OpenCodeProtocol::V2 {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(err("opencode discovery server did not become ready in 20s"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(150));
-        }
+        wait_for_opencode_discovery_server(port, &auth)?;
         let location = format!("location%5Bdirectory%5D={}", urlencode_component(&cwd));
         let (status, body) = http_request(
             port,
@@ -1799,9 +1835,47 @@ pub fn discover_server_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
         }
         Ok(models)
     })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    finish_opencode_discovery_server(child, result)
+}
+
+pub fn discover_server_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
+    discover_server_models_for_instance(cwd, None)
+}
+
+/// Discover user-selectable primary agents through the same temporary official
+/// OpenCode discovery server used for model metadata.
+pub fn discover_server_agents_for_instance(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Vec<Value>, WsErr> {
+    let (child, port, password, cwd) = spawn_opencode_discovery_server(cwd, instance_id)?;
+    let auth = basic_auth_header(&password);
+    let result = (|| -> Result<Vec<Value>, WsErr> {
+        wait_for_opencode_discovery_server(port, &auth)?;
+        let location = if cwd.is_empty() {
+            String::new()
+        } else {
+            format!("?location%5Bdirectory%5D={}", urlencode_component(&cwd))
+        };
+        // Agent metadata is optional in upstream inventory discovery: endpoint
+        // failures degrade to an empty list instead of failing model/agent
+        // discovery outright.
+        let Ok((status, body)) = http_request(
+            port,
+            "GET",
+            &format!("/api/agent{location}"),
+            &auth,
+            None,
+        ) else {
+            return Ok(Vec::new());
+        };
+        if status >= 400 {
+            return Ok(Vec::new());
+        }
+        let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({"data":[]}));
+        Ok(flatten_opencode_agent_entries(&parsed))
+    })();
+    finish_opencode_discovery_server(child, result)
 }
 
 /// Start and configure an idle OpenCode server/session before the first user
@@ -3231,5 +3305,22 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         assert_eq!(history.cwd.as_deref(), Some("/work/repo"));
         assert_eq!(history.messages.len(), 2);
         assert_eq!(history.messages[1].text, "answer");
+    }
+
+    #[test]
+    fn flattens_primary_agent_inventory_in_display_order() {
+        let parsed = serde_json::json!({"data":[
+            {"name":"hidden","displayName":"Hidden","hidden":true},
+            {"name":"subagent","displayName":"Subagent","mode":"subagent"},
+            {"name":"plan","mode":"primary","description":"Plan first","model":{"providerID":"openai","modelID":"gpt-5"}},
+            {"name":"build","mode":"all"},
+        ]});
+        let agents = super::flatten_opencode_agent_entries(&parsed);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0]["name"], serde_json::json!("build"));
+        assert_eq!(agents[0]["displayName"], serde_json::json!("Build"));
+        assert_eq!(agents[1]["name"], serde_json::json!("plan"));
+        assert_eq!(agents[1]["description"], serde_json::json!("Plan first"));
+        assert_eq!(agents[1]["model"], serde_json::json!("openai/gpt-5"));
     }
 }

@@ -1718,6 +1718,13 @@ mod state {
         pub model_instance_order: std::collections::BTreeMap<(String, String, String), usize>,
         pub model_runtime_descriptors:
             std::collections::BTreeMap<(String, String, String), serde_json::Value>,
+        /// Runtime-discovered primary agents keyed by `(provider, instance)`.
+        /// Only OpenCode exposes these as composer traits upstream.
+        pub provider_agents:
+            std::collections::BTreeMap<(String, String, String), Vec<ProviderAgentOption>>,
+        pub provider_agents_fetched_at:
+            std::collections::BTreeMap<(String, String, String), std::time::Instant>,
+        pub provider_agents_pending: std::collections::BTreeSet<(String, String, String)>,
         pub starred: Vec<StarredModelPreset>,
         pub picker_tab: String,
         pub picker_tabs_scroll_x: rune::Live<f32>,
@@ -1909,6 +1916,13 @@ mod state {
         pub provider: String,
         pub slug: String,
         pub name: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProviderAgentOption {
+        pub name: String,
+        pub display_name: String,
+        pub description: String,
     }
 
     pub struct ThreadRowLite {
@@ -2325,6 +2339,9 @@ mod state {
                 model_instances: std::collections::BTreeMap::new(),
                 model_instance_order: std::collections::BTreeMap::new(),
                 model_runtime_descriptors: std::collections::BTreeMap::new(),
+                provider_agents: std::collections::BTreeMap::new(),
+                provider_agents_fetched_at: std::collections::BTreeMap::new(),
+                provider_agents_pending: std::collections::BTreeSet::new(),
                 starred: Vec::new(),
                 model_slug: String::new(),
                 sticky_model_selections: std::collections::BTreeMap::new(),

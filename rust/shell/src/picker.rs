@@ -154,6 +154,9 @@ pub fn prepare_open(s: &mut ShellState) {
             .unwrap_or_else(|| "starred".to_string())
     };
     s.picker_search = rune::TextEdit::default();
+    if let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) {
+        crate::bridge::queue_provider_agents_fetch(s, &provider, &instance_id);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +354,7 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
         &row.slug,
         &row.display,
     );
+    crate::bridge::queue_provider_agents_fetch(s, &row.provider, &row.instance_id);
     if let Some(index) = row.preset_index {
         if let Some(preset) = s.starred.get(index).cloned() {
             let descriptor = crate::model_traits::runtime_descriptor_for_model(
@@ -846,6 +850,49 @@ fn current_supports_thinking_control(s: &ShellState) -> bool {
         .unwrap_or(false)
 }
 
+fn default_agent_for_provider(provider: &str) -> Option<&'static str> {
+    (provider == "opencode").then_some("build")
+}
+
+fn current_agent_options(s: &ShellState) -> Vec<crate::state::ProviderAgentOption> {
+    let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) else {
+        return Vec::new();
+    };
+    if provider != "opencode" {
+        return Vec::new();
+    }
+    let cwd = crate::bridge::provider_discovery_cwd(s).unwrap_or_default();
+    s.provider_agents
+        .get(&(provider, instance_id, cwd))
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn selected_agent_value(s: &ShellState) -> Option<String> {
+    let (provider, _, _, _) = crate::selected_model_runtime_context(s)?;
+    let default_agent = default_agent_for_provider(&provider)?;
+    let stored = crate::model_options::option_string(crate::model_options::current_model_options(s), "agent");
+    Some(stored.unwrap_or(default_agent).to_string())
+}
+
+pub(crate) fn has_agent_trait_control(s: &ShellState) -> bool {
+    crate::selected_model_runtime_context(s)
+        .is_some_and(|(provider, _, _, _)| default_agent_for_provider(&provider).is_some())
+        && !current_agent_options(s).is_empty()
+}
+
+fn agent_display_label(s: &ShellState, value: &str) -> String {
+    current_agent_options(s)
+        .iter()
+        .find(|agent| agent.name == value)
+        .map(|agent| agent.display_name.clone())
+        .unwrap_or_else(|| value.to_string())
+}
+
+pub(crate) fn agent_display_label_pub(s: &ShellState, value: &str) -> String {
+    agent_display_label(s, value)
+}
+
 fn composer_effort_slider_enabled(s: &ShellState) -> bool {
     s.settings_toggles
         .get("chats-effort-slider")
@@ -990,6 +1037,11 @@ fn trait_rows(s: &ShellState, t: &Synara) -> El {
         };
         rows = rows.child(trait_row(s, t, "speed", "Speed", value_label.to_string(), false));
     }
+    if has_agent_trait_control(s) {
+        let selected = selected_agent_value(s).unwrap_or_else(|| "build".to_string());
+        let value_label = agent_display_label(s, &selected);
+        rows = rows.child(trait_row(s, t, "agent", "Agent", value_label, false));
+    }
     rows
 }
 
@@ -1000,6 +1052,7 @@ fn has_trait_footer(s: &ShellState) -> bool {
             .is_some_and(|(trait_, _)| trait_.options.len() > 1)
         || current_supports_fast_control(s)
         || current_supports_ultrafast_mode(s)
+        || has_agent_trait_control(s)
 }
 
 fn contains_ultrathink_word(text: &str) -> bool {
@@ -1589,11 +1642,11 @@ fn composer_trait_footer(s: &ShellState, t: &Synara) -> El {
 
 
 #[derive(Clone, Debug)]
-struct TraitMenuOption {
-    value: String,
-    label: String,
-    description: String,
-    selected: bool,
+pub(crate) struct TraitMenuOption {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    pub(crate) description: String,
+    pub(crate) selected: bool,
 }
 
 fn runtime_description(s: &ShellState, key: &str) -> Option<String> {
@@ -1606,7 +1659,7 @@ fn runtime_description(s: &ShellState, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn trait_menu_options(s: &ShellState, kind: &str) -> Vec<TraitMenuOption> {
+pub(crate) fn trait_menu_options(s: &ShellState, kind: &str) -> Vec<TraitMenuOption> {
     match kind {
         "thinking" => {
             let enabled = crate::model_options::current_thinking_enabled(s).unwrap_or(true);
@@ -1685,6 +1738,30 @@ fn trait_menu_options(s: &ShellState, kind: &str) -> Vec<TraitMenuOption> {
                 })
                 .collect()
         }
+        "agent" => {
+            let Some((provider, _, _, _)) = crate::selected_model_runtime_context(s) else {
+                return Vec::new();
+            };
+            let Some(default_agent) = default_agent_for_provider(&provider) else {
+                return Vec::new();
+            };
+            let selected = selected_agent_value(s).unwrap_or_else(|| default_agent.to_string());
+            current_agent_options(s)
+                .iter()
+                .map(|agent| TraitMenuOption {
+                    value: agent.name.clone(),
+                    label: format!(
+                        "{}{}",
+                        agent.display_name,
+                        if agent.name == default_agent { " (default)" } else { "" }
+                    ),
+                    // Model-picker trait submenus are compact upstream; agent
+                    // descriptions only appear in the separate traits menu surface.
+                    description: String::new(),
+                    selected: agent.name == selected,
+                })
+                .collect()
+        }
         "speed" => {
             let ultrafast = crate::model_options::current_ultrafast_enabled(s);
             let fast = !ultrafast && crate::model_options::effective_fast_mode_enabled(s);
@@ -1725,7 +1802,7 @@ fn trait_menu_options(s: &ShellState, kind: &str) -> Vec<TraitMenuOption> {
     }
 }
 
-fn commit_trait_menu_value(s: &mut ShellState, kind: &str, value: &str) {
+pub(crate) fn commit_trait_menu_value(s: &mut ShellState, kind: &str, value: &str) {
     if kind == "effort" {
         if commit_effort_value(s, value) {
             s.picker_trait_menu.clear();
@@ -1744,6 +1821,21 @@ fn commit_trait_menu_value(s: &mut ShellState, kind: &str, value: &str) {
             vec![(
                 trait_.id,
                 Some(serde_json::Value::String(value.to_string())),
+            )]
+        }
+        "agent" => {
+            let Some((provider, _, _, _)) = crate::selected_model_runtime_context(s) else {
+                return;
+            };
+            let Some(default_agent) = default_agent_for_provider(&provider) else {
+                return;
+            };
+            if value.is_empty() {
+                return;
+            }
+            vec![(
+                "agent".to_string(),
+                (value != default_agent).then(|| serde_json::Value::String(value.to_string())),
             )]
         }
         "speed" => {
@@ -1783,6 +1875,10 @@ pub fn trait_menu_overlay(s: &ShellState, t: &Synara, k: &Kit) -> El {
     }
     let width = match kind.as_str() {
         "speed" if current_supports_ultrafast_mode(s) => 232.0,
+        "agent" => {
+            let longest = options.iter().map(|option| option.label.chars().count()).max().unwrap_or(0);
+            (64.0 + longest as f32 * 7.0).clamp(136.0, 232.0)
+        }
         "context" => 188.0,
         "effort" => 168.0,
         _ => 136.0,
