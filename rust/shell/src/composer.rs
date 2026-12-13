@@ -29,7 +29,6 @@ pub fn display_name(name_or_slug: &str) -> String {
 }
 const CAPSULE_H: f32 = 28.0;
 
-pub const EFFORTS: [&str; 5] = ["Minimal", "Low", "Medium", "High", "Max"];
 
 /// Extract an active `@query` mention at the end of the composer text.
 /// Returns `(byte_start_of_at, query_without_at)` if `@` starts the buffer
@@ -243,7 +242,13 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                     ),
                 ),
             )
-            .child(if s.fast_mode {
+            .child(if s.fast_mode
+                && crate::selected_model_runtime_context(s)
+                    .map(|(provider, _, _, descriptor)| {
+                        crate::model_traits::supports_fast_mode(&provider, descriptor)
+                    })
+                    .unwrap_or(false)
+            {
                 el().key("model-chip-fast-icon")
                     .center()
                     .child(rune::icon(crate::picker::ICON_ZAP, 12.0).color(t.accent_orange))
@@ -252,7 +257,22 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
                 el().key("model-chip-fast-none").w(0.0).into()
             })
             .child(if s.model_explicit {
-                text(EFFORTS[s.effort.min(4)])
+                let label = crate::selected_model_runtime_context(s)
+                    .map(|(provider, _, _, descriptor)| {
+                        let levels = crate::model_traits::effort_levels_for_model(&provider, descriptor);
+                        let runtime_effort = descriptor
+                            .and_then(crate::model_traits::descriptor_current_effort);
+                        let index = crate::model_traits::selected_effort_index(
+                            &levels,
+                            s.effort.as_deref().or(runtime_effort.as_deref()),
+                        );
+                        levels
+                            .get(index)
+                            .map(|level| level.label.clone())
+                            .unwrap_or_else(|| "Effort".to_string())
+                    })
+                    .unwrap_or_else(|| "Medium".to_string());
+                text(label)
                     .font(type_::LABEL)
                     .color(t.muted_foreground)
                     .into()

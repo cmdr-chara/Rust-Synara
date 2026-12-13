@@ -161,8 +161,8 @@ pub struct PickerModelRow {
 
 fn starred_traits_label(preset: &crate::state::StarredModelPreset) -> String {
     let mut parts = Vec::new();
-    if let Some(effort) = preset.effort {
-        parts.push(crate::composer::EFFORTS[effort.min(4)].to_string());
+    if let Some(effort) = preset.effort.as_deref() {
+        parts.push(crate::model_traits::runtime_effort_label(effort));
     }
     if preset.fast_mode == Some(true) {
         parts.push("Fast".to_string());
@@ -334,10 +334,11 @@ pub fn select_row(s: &mut ShellState, row: &PickerModelRow) {
     if let Some(index) = row.preset_index {
         if let Some(preset) = s.starred.get(index).cloned() {
             if let Some(effort) = preset.effort {
-                s.effort = effort.min(4);
+                s.effort = Some(effort);
             }
             if let Some(fast_mode) = preset.fast_mode {
                 s.fast_mode = fast_mode;
+                s.fast_mode_explicit = true;
             }
         }
     }
@@ -581,20 +582,33 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         .shrink()
         .scroll(rune::ScrollSpec::default());
     let kbd_font = TextStyle::new(10.0, 500.0).lh(12.0);
+    let levels = current_effort_levels(s);
+    let runtime_effort = current_runtime_effort(s);
+    let current_effort = levels
+        .get(crate::model_traits::selected_effort_index(
+            &levels,
+            s.effort.as_deref().or(runtime_effort.as_deref()),
+        ))
+        .map(|level| level.value.as_str());
+    let current_fast_enabled = current_supports_fast_mode(s) && s.fast_mode;
+    let current_provider = crate::selected_model_runtime_context(s)
+        .map(|(provider, _, _, _)| provider);
     for (row_index, picker_row) in visible_models(s).into_iter().enumerate() {
         let idx = row_index + 1;
         let slug = picker_row.slug.clone();
         let name = picker_row.display.clone();
         let selected = if picker_row.preset_index.is_some() {
             s.model_slug == picker_row.slug
+                && current_provider.as_deref() == Some(picker_row.provider.as_str())
                 && (s.sticky_active_instance_id.is_empty()
                     || picker_row.instance_id == s.sticky_active_instance_id)
                 && picker_row
                     .preset_index
                     .and_then(|index| s.starred.get(index))
                     .map(|preset| {
-                        (preset.effort.is_none() || preset.effort == Some(s.effort.min(4)))
-                            && (preset.fast_mode.is_none() || preset.fast_mode == Some(s.fast_mode))
+                        (preset.effort.is_none() || preset.effort.as_deref() == current_effort)
+                            && (preset.fast_mode.is_none()
+                                || preset.fast_mode == Some(current_fast_enabled))
                     })
                     .unwrap_or(false)
         } else {
@@ -722,6 +736,28 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
     rows
 }
 
+fn current_effort_levels(s: &ShellState) -> Vec<crate::model_traits::ModelEffortLevel> {
+    crate::selected_model_runtime_context(s)
+        .map(|(provider, _, _, descriptor)| {
+            crate::model_traits::effort_levels_for_model(&provider, descriptor)
+        })
+        .unwrap_or_else(crate::model_traits::fallback_effort_levels)
+}
+
+fn current_runtime_effort(s: &ShellState) -> Option<String> {
+    crate::selected_model_runtime_context(s)
+        .and_then(|(_, _, _, descriptor)| descriptor)
+        .and_then(crate::model_traits::descriptor_current_effort)
+}
+
+fn current_supports_fast_mode(s: &ShellState) -> bool {
+    crate::selected_model_runtime_context(s)
+        .map(|(provider, _, _, descriptor)| {
+            crate::model_traits::supports_fast_mode(&provider, descriptor)
+        })
+        .unwrap_or(false)
+}
+
 fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     // Electron ui/slider.tsx `size="large" showStepMarks`:
     // 24px-tall rounded-full track, 26px edge-aligned circular white thumb,
@@ -729,10 +765,19 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     const TRACK_W: f32 = 272.0;
     const TRACK_H: f32 = 24.0;
     const THUMB_D: f32 = 26.0;
-    const STEPS: usize = 5;
-    let active = s.effort.min(STEPS - 1);
+    let levels = current_effort_levels(s);
+    if levels.is_empty() {
+        return el().key("effort-slider-empty").w(TRACK_W).h(0.0);
+    }
+    let steps = levels.len();
+    let runtime_effort = current_runtime_effort(s);
+    let active = crate::model_traits::selected_effort_index(
+        &levels,
+        s.effort.as_deref().or(runtime_effort.as_deref()),
+    );
     let travel = TRACK_W - THUMB_D;
-    let frac = active as f32 / (STEPS - 1) as f32;
+    let denominator = steps.saturating_sub(1).max(1) as f32;
+    let frac = active as f32 / denominator;
     let thumb_x = frac * travel;
     let fill_w = if active == 0 {
         0.0
@@ -742,8 +787,8 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
 
     let track_bg = t.foreground.alpha(0.12);
     let mut marks_layer = el().key("effort-marks").w(TRACK_W).h(TRACK_H);
-    for i in 0..STEPS {
-        let f = i as f32 / (STEPS - 1) as f32;
+    for i in 0..steps {
+        let f = i as f32 / denominator;
         let dot_cx = THUMB_D * 0.5 + f * travel;
         let dot_color = if i <= active && active > 0 {
             Color::WHITE.alpha(0.60)
@@ -759,15 +804,16 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
         );
     }
 
-    // 5 full-height hit zones so clicking any stop snaps the effort level cleanly.
-    let seg_w = TRACK_W / STEPS as f32;
+    // Full-height hit zones: every runtime effort level is one discrete stop.
+    let seg_w = TRACK_W / steps as f32;
     let mut hits = row()
         .key("effort-slider-hits")
         .w(TRACK_W)
         .h(THUMB_D)
         .items_center();
-    for i in 0..STEPS {
-        let lbl = crate::composer::EFFORTS[i];
+    for i in 0..steps {
+        let lbl = levels[i].label.clone();
+        let value = levels[i].value.clone();
         hits = hits.child(
             el().key(format!("effort-stop-{i}"))
                 .role("button")
@@ -775,7 +821,7 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
                 .w(seg_w)
                 .h(THUMB_D)
                 .on_press(move |s: &mut ShellState| {
-                    s.effort = i;
+                    s.effort = Some(value.clone());
                 }),
         );
     }
@@ -831,8 +877,50 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
 fn effort_footer(s: &ShellState, t: &Synara) -> El {
     // upstream ComposerEffortSliderCard: fast-mode zap toggle left (24x24), centered accent
     // effort label, reset button right (dimmed when at default), chunky 24px stepped slider below.
-    let label = crate::composer::EFFORTS[s.effort.min(4)];
-    let can_reset = s.effort != 2 || s.fast_mode;
+    let levels = current_effort_levels(s);
+    let runtime_effort = current_runtime_effort(s);
+    let active = crate::model_traits::selected_effort_index(
+        &levels,
+        s.effort.as_deref().or(runtime_effort.as_deref()),
+    );
+    let default_index = crate::model_traits::default_effort_index(&levels);
+    let label = levels
+        .get(active)
+        .map(|level| level.label.as_str())
+        .unwrap_or("Effort");
+    let supports_fast_mode = current_supports_fast_mode(s);
+    let can_reset = active != default_index || s.fast_mode;
+    let fast_control = if supports_fast_mode {
+        crate::motion::interactive_button(
+            el().key("effort-fast-mode")
+                .role("button")
+                .label(if s.fast_mode {
+                    "Disable fast mode"
+                } else {
+                    "Enable fast mode"
+                })
+                .size(24.0, 24.0)
+                .radius(8.0)
+                .center()
+                .fill(if s.fast_mode {
+                    t.chip_fill
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(rune::icon(ICON_ZAP, 14.0).color(if s.fast_mode {
+                    t.accent_orange
+                } else {
+                    t.muted_foreground.alpha(0.75)
+                })),
+            t.button_secondary_hover,
+        )
+        .on_press(|s: &mut ShellState| {
+            s.fast_mode = !s.fast_mode;
+            s.fast_mode_explicit = true;
+        })
+    } else {
+        el().key("effort-fast-spacer").size(24.0, 24.0)
+    };
     col()
         .key("picker-effort")
         .w_full()
@@ -844,34 +932,7 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
             row().key("effort-head")
                 .w_full()
                 .items_center()
-                .child(
-                    crate::motion::interactive_button(
-                        el().key("effort-fast-mode")
-                            .role("button")
-                            .label(if s.fast_mode {
-                                "Disable fast mode"
-                            } else {
-                                "Enable fast mode"
-                            })
-                            .size(24.0, 24.0)
-                            .radius(8.0)
-                            .center()
-                            .fill(if s.fast_mode {
-                                t.chip_fill
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .child(rune::icon(ICON_ZAP, 14.0).color(if s.fast_mode {
-                                t.accent_orange
-                            } else {
-                                t.muted_foreground.alpha(0.75)
-                            })),
-                        t.button_secondary_hover,
-                    )
-                    .on_press(|s: &mut ShellState| {
-                        s.fast_mode = !s.fast_mode;
-                    }),
-                )
+                .child(fast_control)
                 .child(el().key("effort-sp").grow(1.0))
                 .child(
                     el().key("effort-label-wrap")
@@ -899,9 +960,16 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
                             ),
                         t.button_secondary_hover,
                     )
-                    .on_press(|s: &mut ShellState| {
-                        s.effort = 2; // Medium
-                        s.fast_mode = false;
+                    .on_press({
+                        let default_value = levels
+                            .get(default_index)
+                            .map(|level| level.value.clone());
+                        move |s: &mut ShellState| {
+                            s.effort = default_value.clone();
+                            let fast_was_enabled = s.fast_mode;
+                            s.fast_mode = false;
+                            s.fast_mode_explicit |= fast_was_enabled;
+                        }
                     }),
                 ),
         )

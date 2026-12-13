@@ -51,7 +51,7 @@ fn starred_test_preset(provider: &str, slug: &str) -> crate::state::StarredModel
         provider: provider.into(),
         instance_id: provider.into(),
         slug: slug.into(),
-        effort: Some(2),
+        effort: Some("medium".to_string()),
         fast_mode: Some(false),
     }
 }
@@ -1859,32 +1859,209 @@ fn new_chat_default_settings_persist_upstream_keys_without_clobbering() {
 #[test]
 fn model_selection_options_use_provider_transport_keys() {
     assert_eq!(
-        crate::commands::model_selection_options("codex", 2, false),
+        crate::commands::model_selection_options("codex", Some("medium"), false, false, None),
         None
     );
     assert_eq!(
-        crate::commands::model_selection_options("codex", 4, true),
+        crate::commands::model_selection_options("codex", Some("xhigh"), true, false, None),
         Some(json!({"reasoningEffort":"xhigh","fastMode":true}))
     );
     assert_eq!(
-        crate::commands::model_selection_options("claudeAgent", 4, true),
+        crate::commands::model_selection_options("claudeAgent", Some("max"), true, false, None),
         Some(json!({"effort":"max","fastMode":true}))
     );
     assert_eq!(
-        crate::commands::model_selection_options("pi", 0, true),
+        crate::commands::model_selection_options("pi", Some("minimal"), true, false, None),
         Some(json!({"thinkingLevel":"minimal"}))
     );
     assert_eq!(
-        crate::commands::model_selection_options("grok", 0, false),
+        crate::commands::model_selection_options("grok", Some("none"), false, false, None),
         Some(json!({"reasoningEffort":"none"}))
     );
     assert_eq!(
-        crate::commands::model_selection_options("opencode", 4, true),
+        crate::commands::model_selection_options("opencode", Some("xhigh"), true, false, None),
         None
     );
     assert_eq!(
-        crate::commands::model_selection_options("commandcode", 1, true),
+        crate::commands::model_selection_options("commandcode", Some("low"), true, false, None),
         Some(json!({"reasoningEffort":"low"}))
+    );
+}
+
+#[test]
+fn runtime_model_capabilities_drive_exact_transport_options() {
+    let descriptor = json!({
+        "slug":"zz-model",
+        "supportedReasoningEfforts":[
+            {"value":"low","label":"Low"},
+            {"value":"high","label":"High"}
+        ],
+        "defaultReasoningEffort":"high",
+        "supportsFastMode":false
+    });
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            Some("high"),
+            true,
+            false,
+            Some(&descriptor),
+        ),
+        Some(json!({"reasoningEffort":"high"}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            Some("low"),
+            true,
+            false,
+            Some(&descriptor),
+        ),
+        Some(json!({"reasoningEffort":"low"}))
+    );
+
+    let fast_descriptor = json!({
+        "slug":"zz-model",
+        "supportedReasoningEfforts":[
+            {"value":"low","label":"Low"},
+            {"value":"high","label":"High"}
+        ],
+        "defaultReasoningEffort":"high",
+        "supportsFastMode":true
+    });
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            Some("low"),
+            true,
+            false,
+            Some(&fast_descriptor),
+        ),
+        Some(json!({"reasoningEffort":"low","fastMode":true}))
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            Some("low"),
+            false,
+            false,
+            Some(&fast_descriptor),
+        ),
+        Some(json!({"reasoningEffort":"low","fastMode":false})),
+        "Cursor pins the standard lane even without an explicit fast-mode choice"
+    );
+
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            Some("low"),
+            false,
+            true,
+            Some(&fast_descriptor),
+        ),
+        Some(json!({"reasoningEffort":"low","fastMode":false})),
+        "an explicit fast-mode off choice is preserved for Cursor"
+    );
+
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "cursor",
+            Some("xhigh"),
+            true,
+            false,
+            Some(&fast_descriptor),
+        ),
+        Some(json!({"reasoningEffort":"high","fastMode":true})),
+        "unsupported efforts fall back to Cursor's effective default"
+    );
+}
+
+#[test]
+fn runtime_option_descriptors_override_legacy_effort_rows() {
+    let descriptor = json!({
+        "supportedReasoningEfforts": [
+            {"value":"low","label":"Low"},
+            {"value":"high","label":"High"}
+        ],
+        "defaultReasoningEffort": "high",
+        "optionDescriptors": [{
+            "id":"variant",
+            "label":"Variant",
+            "type":"select",
+            "currentValue":"balanced",
+            "options":[
+                {"id":"balanced","label":"Balanced"},
+                {"id":"thorough","label":"Thorough","isDefault":true}
+            ]
+        }]
+    });
+    let levels = crate::model_traits::descriptor_effort_levels("opencode", &descriptor)
+        .expect("runtime option descriptor should produce a ladder");
+    assert_eq!(
+        levels.iter().map(|level| level.value.as_str()).collect::<Vec<_>>(),
+        vec!["balanced", "thorough"]
+    );
+    assert_eq!(
+        crate::model_traits::runtime_primary_select_key(Some(&descriptor)).as_deref(),
+        Some("variant")
+    );
+    assert_eq!(crate::model_traits::default_effort_index(&levels), 1);
+    assert_eq!(
+        crate::model_traits::descriptor_current_effort(&descriptor).as_deref(),
+        Some("balanced")
+    );
+    assert_eq!(
+        crate::commands::model_selection_options(
+            "opencode",
+            Some("balanced"),
+            false,
+            false,
+            Some(&descriptor),
+        ),
+        Some(json!({"variant":"balanced"}))
+    );
+}
+
+#[test]
+fn runtime_descriptor_lookup_stays_exact_per_instance() {
+    let mut descriptors = std::collections::BTreeMap::new();
+    descriptors.insert(
+        ("cursor".to_string(), "cursor".to_string(), "zz-model".to_string()),
+        json!({"slug":"zz-model","defaultReasoningEffort":"low"}),
+    );
+    descriptors.insert(
+        ("cursor_work".to_string(), "cursor".to_string(), "zz-model".to_string()),
+        json!({"slug":"zz-model","defaultReasoningEffort":"high"}),
+    );
+    assert_eq!(
+        crate::model_traits::runtime_descriptor_for_model(
+            &descriptors,
+            "cursor_work",
+            "cursor",
+            "zz-model",
+        )
+        .expect("descriptor")["defaultReasoningEffort"],
+        json!("high")
+    );
+    assert!(
+        crate::model_traits::runtime_descriptor_for_model(
+            &descriptors,
+            "cursor_other",
+            "cursor",
+            "zz-model",
+        )
+        .is_none()
+    );
+    assert_eq!(
+        crate::model_traits::runtime_descriptor_for_model(
+            &descriptors,
+            "cursor",
+            "cursor",
+            "zz-model-high",
+        )
+        .expect("collapsed descriptor")["defaultReasoningEffort"],
+        json!("low"),
+        "Cursor variant selections resolve to their collapsed base descriptor"
     );
 }
 
@@ -1985,6 +2162,87 @@ fn sticky_model_selection_drives_new_chat_instance_and_availability() {
 }
 
 #[test]
+fn runtime_context_uses_sticky_instance_when_slugs_collide() {
+    let settings = json!({
+        "providers": {
+            "codex": {"accounts": [{"id":"work","label":"Work"}], "selectedAccountId": "work"}
+        }
+    });
+    let mut s = crate::state::ShellState::default();
+    s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
+    s.models = vec![
+        crate::state::ModelOption { provider: "cursor".into(), slug: "shared-model".into(), name: "Wrong sibling".into() },
+        crate::state::ModelOption { provider: "codex".into(), slug: "shared-model".into(), name: "Sticky model".into() },
+    ];
+    s.model_slug = "shared-model".into();
+    s.sticky_model_selections.insert(
+        "codex_work".into(),
+        crate::state::StickyModelSelection {
+            provider: "codex".into(),
+            instance_id: "codex_work".into(),
+            slug: "shared-model".into(),
+        },
+    );
+    s.sticky_active_instance_id = "codex_work".into();
+    s.model_runtime_descriptors.insert(
+        ("cursor".into(), "cursor".into(), "shared-model".into()),
+        json!({"supportedReasoningEfforts":[{"value":"low","label":"Low"}]}),
+    );
+    s.model_runtime_descriptors.insert(
+        ("codex_work".into(), "codex".into(), "shared-model".into()),
+        json!({"supportedReasoningEfforts":[{"value":"high","label":"High"}]}),
+    );
+
+    let (provider, instance_id, slug, descriptor) =
+        crate::selected_model_runtime_context(&s).expect("sticky runtime context");
+    assert_eq!(provider, "codex");
+    assert_eq!(instance_id, "codex_work");
+    assert_eq!(slug, "shared-model");
+    assert_eq!(
+        descriptor
+            .and_then(|descriptor| descriptor.get("supportedReasoningEfforts"))
+            .and_then(|rows| rows.get(0))
+            .and_then(|row| row.get("value"))
+            .and_then(serde_json::Value::as_str),
+        Some("high")
+    );
+}
+
+#[test]
+fn runtime_context_uses_selected_thread_instance() {
+    let mut s = crate::state::ShellState::default();
+    s.selected_thread = Some("thread-1".into());
+    s.model_slug = "shared-model".into();
+    s.threads.push(crate::state::ThreadRow {
+        id: "thread-1".into(),
+        provider: "cursor".into(),
+        model_selection: json!({
+            "provider":"cursor",
+            "instanceId":"cursor_project",
+            "model":"shared-model"
+        }),
+        ..Default::default()
+    });
+    s.model_runtime_descriptors.insert(
+        ("cursor_project".into(), "cursor".into(), "shared-model".into()),
+        json!({"supportedReasoningEfforts":[{"value":"xhigh","label":"Extra High"}]}),
+    );
+
+    let (provider, instance_id, _, descriptor) =
+        crate::selected_model_runtime_context(&s).expect("thread runtime context");
+    assert_eq!(provider, "cursor");
+    assert_eq!(instance_id, "cursor_project");
+    assert_eq!(
+        descriptor
+            .and_then(|descriptor| descriptor.get("supportedReasoningEfforts"))
+            .and_then(|rows| rows.get(0))
+            .and_then(|row| row.get("value"))
+            .and_then(serde_json::Value::as_str),
+        Some("xhigh")
+    );
+}
+
+#[test]
 fn new_chat_landing_seeds_sticky_model_selection() {
     let settings = json!({
         "providers": {
@@ -2035,7 +2293,7 @@ fn starred_model_settings_persist_presets_without_clobbering() {
             provider: "codex".into(),
             instance_id: "codex_work".into(),
             slug: "gpt-5.3-codex".into(),
-            effort: Some(3),
+            effort: Some("high".to_string()),
             fast_mode: Some(true),
         },
         crate::state::StarredModelPreset {
@@ -2073,9 +2331,10 @@ fn starred_model_settings_persist_presets_without_clobbering() {
         ]),
     );
     let loaded = crate::read_starred_models_from_object(&legacy);
-    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].provider, "antigravity");
-    assert_eq!(loaded[0].effort, Some(4));
+    assert_eq!(loaded[0].effort, Some("xhigh".to_string()));
+    assert_eq!(loaded[1].effort, Some("max".to_string()));
 
     crate::insert_starred_models_into_object(&mut object, &[]);
     assert!(!object.contains_key("starredModels"));
@@ -2096,17 +2355,17 @@ fn starred_toggle_pins_account_and_traits_then_removes_whole_slot() {
     s.default_provider = "codex".into();
     s.default_provider_instance_id = "codex_work".into();
     s.provider_account_options = crate::derive_provider_account_options(&settings, &[]);
-    s.effort = 3;
+    s.effort = Some("high".to_string());
     s.fast_mode = true;
 
     crate::toggle_starred_model(&mut s, "codex", "gpt-5.3-codex");
     assert_eq!(s.starred.len(), 1);
     assert_eq!(s.starred[0].instance_id, "codex_work");
-    assert_eq!(s.starred[0].effort, Some(3));
+    assert_eq!(s.starred[0].effort, Some("high".to_string()));
     assert_eq!(s.starred[0].fast_mode, Some(true));
 
     s.starred.push(crate::state::StarredModelPreset {
-        effort: Some(1),
+        effort: Some("low".to_string()),
         fast_mode: Some(false),
         ..s.starred[0].clone()
     });
@@ -2205,7 +2464,7 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
         provider: "codex".into(),
         instance_id: "codex_work".into(),
         slug: "gpt-5.3-codex".into(),
-        effort: Some(0),
+        effort: Some("minimal".to_string()),
         fast_mode: Some(true),
     }];
     s.picker_tab = "starred".into();
@@ -2221,7 +2480,7 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
 
     crate::picker::select_row(&mut s, &rows[0]);
     assert!(!s.picker_open);
-    assert_eq!(s.effort, 0);
+    assert_eq!(s.effort, Some("minimal".to_string()));
     assert!(s.fast_mode);
     assert_eq!(s.model_slug, "gpt-5.3-codex");
     assert_eq!(s.sticky_active_instance_id, "codex_work");
@@ -2288,7 +2547,7 @@ fn picker_star_state_and_fallback_are_account_scoped() {
         provider: "codex".into(),
         instance_id: "codex".into(),
         slug: "gpt-5.3-mini".into(),
-        effort: Some(2),
+        effort: Some("medium".to_string()),
         fast_mode: Some(false),
     }];
 

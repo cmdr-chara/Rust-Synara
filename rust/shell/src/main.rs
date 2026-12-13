@@ -10,6 +10,7 @@ mod rail_icons;
 mod logo;
 mod composer;
 mod model_metadata;
+mod model_traits;
 mod design_canvas;
 mod motion;
 mod mods_ui;
@@ -1020,6 +1021,81 @@ pub(crate) fn apply_default_or_available_model_selection(s: &mut ShellState) {
     }
 }
 
+pub(crate) fn selected_model_runtime_context(
+    s: &ShellState,
+) -> Option<(String, String, String, Option<&serde_json::Value>)> {
+    if let Some(thread_id) = s.selected_thread.as_deref() {
+        if let Some(thread) = s.threads.iter().find(|thread| thread.id == thread_id) {
+            let model = thread
+                .model_selection
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let provider = thread
+                .model_selection
+                .get("provider")
+                .and_then(serde_json::Value::as_str)
+                .filter(|provider| !provider.is_empty())
+                .unwrap_or(thread.provider.as_str());
+            if !provider.is_empty() && !model.is_empty() && model == s.model_slug {
+                let instance_id = thread
+                    .model_selection
+                    .get("instanceId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(provider);
+                let descriptor = crate::model_traits::runtime_descriptor_for_model(
+                    &s.model_runtime_descriptors,
+                    instance_id,
+                    provider,
+                    model,
+                );
+                return Some((
+                    provider.to_string(),
+                    instance_id.to_string(),
+                    model.to_string(),
+                    descriptor,
+                ));
+            }
+        }
+    }
+    if let Some(selection) = sticky_model_selection_for_new_chat(s) {
+        if selection.slug == s.model_slug {
+            let descriptor = crate::model_traits::runtime_descriptor_for_model(
+                &s.model_runtime_descriptors,
+                &selection.instance_id,
+                &selection.provider,
+                &selection.slug,
+            );
+            return Some((
+                selection.provider,
+                selection.instance_id,
+                selection.slug,
+                descriptor,
+            ));
+        }
+    }
+    let index = crate::commands::choose_enabled_model_index(
+        &s.models,
+        &s.disabled_providers,
+        &s.model_slug,
+    )?;
+    let model = s.models.get(index)?;
+    let instance_id = model_selection_instance_id_for_model(s, &model.provider, &model.slug);
+    let descriptor = crate::model_traits::runtime_descriptor_for_model(
+        &s.model_runtime_descriptors,
+        &instance_id,
+        &model.provider,
+        &model.slug,
+    );
+    Some((
+        model.provider.clone(),
+        instance_id,
+        model.slug.clone(),
+        descriptor,
+    ))
+}
+
 pub(crate) fn model_selection_instance_id_for_model(
     s: &ShellState,
     provider: &str,
@@ -1127,12 +1203,29 @@ pub(crate) fn toggle_starred_model_for_instance(
         s.starred
             .retain(|preset| !starred_slot_matches(preset, provider, &instance_id, slug));
     } else {
+        let descriptor = crate::model_traits::runtime_descriptor_for_model(
+            &s.model_runtime_descriptors,
+            &instance_id,
+            provider,
+            slug,
+        );
+        let levels = crate::model_traits::effort_levels_for_model(provider, descriptor);
+        let runtime_effort = descriptor.and_then(crate::model_traits::descriptor_current_effort);
+        let effort = (!levels.is_empty()).then(|| {
+            let index = crate::model_traits::selected_effort_index(
+                &levels,
+                s.effort.as_deref().or(runtime_effort.as_deref()),
+            );
+            levels[index].value.clone()
+        });
+        let fast_mode = crate::model_traits::supports_fast_mode(provider, descriptor)
+            .then_some(s.fast_mode);
         s.starred.push(state::StarredModelPreset {
             provider: provider.to_string(),
             instance_id,
             slug: slug.to_string(),
-            effort: Some(s.effort.min(4)),
-            fast_mode: Some(s.fast_mode),
+            effort,
+            fast_mode,
         });
     }
     if !cfg!(test) {
@@ -1543,7 +1636,8 @@ mod state {
         pub model_slug: String,
         pub sticky_model_selections: std::collections::BTreeMap<String, StickyModelSelection>,
         pub sticky_active_instance_id: String,
-        pub effort: usize,
+        pub effort: Option<String>,
+        pub fast_mode_explicit: bool,
         pub picker_open: bool,
         pub picker_search: TextEdit,
         pub models: Vec<ModelOption>,
@@ -1712,7 +1806,7 @@ mod state {
         pub provider: String,
         pub instance_id: String,
         pub slug: String,
-        pub effort: Option<usize>,
+        pub effort: Option<String>,
         pub fast_mode: Option<bool>,
     }
 
@@ -2143,7 +2237,8 @@ mod state {
             hover_user_msg: None,
                 prompt: TextEdit::new(""),
                 model_name: "Sol 6.2".into(),
-                effort: 2,
+                effort: None,
+                fast_mode_explicit: false,
                 picker_open: std::env::var("SYNARA_PICKER_OPEN").is_ok(),
                 picker_search: TextEdit::new(""),
                 models: Vec::new(),
@@ -9522,27 +9617,6 @@ fn load_sticky_model_selections() -> (
     read_sticky_model_selections_from_object(&read_settings_file_object())
 }
 
-fn starred_effort_name(effort: usize) -> &'static str {
-    match effort.min(4) {
-        0 => "minimal",
-        1 => "low",
-        2 => "medium",
-        3 => "high",
-        _ => "max",
-    }
-}
-
-fn starred_effort_index(value: &str) -> Option<usize> {
-    match value.trim().to_lowercase().as_str() {
-        "minimal" => Some(0),
-        "low" => Some(1),
-        "medium" => Some(2),
-        "high" => Some(3),
-        "max" | "xhigh" | "ultra" => Some(4),
-        _ => None,
-    }
-}
-
 fn same_starred_preset(
     left: &state::StarredModelPreset,
     right: &state::StarredModelPreset,
@@ -9591,7 +9665,9 @@ fn read_starred_models_from_object(
         let effort = raw
             .get("effort")
             .and_then(serde_json::Value::as_str)
-            .and_then(starred_effort_index);
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let fast_mode = raw.get("fastMode").and_then(serde_json::Value::as_bool);
         let preset = state::StarredModelPreset {
             provider: provider.to_string(),
@@ -9628,7 +9704,8 @@ fn insert_starred_models_into_object(
                 "effort".into(),
                 preset
                     .effort
-                    .map(|effort| serde_json::json!(starred_effort_name(effort)))
+                    .as_deref()
+                    .map(|value| serde_json::Value::String(value.to_string()))
                     .unwrap_or(serde_json::Value::Null),
             );
             row.insert(
@@ -22294,14 +22371,14 @@ fn main() {
                     provider: "opencode".into(),
                     instance_id: "opencode".into(),
                     slug: "opencode/deepseek-v4.1-flash".into(),
-                    effort: Some(2),
+                    effort: Some("medium".to_string()),
                     fast_mode: Some(false),
                 },
                 state::StarredModelPreset {
                     provider: "claude".into(),
                     instance_id: "claude".into(),
                     slug: "claude/claude-sonnet-4-6".into(),
-                    effort: Some(2),
+                    effort: Some("medium".to_string()),
                     fast_mode: Some(false),
                 },
             ];

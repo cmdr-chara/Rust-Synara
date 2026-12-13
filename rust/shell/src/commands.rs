@@ -2027,38 +2027,84 @@ pub(crate) fn locked_disabled_thread_model_selection(s: &ShellState) -> Option<V
     locked_disabled_thread_model_selection_for(s, s.selected_thread.as_deref()?)
 }
 
-/// Map the current Rune effort ladder onto the provider-specific transport
-/// key. The picker does not expose per-model runtime capabilities yet, so the
-/// two ends are coerced onto the closest broadly supported ladder entries;
-/// provider-aware dynamic options replace this approximation in a later port.
+/// Build the provider-specific transport options for the selected traits.
+/// Runtime-discovered effort ladders use their exact values and defaults;
+/// the legacy fixed fallback keeps the previous closest-value approximation
+/// until the static capability table is ported.
 pub(crate) fn model_selection_options(
     provider: &str,
-    effort: usize,
+    effort: Option<&str>,
     fast_mode: bool,
+    fast_mode_explicit: bool,
+    runtime_descriptor: Option<&Value>,
 ) -> Option<Value> {
     let mut options = serde_json::Map::new();
-    if effort != 2 {
-        let index = effort.min(4);
-        let value = match provider {
-            "codex" | "cursor" | "commandcode" | "antigravity" | "droid" | "devin" => {
-                ["low", "low", "medium", "high", "xhigh"][index]
-            }
-            "claudeAgent" => ["low", "low", "medium", "high", "max"][index],
-            "grok" => ["none", "low", "medium", "high", "xhigh"][index],
-            "pi" | "omp" => ["minimal", "low", "medium", "high", "max"][index],
-            _ => "",
+    let key = crate::model_traits::runtime_primary_select_key(runtime_descriptor)
+        .unwrap_or_else(|| match provider {
+            "claudeAgent" => "effort",
+            "pi" | "omp" => "thinkingLevel",
+            "opencode" => "variant",
+            _ => "reasoningEffort",
+        }
+        .to_string());
+    if let Some(levels) = runtime_descriptor
+        .and_then(|descriptor| crate::model_traits::descriptor_effort_levels(provider, descriptor))
+    {
+        let valid = |value: &str| levels.iter().any(|level| level.value == value);
+        let selected = effort.filter(|selected| !selected.trim().is_empty() && valid(selected));
+        let default = levels
+            .get(crate::model_traits::default_effort_index(&levels))
+            .map(|level| level.value.as_str());
+        let runtime_current = runtime_descriptor
+            .and_then(crate::model_traits::descriptor_current_effort)
+            .filter(|value| valid(value));
+        let transport_value = match provider {
+            // Cursor's fast variants change the implicit default, so upstream
+            // always sends the effective UI effort, including provider-reported
+            // current values and the default.
+            "cursor" => selected.or(runtime_current.as_deref()).or(default),
+            // Droid's advertised default is mutable CLI state; explicit user
+            // choices are always transported, even when they equal it.
+            "droid" | "pi" | "omp" | "opencode" => selected,
+            _ => selected.filter(|selected| Some(*selected) != default),
         };
-        if !value.is_empty() {
-            let key = match provider {
-                "claudeAgent" => "effort",
-                "pi" | "omp" => "thinkingLevel",
-                _ => "reasoningEffort",
+        if let Some(value) = transport_value {
+            options.insert(key.clone(), json!(value));
+        }
+    } else if let Some(selected) = effort {
+        let index = match selected {
+            "none" | "minimal" => 0,
+            "low" => 1,
+            "medium" => 2,
+            "high" => 3,
+            "max" | "xhigh" | "ultra" => 4,
+            _ => 2,
+        };
+        if index != 2 {
+            let value = match provider {
+                "codex" | "cursor" | "commandcode" | "antigravity" | "droid" | "devin" => {
+                    ["low", "low", "medium", "high", "xhigh"][index]
+                }
+                "claudeAgent" => ["low", "low", "medium", "high", "max"][index],
+                "grok" => ["none", "low", "medium", "high", "xhigh"][index],
+                "pi" | "omp" => ["minimal", "low", "medium", "high", "max"][index],
+                _ => "",
             };
-            options.insert(key.to_string(), json!(value));
+            if !value.is_empty() {
+                options.insert(key.clone(), json!(value));
+            }
         }
     }
-    if fast_mode && matches!(provider, "codex" | "claudeAgent" | "cursor" | "devin") {
-        options.insert("fastMode".to_string(), json!(true));
+    if crate::model_traits::supports_fast_mode(provider, runtime_descriptor) {
+        if provider == "cursor" {
+            // Cursor needs the standard/fast lane pinned explicitly; upstream
+            // transports false even when the user only accepted the default.
+            options.insert("fastMode".to_string(), json!(fast_mode));
+        } else if fast_mode {
+            options.insert("fastMode".to_string(), json!(true));
+        } else if fast_mode_explicit && provider == "codex" {
+            options.insert("fastMode".to_string(), json!(false));
+        }
     }
     (!options.is_empty()).then_some(Value::Object(options))
 }
@@ -2102,14 +2148,34 @@ fn model_selection_for_thread(handle: &AppHandle<ShellState>, thread_id: Option<
                 let instance_id = crate::model_selection_instance_id_for_model(s, &provider, &slug);
                 let mut selection =
                     json!({"provider": provider.clone(), "instanceId": instance_id, "model": slug});
-                if let Some(options) = model_selection_options(&provider, s.effort, s.fast_mode) {
+                let runtime_descriptor = crate::model_traits::runtime_descriptor_for_model(
+                    &s.model_runtime_descriptors,
+                    &instance_id,
+                    &provider,
+                    &slug,
+                );
+                if let Some(options) = model_selection_options(
+                    &provider,
+                    s.effort.as_deref(),
+                    s.fast_mode,
+                    s.fast_mode_explicit,
+                    runtime_descriptor,
+                ) {
                     selection["options"] = options;
                 }
                 selection
             }
             _ if s.models.is_empty() => {
                 let mut selection = json!({"provider": "commandcode", "instanceId": "commandcode", "model": "deepseek/deepseek-v4.1-flash"});
-                if let Some(options) = model_selection_options("commandcode", s.effort, s.fast_mode) {
+                if let Some(options) =
+                    model_selection_options(
+                        "commandcode",
+                        s.effort.as_deref(),
+                        s.fast_mode,
+                        s.fast_mode_explicit,
+                        None,
+                    )
+                {
                     selection["options"] = options;
                 }
                 selection
