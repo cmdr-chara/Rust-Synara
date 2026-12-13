@@ -2380,9 +2380,24 @@ fn model_catalog_merge_dedupes_models_but_keeps_instance_availability() {
     assert_eq!(attempted, 4);
     assert_eq!(failed_attempts, 2);
     assert_eq!(failed, vec!["cursor"]);
+    let slugs = options.iter().map(|model| model.slug.as_str()).collect::<Vec<_>>();
+    assert_eq!(&slugs[..3], ["gpt-a", "gpt-b", "gpt-c"]);
+    assert!(slugs.contains(&"gpt-6-astra"));
+    assert!(slugs.contains(&"auto"));
     assert_eq!(
-        options.iter().map(|model| model.slug.as_str()).collect::<Vec<_>>(),
-        vec!["gpt-a", "gpt-b", "gpt-c"]
+        options
+            .iter()
+            .find(|model| model.provider == "codex" && model.slug == "gpt-6-astra")
+            .map(|model| model.name.as_str()),
+        Some("GPT-6 Astra")
+    );
+    assert_eq!(
+        instances[&("codex".to_string(), "gpt-6-astra".to_string())],
+        vec!["codex_removed".to_string()]
+    );
+    assert_eq!(
+        instances[&("cursor".to_string(), "auto".to_string())],
+        vec!["cursor".to_string()]
     );
     assert_eq!(
         instances[&("codex".to_string(), "gpt-a".to_string())],
@@ -2396,6 +2411,49 @@ fn model_catalog_merge_dedupes_models_but_keeps_instance_availability() {
         instances[&("codex".to_string(), "gpt-c".to_string())],
         vec!["codex_work".to_string()]
     );
+}
+
+#[test]
+fn static_model_fallback_respects_authoritative_dynamic_catalogs() {
+    assert!(crate::model_metadata::is_built_in_model_slug(
+        "droid",
+        "deepseek-v4-flash-0731"
+    ));
+    let (options, instances, _, _, _) = crate::bridge::merge_model_catalog_results(vec![
+        (
+            ("codex".to_string(), "codex".to_string()),
+            Some(json!({"models":[], "source":"app-server", "cached":false})),
+        ),
+        (
+            ("codex_sparse".to_string(), "codex".to_string()),
+            Some(json!({"models":[{"slug":"gpt-runtime","name":"Runtime"}]})),
+        ),
+        (
+            ("claudeAgent".to_string(), "claudeAgent".to_string()),
+            Some(json!({"models":[{"slug":"opus","resolvedModel":"claude-opus-5","name":"Opus"}]})),
+        ),
+    ]);
+
+    assert!(!options
+        .iter()
+        .any(|model| model.provider == "codex" && model.slug == "gpt-6-astra"));
+    assert!(!instances.contains_key(&("codex".to_string(), "gpt-6-astra".to_string())));
+    assert_eq!(
+        instances[&("codex".to_string(), "gpt-runtime".to_string())],
+        vec!["codex_sparse".to_string()]
+    );
+    assert_eq!(
+        instances[&("claudeAgent".to_string(), "claude-opus-5".to_string())],
+        vec!["claudeAgent".to_string()]
+    );
+    assert!(instances.contains_key(&(
+        "claudeAgent".to_string(),
+        "claude-fable-5-2".to_string()
+    )));
+    assert!(!instances.contains_key(&(
+        "claudeAgent".to_string(),
+        "opus".to_string()
+    )));
 }
 
 #[test]

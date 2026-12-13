@@ -3,17 +3,17 @@
 //! product metadata needed for behavior parity.
 #![allow(dead_code)]
 
-pub(crate) fn built_in_model_slugs(provider: &str) -> &'static [&'static str] {
+pub(crate) fn built_in_model_options(provider: &str) -> &'static [(&'static str, &'static str)] {
     match provider {
-        "codex" => &["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2-codex", "gpt-5.2"],
-        "claudeAgent" => &["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-haiku-4-5"],
-        "cursor" => &["auto", "composer-2.5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5", "claude-fable-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4", "claude-haiku-4-5", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.3-codex", "gpt-5.2", "gpt-5.1", "gpt-5-mini", "grok-4.5", "grok-4.6", "gemini-3.1-pro", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash", "gemini-2.5-flash", "kimi-k2.7-code", "glm-5.2"],
+        "codex" => &[("gpt-6-astra", "GPT-6 Astra"), ("gpt-6-sol", "GPT-6 Sol"), ("gpt-6-luna", "GPT-6 Luna"), ("gpt-5.5", "GPT-5.5"), ("gpt-5.4", "GPT-5.4"), ("gpt-5.4-mini", "GPT-5.4 Mini"), ("gpt-5.3-codex", "GPT-5.3 Codex"), ("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"), ("gpt-5.2-codex", "GPT-5.2 Codex"), ("gpt-5.2", "GPT-5.2")],
+        "claudeAgent" => &[("claude-fable-5-2", "Claude Fable 5.2"), ("claude-fable-5-1", "Claude Fable 5.1"), ("claude-fable-5", "Claude Fable 5"), ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-opus-5", "Claude Opus 5"), ("claude-opus-4-8", "Claude Opus 4.8"), ("claude-opus-4-7", "Claude Opus 4.7"), ("claude-opus-4-6", "Claude Opus 4.6"), ("claude-opus-4-5", "Claude Opus 4.5"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-sonnet-5", "Claude Sonnet 5"), ("claude-sonnet-4-6", "Claude Sonnet 4.6"), ("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-haiku-4-5", "Claude Haiku 4.5")],
+        "cursor" => &[("auto", "Auto"), ("composer-2.5", "Composer 2.5"), ("claude-opus-5", "Claude Opus 5"), ("claude-opus-4-8", "Claude Opus 4.8"), ("claude-opus-4-7", "Claude Opus 4.7"), ("claude-opus-4-6", "Claude Opus 4.6"), ("claude-opus-4-5", "Claude Opus 4.5"), ("claude-fable-5", "Claude Fable 5"), ("claude-sonnet-5", "Claude Sonnet 5"), ("claude-sonnet-4-6", "Claude Sonnet 4.6"), ("claude-sonnet-4-5", "Claude Sonnet 4.5"), ("claude-sonnet-4", "Claude Sonnet 4"), ("claude-haiku-4-5", "Claude Haiku 4.5"), ("gpt-5.6-sol", "GPT-5.6 Sol"), ("gpt-5.6-terra", "GPT-5.6 Terra"), ("gpt-5.6-luna", "GPT-5.6 Luna"), ("gpt-5.5", "GPT-5.5"), ("gpt-5.4", "GPT-5.4"), ("gpt-5.4-mini", "GPT-5.4 Mini"), ("gpt-5.4-nano", "GPT-5.4 Nano"), ("gpt-5.3-codex", "GPT-5.3 Codex"), ("gpt-5.2", "GPT-5.2"), ("gpt-5.1", "GPT-5.1"), ("gpt-5-mini", "GPT-5 Mini"), ("grok-4.5", "Grok 4.5"), ("grok-4.6", "Grok 4.6"), ("gemini-3.1-pro", "Gemini 3.1 Pro"), ("gemini-3.6-flash", "Gemini 3.6 Flash"), ("gemini-3.5-flash", "Gemini 3.5 Flash"), ("gemini-3-flash", "Gemini 3 Flash"), ("gemini-2.5-flash", "Gemini 2.5 Flash"), ("kimi-k2.7-code", "Kimi K2.7 Code"), ("glm-5.2", "GLM 5.2")],
         "antigravity" => &[],
-        "grok" => &["grok-4.6"],
-        "droid" => &["auto", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-8-fast", "claude-opus-4-7", "claude-opus-4-7-fast", "claude-opus-4-6", "claude-sonnet-5", "claude-sonnet-4-6", "claude-opus-4-5-20251101", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.5-fast", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-fast", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.3-codex-fast", "gpt-5.2", "gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-3-flash-preview", "glm-5.2", "glm-5.2-fast", "glm-5.1", "nemotron-3-ultra", "kimi-k2.7-code", "kimi-k2.6", "deepseek-v4-pro", "minimax-m3", "minimax-m2.7"],
-        "opencode" => &["openai/gpt-5"],
+        "grok" => &[("grok-4.6", "Grok 4.6")],
+        "droid" => &[("auto", "Auto Model"), ("claude-fable-5", "Claude Fable 5"), ("claude-opus-4-8", "Claude Opus 4.8"), ("claude-opus-4-8-fast", "Claude Opus 4.8 Fast"), ("claude-opus-4-7", "Claude Opus 4.7"), ("claude-opus-4-7-fast", "Claude Opus 4.7 Fast"), ("claude-opus-4-6", "Claude Opus 4.6"), ("claude-sonnet-5", "Claude Sonnet 5"), ("claude-sonnet-4-6", "Claude Sonnet 4.6"), ("claude-opus-4-5-20251101", "Claude Opus 4.5"), ("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5"), ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"), ("gpt-5.6-sol", "GPT-5.6 Sol"), ("gpt-5.6-terra", "GPT-5.6 Terra"), ("gpt-5.6-luna", "GPT-5.6 Luna"), ("gpt-5.5", "GPT-5.5"), ("gpt-5.5-fast", "GPT-5.5 Fast"), ("gpt-5.5-pro", "GPT-5.5 Pro"), ("gpt-5.4", "GPT-5.4"), ("gpt-5.4-fast", "GPT-5.4 Fast"), ("gpt-5.4-mini", "GPT-5.4 Mini"), ("gpt-5.3-codex", "GPT-5.3 Codex"), ("gpt-5.3-codex-fast", "GPT-5.3 Codex Fast"), ("gpt-5.2", "GPT-5.2"), ("gemini-3.1-pro-preview", "Gemini 3.1 Pro"), ("gemini-3.5-flash", "Gemini 3.5 Flash"), ("gemini-3-flash-preview", "Gemini 3 Flash"), ("glm-5.2", "GLM 5.2"), ("glm-5.2-fast", "GLM 5.2 Fast"), ("glm-5.1", "GLM 5.1"), ("nemotron-3-ultra", "Nemotron 3 Ultra"), ("kimi-k2.7-code", "Kimi K2.7 Code"), ("kimi-k2.6", "Kimi K2.6"), ("deepseek-v4-pro", "DeepSeek V4 Pro"), ("deepseek-v4-flash-0731", "DeepSeek V4 Flash 0731"), ("minimax-m3", "MiniMax M3"), ("minimax-m2.7", "MiniMax M2.7")],
+        "opencode" => &[("openai/gpt-5", "OpenAI GPT-5")],
         "pi" => &[],
-        "devin" => &["adaptive", "swe-1-6", "swe-1-7"],
+        "devin" => &[("adaptive", "Adaptive"), ("swe-1-6", "SWE 1.6"), ("swe-1-7", "SWE 1.7")],
         "omp" => &[],
         _ => &[],
     }
@@ -237,7 +237,7 @@ pub(crate) fn normalize_model_slug(value: &str, provider: &str) -> String {
 }
 
 pub(crate) fn is_built_in_model_slug(provider: &str, slug: &str) -> bool {
-    built_in_model_slugs(provider).iter().any(|built_in| *built_in == slug)
+    built_in_model_options(provider).iter().any(|(built_in, _)| *built_in == slug)
 }
 
 /// JavaScript string length is measured in UTF-16 code units; upstream uses

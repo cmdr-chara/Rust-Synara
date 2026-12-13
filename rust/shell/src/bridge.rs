@@ -227,6 +227,49 @@ pub(crate) fn append_custom_model_options(
     }
 }
 
+
+fn strip_trailing_bracket_suffix(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.ends_with(']') {
+        if let Some(open) = trimmed.rfind('[') {
+            return trimmed[..open].trim_end();
+        }
+    }
+    trimmed
+}
+
+/// Canonicalize a discovered slug enough to compare it with the static catalog.
+/// Claude discovery reports aliases plus `resolvedModel`; upstream prefers the
+/// concrete resolved id when it names a catalog/current-family Claude model.
+fn normalize_discovered_model_slug(provider: &str, slug: &str, resolved: Option<&str>) -> String {
+    if provider == "grok" {
+        return slug.trim().to_string();
+    }
+    if provider != "claudeAgent" {
+        return crate::model_metadata::normalize_model_slug(slug, provider);
+    }
+    let normalize_claude = |value: &str| {
+        crate::model_metadata::normalize_model_slug(
+            strip_trailing_bracket_suffix(value),
+            provider,
+        )
+    };
+    if let Some(resolved) = resolved.filter(|value| !value.trim().is_empty()) {
+        let resolved = normalize_claude(resolved);
+        if resolved.starts_with("claude-") {
+            return resolved;
+        }
+    }
+    normalize_claude(slug)
+}
+
+fn static_model_name(provider: &str, slug: &str) -> Option<&'static str> {
+    crate::model_metadata::built_in_model_options(provider)
+        .iter()
+        .find(|(built_in, _)| *built_in == slug)
+        .map(|(_, name)| *name)
+}
+
 pub(crate) fn merge_model_catalog_results(
     results: Vec<(ModelCatalogTarget, Option<serde_json::Value>)>,
 ) -> (
@@ -247,53 +290,104 @@ pub(crate) fn merge_model_catalog_results(
 
     for ((instance_id, provider), result) in results {
         attempted_providers.insert(provider.clone());
-        let Some(result) = result else {
-            failed_attempts += 1;
-            continue;
-        };
+        let result_present = result.is_some();
         let rows = result
-            .get("models")
-            .or_else(|| result.get("values"))
-            .and_then(serde_json::Value::as_array)
+            .as_ref()
+            .and_then(|result| {
+                result
+                    .get("models")
+                    .or_else(|| result.get("values"))
+                    .and_then(serde_json::Value::as_array)
+            })
             .cloned()
             .unwrap_or_default();
-        if rows.is_empty()
-            && result
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|error| !error.trim().is_empty())
-        {
+        let has_error = result
+            .as_ref()
+            .and_then(|result| result.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| !error.trim().is_empty());
+        if !result_present || (rows.is_empty() && has_error) {
             failed_attempts += 1;
         } else {
             successful_providers.insert(provider.clone());
         }
-        for model in rows {
-            let slug = model
+
+        let mut instance_rows = Vec::new();
+        let mut seen_slugs = std::collections::HashSet::new();
+        for model in &rows {
+            let raw_slug = model
                 .get("slug")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            let name = model
+            let raw_name = model
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            if slug.is_empty() {
+            let slug = normalize_discovered_model_slug(
+                &provider,
+                raw_slug,
+                model.get("resolvedModel").and_then(serde_json::Value::as_str),
+            );
+            if slug.is_empty() || !seen_slugs.insert(slug.clone()) {
                 continue;
             }
-            let key = (provider.clone(), slug.to_string());
+            let name = static_model_name(&provider, &slug)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if raw_name.is_empty() || raw_name == raw_slug || raw_name == slug {
+                        slug.clone()
+                    } else {
+                        raw_name.to_string()
+                    }
+                });
+            instance_rows.push(crate::state::ModelOption {
+                provider: provider.clone(),
+                slug,
+                name,
+            });
+        }
+
+        // Upstream starts from the static catalog. A successful authoritative
+        // catalog replaces those rows (Codex owns even a successful empty list),
+        // while failed or unavailable discovery keeps the built-ins selectable.
+        // Claude is the exception: discovery fills into the curated static order.
+        let codex_authoritative_empty =
+            result_present && provider == "codex" && rows.is_empty() && !has_error;
+        let include_static_built_ins = if rows.is_empty() {
+            !codex_authoritative_empty
+        } else {
+            provider == "claudeAgent"
+        };
+        if include_static_built_ins {
+            for (slug, name) in crate::model_metadata::built_in_model_options(&provider) {
+                if seen_slugs.insert((*slug).to_string()) {
+                    instance_rows.push(crate::state::ModelOption {
+                        provider: provider.clone(),
+                        slug: (*slug).to_string(),
+                        name: (*name).to_string(),
+                    });
+                }
+            }
+        }
+        if provider == "claudeAgent" && !rows.is_empty() {
+            let rank = |slug: &str| {
+                crate::model_metadata::built_in_model_options("claudeAgent")
+                    .iter()
+                    .position(|(built_in, _)| *built_in == slug)
+                    .map(|index| index + 1)
+                    .unwrap_or(0)
+            };
+            instance_rows.sort_by_key(|model| rank(&model.slug));
+        }
+
+        for model in instance_rows {
+            let key = (provider.clone(), model.slug.clone());
             let instance_list = instances.entry(key.clone()).or_default();
             if !instance_list.contains(&instance_id) {
                 instance_list.push(instance_id.clone());
             }
             if option_keys.insert(key) {
-                options.push(crate::state::ModelOption {
-                    provider: provider.clone(),
-                    slug: slug.to_string(),
-                    name: if name.is_empty() {
-                        slug.to_string()
-                    } else {
-                        name.to_string()
-                    },
-                });
+                options.push(model);
             }
         }
     }
