@@ -124,6 +124,8 @@ pub fn provider_tabs(s: &ShellState) -> Vec<String> {
 pub fn prepare_open(s: &mut ShellState) {
     s.picker_tabs_scroll_x.snap(0.0);
     s.picker_trait_menu.clear();
+    s.effort_wheel_accumulated_px = 0.0;
+    s.effort_wheel_last_at = None;
     let current_provider = s
         .models
         .iter()
@@ -1041,6 +1043,104 @@ fn apply_ultrathink_prompt_prefix(text: &str) -> String {
     }
 }
 
+fn commit_effort_value(s: &mut ShellState, value: &str) -> bool {
+    if ultrathink_prompt_controlled(s) {
+        return false;
+    }
+    let levels = current_effort_levels(s);
+    let Some(level) = levels.iter().find(|level| level.value == value) else {
+        return false;
+    };
+    let Some((provider, _, _, descriptor)) = crate::selected_model_runtime_context(s) else {
+        return false;
+    };
+    if provider == "claudeAgent"
+        && level.control == crate::model_metadata::StaticEffortControl::PromptPrefix
+    {
+        s.prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&s.prompt.text));
+        return true;
+    }
+    crate::commit_model_options_patch(
+        s,
+        vec![(
+            crate::model_options::primary_effort_key(&provider, descriptor),
+            Some(serde_json::Value::String(value.to_string())),
+        )],
+    )
+}
+
+fn effort_ladder_index(s: &ShellState, levels: &[crate::model_traits::ModelEffortLevel]) -> usize {
+    let runtime_effort = current_runtime_effort(s);
+    let stored_effort = crate::model_options::current_effort(s);
+    if ultrathink_prompt_controlled(s) {
+        levels
+            .iter()
+            .position(|level| level.control == crate::model_metadata::StaticEffortControl::PromptPrefix)
+            .unwrap_or_else(|| {
+                crate::model_traits::selected_effort_index(
+                    levels,
+                    stored_effort.as_deref().or(runtime_effort.as_deref()),
+                )
+            })
+    } else {
+        crate::model_traits::selected_effort_index(
+            levels,
+            stored_effort.as_deref().or(runtime_effort.as_deref()),
+        )
+    }
+}
+
+fn step_effort_ladder(s: &mut ShellState, direction: isize) {
+    if ultrathink_prompt_controlled(s) {
+        return;
+    }
+    let levels = current_effort_levels(s);
+    if levels.is_empty() {
+        return;
+    }
+    let active = effort_ladder_index(s, &levels) as isize;
+    let next = (active + direction).clamp(0, levels.len() as isize - 1) as usize;
+    if next as isize != active {
+        if let Some(level) = levels.get(next) {
+            let value = level.value.clone();
+            commit_effort_value(s, &value);
+        }
+    }
+}
+
+fn effort_wheel(s: &mut ShellState, wheel: rune::WheelEvent) -> bool {
+    const STEP_PX: f32 = 40.0;
+    if wheel.mods.ctrl || wheel.dy == 0.0 {
+        return false;
+    }
+    // The control captures wheel input even while Ultrathink owns the ladder,
+    // matching the upstream non-passive listener.
+    if ultrathink_prompt_controlled(s) {
+        return true;
+    }
+    let now = std::time::Instant::now();
+    let fresh_gesture = wheel.phase == rune::GesturePhase::Began
+        || s.effort_wheel_last_at
+            .is_none_or(|last| now.duration_since(last) > std::time::Duration::from_millis(250));
+    if fresh_gesture
+        || (s.effort_wheel_accumulated_px != 0.0
+            && s.effort_wheel_accumulated_px.signum() != wheel.dy.signum())
+    {
+        s.effort_wheel_accumulated_px = 0.0;
+    }
+    s.effort_wheel_accumulated_px += wheel.dy;
+    s.effort_wheel_last_at = Some(now);
+    if s.effort_wheel_accumulated_px.abs() < STEP_PX {
+        return true;
+    }
+    // Rune's positive vertical delta is the wheel-up/content-down direction;
+    // upstream maps wheel-up to one more-effort step.
+    let direction = if s.effort_wheel_accumulated_px > 0.0 { 1 } else { -1 };
+    s.effort_wheel_accumulated_px = 0.0;
+    step_effort_ladder(s, direction);
+    true
+}
+
 fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     // Electron ui/slider.tsx `size="large" showStepMarks`:
     // 24px-tall rounded-full track, 26px edge-aligned circular white thumb,
@@ -1111,7 +1211,6 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
     for i in 0..steps {
         let lbl = levels[i].label.clone();
         let value = levels[i].value.clone();
-        let prompt_injected = levels[i].control == crate::model_metadata::StaticEffortControl::PromptPrefix;
         hits = hits.child(
             el().key(format!("effort-stop-{i}"))
                 .role("button")
@@ -1119,25 +1218,7 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
                 .w(seg_w)
                 .h(THUMB_D)
                 .on_press(move |s: &mut ShellState| {
-                    if ultrathink_prompt_controlled(s) {
-                        return;
-                    }
-                    if let Some((provider, _, _, descriptor)) =
-                        crate::selected_model_runtime_context(s)
-                    {
-                        if provider == "claudeAgent" && prompt_injected
-                        {
-                            s.prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&s.prompt.text));
-                            return;
-                        }
-                        crate::commit_model_options_patch(
-                            s,
-                            vec![(
-                                crate::model_options::primary_effort_key(&provider, descriptor),
-                                Some(serde_json::Value::String(value.clone())),
-                            )],
-                        );
-                    }
+                    commit_effort_value(s, &value);
                 }),
         );
     }
@@ -1160,6 +1241,7 @@ fn chunky_effort_slider(s: &ShellState, t: &Synara) -> El {
         .key("effort-slider")
         .w(TRACK_W)
         .h(THUMB_D)
+        .on_wheel(|s: &mut ShellState, wheel, _tx| effort_wheel(s, wheel))
         .child(
             el().key("effort-track-bg")
                 .pin(Some(0.0), Some(1.0), None, None)
@@ -1308,7 +1390,7 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
     } else {
         el().key("effort-fast-spacer").size(24.0, 24.0)
     };
-    col()
+    let mut footer = col()
         .key("picker-effort")
         .w_full()
         .px(12.0)
@@ -1381,7 +1463,16 @@ fn effort_footer(s: &ShellState, t: &Synara) -> El {
                     }),
                 ),
         )
-        .child(chunky_effort_slider(s, t))
+        .child(chunky_effort_slider(s, t));
+    if prompt_controlled {
+        footer = footer.child(
+            text("Remove Ultrathink from the prompt to change effort.")
+                .font(type_::BODY)
+                .color(t.muted_foreground)
+                .wrap(),
+        );
+    }
+    footer
 }
 
 pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
@@ -1583,29 +1674,9 @@ fn trait_menu_options(s: &ShellState, kind: &str) -> Vec<TraitMenuOption> {
 
 fn commit_trait_menu_value(s: &mut ShellState, kind: &str, value: &str) {
     if kind == "effort" {
-        if ultrathink_prompt_controlled(s) {
-            return;
-        }
-        let levels = current_effort_levels(s);
-        let Some(level) = levels.iter().find(|level| level.value == value) else {
-            return;
-        };
-        if level.control == crate::model_metadata::StaticEffortControl::PromptPrefix {
-            s.prompt = rune::TextEdit::new(apply_ultrathink_prompt_prefix(&s.prompt.text));
+        if commit_effort_value(s, value) {
             s.picker_trait_menu.clear();
-            return;
         }
-        let Some((provider, _, _, descriptor)) = crate::selected_model_runtime_context(s) else {
-            return;
-        };
-        crate::commit_model_options_patch(
-            s,
-            vec![(
-                crate::model_options::primary_effort_key(&provider, descriptor),
-                Some(serde_json::Value::String(value.to_string())),
-            )],
-        );
-        s.picker_trait_menu.clear();
         return;
     }
     let patch = match kind {

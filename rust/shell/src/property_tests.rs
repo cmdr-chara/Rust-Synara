@@ -2689,6 +2689,89 @@ fn starred_tab_rows_restore_traits_and_stay_scoped_to_starred_search() {
 }
 
 #[test]
+fn effort_slider_wheel_accumulates_trackpad_travel_into_single_steps() {
+    let mut state = crate::state::ShellState::default();
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    state.picker_open = true;
+    state.picker_tab = "codex".into();
+    state.default_provider = "codex".into();
+    state.default_provider_instance_id = "codex".into();
+    state.model_slug = "zz-speed".into();
+    state.models = vec![crate::state::ModelOption {
+        provider: "codex".into(),
+        slug: "zz-speed".into(),
+        name: "Speed Test".into(),
+    }];
+    state.model_runtime_descriptors.insert(
+        ("codex".into(), "codex".into(), "zz-speed".into()),
+        json!({
+            "supportedReasoningEfforts":[
+                {"value":"low","label":"Low"},
+                {"value":"medium","label":"Medium","isDefault":true},
+                {"value":"high","label":"High"}
+            ],
+            "defaultReasoningEffort":"medium"
+        }),
+    );
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let slider = rt.presented("effort-slider").expect("effort slider").0;
+    let x = slider[0] + slider[2] * 0.5;
+    let y = slider[1] + slider[3] * 0.5;
+    let effort = |rt: &rune::Runtime<crate::state::ShellState>| {
+        rt.state.sticky_model_selections
+            .get("codex")
+            .and_then(|selection| selection.options.as_ref())
+            .and_then(|options| options.get("reasoningEffort"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    fn wheel_now(
+        rt: &mut rune::Runtime<crate::state::ShellState>,
+        x: f32,
+        y: f32,
+        dy: f32,
+    ) {
+        rt.update(|s, _| {
+            if s.effort_wheel_last_at.is_some() {
+                s.effort_wheel_last_at = Some(std::time::Instant::now());
+            }
+        });
+        rt.wheel_xy(x, y, 0.0, dy);
+        rt.frame(0.016);
+    }
+
+    wheel_now(&mut rt, x, y, 20.0);
+    rt.frame(0.016);
+    assert_eq!(effort(&rt), None, "sub-threshold trackpad travel must not step");
+    wheel_now(&mut rt, x, y, 20.0);
+    assert_eq!(effort(&rt).as_deref(), Some("high"), "wheel up raises one step");
+
+    wheel_now(&mut rt, x, y, -100.0);
+    assert_eq!(effort(&rt).as_deref(), Some("medium"), "wheel down lowers one step");
+
+    wheel_now(&mut rt, x, y, 30.0);
+    wheel_now(&mut rt, x, y, -10.0);
+    wheel_now(&mut rt, x, y, -20.0);
+    assert_eq!(effort(&rt).as_deref(), Some("medium"), "reversal drops stale travel");
+    wheel_now(&mut rt, x, y, -20.0);
+    assert_eq!(effort(&rt).as_deref(), Some("low"), "fresh reverse travel completes one step");
+
+    wheel_now(&mut rt, x, y, 30.0);
+    assert_eq!(effort(&rt).as_deref(), Some("low"), "partial travel waits below the threshold");
+    rt.update(|s, _| {
+        s.effort_wheel_last_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(300));
+    });
+    rt.wheel_xy(x, y, 0.0, 30.0);
+    rt.frame(0.016);
+    assert_eq!(effort(&rt).as_deref(), Some("low"), "a paused gesture drops stale travel");
+}
+
+#[test]
 fn model_picker_tabs_are_instance_aware() {
     let settings = json!({
         "providerInstances": {

@@ -1723,6 +1723,9 @@ mod state {
         pub picker_tabs_scroll_x: rune::Live<f32>,
         /// Open footer trait submenu (`thinking`, `context`, or `speed`).
         pub picker_trait_menu: String,
+        /// Trackpad wheel remainder for one discrete composer effort step.
+        pub effort_wheel_accumulated_px: f32,
+        pub effort_wheel_last_at: Option<std::time::Instant>,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2331,6 +2334,8 @@ mod state {
                 picker_tab: "starred".to_string(),
                 picker_tabs_scroll_x: rune::Live::new(0.0),
                 picker_trait_menu: String::new(),
+                effort_wheel_accumulated_px: 0.0,
+                effort_wheel_last_at: None,
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
