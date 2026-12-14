@@ -207,7 +207,7 @@ pub(crate) fn composer_compact_action(s: &ShellState) -> Option<ComposerCompactA
             thread.turn_status.as_str(),
             "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending" | "started"
         )
-        || matches!(thread.session_status.as_str(), "running" | "connecting");
+        || matches!(thread.session_status.as_str(), "running" | "connecting" | "waiting");
     let submitting = s.claude_compact_submitting_thread_id == thread_id;
     let disabled_reason = if thread.has_claude_cache_review {
         Some("Choose how to resume the held message above.")

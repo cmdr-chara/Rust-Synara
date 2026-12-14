@@ -5401,6 +5401,12 @@ fn composer_compact_action_matches_claude_thread_state() {
     assert_eq!(action.thread_id, "thread-fast");
     assert_eq!(action.disabled_reason, None);
     assert!(!action.submitting);
+    state.threads[0].session_status = "waiting".into();
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Wait for Claude to finish before compacting."),
+    );
+    state.threads[0].session_status.clear();
     state.working = true;
     assert_eq!(
         crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),

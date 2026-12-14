@@ -1054,6 +1054,26 @@ fn claude_cache_observation(
     Some(Value::Object(cache))
 }
 
+fn claude_usage_is_current_after_compaction(
+    token_usage_state: &mut &'static str,
+    compaction_message_id: &mut Option<String>,
+    latest_message_id: &Option<String>,
+) -> bool {
+    if *token_usage_state == "skip-compaction-call" {
+        *compaction_message_id = latest_message_id.clone();
+        *token_usage_state = "awaiting-fresh-assistant";
+        return false;
+    }
+    if *token_usage_state == "awaiting-fresh-assistant" {
+        if compaction_message_id.is_some() && *compaction_message_id != *latest_message_id {
+            *token_usage_state = "current";
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
 fn append_context_window_usage_activity(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -1804,6 +1824,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut cache_request_started_at: Option<(String, String)> = None;
     let mut cache_request_usage_totals = initial_cache_request_usage_totals;
     let mut cache_observation = initial_cache_observation;
+    let mut compaction_in_progress = false;
+    let mut compaction_boundary_observed = false;
+    let mut token_usage_state = "current";
+    let mut compaction_message_id: Option<String> = None;
     let mut streamed_text_in_msg = false;
     let result = (|| -> Result<String, WsErr> {
         loop {
@@ -1928,6 +1952,54 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                 Some(sid),
                             );
                         }
+                    } else if subtype == "status" {
+                        let compacting =
+                            v.get("status").and_then(Value::as_str) == Some("compacting");
+                        if compacting && !compaction_in_progress {
+                            compaction_in_progress = true;
+                            let _ = append_activity(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                "info",
+                                "context-compaction",
+                                "Compacting context",
+                                &json!({
+                                    "itemType": "context_compaction",
+                                    "status": "inProgress",
+                                }),
+                            );
+                        }
+                        let _ = set_session(
+                            &conn,
+                            thread_id,
+                            if compacting { "waiting" } else { "running" },
+                            Some(&turn_id),
+                            None,
+                            session_id.as_deref(),
+                        );
+                    } else if subtype == "compact_boundary" {
+                        compaction_in_progress = false;
+                        compaction_boundary_observed = true;
+                        compaction_message_id = None;
+                        token_usage_state = "skip-compaction-call";
+                        // A boundary discards the pre-compaction cache prefix;
+                        // request rows after it must not describe that expired
+                        // context as warm.
+                        cache_observation = None;
+                        cache_request_started_at = None;
+                        let _ = append_activity(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            "info",
+                            "context-compaction",
+                            "Context compacted manually",
+                            &json!({
+                                "state": "compacted",
+                                "detail": v.clone(),
+                            }),
+                        );
                     } else if subtype == "task_progress" || subtype == "task_notification" {
                         // Subagent progress/terminal, sliced from upstream
                         // ClaudeAdapter: emit only when the event's tool_use_id
@@ -2033,6 +2105,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                             .filter(|usage| usage.is_object())
                         {
                             latest_assistant_usage = Some(usage.clone());
+                            let usage_is_current = claude_usage_is_current_after_compaction(
+                                &mut token_usage_state,
+                                &mut compaction_message_id,
+                                &latest_assistant_message_id,
+                            );
                             let normalized_usage = normalize_claude_context_usage(
                                 Some(usage),
                                 effective_claude_context_budget(
@@ -2064,7 +2141,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                     }
                                 })
                                 .unwrap_or(0.0);
-                            if added_tokens > 0.0 {
+                            if added_tokens > 0.0 && usage_is_current {
                                 let cache_reference_at = cache_request_started_at
                                     .as_ref()
                                     .and_then(|(started_message_id, at)| {
@@ -2087,23 +2164,25 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                     cache_observation = Some(observation);
                                 }
                             }
-                            if let Some(mut payload) = normalized_usage {
-                                if let Some(object) = payload.as_object_mut() {
-                                    object.insert("provider".to_string(), json!("claudeAgent"));
-                                    object.insert("tokenAccountingVersion".to_string(), json!(1));
-                                    if let Some(cache) = cache_observation.as_ref() {
-                                        object.insert("claudeCache".to_string(), cache.clone());
+                            if usage_is_current {
+                                if let Some(mut payload) = normalized_usage {
+                                    if let Some(object) = payload.as_object_mut() {
+                                        object.insert("provider".to_string(), json!("claudeAgent"));
+                                        object.insert("tokenAccountingVersion".to_string(), json!(1));
+                                        if let Some(cache) = cache_observation.as_ref() {
+                                            object.insert("claudeCache".to_string(), cache.clone());
+                                        }
                                     }
+                                    let _ = append_activity(
+                                        &conn,
+                                        thread_id,
+                                        &turn_id,
+                                        "info",
+                                        "context-window.updated",
+                                        "Context window updated",
+                                        &payload,
+                                    );
                                 }
-                                let _ = append_activity(
-                                    &conn,
-                                    thread_id,
-                                    &turn_id,
-                                    "info",
-                                    "context-window.updated",
-                                    "Context window updated",
-                                    &payload,
-                                );
                             }
                         }
                     }
@@ -2386,15 +2465,66 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         "totalCostUsd": v.get("total_cost_usd").cloned().unwrap_or(Value::Null),
                         "usage": v.get("usage").cloned().unwrap_or(Value::Null),
                     }));
-                    append_context_window_usage_activity(
-                        &conn,
-                        thread_id,
-                        &turn_id,
-                        &v,
-                        &selected_settings,
-                        selected_model.as_deref(),
-                        cache_observation.as_ref(),
-                    );
+                    if compaction_in_progress {
+                        compaction_in_progress = false;
+                        let _ = append_activity(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            "error",
+                            "context-compaction",
+                            "Context compaction failed",
+                            &json!({
+                                "itemType": "context_compaction",
+                                "status": "failed",
+                            }),
+                        );
+                    }
+                    if token_usage_state == "current" {
+                        let mut usage_result = v.clone();
+                        if compaction_boundary_observed {
+                            if let Some(usage) = latest_assistant_usage.clone() {
+                                if let Some(object) = usage_result.as_object_mut() {
+                                    object.insert("usage".to_string(), usage);
+                                }
+                            }
+                        }
+                        append_context_window_usage_activity(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &usage_result,
+                            &selected_settings,
+                            selected_model.as_deref(),
+                            cache_observation.as_ref(),
+                        );
+                    } else {
+                        // The usage attached to the compaction summarization call
+                        // describes the discarded pre-compaction prefix. Upstream
+                        // keeps only accounting at turn end; until cumulative
+                        // processed-token accounting is ported, publish the reset
+                        // context size without a cumulative total.
+                        let max_tokens = effective_claude_context_budget(
+                            v.get("modelUsage"),
+                            &selected_settings,
+                            selected_model.as_deref(),
+                        );
+                        let _ = append_activity(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            "info",
+                            "context-window.updated",
+                            "Context window updated",
+                            &json!({
+                                "usedTokens": 0,
+                                "lastUsedTokens": 0,
+                                "maxTokens": json_token_number(max_tokens),
+                                "provider": "claudeAgent",
+                                "tokenAccountingVersion": 1,
+                            }),
+                        );
+                    }
                     // Results carry the fast mode state that actually served the
                     // request. Claude can refuse a requested speed, so publish
                     // each changed state/reason pair for the composer notice.
@@ -2651,6 +2781,36 @@ mod subagent_tests {
             super::selected_claude_model(&standard).as_deref(),
             Some("claude-opus-4-6")
         );
+    }
+
+    #[test]
+    fn compaction_usage_state_skips_only_the_compaction_message() {
+        let mut state = "current";
+        let mut compaction_id = None;
+        assert!(super::claude_usage_is_current_after_compaction(
+            &mut state,
+            &mut compaction_id,
+            &Some("msg_before".to_string()),
+        ));
+        state = "skip-compaction-call";
+        assert!(!super::claude_usage_is_current_after_compaction(
+            &mut state,
+            &mut compaction_id,
+            &Some("msg_compact".to_string()),
+        ));
+        assert_eq!(state, "awaiting-fresh-assistant");
+        assert_eq!(compaction_id.as_deref(), Some("msg_compact"));
+        assert!(!super::claude_usage_is_current_after_compaction(
+            &mut state,
+            &mut compaction_id,
+            &Some("msg_compact".to_string()),
+        ));
+        assert!(super::claude_usage_is_current_after_compaction(
+            &mut state,
+            &mut compaction_id,
+            &Some("msg_fresh".to_string()),
+        ));
+        assert_eq!(state, "current");
     }
 
     #[test]
