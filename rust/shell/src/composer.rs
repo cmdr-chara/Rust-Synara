@@ -203,6 +203,123 @@ pub(crate) fn composer_home_leading_intrinsic_width(s: &ShellState) -> f32 {
     28.0 + 4.0 + 54.0 + label_width
 }
 
+fn measure_text_width(text: &str, style: rune::TextStyle) -> f32 {
+    rune::text::measure(text, &[], style, None).0
+}
+
+/// Unclipped width of the runtime/access control in the started-thread status row.
+pub(crate) fn composer_status_runtime_intrinsic_width(s: &ShellState) -> f32 {
+    // px-6 both sides + 12px shield + two 4px gaps + 10px chevron.
+    42.0 + measure_text_width(composer_runtime_mode_label(s), type_::LABEL)
+}
+
+/// Unclipped width of the model chip at the current footer tier. Rune has no
+/// flex-wrap primitive, so the status row uses this intrinsic measurement to
+/// decide when upstream would move the right-hand cluster to the next flex line.
+pub(crate) fn composer_model_chip_intrinsic_width(s: &ShellState) -> f32 {
+    let summary = composer_model_chip_summary(s);
+    let footer_plan = composer_footer_controls_plan(s);
+    let frozen_label = if s.picker_open {
+        s.model_chip_frozen_label.as_ref()
+    } else {
+        None
+    };
+    let model_label = if s.model_explicit {
+        frozen_label
+            .map(|label| label.model_label.as_str())
+            .unwrap_or(summary.model_label.as_str())
+    } else {
+        "Adaptive"
+    };
+    let status_label = if s.model_explicit {
+        if let Some(label) = frozen_label {
+            label.status_label.as_deref()
+        } else {
+            summary.status_label.as_deref()
+        }
+    } else {
+        None
+    };
+    let mut context_window_label = if s.model_explicit {
+        if let Some(label) = frozen_label {
+            label.context_window_label.as_deref()
+        } else {
+            summary.context_window_label.as_deref()
+        }
+    } else {
+        None
+    };
+    if !footer_plan.show_context_window_label {
+        context_window_label = None;
+    }
+    let shows_ultrafast_badge = s.model_explicit
+        && frozen_label
+            .map(|label| label.shows_ultrafast_badge)
+            .unwrap_or(summary.shows_ultrafast_badge);
+    let shows_fast_badge = s.model_explicit
+        && frozen_label
+            .map(|label| label.shows_fast_badge)
+            .unwrap_or(summary.shows_fast_badge);
+
+    let mut parts = Vec::new();
+    if s.model_explicit {
+        if crate::provider_icons::named(&summary.provider).is_some() {
+            parts.push(if summary.account_accent_color.is_some() { 16.0 } else { 14.0 });
+        }
+        if footer_plan.show_account_name {
+            if let Some(account_name) = summary.account_name.as_deref() {
+                parts.push(measure_text_width(account_name, type_::UI_SM).min(96.0));
+            }
+        }
+    } else {
+        parts.push(14.0);
+    }
+    parts.push(measure_text_width(model_label, type_::UI_SM));
+    if shows_ultrafast_badge || shows_fast_badge {
+        parts.push(14.0);
+    }
+    if let Some(status_label) = status_label {
+        parts.push(measure_text_width(status_label, type_::UI_SM));
+    }
+    if let Some(context_label) = context_window_label {
+        parts.push(measure_text_width(context_label, type_::UI_SM));
+    }
+    let content_width = parts.iter().sum::<f32>()
+        + 6.0 * parts.len().saturating_sub(1) as f32;
+    let has_bars = footer_plan.show_effort_bars && composer_effort_bars_summary(s).is_some();
+    10.0 + if has_bars { 4.0 } else { 10.0 } + content_width
+}
+
+/// Unclipped width of the started-thread status row's right-hand cluster.
+pub(crate) fn composer_status_right_intrinsic_width(s: &ShellState) -> f32 {
+    let bars_width = if composer_footer_controls_plan(s).show_effort_bars {
+        composer_effort_bars_summary(s)
+            .map(|summary| (summary.values.len() as f32 * 6.0 - 8.0).max(0.0))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let meter_width = if composer_footer_uses_status_row(s)
+        && composer_footer_controls_plan(s).show_context_meter
+    {
+        8.0 + 13.0
+    } else {
+        0.0
+    };
+    composer_model_chip_intrinsic_width(s) + bars_width + meter_width
+}
+
+/// CSS flex line breaking uses the item's hypothetical (unshrunk) width. The
+/// status row has runtime controls, a zero-width flexible spacer, and the right
+/// cluster, with upstream `gap-1` on both sides of that spacer.
+pub(crate) fn composer_status_row_needs_wrap(s: &ShellState, client_width: f32) -> bool {
+    composer_footer_uses_status_row(s)
+        && composer_status_runtime_intrinsic_width(s)
+            + 8.0
+            + composer_status_right_intrinsic_width(s)
+            > client_width + 1.0
+}
+
 fn composer_footer_transition_changes_layout(s: &ShellState, from_tier: usize, to_tier: usize) -> bool {
     let summary = composer_model_chip_summary(s);
     let has_meter = composer_footer_uses_status_row(s);
@@ -287,6 +404,15 @@ pub(crate) fn composer_footer_sync(s: &mut ShellState) -> bool {
         && s.composer_footer_leading_width.is_some_and(|width| {
             composer_home_leading_intrinsic_width(s) > width + 1.0
         });
+    let status_wrap = composer_status_row_needs_wrap(s, client_width);
+    if status_wrap != s.composer_footer_status_wrap {
+        s.composer_footer_status_wrap = status_wrap;
+        // Measurements came from the opposite one-line/two-line arrangement and
+        // are not valid for tier decisions. Re-measure the rearranged row first;
+        // upstream's flex-wrap performs this line break before layout measurement.
+        reset_composer_footer_tier_measurements(s);
+        return true;
+    }
     let is_overflowing = content_right > row_right + 1.0
         || leading_clips
         || composer_footer_model_label_needs_space(
@@ -1636,6 +1762,61 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)
 }
 
+fn started_runtime_mode_chip(s: &ShellState, t: &Synara) -> El {
+    crate::motion::interactive_button(
+        row().key("runtime-mode-chip")
+            .role("button")
+            .label("Runtime mode")
+            .px(6.0)
+            .py(3.0)
+            .radius(7.0)
+            .gap(4.0)
+            .items_center()
+            .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
+            .child(text(composer_runtime_mode_label(s).to_string()).font(type_::LABEL).color(t.accent_orange))
+            .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
+        t.chip_fill,
+    )
+    .on_press(|s: &mut ShellState| {
+        s.runtime_menu_open = !s.runtime_menu_open;
+    })
+}
+
+fn started_status_right_controls(s: &ShellState, t: &Synara) -> El {
+    let mut right = row().key("strip-right").gap(8.0).items_center()
+        .min_w(0.0)
+        .shrink()
+        .child(
+            row().key("composer-model-control")
+                .items_center()
+                .min_w(0.0)
+                .shrink()
+                .on_layout_tx(|s: &mut ShellState, rect, tx| {
+                    if composer_footer_uses_status_row(s) {
+                        note_composer_footer_model_control_right(s, rect);
+                        wake_composer_footer_sync(s, tx);
+                        tx.read_layout("composer-strip", |s: &mut ShellState, row_rect, tx| {
+                            if let Some(row_rect) = row_rect {
+                                note_composer_footer_row(s, row_rect, 10.0);
+                            }
+                            wake_composer_footer_sync(s, tx);
+                            tx.live_only();
+                        });
+                    }
+                    tx.live_only();
+                })
+                .child(model_chip(s, t))
+                .child(effort_bars(s, t)),
+        );
+    if s.surface == "chat"
+        && s.selected_thread.is_some()
+        && composer_footer_controls_plan(s).show_context_meter
+    {
+        right = right.child(context_meter(t));
+    }
+    right
+}
+
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // upstream in-thread composer: ONE card contains both the input pill row and
     // the strip below (runtime mode accent left, model chip right).
@@ -1653,71 +1834,39 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(plus_button(t))
         .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 1, 6))
         .child(send_button(s, t));
-    let strip = row().key("composer-strip")
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(6.0)
-        .items_center()
-        .child(
-            crate::motion::interactive_button(
-                row().key("runtime-mode-chip")
-                    .role("button")
-                    .label("Runtime mode")
-                    .px(6.0)
-                    .py(3.0)
-                    .radius(7.0)
-                    .gap(4.0)
+    let strip: El = if s.composer_footer_status_wrap {
+        col().key("composer-strip")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .child(
+                row().key("composer-strip-leading-line")
+                    .w_full()
                     .items_center()
-                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
-                    .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
-                    .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
-                t.chip_fill,
+                    .child(started_runtime_mode_chip(s, t)),
             )
-            .on_press(|s: &mut ShellState| {
-                s.runtime_menu_open = !s.runtime_menu_open;
-            }),
-        )
-        .child(el().key("strip-spacer").grow(1.0))
-        .child(
-            row().key("strip-right").gap(8.0).items_center()
-                .min_w(0.0)
-                .shrink()
-                .child(
-                    {
-                        row().key("composer-model-control")
-                            .items_center()
-                            .min_w(0.0)
-                            .shrink()
-                            .on_layout_tx(|s: &mut ShellState, rect, tx| {
-                                if composer_footer_uses_status_row(s) {
-                                    note_composer_footer_model_control_right(s, rect);
-                                    wake_composer_footer_sync(s, tx);
-                                    tx.read_layout("composer-strip", |s: &mut ShellState, row_rect, tx| {
-                                        if let Some(row_rect) = row_rect {
-                                            note_composer_footer_row(s, row_rect, 10.0);
-                                        }
-                                        wake_composer_footer_sync(s, tx);
-                                        tx.live_only();
-                                    });
-                                }
-                                tx.live_only();
-                            })
-                            .child(model_chip(s, t))
-                            .child(effort_bars(s, t))
-                    },
-                )
-                .child(
-                    if s.surface == "chat"
-                        && s.selected_thread.is_some()
-                        && composer_footer_controls_plan(s).show_context_meter
-                    {
-                        context_meter(t)
-                    } else {
-                        el().key("context-meter-empty").into()
-                    },
-                ),
-        );
+            .child(
+                row().key("composer-strip-right-line")
+                    .w_full()
+                    .items_center()
+                    .child(el().key("strip-wrap-spacer").grow(1.0))
+                    .child(started_status_right_controls(s, t)),
+            )
+            .into()
+    } else {
+        row().key("composer-strip")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .items_center()
+            .child(started_runtime_mode_chip(s, t))
+            .child(el().key("strip-spacer").grow(1.0))
+            .child(started_status_right_controls(s, t))
+            .into()
+    };
     // upstream: the pill and the strip both live inside one outer surface card
     // (near-white fill, hairline border, large radius); the pill itself is a
     // lighter inset.
@@ -1884,16 +2033,6 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                             .shrink()
                             .child(model_chip(s, t))
                             .child(effort_bars(s, t))
-                    },
-                )
-                .child(
-                    if s.surface == "chat"
-                        && s.selected_thread.is_some()
-                        && composer_footer_controls_plan(s).show_context_meter
-                    {
-                        context_meter(t)
-                    } else {
-                        el().key("context-meter-empty").into()
                     },
                 )
                 .child(send_button(s, t)),

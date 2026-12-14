@@ -1777,6 +1777,8 @@ mod state {
         pub composer_footer_form_width: Option<f32>,
         /// Last laid-out width of the home footer leading-control cluster.
         pub composer_footer_leading_width: Option<f32>,
+        /// Whether the started-thread status row currently wraps its right cluster.
+        pub composer_footer_status_wrap: bool,
         /// Last laid-out width of the flexible model label, in window points.
         pub composer_footer_model_label_width: Option<f32>,
         /// Whether the flexible model label is currently ellipsized.
@@ -2444,6 +2446,7 @@ mod state {
                 composer_footer_context_meter_right: None,
                 composer_footer_form_width: None,
                 composer_footer_leading_width: None,
+                composer_footer_status_wrap: false,
                 composer_footer_model_label_width: None,
                 composer_footer_model_label_truncated: false,
                 composer_footer_inputs_key: String::new(),

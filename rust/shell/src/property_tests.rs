@@ -5883,6 +5883,27 @@ fn composer_footer_compact_leading_clip_demotes_without_content_overflow() {
 }
 
 #[test]
+fn composer_footer_status_row_wraps_right_cluster_like_upstream_flex_wrap() {
+    let mut narrow_state = composer_footer_test_state();
+    pin_composer_footer_tier(&mut narrow_state, 3);
+    assert!(crate::composer::composer_status_row_needs_wrap(&narrow_state, 122.0));
+    assert!(!crate::composer::composer_status_row_needs_wrap(&narrow_state, 260.0));
+
+    let state = composer_footer_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (500.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::shell_poll);
+    for index in 0..10 {
+        rt.frame(index as f64 * 0.016);
+    }
+    assert!(rt.state.composer_footer_status_wrap);
+    let strip = rt.presented("composer-strip").expect("started status strip");
+    let right_line = rt.presented("composer-strip-right-line").expect("wrapped right cluster line");
+    let model_chip = rt.presented("model-chip").expect("wrapped model chip");
+    assert!(right_line.0[1] > strip.0[1] + 20.0, "right cluster is on the second flex line");
+    assert!(model_chip.0[2] >= 100.0, "wrapping keeps the model chip legible: {:?}", model_chip);
+}
+
+#[test]
 fn composer_footer_measured_overflow_demotes_and_hides_controls() {
     let state = composer_footer_test_state();
     let mut rt = rune::Runtime::new(state, crate::view, (300.0, 800.0), rune::Env::new(true, 1.0));
@@ -5904,6 +5925,8 @@ fn composer_footer_measured_overflow_demotes_and_hides_controls() {
         wide.frame(index as f64 * 0.016);
     }
     assert_eq!(wide.state.composer_footer_tier, 0);
+    assert!(!wide.state.composer_footer_status_wrap);
+    assert!(wide.presented("composer-strip-right-line").is_none());
     assert!(wide.presented("context-meter").is_some());
     assert!(wide.presented("composer-effort-bars").is_some());
     assert!(wide.presented("model-chip-account-name").is_some());
