@@ -431,10 +431,43 @@ fn set_provider_update_state(driver: &str, instance_id: &str, state: Value) {
     }
 }
 
+fn provider_account_identities() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
+    static IDENTITIES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    > = std::sync::OnceLock::new();
+    IDENTITIES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn set_provider_account_identity(
+    driver: &str,
+    instance_id: &str,
+    email: Option<&str>,
+    organization: Option<&str>,
+) {
+    if let Ok(mut identities) = provider_account_identities().lock() {
+        let key = provider_update_state_key(driver, instance_id);
+        if email.is_none() && organization.is_none() {
+            identities.remove(&key);
+        } else {
+            identities.insert(
+                key,
+                json!({
+                    "accountEmail": email,
+                    "accountOrganization": organization,
+                }),
+            );
+        }
+    }
+}
+
 fn apply_volatile_provider_update_states(mut rows: Vec<Value>) -> Vec<Value> {
     let states = provider_update_states()
         .lock()
         .map(|states| states.clone())
+        .unwrap_or_default();
+    let identities = provider_account_identities()
+        .lock()
+        .map(|identities| identities.clone())
         .unwrap_or_default();
     for row in rows.iter_mut() {
         let driver = row
@@ -448,13 +481,28 @@ fn apply_volatile_provider_update_states(mut rows: Vec<Value>) -> Vec<Value> {
             .and_then(Value::as_str)
             .unwrap_or(&driver)
             .to_string();
-        if let Some(state) = states.get(&provider_update_state_key(&driver, &instance_id)) {
+        let key = provider_update_state_key(&driver, &instance_id);
+        if let Some(state) = states.get(&key) {
             row["updateState"] = state.clone();
         } else if let Some(object) = row.as_object_mut() {
             // Update state is volatile upstream: a value accidentally left in
             // an older cache file must not become durable just because it was
             // read back from disk.
             object.remove("updateState");
+        }
+        if let Some(identity) = identities.get(&key) {
+            if let Some(email) = identity.get("accountEmail").and_then(Value::as_str) {
+                row["accountEmail"] = json!(email);
+            }
+            if let Some(organization) = identity
+                .get("accountOrganization")
+                .and_then(Value::as_str)
+            {
+                row["accountOrganization"] = json!(organization);
+            }
+        } else if let Some(object) = row.as_object_mut() {
+            object.remove("accountEmail");
+            object.remove("accountOrganization");
         }
     }
     rows
@@ -4059,6 +4107,427 @@ fn resolve_windows_binary_path(binary: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Clone)]
+struct CliCommandResult {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn terminate_process_id(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+    }
+}
+
+fn run_command_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Option<CliCommandResult>, String> {
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Ok(Some(CliCommandResult {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            terminate_process_id(pid);
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            Ok(None)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("provider command output pipe disconnected".to_string())
+        }
+    }
+}
+
+fn detail_from_command_result(result: &CliCommandResult) -> Option<String> {
+    let stderr = result.stderr.trim();
+    if !stderr.is_empty() {
+        return Some(stderr.to_string());
+    }
+    let stdout = result.stdout.trim();
+    if !stdout.is_empty() {
+        return Some(stdout.to_string());
+    }
+    if result.code != 0 {
+        return Some(format!("Command exited with code {}.", result.code));
+    }
+    None
+}
+
+fn extract_auth_boolean(value: &Value) -> Option<bool> {
+    if let Some(entries) = value.as_array() {
+        return entries.iter().find_map(extract_auth_boolean);
+    }
+    let object = value.as_object()?;
+    for key in ["authenticated", "isAuthenticated", "loggedIn", "isLoggedIn"] {
+        if let Some(auth) = object.get(key).and_then(Value::as_bool) {
+            return Some(auth);
+        }
+    }
+    for key in ["auth", "status", "session", "account"] {
+        if let Some(auth) = object.get(key).and_then(extract_auth_boolean) {
+            return Some(auth);
+        }
+    }
+    None
+}
+
+fn claude_auth_output_lower(result: &CliCommandResult) -> String {
+    format!("{}\n{}", result.stdout, result.stderr).to_lowercase()
+}
+
+fn read_claude_auth_json_marker(result: &CliCommandResult) -> (bool, Option<bool>) {
+    let trimmed = result.stdout.trim();
+    if trimmed.is_empty() || (!trimmed.starts_with('{') && !trimmed.starts_with('[')) {
+        return (false, None);
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => (true, extract_auth_boolean(&value)),
+        Err(_) => (true, None),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedClaudeAuthStatus {
+    status: &'static str,
+    auth_status: &'static str,
+    message: Option<String>,
+}
+
+fn parse_claude_auth_status_output(result: &CliCommandResult) -> ParsedClaudeAuthStatus {
+    let lower = claude_auth_output_lower(result);
+    if lower.contains("unknown command")
+        || lower.contains("unrecognized command")
+        || lower.contains("unexpected argument")
+    {
+        return ParsedClaudeAuthStatus {
+            status: "warning",
+            auth_status: "unknown",
+            message: Some(
+                "Claude Agent authentication status command is unavailable in this version of Claude."
+                    .to_string(),
+            ),
+        };
+    }
+    if lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("authentication required")
+        || lower.contains("run `claude login`")
+        || lower.contains("run claude login")
+    {
+        return ParsedClaudeAuthStatus {
+            status: "error",
+            auth_status: "unauthenticated",
+            message: Some("Claude is not authenticated. Run `claude auth login` and try again.".to_string()),
+        };
+    }
+
+    let (attempted_json, auth) = read_claude_auth_json_marker(result);
+    if auth == Some(true) {
+        return ParsedClaudeAuthStatus {
+            status: "ready",
+            auth_status: "authenticated",
+            message: None,
+        };
+    }
+    if auth == Some(false) {
+        return ParsedClaudeAuthStatus {
+            status: "error",
+            auth_status: "unauthenticated",
+            message: Some("Claude is not authenticated. Run `claude auth login` and try again.".to_string()),
+        };
+    }
+    if attempted_json {
+        return ParsedClaudeAuthStatus {
+            status: "warning",
+            auth_status: "unknown",
+            message: Some(
+                "Could not verify Claude authentication status from JSON output (missing auth marker)."
+                    .to_string(),
+            ),
+        };
+    }
+    if result.code == 0 {
+        return ParsedClaudeAuthStatus {
+            status: "ready",
+            auth_status: "authenticated",
+            message: None,
+        };
+    }
+    let detail = detail_from_command_result(result);
+    ParsedClaudeAuthStatus {
+        status: "warning",
+        auth_status: "unknown",
+        message: Some(match detail {
+            Some(detail) => format!("Could not verify Claude authentication status. {detail}"),
+            None => "Could not verify Claude authentication status.".to_string(),
+        }),
+    }
+}
+
+fn find_string_deep(value: &Value, direct_keys: &[&str], container_keys: &[&str]) -> Option<String> {
+    if let Some(entries) = value.as_array() {
+        return entries
+            .iter()
+            .find_map(|entry| find_string_deep(entry, direct_keys, container_keys));
+    }
+    let object = value.as_object()?;
+    for key in direct_keys {
+        if let Some(found) = object
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(found.to_string());
+        }
+    }
+    for key in container_keys {
+        if let Some(found) = object
+            .get(*key)
+            .and_then(|nested| find_string_deep(nested, direct_keys, container_keys))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_subscription_type_from_output(result: &CliCommandResult) -> Option<String> {
+    let value = serde_json::from_str::<Value>(result.stdout.trim()).ok()?;
+    find_string_deep(
+        &value,
+        &[
+            "subscriptionType",
+            "subscription_type",
+            "plan",
+            "tier",
+            "planType",
+            "plan_type",
+        ],
+        &["account", "subscription", "user", "billing"],
+    )
+}
+
+fn extract_claude_auth_method_from_output(result: &CliCommandResult) -> Option<String> {
+    let value = serde_json::from_str::<Value>(result.stdout.trim()).ok()?;
+    find_string_deep(
+        &value,
+        &["authMethod", "auth_method"],
+        &["auth", "account", "session"],
+    )
+}
+
+fn to_title_case_words(value: &str) -> String {
+    value
+        .split(|ch| ch == ' ' || ch == '_' || ch == '-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn claude_subscription_label(subscription_type: &str) -> String {
+    let normalized = subscription_type
+        .to_lowercase()
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+        .collect::<String>();
+    match normalized.as_str() {
+        "max" | "maxplan" | "max5" | "max20" => "Max".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        "team" => "Team".to_string(),
+        "pro" => "Pro".to_string(),
+        "free" => "Free".to_string(),
+        _ => to_title_case_words(subscription_type),
+    }
+}
+
+fn claude_auth_metadata(
+    subscription_type: Option<&str>,
+    auth_method: Option<&str>,
+) -> Option<(String, String)> {
+    let normalized_method = auth_method
+        .map(|method| method.to_lowercase()
+            .chars()
+            .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+            .collect::<String>());
+    if normalized_method.as_deref() == Some("apikey") {
+        return Some(("apiKey".to_string(), "Claude API Key".to_string()));
+    }
+    subscription_type.map(|subscription| {
+        (
+            subscription.to_string(),
+            format!("Claude {} Subscription", claude_subscription_label(subscription)),
+        )
+    })
+}
+
+fn parse_claude_account_identity_from_output(result: &CliCommandResult) -> (Option<String>, Option<String>) {
+    let trimmed = result.stdout.trim();
+    if result.code != 0 || !trimmed.starts_with('{') {
+        return (None, None);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, None);
+    };
+    if extract_auth_boolean(&value) != Some(true)
+        || value
+            .get("authMethod")
+            .and_then(Value::as_str)
+            .map(|method| method.to_lowercase())
+            .as_deref()
+            != Some("claude.ai")
+    {
+        return (None, None);
+    }
+    (
+        value
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        value
+            .get("orgName")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+    )
+}
+
+struct ClaudeAuthProbeResult {
+    parsed: ParsedClaudeAuthStatus,
+    auth_type: Option<String>,
+    auth_label: Option<String>,
+    account_email: Option<String>,
+    account_organization: Option<String>,
+}
+
+fn claude_auth_status_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn probe_claude_auth_status(binary: &str, instance_id: &str) -> ClaudeAuthProbeResult {
+    let _guard = claude_auth_status_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let command = crate::claude_runner::claude_auth_status_command(binary, Some(instance_id));
+    let output = match run_command_with_timeout(command, std::time::Duration::from_secs(20)) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            return ClaudeAuthProbeResult {
+                parsed: ParsedClaudeAuthStatus {
+                    status: "warning",
+                    auth_status: "unknown",
+                    message: Some(
+                        "Could not verify Claude authentication status. Timed out while running command."
+                            .to_string(),
+                    ),
+                },
+                auth_type: None,
+                auth_label: None,
+                account_email: None,
+                account_organization: None,
+            };
+        }
+        Err(error) => {
+            return ClaudeAuthProbeResult {
+                parsed: ParsedClaudeAuthStatus {
+                    status: "warning",
+                    auth_status: "unknown",
+                    message: Some(format!(
+                        "Could not verify Claude authentication status: {error}."
+                    )),
+                },
+                auth_type: None,
+                auth_label: None,
+                account_email: None,
+                account_organization: None,
+            };
+        }
+    };
+    let parsed = parse_claude_auth_status_output(&output);
+    let subscription_type = extract_subscription_type_from_output(&output);
+    let auth_method = extract_claude_auth_method_from_output(&output);
+    let (auth_type, auth_label) = claude_auth_metadata(
+        subscription_type.as_deref(),
+        auth_method.as_deref(),
+    )
+    .map(|(auth_type, auth_label)| (Some(auth_type), Some(auth_label)))
+    .unwrap_or((None, None));
+    let (account_email, account_organization) = if parsed.auth_status == "authenticated" {
+        parse_claude_account_identity_from_output(&output)
+    } else {
+        (None, None)
+    };
+    ClaudeAuthProbeResult {
+        parsed,
+        auth_type,
+        auth_label,
+        account_email,
+        account_organization,
+    }
+}
+
+fn compare_semverish(left: &str, right: &str) -> std::cmp::Ordering {
+    fn parts(value: &str) -> Vec<u64> {
+        value
+            .trim_start_matches('v')
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let left = parts(left);
+    let right = parts(right);
+    for index in 0..3 {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a.cmp(&b);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn claude_auto_runtime_mode_supported(version: &str) -> bool {
+    compare_semverish(version, "2.1.111") != std::cmp::Ordering::Less
+}
+
 /// upstream CLI_VERSION_PATTERN: first x.y[.z][-pre] token in --version output.
 fn probe_cli_version(binary: &str) -> Option<String> {
     let out = {
@@ -4147,6 +4616,8 @@ fn write_provider_status_file(path: &std::path::Path, snap: &Value) {
     let mut persistent = snap.clone();
     if let Some(object) = persistent.as_object_mut() {
         object.remove("updateState");
+        object.remove("accountEmail");
+        object.remove("accountOrganization");
     }
     let Ok(text) = serde_json::to_string_pretty(&persistent) else {
         return;
@@ -4199,6 +4670,17 @@ fn migrate_legacy_claude_status_cache(dir: &std::path::Path) {
     // The legacy filename would otherwise duplicate the normalized modern row
     // forever; the canonical upstream cache key is the instance id.
     let _ = std::fs::remove_file(legacy);
+}
+
+fn clear_claude_probe_metadata(snap: &mut Value) {
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("supportsAutoRuntimeMode");
+        object.remove("autoRuntimeModeBinaryPath");
+        object.remove("authType");
+        object.remove("authLabel");
+        object.remove("accountEmail");
+        object.remove("accountOrganization");
+    }
 }
 
 /// Re-probe each configured provider instance and persist readiness under the
@@ -4256,17 +4738,13 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 .map(str::trim)
                 .filter(|binary| !binary.is_empty())
                 .map(str::to_string)
-                .or_else(|| {
-                    snap.get("autoRuntimeModeBinaryPath")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|binary| !binary.is_empty())
-                        .map(str::to_string)
-                })
                 .unwrap_or_else(|| default_binary.to_string());
             let installed = binary_on_path(&binary);
             snap["installed"] = json!(installed);
             snap["checkedAt"] = json!(iso_now());
+            if provider == "claudeAgent" {
+                snap["autoRuntimeModeBinaryPath"] = json!(binary);
+            }
             if installed {
                 snap["status"] = json!("ready");
                 snap["available"] = json!(true);
@@ -4276,6 +4754,39 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 if let Some(version) = probe_cli_version(&binary) {
                     snap["version"] = json!(version);
                     snap["installedVersion"] = snap["version"].clone();
+                    if provider == "claudeAgent" {
+                        snap["supportsAutoRuntimeMode"] = json!(claude_auto_runtime_mode_supported(
+                            version.as_str()
+                        ));
+                        let auth = probe_claude_auth_status(&binary, &instance.instance_id);
+                        snap["status"] = json!(auth.parsed.status);
+                        snap["authStatus"] = json!(auth.parsed.auth_status);
+                        if let Some(message) = auth.parsed.message {
+                            snap["message"] = json!(message);
+                        } else if let Some(object) = snap.as_object_mut() {
+                            object.remove("message");
+                        }
+                        if let Some(auth_type) = auth.auth_type {
+                            snap["authType"] = json!(auth_type);
+                        } else if let Some(object) = snap.as_object_mut() {
+                            object.remove("authType");
+                        }
+                        if let Some(auth_label) = auth.auth_label {
+                            snap["authLabel"] = json!(auth_label);
+                        } else if let Some(object) = snap.as_object_mut() {
+                            object.remove("authLabel");
+                        }
+                        if let Some(email) = auth.account_email {
+                            snap["accountEmail"] = json!(email);
+                        } else if let Some(object) = snap.as_object_mut() {
+                            object.remove("accountEmail");
+                        }
+                        if let Some(organization) = auth.account_organization {
+                            snap["accountOrganization"] = json!(organization);
+                        } else if let Some(object) = snap.as_object_mut() {
+                            object.remove("accountOrganization");
+                        }
+                    }
                     if settings
                         .get("enableProviderUpdateChecks")
                         .and_then(Value::as_bool)
@@ -4323,6 +4834,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 } else {
                     snap["version"] = Value::Null;
                     snap["installedVersion"] = Value::Null;
+                    clear_claude_probe_metadata(&mut snap);
                     snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                 }
             } else {
@@ -4331,12 +4843,19 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 snap["authStatus"] = json!("unknown");
                 snap["version"] = Value::Null;
                 snap["installedVersion"] = Value::Null;
+                clear_claude_probe_metadata(&mut snap);
                 snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                 snap["message"] = json!(format!(
                     "{} CLI (`{}`) is not installed or not on PATH.",
                     display, binary
                 ));
             }
+            set_provider_account_identity(
+                provider,
+                &instance.instance_id,
+                snap.get("accountEmail").and_then(Value::as_str),
+                snap.get("accountOrganization").and_then(Value::as_str),
+            );
             write_provider_status_file(&path, &snap);
         }
     }
@@ -4705,6 +5224,92 @@ mod tests {
         assert_eq!(fields[9], json!(hash_cache_component("secret")));
         assert_eq!(fields[10], json!(true));
         assert!(fields[13].is_string() || fields[13].is_null());
+    }
+
+    fn command_result(code: i32, stdout: &str, stderr: &str) -> CliCommandResult {
+        CliCommandResult {
+            code,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    #[test]
+    fn claude_auth_output_parser_matches_upstream_cases() {
+        let authenticated = command_result(
+            0,
+            r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max","email":"dev@example.com","orgName":"Example Org"}"#,
+            "",
+        );
+        assert_eq!(
+            parse_claude_auth_status_output(&authenticated),
+            ParsedClaudeAuthStatus {
+                status: "ready",
+                auth_status: "authenticated",
+                message: None,
+            }
+        );
+        assert_eq!(
+            extract_subscription_type_from_output(&authenticated).as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            extract_claude_auth_method_from_output(&authenticated).as_deref(),
+            Some("claude.ai")
+        );
+        assert_eq!(
+            claude_auth_metadata(Some("max"), Some("claude.ai")),
+            Some(("max".to_string(), "Claude Max Subscription".to_string()))
+        );
+        assert_eq!(
+            parse_claude_account_identity_from_output(&authenticated),
+            (Some("dev@example.com".to_string()), Some("Example Org".to_string()))
+        );
+
+        let logged_out = command_result(0, r#"{"loggedIn":false}"#, "");
+        assert_eq!(
+            parse_claude_auth_status_output(&logged_out),
+            ParsedClaudeAuthStatus {
+                status: "error",
+                auth_status: "unauthenticated",
+                message: Some("Claude is not authenticated. Run `claude auth login` and try again.".to_string()),
+            }
+        );
+
+        let unsupported = command_result(1, "", "error: unknown command 'auth'");
+        assert_eq!(
+            parse_claude_auth_status_output(&unsupported),
+            ParsedClaudeAuthStatus {
+                status: "warning",
+                auth_status: "unknown",
+                message: Some("Claude Agent authentication status command is unavailable in this version of Claude.".to_string()),
+            }
+        );
+
+        let malformed_json = command_result(0, r#"{"status":"ok"}"#, "");
+        assert_eq!(
+            parse_claude_auth_status_output(&malformed_json).message.as_deref(),
+            Some("Could not verify Claude authentication status from JSON output (missing auth marker).")
+        );
+        assert_eq!(
+            parse_claude_auth_status_output(&command_result(0, "Logged in", "")),
+            ParsedClaudeAuthStatus {
+                status: "ready",
+                auth_status: "authenticated",
+                message: None,
+            }
+        );
+        assert_eq!(
+            claude_auth_metadata(None, Some("api-key")),
+            Some(("apiKey".to_string(), "Claude API Key".to_string()))
+        );
+    }
+
+    #[test]
+    fn claude_auto_runtime_mode_version_gate_matches_upstream() {
+        assert!(!claude_auto_runtime_mode_supported("2.1.110"));
+        assert!(claude_auto_runtime_mode_supported("2.1.111"));
+        assert!(claude_auto_runtime_mode_supported("2.4.9"));
     }
 
     #[test]

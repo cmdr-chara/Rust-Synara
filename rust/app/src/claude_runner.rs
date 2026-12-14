@@ -2041,6 +2041,48 @@ fn claude_launch_key(
     )
 }
 
+fn apply_claude_account_environment(command: &mut Command, account_plan: &ClaudeAccountPlan) {
+    crate::provider_env::sanitize_claude_child(command);
+    // A configured home or deliberate environment is an account boundary.
+    // Strip server-account routing first, then overlay only the selected
+    // instance environment and finally the effective home/profile mapping,
+    // upstream `buildClaudeInstanceProcessEnv`.
+    if account_plan.account_boundary {
+        crate::provider_env::isolate_claude_account_child(command);
+    }
+    for (key, value) in &account_plan.environment {
+        command.env(key, value);
+    }
+    if let Some(home) = account_plan.home_path.as_deref() {
+        if account_plan.home_is_isolated {
+            let _ = std::fs::create_dir_all(home);
+        }
+        for (key, value) in crate::claude_environment::home_environment(home) {
+            command.env(key, value);
+        }
+        for (key, value) in &account_plan.home_overrides {
+            command.env(key, value);
+        }
+    }
+}
+
+/// Build a short-lived Claude CLI probe with the same account boundary a real
+/// session launch would use. Provider health owns execution and timeout.
+pub(crate) fn claude_auth_status_command(
+    binary_path: &str,
+    instance_id: Option<&str>,
+) -> Command {
+    let account_plan = claude_account_plan(instance_id, None);
+    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    command
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_claude_account_environment(&mut command, &account_plan);
+    command
+}
+
 fn spawn_claude(
     cwd: &str,
     binary_path: &str,
@@ -2105,28 +2147,7 @@ fn spawn_claude(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::provider_env::sanitize_claude_child(&mut command);
-    // A configured home or deliberate environment is an account boundary.
-    // Strip server-account routing first, then overlay only the selected
-    // instance environment and finally the effective home/profile mapping,
-    // upstream `buildClaudeInstanceProcessEnv`.
-    if account_plan.account_boundary {
-        crate::provider_env::isolate_claude_account_child(&mut command);
-    }
-    for (key, value) in &account_plan.environment {
-        command.env(key, value);
-    }
-    if let Some(home) = account_plan.home_path.as_deref() {
-        if account_plan.home_is_isolated {
-            let _ = std::fs::create_dir_all(home);
-        }
-        for (key, value) in crate::claude_environment::home_environment(home) {
-            command.env(key, value);
-        }
-        for (key, value) in &account_plan.home_overrides {
-            command.env(key, value);
-        }
-    }
+    apply_claude_account_environment(&mut command, &account_plan);
     crate::provider_env::apply_claude_artifact_opt_in(&mut command, enable_artifacts);
     let mut child = command
         .spawn()
