@@ -32,6 +32,7 @@ pub enum ShellCommand {
     UpdateProvider(String),
     SetProviderEnabled(String, bool),
     SetClaudeConfirmColdCacheResume(bool),
+    SetClaudeEnableArtifacts(bool),
     ResetProviderEnablement(Vec<String>, Vec<String>),
     UpdateCustomModels(Vec<(String, Vec<String>, Vec<String>)>),
     RefreshProviders,
@@ -1346,6 +1347,18 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         Ok(_) => {}
                         Err(error) => handle.update(move |s, _tx| {
                             s.claude_confirm_cold_cache_resume = !enabled;
+                            push_error_toast(s, "Claude setting update failed", &error);
+                        }),
+                    }
+                }
+                ShellCommand::SetClaudeEnableArtifacts(enabled) => {
+                    match client.call_result(
+                        "server.updateSettings",
+                        json!({"providers": {"claudeAgent": {"enableArtifacts": enabled}}}),
+                    ) {
+                        Ok(_) => {}
+                        Err(error) => handle.update(move |s, _tx| {
+                            s.claude_enable_artifacts = !enabled;
                             push_error_toast(s, "Claude setting update failed", &error);
                         }),
                     }

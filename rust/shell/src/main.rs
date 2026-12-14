@@ -1507,6 +1507,7 @@ mod state {
         pub import_done: bool,
         pub disabled_providers: Vec<String>,
         pub claude_confirm_cold_cache_resume: bool,
+        pub claude_enable_artifacts: bool,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -2236,6 +2237,7 @@ mod state {
             import_done: false,
             disabled_providers: crate::load_disabled_providers(),
                 claude_confirm_cold_cache_resume: true,
+                claude_enable_artifacts: false,
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),
@@ -10612,6 +10614,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("providers", "Providers", "Providers", "coding agents codex claude cursor opencode devin", "Enable and manage coding agents."),
         settings_entry!("providers", "Providers", "Codex", "openai codex cli agent provider", "Configure Codex."),
         settings_entry!("providers", "Providers", "Claude", "anthropic claude code cli agent provider", "Configure Claude."),
+        settings_entry!("providers", "Providers", "Artifacts and /slides", "claude artifacts design slides artifact commands", "Let Claude publish /slides artifacts and open /design in Synara Design."),
         settings_entry!("providers", "Providers", "Ask before resuming a long idle session", "claude cache cold resume summary 70 minutes 100k tokens", "Hold a message before resuming a large long-idle Claude session and offer a summary."),
         settings_entry!("providers", "Providers", "OpenCode", "opencode cli agent provider", "Configure OpenCode."),
         settings_entry!("providers", "Providers", "Command Code", "command code cli agent provider", "Configure Command Code."),
@@ -12803,21 +12806,29 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn claude_cache_resume_setting_row(s: &ShellState, k: &Kit) -> El {
-    let on = s.claude_confirm_cold_cache_resume;
-    col().key(setting_row_anchor_id("Ask before resuming a long idle session"))
+fn claude_provider_toggle_setting_row(
+    key_prefix: &str,
+    label: &str,
+    description: &str,
+    on: bool,
+    command_for: fn(bool) -> crate::commands::ShellCommand,
+    state_value: impl Fn(&ShellState) -> bool + Copy + 'static,
+    set_state: impl Fn(&mut ShellState, bool) + Copy + 'static,
+    k: &Kit,
+) -> El {
+    col().key(setting_row_anchor_id(label))
         .w_full()
         .py(6.0)
         .gap(4.0)
         .child(
-            row().key("claude-cache-resume-row")
+            row().key(format!("{key_prefix}-row"))
                 .w_full()
                 .items_center()
                 .child(
-                    el().key("claude-cache-resume-label")
+                    el().key(format!("{key_prefix}-label"))
                         .grow(1.0)
                         .child(
-                            text("Ask before resuming a long idle session".to_string())
+                            text(label.to_string())
                                 .font(type_::LABEL)
                                 .color(k.c.text_base),
                         ),
@@ -12825,23 +12836,47 @@ fn claude_cache_resume_setting_row(s: &ShellState, k: &Kit) -> El {
                 .child(
                     rune_kit::Switch::new(on).hide_label()
                         .on_toggle(move |s: &mut ShellState| {
-                            let next = !s.claude_confirm_cold_cache_resume;
-                            s.claude_confirm_cold_cache_resume = next;
-                            crate::commands::send(
-                                crate::commands::ShellCommand::SetClaudeConfirmColdCacheResume(next),
-                            );
+                            let next = !state_value(s);
+                            set_state(s, next);
+                            crate::commands::send(command_for(next));
                         })
                         .build(k),
                 ),
         )
         .child(
-            text("On by default. After 70 minutes without a response in a session of 100k tokens or more, hold your message and offer to resume from a summary. Messages from agents and automations are never held.".to_string())
+            text(description.to_string())
                 .w(480.0)
                 .wrap()
                 .font(type_::MONO_CAPTION)
                 .color(k.c.text_muted),
         )
         .into()
+}
+
+fn claude_cache_resume_setting_row(s: &ShellState, k: &Kit) -> El {
+    claude_provider_toggle_setting_row(
+        "claude-cache-resume",
+        "Ask before resuming a long idle session",
+        "On by default. After 70 minutes without a response in a session of 100k tokens or more, hold your message and offer to resume from a summary. Messages from agents and automations are never held.",
+        s.claude_confirm_cold_cache_resume,
+        crate::commands::ShellCommand::SetClaudeConfirmColdCacheResume,
+        |s| s.claude_confirm_cold_cache_resume,
+        |s, value| s.claude_confirm_cold_cache_resume = value,
+        k,
+    )
+}
+
+fn claude_artifacts_setting_row(s: &ShellState, k: &Kit) -> El {
+    claude_provider_toggle_setting_row(
+        "claude-artifacts",
+        "Artifacts and /slides",
+        "Claude Code keeps Artifacts off in embedded sessions. Turn this on so /slides publishes to claude.ai; /design opens Synara Design instead. Needs a claude.ai login on a Pro, Max, Team or Enterprise plan, and applies to new sessions.",
+        s.claude_enable_artifacts,
+        crate::commands::ShellCommand::SetClaudeEnableArtifacts,
+        |s| s.claude_enable_artifacts,
+        |s, value| s.claude_enable_artifacts = value,
+        k,
+    )
 }
 
 fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_appearance_bg_intensity: u8, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize, s: &ShellState) -> El {
@@ -13582,7 +13617,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     "sb-claude-cache-card",
                     k,
                     density_scale,
-                    vec![claude_cache_resume_setting_row(s, k)],
+                    vec![
+                        claude_artifacts_setting_row(s, k),
+                        claude_cache_resume_setting_row(s, k),
+                    ],
                 ))
                 .into()
         }
@@ -21127,6 +21165,21 @@ mod sidebar_palette_tests {
             .expect("keybindings settings row");
         assert_eq!(row.group, "Settings");
         assert_eq!(row.meta, "Keyboard shortcuts");
+    }
+
+    #[test]
+    fn artifact_settings_entry_is_searchable_in_palette() {
+        let mut s = palette_fixture();
+        s.sidebar_palette_input = rune::TextEdit::new("slides artifact");
+        let rows = sidebar_palette_rows(&s);
+        let row = rows
+            .iter()
+            .find(|row| {
+                matches!(row.target, SidebarPaletteTarget::Settings(entry) if entry.title == "Artifacts and /slides")
+            })
+            .expect("artifact settings row");
+        assert_eq!(row.group, "Settings");
+        assert_eq!(row.meta, "Providers");
     }
 
     #[test]
