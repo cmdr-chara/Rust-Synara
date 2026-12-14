@@ -1759,6 +1759,28 @@ mod state {
         pub model_chip_focused: bool,
         /// Last significant pointer position inside the model chip, local points.
         pub model_chip_hover_point: [f32; 2],
+        /// Current measured-overflow degradation tier of the composer footer.
+        pub composer_footer_tier: usize,
+        /// Widths at which richer composer footer tiers last overflowed.
+        pub composer_footer_demotion_widths: [Option<f32>; crate::composer::COMPOSER_FOOTER_MAX_TIER],
+        /// Last measured client width of the active composer footer row.
+        pub composer_footer_row_client_width: Option<f32>,
+        /// Right content edge of the active composer footer row, in window points.
+        pub composer_footer_row_right: Option<f32>,
+        /// Right edge of the measured composer footer content, in window points.
+        pub composer_footer_content_right: Option<f32>,
+        /// Right edge of the composer model/effort cluster, in window points.
+        pub composer_footer_model_control_right: Option<f32>,
+        /// Right edge of the composer context meter, in window points.
+        pub composer_footer_context_meter_right: Option<f32>,
+        /// Last laid-out width of the flexible model label, in window points.
+        pub composer_footer_model_label_width: Option<f32>,
+        /// Whether the flexible model label is currently ellipsized.
+        pub composer_footer_model_label_truncated: bool,
+        /// Input identity whose change resets footer tier measurements.
+        pub composer_footer_inputs_key: String,
+        /// Footer measurements need a post-layout synchronization pass, as upstream does.
+        pub composer_footer_sync_pending: bool,
         pub working: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
@@ -2409,6 +2431,17 @@ mod state {
                 model_chip_tooltip_open: false,
                 model_chip_focused: false,
                 model_chip_hover_point: [f32::NAN, f32::NAN],
+                composer_footer_tier: 0,
+                composer_footer_demotion_widths: [None; crate::composer::COMPOSER_FOOTER_MAX_TIER],
+                composer_footer_row_client_width: None,
+                composer_footer_row_right: None,
+                composer_footer_content_right: None,
+                composer_footer_model_control_right: None,
+                composer_footer_context_meter_right: None,
+                composer_footer_model_label_width: None,
+                composer_footer_model_label_truncated: false,
+                composer_footer_inputs_key: String::new(),
+                composer_footer_sync_pending: false,
                 working: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
@@ -19244,7 +19277,8 @@ fn effort_bars_ladder_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
 }
 
 fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
-    let mut changed = terminal_search_poll(s, clock, tx);
+    let mut changed = crate::composer::composer_footer_poll(s, tx);
+    changed |= terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
     changed |= fast_badge_tooltip_poll(s, clock, tx);
     changed |= model_chip_tooltip_poll(s, clock, tx);

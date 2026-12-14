@@ -5742,3 +5742,186 @@ fn model_chip_hover_does_not_schedule_tooltip_while_picker_is_open() {
     assert_eq!(rt.state.model_chip_tooltip_due_clock, 0.0);
     assert!(!rt.state.model_chip_tooltip_open);
 }
+
+fn composer_footer_test_state() -> crate::state::ShellState {
+    let mut s = fast_badge_tooltip_test_state();
+    s.fast_mode_notice = None;
+    s.provider_account_options = vec![
+        crate::state::ProviderAccountOption {
+            instance_id: "claudeAgent".into(),
+            provider: "claudeAgent".into(),
+            label: "Personal".into(),
+            enabled: true,
+            is_default: true,
+            accent_color: String::new(),
+        },
+        crate::state::ProviderAccountOption {
+            instance_id: "claude_work".into(),
+            provider: "claudeAgent".into(),
+            label: "Work".into(),
+            enabled: true,
+            is_default: false,
+            accent_color: "#e07b42".into(),
+        },
+    ];
+    s.model_runtime_descriptors.insert(
+        ("claude_work".into(), "claudeAgent".into(), "claude-opus-5".into()),
+        json!({}),
+    );
+    crate::commit_model_selection_for_instance(
+        &mut s,
+        "claudeAgent",
+        "claude_work",
+        "claude-opus-5",
+        "Claude Opus 5",
+    );
+    s.threads = vec![crate::state::ThreadRow {
+        id: "thread-fast".into(),
+        provider: "claudeAgent".into(),
+        model_selection: json!({
+            "provider": "claudeAgent",
+            "instanceId": "claude_work",
+            "model": "claude-opus-5"
+        }),
+        ..Default::default()
+    }];
+    s.context_window_runtime_thread_id = "thread-fast".into();
+    s.context_window_runtime = Some(crate::context_window::ContextWindowRuntime {
+        observed_model: Some("claude-opus-5".into()),
+        observed_max_tokens: Some(200_000.0),
+        ..Default::default()
+    });
+    s
+}
+
+fn pin_composer_footer_tier(s: &mut crate::state::ShellState, tier: usize) {
+    s.composer_footer_inputs_key = crate::composer::composer_footer_inputs_key(s);
+    s.composer_footer_tier = tier;
+    s.composer_footer_demotion_widths = [Some(2_000.0); crate::composer::COMPOSER_FOOTER_MAX_TIER];
+}
+
+#[test]
+fn composer_footer_plan_matches_upstream_tier_order() {
+    for (tier, meter, account, context, bars, relocate) in [
+        (0, true, true, true, true, false),
+        (1, false, true, true, true, false),
+        (2, false, false, true, true, false),
+        (3, false, false, false, false, false),
+        (4, false, false, false, false, true),
+    ] {
+        let plan = crate::composer::composer_footer_plan_for_tier(tier, true);
+        assert_eq!(plan.show_context_meter, meter, "tier {tier} meter");
+        assert_eq!(plan.show_account_name, account, "tier {tier} account");
+        assert_eq!(plan.show_context_window_label, context, "tier {tier} context");
+        assert_eq!(plan.show_effort_bars, bars, "tier {tier} bars");
+        assert_eq!(plan.relocate_leading_controls, relocate, "tier {tier} relocate");
+    }
+    assert!(!crate::composer::composer_footer_plan_for_tier(0, false).show_context_meter);
+}
+
+#[test]
+fn composer_footer_tier_resolver_demotes_and_promotes_with_hysteresis() {
+    let (tier, widths) = crate::composer::resolve_next_composer_footer_tier(0, 400.0, true, [None; 4]);
+    assert_eq!(tier, 1);
+    assert_eq!(widths[0], Some(400.0));
+
+    let narrow = crate::composer::resolve_next_composer_footer_tier(1, 431.0, false, widths);
+    assert_eq!(narrow.0, 1, "one point below width+32 does not promote");
+    let wide = crate::composer::resolve_next_composer_footer_tier(1, 432.0, false, widths);
+    assert_eq!(wide.0, 0, "width+32 promotes");
+
+    let multi = crate::composer::resolve_next_composer_footer_tier(
+        4,
+        900.0,
+        false,
+        [Some(400.0), Some(360.0), Some(320.0), Some(300.0)],
+    );
+    assert_eq!(multi.0, 0, "sufficient width can promote multiple tiers in one pass");
+
+    assert!(crate::composer::composer_footer_model_label_needs_space(2, Some(10.0), true));
+    assert!(crate::composer::composer_footer_model_label_needs_space(3, Some(51.9), true));
+    assert!(!crate::composer::composer_footer_model_label_needs_space(3, Some(52.0), true));
+    assert!(!crate::composer::composer_footer_model_label_needs_space(3, Some(40.0), false));
+    assert!(!crate::composer::composer_footer_model_label_needs_space(3, None, true));
+}
+
+#[test]
+fn composer_footer_measured_overflow_demotes_and_hides_controls() {
+    let state = composer_footer_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (300.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::shell_poll);
+    for index in 0..10 {
+        rt.frame(index as f64 * 0.016);
+    }
+    assert_eq!(rt.state.composer_footer_tier, crate::composer::COMPOSER_FOOTER_MAX_TIER);
+    assert!(rt.presented("context-meter").is_none(), "tier 1+ hides the context meter");
+    assert!(rt.presented("composer-effort-bars").is_none(), "tier 3+ hides compact effort bars");
+    assert!(rt.presented("model-chip-context").is_none(), "tier 3+ hides the context label");
+    assert!(rt.presented("model-chip").is_some(), "the model chip itself never disappears");
+    assert!(rt.presented("model-label-Opus 5").is_some(), "the ellipsized model label remains in the tree");
+
+    let wide_state = composer_footer_test_state();
+    let mut wide = rune::Runtime::new(wide_state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    wide.poll = Some(crate::shell_poll);
+    for index in 0..6 {
+        wide.frame(index as f64 * 0.016);
+    }
+    assert_eq!(wide.state.composer_footer_tier, 0);
+    assert!(wide.presented("context-meter").is_some());
+    assert!(wide.presented("composer-effort-bars").is_some());
+    assert!(wide.presented("model-chip-account-name").is_some());
+    assert!(wide.presented("model-chip-context").is_some());
+}
+
+#[test]
+fn composer_footer_measured_overflow_relocates_home_leading_controls() {
+    let mut state = composer_footer_test_state();
+    state.selected_thread = None;
+    let mut rt = rune::Runtime::new(state, crate::view, (300.0, 800.0), rune::Env::new(true, 1.0));
+    rt.poll = Some(crate::shell_poll);
+    for index in 0..10 {
+        rt.frame(index as f64 * 0.016);
+    }
+    assert_eq!(
+        rt.state.composer_footer_tier,
+        crate::composer::COMPOSER_FOOTER_MAX_TIER,
+        "measurements: row={:?}/{:?} content={:?}",
+        rt.state.composer_footer_row_client_width,
+        rt.state.composer_footer_row_right,
+        rt.state.composer_footer_content_right,
+    );
+    assert!(rt.presented("composer-relocated-leading").is_some());
+}
+
+#[test]
+fn composer_footer_tiers_hide_the_upstream_control_groups() {
+    for (tier, meter, account, context, bars) in [
+        (1, false, true, true, true),
+        (2, false, false, true, true),
+        (3, false, false, false, false),
+    ] {
+        let mut state = composer_footer_test_state();
+        pin_composer_footer_tier(&mut state, tier);
+        let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rt.presented("context-meter").is_some(), meter, "tier {tier} meter");
+        assert_eq!(rt.presented("model-chip-account-name").is_some(), account, "tier {tier} account");
+        assert_eq!(rt.presented("model-chip-context").is_some(), context, "tier {tier} context");
+        assert_eq!(rt.presented("composer-effort-bars").is_some(), bars, "tier {tier} bars");
+    }
+}
+
+#[test]
+fn composer_footer_max_tier_relocates_home_leading_controls_icon_only() {
+    let mut state = composer_footer_test_state();
+    state.selected_thread = None;
+    pin_composer_footer_tier(&mut state, 4);
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let relocated = rt.presented("composer-relocated-leading").expect("relocated leading row");
+    let footer = rt.presented("composer-footer").expect("home composer footer");
+    let runtime_chip = rt.presented("runtime-mode-chip").expect("relocated runtime chip");
+    assert!(relocated.0[1] >= footer.0[1] + footer.0[3], "relocated row is outside/below the composer footer");
+    assert!(runtime_chip.0[1] >= relocated.0[1], "runtime chip is in the relocated row");
+    assert!(runtime_chip.0[2] < 40.0, "icon-only runtime chip sheds label and chevron: {:?}", runtime_chip.0);
+}

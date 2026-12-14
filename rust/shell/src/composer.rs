@@ -13,6 +13,68 @@ pub const CHAT_COLUMN_MAX: f32 = 736.0;
 pub const CHAT_COLUMN_WIDE: f32 = 1152.0;
 pub const CHAT_COLUMN_FULL: f32 = 100_000.0;
 
+pub(crate) const COMPOSER_FOOTER_MAX_TIER: usize = 4;
+pub(crate) const COMPOSER_FOOTER_TIER_PROMOTION_SLACK_PX: f32 = 32.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerFooterControlsPlan {
+    pub(crate) show_context_meter: bool,
+    pub(crate) show_account_name: bool,
+    pub(crate) show_context_window_label: bool,
+    pub(crate) show_effort_bars: bool,
+    pub(crate) relocate_leading_controls: bool,
+}
+
+/// Progressive footer degradation order, matching the upstream composer footer:
+/// context meter, account name, context label + effort bars, then relocated
+/// leading controls. Model and effort names remain visible.
+pub(crate) fn composer_footer_plan_for_tier(tier: usize, has_context_meter: bool) -> ComposerFooterControlsPlan {
+    ComposerFooterControlsPlan {
+        show_context_meter: has_context_meter && tier < 1,
+        show_account_name: tier < 2,
+        show_context_window_label: tier < 3,
+        show_effort_bars: tier < 3,
+        relocate_leading_controls: tier >= 4,
+    }
+}
+
+/// One measured-overflow pass. Index i records the footer width at which tier i
+/// last overflowed; promotion requires that width plus 32px of slack.
+pub(crate) fn resolve_next_composer_footer_tier(
+    current_tier: usize,
+    client_width: f32,
+    is_overflowing: bool,
+    demotion_widths: [Option<f32>; COMPOSER_FOOTER_MAX_TIER],
+) -> (usize, [Option<f32>; COMPOSER_FOOTER_MAX_TIER]) {
+    let mut widths = demotion_widths;
+    let mut tier = current_tier.min(COMPOSER_FOOTER_MAX_TIER);
+    while tier > 0 {
+        let richer_overflowed_at = widths[tier - 1];
+        if let Some(width) = richer_overflowed_at {
+            if client_width < width + COMPOSER_FOOTER_TIER_PROMOTION_SLACK_PX {
+                break;
+            }
+        }
+        tier -= 1;
+    }
+    if is_overflowing && tier < COMPOSER_FOOTER_MAX_TIER {
+        widths[tier] = Some(client_width);
+        tier += 1;
+    }
+    (tier, widths)
+}
+
+/// Before tier 3 upstream demotes as soon as the model name ellipsizes. At the
+/// deepest tiers it keeps ellipsizing, but treats a narrower-than-52px span as a
+/// reason to demote again while any tier remains.
+pub(crate) fn composer_footer_model_label_needs_space(
+    tier: usize,
+    width: Option<f32>,
+    truncated: bool,
+) -> bool {
+    truncated && (tier < 3 || width.is_some_and(|width| width < 52.0))
+}
+
 /// Upstream `--app-chat-max-width`: standard 46rem, wide 72rem, full unbounded.
 pub fn chat_column_max(mode: usize) -> f32 {
     match mode {
@@ -54,6 +116,399 @@ pub(crate) fn composer_model_display_name(provider: &str, name: &str) -> String 
         }
     }
     name.to_string()
+}
+
+pub(crate) fn composer_footer_uses_status_row(s: &ShellState) -> bool {
+    s.surface == "chat" && s.selected_thread.is_some()
+}
+
+pub(crate) fn composer_footer_controls_plan(s: &ShellState) -> ComposerFooterControlsPlan {
+    composer_footer_plan_for_tier(
+        s.composer_footer_tier,
+        s.surface == "chat" && s.selected_thread.is_some(),
+    )
+}
+
+pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
+    let chip = composer_model_chip_summary(s);
+    let bars = composer_effort_bars_summary(s);
+    format!(
+        "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+        s.surface,
+        s.selected_thread,
+        s.runtime_mode,
+        chip.provider,
+        chip.instance_id,
+        chip.model_label,
+        chip.account_name,
+        chip.status_label.unwrap_or_default(),
+        chip.context_window_label.unwrap_or_default(),
+        chip.shows_fast_badge,
+        chip.shows_ultrafast_badge,
+        bars.map(|summary| summary.labels.join(",")).unwrap_or_default(),
+        crate::type_scale::ui_density_scale(s.appearance_density).to_bits(),
+        s.settings_toggles.get("chats-effort-bars").copied().unwrap_or(true),
+        s.settings_toggles.get("chats-effort-label").copied().unwrap_or(true),
+    )
+}
+
+
+fn composer_footer_transition_changes_layout(s: &ShellState, from_tier: usize, to_tier: usize) -> bool {
+    let summary = composer_model_chip_summary(s);
+    let has_meter = composer_footer_uses_status_row(s);
+    let has_account = summary.account_name.is_some();
+    let has_context_or_bars = summary.context_window_label.is_some() || composer_effort_bars_summary(s).is_some();
+    let uses_status_row = composer_footer_uses_status_row(s);
+    [
+        has_meter && from_tier < 1,
+        has_account && from_tier < 2,
+        has_context_or_bars && from_tier < 3,
+        !uses_status_row && from_tier < 4,
+    ] != [
+        has_meter && to_tier < 1,
+        has_account && to_tier < 2,
+        has_context_or_bars && to_tier < 3,
+        !uses_status_row && to_tier < 4,
+    ]
+}
+
+fn reset_composer_footer_tier_measurements(s: &mut ShellState) {
+    s.composer_footer_content_right = None;
+    s.composer_footer_model_control_right = None;
+    s.composer_footer_context_meter_right = None;
+    s.composer_footer_model_label_width = None;
+    s.composer_footer_model_label_truncated = false;
+}
+
+fn composer_footer_measurements_complete(s: &ShellState) -> bool {
+    if s.surface != "chat" {
+        return false;
+    }
+    let uses_status_row = composer_footer_uses_status_row(s);
+    let meter_ready = !uses_status_row
+        || !composer_footer_controls_plan(s).show_context_meter
+        || s.composer_footer_context_meter_right.is_some();
+    s.composer_footer_row_client_width.is_some()
+        && s.composer_footer_row_right.is_some()
+        && s.composer_footer_content_right.is_some()
+        && s.composer_footer_model_label_width.is_some()
+        && (!uses_status_row || s.composer_footer_model_control_right.is_some())
+        && meter_ready
+}
+
+fn composer_footer_sync(s: &mut ShellState) -> bool {
+    let rendered_tier_before = s.composer_footer_tier;
+    let inputs_key = composer_footer_inputs_key(s);
+    if inputs_key != s.composer_footer_inputs_key {
+        let initializing = s.composer_footer_inputs_key.is_empty();
+        s.composer_footer_inputs_key = inputs_key;
+        s.composer_footer_tier = 0;
+        s.composer_footer_demotion_widths = [None; COMPOSER_FOOTER_MAX_TIER];
+        if !initializing {
+            s.composer_footer_row_client_width = None;
+            s.composer_footer_row_right = None;
+            s.composer_footer_content_right = None;
+            s.composer_footer_model_control_right = None;
+            s.composer_footer_context_meter_right = None;
+            s.composer_footer_model_label_width = None;
+            s.composer_footer_model_label_truncated = false;
+            return rendered_tier_before != s.composer_footer_tier;
+        }
+    }
+    if !composer_footer_measurements_complete(s) {
+        return false;
+    }
+    let (Some(client_width), Some(row_right), Some(content_right)) = (
+        s.composer_footer_row_client_width,
+        s.composer_footer_row_right,
+        s.composer_footer_content_right,
+    ) else {
+        return false;
+    };
+    let is_overflowing = content_right > row_right + 1.0
+        || composer_footer_model_label_needs_space(
+            s.composer_footer_tier,
+            s.composer_footer_model_label_width,
+            s.composer_footer_model_label_truncated,
+        );
+    let (mut tier, mut widths) = resolve_next_composer_footer_tier(
+        s.composer_footer_tier,
+        client_width,
+        is_overflowing,
+        s.composer_footer_demotion_widths,
+    );
+    // Rune layout callbacks do not fire when a tier change removes no rendered
+    // control. Upstream still re-measures after every tier render, so skip those
+    // inert tiers immediately instead of stalling the degradation loop.
+    while is_overflowing
+        && tier < COMPOSER_FOOTER_MAX_TIER
+        && !composer_footer_transition_changes_layout(s, tier.saturating_sub(1), tier)
+    {
+        widths[tier] = Some(client_width);
+        tier += 1;
+    }
+    if s.composer_footer_demotion_widths != widths {
+        s.composer_footer_demotion_widths = widths;
+    }
+    if s.composer_footer_tier != tier {
+        s.composer_footer_tier = tier;
+        // Tier changes alter which fixed controls participate in the footer and
+        // how much width the ellipsizing model label receives. Upstream performs
+        // another post-render measurement before demoting again; drop dependent
+        // measurements so Rune cannot cascade through tiers using stale rects.
+        reset_composer_footer_tier_measurements(s);
+    }
+    rendered_tier_before != s.composer_footer_tier
+}
+
+fn composer_model_label_text(s: &ShellState) -> String {
+    if !s.model_explicit {
+        return "Adaptive".to_string();
+    }
+    let frozen_label = if s.picker_open {
+        s.model_chip_frozen_label.as_ref()
+    } else {
+        None
+    };
+    frozen_label
+        .map(|label| label.model_label.clone())
+        .unwrap_or_else(|| composer_model_chip_summary(s).model_label)
+}
+
+fn composer_model_label_key(s: &ShellState) -> String {
+    format!("model-label-{}", composer_model_label_text(s))
+}
+
+fn clear_composer_footer_row(s: &mut ShellState) {
+    let changed = s.composer_footer_row_client_width.take().is_some()
+        | s.composer_footer_row_right.take().is_some();
+    if changed {
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+fn clear_composer_footer_content_right(s: &mut ShellState) {
+    if s.composer_footer_content_right.take().is_some() {
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+fn clear_composer_footer_model_control_right(s: &mut ShellState) {
+    if s.composer_footer_model_control_right.take().is_some() {
+        s.composer_footer_sync_pending = true;
+    }
+    refresh_status_row_content_right(s);
+}
+
+fn clear_composer_footer_context_meter_right(s: &mut ShellState) {
+    if s.composer_footer_context_meter_right.take().is_some() {
+        s.composer_footer_sync_pending = true;
+    }
+    refresh_status_row_content_right(s);
+}
+
+fn clear_composer_footer_model_label_width(s: &mut ShellState) {
+    let changed = s.composer_footer_model_label_width.take().is_some()
+        | std::mem::take(&mut s.composer_footer_model_label_truncated);
+    if changed {
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+fn wake_composer_footer_sync(s: &ShellState, tx: &mut rune::Tx) {
+    if s.composer_footer_sync_pending {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
+}
+
+fn queue_composer_footer_layout_reads(s: &ShellState, tx: &mut rune::Tx) {
+    if s.surface != "chat" {
+        return;
+    }
+    if composer_footer_uses_status_row(s) {
+        tx.read_layout("composer-strip", |s: &mut ShellState, rect, tx| {
+            if let Some(rect) = rect {
+                note_composer_footer_row(s, rect, 10.0);
+            } else {
+                clear_composer_footer_row(s);
+            }
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+        tx.read_layout("composer-model-control", |s: &mut ShellState, rect, tx| {
+            if let Some(rect) = rect {
+                note_composer_footer_model_control_right(s, rect);
+            } else {
+                clear_composer_footer_model_control_right(s);
+            }
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+        tx.read_layout("context-meter", |s: &mut ShellState, rect, tx| {
+            if let Some(rect) = rect {
+                note_composer_footer_context_meter_right(s, rect);
+            } else {
+                clear_composer_footer_context_meter_right(s);
+            }
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+    } else {
+        let padding = 12.0 * crate::type_scale::ui_density_scale(s.appearance_density);
+        tx.read_layout("composer-footer", move |s: &mut ShellState, rect, tx| {
+            if let Some(rect) = rect {
+                note_composer_footer_row(s, rect, padding);
+            } else {
+                clear_composer_footer_row(s);
+            }
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+        tx.read_layout("send-button", |s: &mut ShellState, rect, tx| {
+            if let Some(rect) = rect {
+                note_composer_footer_content_right(s, rect);
+            } else {
+                clear_composer_footer_content_right(s);
+            }
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+    }
+    let label_key = composer_model_label_key(s);
+    tx.read_layout(label_key, |s: &mut ShellState, rect, tx| {
+        if let Some(rect) = rect {
+            note_composer_footer_model_label_width(s, rect);
+        } else {
+            clear_composer_footer_model_label_width(s);
+        }
+        wake_composer_footer_sync(s, tx);
+        tx.live_only();
+    });
+}
+
+/// Runs the post-layout measurement pass at the next frame, matching the upstream
+/// layout effect that measures once the whole footer render is complete. Reads are
+/// queued while measurements are dirty or incomplete because Rune layout observers
+/// do not necessarily refire when a keyed footer is remounted with identical
+/// geometry; their mutations land before the next poll, so synchronization never
+/// mixes partial rects from two renders.
+pub(crate) fn composer_footer_poll(s: &mut ShellState, tx: &mut rune::Tx) -> bool {
+    if composer_footer_inputs_key(s) != s.composer_footer_inputs_key {
+        let changed = composer_footer_sync(s);
+        if changed {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        return changed;
+    }
+    let reads_needed = s.surface == "chat" && !composer_footer_measurements_complete(s);
+    if reads_needed {
+        queue_composer_footer_layout_reads(s, tx);
+    }
+    if !s.composer_footer_sync_pending {
+        return false;
+    }
+    s.composer_footer_sync_pending = false;
+    let changed = composer_footer_sync(s);
+    if changed {
+        // The next measurement pass must observe the newly rendered tier. A
+        // tier commit does not by itself arm another poll when all layout
+        // observers are live-only, so explicitly wake once; measurement reads
+        // chain any further wakes they need.
+        tx.wake_after(std::time::Duration::ZERO);
+    }
+    changed
+}
+
+pub(crate) fn note_composer_footer_row(s: &mut ShellState, rect: [f32; 4], horizontal_padding: f32) {
+    let client_width = (rect[2] - horizontal_padding * 2.0).max(0.0);
+    let row_right = rect[0] + rect[2] - horizontal_padding;
+    let changed = s
+        .composer_footer_row_client_width
+        .map_or(true, |old| (old - client_width).abs() > 0.05)
+        || s.composer_footer_row_right.map_or(true, |old| (old - row_right).abs() > 0.05);
+    if changed {
+        s.composer_footer_row_client_width = Some(client_width);
+        s.composer_footer_row_right = Some(row_right);
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+fn set_composer_footer_content_right(s: &mut ShellState, content_right: f32) -> bool {
+    let changed = s
+        .composer_footer_content_right
+        .map_or(true, |old| (old - content_right).abs() > 0.05);
+    if changed {
+        s.composer_footer_content_right = Some(content_right);
+    }
+    changed
+}
+
+pub(crate) fn note_composer_footer_content_right(s: &mut ShellState, rect: [f32; 4]) {
+    if set_composer_footer_content_right(s, rect[0] + rect[2]) {
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+fn refresh_status_row_content_right(s: &mut ShellState) {
+    if !composer_footer_uses_status_row(s) {
+        return;
+    }
+    let mut content_right = s.composer_footer_model_control_right;
+    if composer_footer_controls_plan(s).show_context_meter {
+        content_right = match (content_right, s.composer_footer_context_meter_right) {
+            (Some(control), Some(meter)) => Some(control.max(meter)),
+            (None, meter) => meter,
+            (control, None) => control,
+        };
+    }
+    if let Some(content_right) = content_right {
+        if set_composer_footer_content_right(s, content_right) {
+            s.composer_footer_sync_pending = true;
+        }
+    }
+}
+
+fn note_composer_footer_model_control_right(s: &mut ShellState, rect: [f32; 4]) {
+    let right = rect[0] + rect[2];
+    let changed = s
+        .composer_footer_model_control_right
+        .map_or(true, |old| (old - right).abs() > 0.05);
+    if changed {
+        s.composer_footer_model_control_right = Some(right);
+    }
+    refresh_status_row_content_right(s);
+}
+
+fn note_composer_footer_context_meter_right(s: &mut ShellState, rect: [f32; 4]) {
+    let right = rect[0] + rect[2];
+    let changed = s
+        .composer_footer_context_meter_right
+        .map_or(true, |old| (old - right).abs() > 0.05);
+    if changed {
+        s.composer_footer_context_meter_right = Some(right);
+    }
+    refresh_status_row_content_right(s);
+}
+
+fn note_composer_footer_model_label_width(s: &mut ShellState, rect: [f32; 4]) {
+    let width = rect[2];
+    let full_width = rune::text::measure(
+        &composer_model_label_text(s),
+        &[],
+        type_::UI_SM,
+        None,
+    )
+    .0;
+    let truncated = width + 1.0 < full_width;
+    let changed = s
+        .composer_footer_model_label_width
+        .map_or(true, |old| (old - width).abs() > 0.05)
+        || s.composer_footer_model_label_truncated != truncated;
+    if changed {
+        s.composer_footer_model_label_width = Some(width);
+        s.composer_footer_model_label_truncated = truncated;
+        s.composer_footer_sync_pending = true;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +871,9 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
 }
 
 fn effort_bars(s: &ShellState, t: &Synara) -> El {
+    if !composer_footer_controls_plan(s).show_effort_bars {
+        return el().key("composer-effort-bars-empty").w(0.0).h(0.0);
+    }
     let Some(summary) = composer_effort_bars_summary(s) else {
         return el().key("composer-effort-bars-empty").w(0.0).h(0.0);
     };
@@ -655,6 +1113,7 @@ pub fn fast_badge_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit)
 }
 
 fn model_chip(s: &ShellState, t: &Synara) -> El {
+    let footer_plan = composer_footer_controls_plan(s);
     let summary = composer_model_chip_summary(s);
     let frozen_label = if s.picker_open {
         s.model_chip_frozen_label.as_ref()
@@ -668,11 +1127,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     } else {
         "Adaptive".to_string()
     };
-    let label_key = if s.model_explicit {
-        format!("model-label-{model_label}")
-    } else {
-        "model-label-adaptive".to_string()
-    };
+    let label_key = composer_model_label_key(s);
     let status_label = if s.model_explicit {
         if let Some(label) = frozen_label {
             label.status_label.clone()
@@ -682,7 +1137,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     } else {
         None
     };
-    let context_window_label = if s.model_explicit {
+    let mut context_window_label = if s.model_explicit {
         if let Some(label) = frozen_label {
             label.context_window_label.clone()
         } else {
@@ -691,6 +1146,9 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     } else {
         None
     };
+    if !footer_plan.show_context_window_label {
+        context_window_label = None;
+    }
     let shows_ultrafast_badge = s.model_explicit
         && frozen_label
             .map(|label| label.shows_ultrafast_badge)
@@ -707,7 +1165,9 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 
     let mut label_content = row().key("model-chip-label-content")
         .gap(6.0)
-        .items_center();
+        .items_center()
+        .min_w(0.0)
+        .shrink();
 
     if s.model_explicit {
         if let Some(ic) = active_prov_icon {
@@ -735,7 +1195,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     }
 
     if s.model_explicit {
-        if let Some(account_name) = summary.account_name.as_ref() {
+        if footer_plan.show_account_name && summary.account_name.is_some() {
+            let account_name = summary.account_name.as_ref().expect("checked account name");
             label_content = label_content.child(
                 el().key("model-chip-account-name")
                     .max_w(96.0)
@@ -749,14 +1210,21 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         }
     }
 
+    let model_label_box = el().key(label_key)
+        .min_w(0.0)
+        .shrink()
+        .on_layout_tx(|s: &mut ShellState, rect, tx| {
+            note_composer_footer_model_label_width(s, rect);
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+    let model_label_text = text(model_label)
+        .font(type_::UI_SM)
+        .color(t.foreground)
+        .truncate();
     label_content = label_content.child(
         crate::motion::composer_label_enter(
-            el().key(label_key).child(
-                text(model_label)
-                    .font(type_::UI_SM)
-                    .color(t.foreground)
-                    .truncate(),
-            ),
+            model_label_box.child(model_label_text),
         ),
     );
 
@@ -827,6 +1295,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     }
     let mut label_wrap = row().key("model-chip-label-wrap")
         .items_center()
+        .min_w(0.0)
+        .shrink()
         .child(label_content);
 
     if frozen_label.is_some() {
@@ -850,9 +1320,11 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .label("Change model and reasoning")
         .h(CAPSULE_H)
         .pl(10.0)
-        .pr(if composer_effort_bars_summary(s).is_some() { 4.0 } else { 10.0 })
+        .pr(if footer_plan.show_effort_bars && composer_effort_bars_summary(s).is_some() { 4.0 } else { 10.0 })
         .radius(9999.0)
         .items_center()
+        .min_w(0.0)
+        .shrink()
         .child(label_wrap);
 
     crate::motion::interactive_button(content, t.chip_fill)
@@ -929,6 +1401,21 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             )
             .on_press(|_s: &mut ShellState| {
                 crate::commands::send(crate::commands::ShellCommand::StopTurn);
+            })
+            .chain_on_layout_tx(|s: &mut ShellState, rect, tx| {
+                if !composer_footer_uses_status_row(s) {
+                    note_composer_footer_content_right(s, rect);
+                    wake_composer_footer_sync(s, tx);
+                    tx.read_layout("composer-footer", |s: &mut ShellState, row_rect, tx| {
+                        if let Some(row_rect) = row_rect {
+                            let density = crate::type_scale::ui_density_scale(s.appearance_density);
+                            note_composer_footer_row(s, row_rect, 12.0 * density);
+                        }
+                        wake_composer_footer_sync(s, tx);
+                        tx.live_only();
+                    });
+                }
+                tx.live_only();
             });
     }
     el().key("send-button")
@@ -961,6 +1448,21 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
                 crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         })
+        .chain_on_layout_tx(|s: &mut ShellState, rect, tx| {
+            if !composer_footer_uses_status_row(s) {
+                note_composer_footer_content_right(s, rect);
+                wake_composer_footer_sync(s, tx);
+                tx.read_layout("composer-footer", |s: &mut ShellState, row_rect, tx| {
+                    if let Some(row_rect) = row_rect {
+                        let density = crate::type_scale::ui_density_scale(s.appearance_density);
+                        note_composer_footer_row(s, row_rect, 12.0 * density);
+                    }
+                    wake_composer_footer_sync(s, tx);
+                    tx.live_only();
+                });
+            }
+            tx.live_only();
+        })
 }
 
 /// upstream context meter: a small ring beside the model chip showing context
@@ -972,6 +1474,13 @@ fn context_meter(t: &Synara) -> El {
         .size(13.0, 13.0)
         .radius(9999.0)
         .border(1.5, t.muted_foreground)
+        .on_layout_tx(|s: &mut ShellState, rect, tx| {
+            if composer_footer_uses_status_row(s) {
+                note_composer_footer_context_meter_right(s, rect);
+                wake_composer_footer_sync(s, tx);
+            }
+            tx.live_only();
+        })
 }
 
 fn plus_button(t: &Synara) -> El {
@@ -1034,6 +1543,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(send_button(s, t));
     let strip = row().key("composer-strip")
         .w_full()
+        .min_w(0.0)
         .px(10.0)
         .py(6.0)
         .items_center()
@@ -1059,8 +1569,42 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(el().key("strip-spacer").grow(1.0))
         .child(
             row().key("strip-right").gap(8.0).items_center()
-                .child(model_chip(s, t))
-                .child(if s.surface == "chat" && s.selected_thread.is_some() { context_meter(t) } else { el().key("context-meter-empty").into() }),
+                .min_w(0.0)
+                .shrink()
+                .child(
+                    {
+                        row().key("composer-model-control")
+                            .items_center()
+                            .min_w(0.0)
+                            .shrink()
+                            .on_layout_tx(|s: &mut ShellState, rect, tx| {
+                                if composer_footer_uses_status_row(s) {
+                                    note_composer_footer_model_control_right(s, rect);
+                                    wake_composer_footer_sync(s, tx);
+                                    tx.read_layout("composer-strip", |s: &mut ShellState, row_rect, tx| {
+                                        if let Some(row_rect) = row_rect {
+                                            note_composer_footer_row(s, row_rect, 10.0);
+                                        }
+                                        wake_composer_footer_sync(s, tx);
+                                        tx.live_only();
+                                    });
+                                }
+                                tx.live_only();
+                            })
+                            .child(model_chip(s, t))
+                            .child(effort_bars(s, t))
+                    },
+                )
+                .child(
+                    if s.surface == "chat"
+                        && s.selected_thread.is_some()
+                        && composer_footer_controls_plan(s).show_context_meter
+                    {
+                        context_meter(t)
+                    } else {
+                        el().key("context-meter-empty").into()
+                    },
+                ),
         );
     // upstream: the pill and the strip both live inside one outer surface card
     // (near-white fill, hairline border, large radius); the pill itself is a
@@ -1079,6 +1623,62 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .child(row().key("pill-row").child(pill))
                 .child(strip),
         )
+}
+
+fn home_plus_button(t: &Synara, dark: bool) -> El {
+    crate::motion::interactive_button(
+        el().key("composer-plus")
+            .role("button")
+            .label("Add attachment")
+            .size(28.0, 28.0)
+            .center()
+            .fill(if dark { crate::theme::c("#242424") } else { t.chip_fill })
+            .radius(9999.0)
+            .child(
+                rune::icon(&rune_theme_opencode::icons::PLUS, 13.0)
+                    .color(if dark { crate::theme::c("#d4d4d4") } else { t.muted_foreground }),
+            ),
+        t.button_secondary_hover,
+    )
+    .on_press(|s: &mut ShellState| {
+        s.extras_menu_open = !s.extras_menu_open;
+    })
+}
+
+fn home_runtime_mode_chip(s: &ShellState, t: &Synara, icon_only: bool) -> El {
+    let runtime_color = if s.ui_dark_theme() {
+        crate::theme::c("#e07b42")
+    } else {
+        t.accent_orange
+    };
+    let mut chip = row().key("runtime-mode-chip")
+        .role("button")
+        .label("Runtime mode")
+        .h(CAPSULE_H)
+        .px(if icon_only { 8.0 } else { 10.0 })
+        .radius(9999.0)
+        .gap(5.0)
+        .items_center()
+        .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 13.0).color(runtime_color));
+    if !icon_only {
+        chip = chip
+            .child(
+                text(if s.runtime_mode == "approval-required" {
+                    "Approval required".to_string()
+                } else {
+                    "Full access".to_string()
+                })
+                .font(type_::LABEL)
+                .color(runtime_color),
+            )
+            .child(
+                rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(runtime_color),
+            );
+    }
+    crate::motion::interactive_button(chip, t.chip_fill)
+        .on_press(|s: &mut ShellState| {
+            s.runtime_menu_open = !s.runtime_menu_open;
+        })
 }
 
 fn block_composer(s: &ShellState, t: &Synara) -> El {
@@ -1131,75 +1731,48 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .items_start()
         .child(input_editor(s, t, "Do anything in Synara", 2, 8));
 
-    let runtime_color = if s.ui_dark_theme() {
-        crate::theme::c("#e07b42")
-    } else {
-        t.accent_orange
-    };
-    let footer = row().key("composer-footer")
-        .px(12.0 * density_scale)
+    let footer_plan = composer_footer_controls_plan(s);
+    let relocate_leading = footer_plan.relocate_leading_controls;
+    let footer_padding = 12.0 * density_scale;
+    let mut footer = row().key("composer-footer")
+        .w_full()
+        .min_w(0.0)
+        .px(footer_padding)
         .pt(4.0 * density_scale)
         .pb(10.0 * density_scale)
         .gap(10.0)
-        .items_center()
-        .child(
-            crate::motion::interactive_button(
-                el().key("composer-plus")
-                    .role("button")
-                    .label("Add attachment")
-                    .size(28.0, 28.0)
-                    .center()
-                    .fill(if s.ui_dark_theme() { crate::theme::c("#242424") } else { t.chip_fill })
-                    .radius(9999.0)
-                    .child(
-                        rune::icon(&rune_theme_opencode::icons::PLUS, 13.0)
-                            .color(if s.ui_dark_theme() { crate::theme::c("#d4d4d4") } else { t.muted_foreground }),
-                    ),
-                t.button_secondary_hover,
-            )
-            .on_press(|s: &mut ShellState| {
-                s.extras_menu_open = !s.extras_menu_open;
-            }),
-        )
-        .child(
-            crate::motion::interactive_button(
-                row().key("runtime-mode-chip")
-                    .role("button")
-                    .label("Runtime mode")
-                    .h(CAPSULE_H)
-                    .px(10.0)
-                    .radius(9999.0)
-                    .gap(5.0)
-                    .items_center()
-                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 13.0).color(runtime_color))
-                    .child(
-                        text(if s.runtime_mode == "approval-required" {
-                            "Approval required".to_string()
-                        } else {
-                            "Full access".to_string()
-                        })
-                        .font(type_::LABEL)
-                        .color(runtime_color),
-                    )
-                    .child(
-                        rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 11.0).color(runtime_color),
-                    ),
-                t.chip_fill,
-            )
-            .on_press(|s: &mut ShellState| {
-                s.runtime_menu_open = !s.runtime_menu_open;
-            }),
-        )
+        .items_center();
+    if !relocate_leading {
+        footer = footer
+            .child(home_plus_button(t, s.ui_dark_theme()))
+            .child(home_runtime_mode_chip(s, t, false));
+    }
+    footer = footer
         .child(el().key("footer-spacer").grow(1.0))
         .child(
             row().key("footer-right").gap(8.0).items_center()
+                .min_w(0.0)
+                .shrink()
                 .child(
-                    row().key("composer-model-control")
-                        .items_center()
-                        .child(model_chip(s, t))
-                        .child(effort_bars(s, t)),
+                    {
+                        row().key("composer-model-control")
+                            .items_center()
+                            .min_w(0.0)
+                            .shrink()
+                            .child(model_chip(s, t))
+                            .child(effort_bars(s, t))
+                    },
                 )
-                .child(if s.surface == "chat" && s.selected_thread.is_some() { context_meter(t) } else { el().key("context-meter-empty").into() }),
+                .child(
+                    if s.surface == "chat"
+                        && s.selected_thread.is_some()
+                        && composer_footer_controls_plan(s).show_context_meter
+                    {
+                        context_meter(t)
+                    } else {
+                        el().key("context-meter-empty").into()
+                    },
+                ),
         )
         .child(send_button(s, t));
 
@@ -1302,6 +1875,19 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     } else {
         t.border
     };
+    let relocated_leading = if relocate_leading {
+        row().key("composer-relocated-leading")
+            .w_full()
+            .pt(3.0)
+            .pl(5.0)
+            .gap(4.0)
+            .items_center()
+            .child(home_plus_button(t, s.ui_dark_theme()))
+            .child(home_runtime_mode_chip(s, t, true))
+            .into()
+    } else {
+        el().key("composer-relocated-leading-none").w(0.0).h(0.0).into()
+    };
     // Electron two-layer concentric home composer: outer #151515 shell (radius 20)
     // holding the project header + inner elevated #171717 editor card (radius 15, inset 5px).
     col().key("composer-column")
@@ -1327,6 +1913,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                         .child(footer),
                 ),
         )
+        .child(relocated_leading)
 }
 
 pub fn composer(s: &ShellState, t: &Synara) -> El {
