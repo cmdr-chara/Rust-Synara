@@ -7754,13 +7754,21 @@ fn spawn_claude_cache_send_watchdog(thread_id: String, review: Value, message_id
             };
             if turn_id.is_some() {
                 let now = crate::todo::iso_now_ms();
-                if let Err(error) = clear_claude_cache_review(&thread_id, &review_id, &now) {
-                    eprintln!(
-                        "orchestration: failed to clear accepted Claude cache review: {}",
-                        error.0
-                    );
+                match clear_claude_cache_review(&thread_id, &review_id, &now) {
+                    Ok(()) => return,
+                    Err(error) => {
+                        // Provider completion and the continuation binding are
+                        // written by another runner thread. A brief SQLite
+                        // writer collision must not strand the accepted review:
+                        // the poll loop is already bounded, so retry instead
+                        // of consuming the single continuation attempt.
+                        eprintln!(
+                            "orchestration: retrying Claude cache review clear after failure: {}",
+                            error.0
+                        );
+                        continue;
+                    }
                 }
-                return;
             }
         }
         let now = crate::todo::iso_now_ms();
@@ -7860,6 +7868,15 @@ fn release_claude_cache_compacted_message(
     {
         return false;
     }
+    if claude_cache_compaction_cancelled(&conn, thread_id, review) {
+        let _ = fail_claude_cache_review(
+            thread_id,
+            review,
+            "Claude compaction preparation was cancelled. Try again.",
+            created_at,
+        );
+        return true;
+    }
     let message_id = review
         .get("messageId")
         .and_then(Value::as_str)
@@ -7911,10 +7928,32 @@ fn spawn_claude_cache_compaction_watchdog(thread_id: String, review: Value, turn
                 continue;
             };
             if matches!(state.as_str(), "pending" | "running") {
+                if claude_cache_compaction_cancelled(&conn, &thread_id, &review) {
+                    // Cancellation events revoke the compaction consent even
+                    // when they did not originate from the compact control
+                    // row itself. Stop the native control turn as well; the
+                    // saved user message must not be released afterwards.
+                    crate::claude_runner::cancel_turn(&thread_id);
+                    let now = crate::todo::iso_now_ms();
+                    let _ = fail_claude_cache_review(
+                        &thread_id,
+                        &review,
+                        "Claude compaction preparation was cancelled. Try again.",
+                        &now,
+                    );
+                    return;
+                }
                 continue;
             }
             let now = crate::todo::iso_now_ms();
-            if state == "completed" && claude_cache_compaction_succeeded(&conn, &thread_id, &turn_id) {
+            if claude_cache_compaction_cancelled(&conn, &thread_id, &review) {
+                let _ = fail_claude_cache_review(
+                    &thread_id,
+                    &review,
+                    "Claude compaction preparation was cancelled. Try again.",
+                    &now,
+                );
+            } else if state == "completed" && claude_cache_compaction_succeeded(&conn, &thread_id, &turn_id) {
                 release_claude_cache_compacted_message(&thread_id, &review, &turn_id, &now);
             } else {
                 let error_message = if state == "interrupted" {
@@ -7936,6 +7975,188 @@ fn spawn_claude_cache_compaction_watchdog(thread_id: String, review: Value, turn
     });
 }
 
+fn same_claude_cache_json_field(left: &Value, right: &Value, key: &str) -> bool {
+    let left_value = left.get(key);
+    let right_value = right.get(key);
+    if left_value == right_value {
+        return true;
+    }
+    // JSON numbers can round-trip through SQLite as either an integer or a
+    // finite float. Upstream compares JavaScript numbers, where those forms
+    // are the same numeric value.
+    match (
+        left_value.and_then(Value::as_f64),
+        right_value.and_then(Value::as_f64),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn same_claude_cache_context(left: &Value, right: &Value) -> bool {
+    // A newer local observation does not revoke consent. Changed size or
+    // native response evidence can change the expense the user agreed to.
+    left.get("nativeSessionId") == right.get("nativeSessionId")
+        && same_claude_cache_json_field(left, right, "lifecycleGeneration")
+        && left.get("model") == right.get("model")
+        && same_claude_cache_json_field(left, right, "contextTokens")
+        && left.get("lastResponseAt") == right.get("lastResponseAt")
+}
+
+fn claude_cache_compaction_cancelled(conn: &Connection, thread_id: &str, review: &Value) -> bool {
+    let Some(since) = review
+        .get("compactionResponseEventSequence")
+        .and_then(Value::as_i64)
+    else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT COUNT(*) FROM orchestration_events
+         WHERE stream_id = ?1 AND rowid > ?2
+           AND event_type IN (
+             'thread.session-stop-requested',
+             'thread.turn-interrupt-requested',
+             'thread.archived',
+             'thread.deleted',
+             'thread.conversation-rollback-requested',
+             'thread.message-edit-resend-requested'
+           )",
+        params![thread_id, since],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn claude_cache_live_turn(conn: &Connection, thread_id: &str) -> bool {
+    if crate::claude_runner::has_running_turn(thread_id) {
+        return true;
+    }
+    conn.query_row(
+        "SELECT COUNT(*) FROM projection_turns
+         WHERE thread_id = ?1 AND state IN ('pending', 'running')",
+        params![thread_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn claude_cache_compaction_busy(conn: &Connection, thread_id: &str) -> bool {
+    // Upstream separates a live provider turn (which makes the saved send
+    // unavailable) from runtime/background work and pending interactions.
+    // Rust does not model background tasks yet, so only the interaction
+    // counts remain in this second bucket.
+    conn.query_row(
+        "SELECT COALESCE(pending_approval_count, 0) + COALESCE(pending_user_input_count, 0)
+         FROM projection_threads WHERE thread_id = ?1",
+        params![thread_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn claude_cache_source_event_valid(conn: &Connection, thread_id: &str, review: &Value) -> bool {
+    let Some(sequence) = review.get("sourceEventSequence").and_then(Value::as_i64) else {
+        return false;
+    };
+    let message_id = review
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    conn.query_row(
+        "SELECT event_type, payload_json FROM orchestration_events WHERE rowid = ?1",
+        params![sequence],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .ok()
+    .and_then(|(event_type, raw)| {
+        let payload = serde_json::from_str::<Value>(&raw).ok()?;
+        Some(
+            event_type == "thread.turn-start-requested"
+                && payload.get("threadId").and_then(Value::as_str) == Some(thread_id)
+                && payload.get("messageId").and_then(Value::as_str) == Some(message_id),
+        )
+    })
+    .unwrap_or(false)
+}
+
+fn claude_cache_compaction_message_unavailable(
+    conn: &Connection,
+    thread_id: &str,
+    review: &Value,
+) -> bool {
+    let message_id = review
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT text FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(text) = text else {
+        return true;
+    };
+    let trimmed = text.trim_start();
+    trimmed == "/compact"
+        || trimmed
+            .strip_prefix("/compact")
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+}
+
+fn renew_claude_cache_review_id(review_id: &str) -> String {
+    let source_event_id = review_id
+        .strip_prefix("claude-cache:")
+        .and_then(|rest| rest.split(':').next())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown");
+    format!("claude-cache:{}:{}", source_event_id, uuid_v4())
+}
+
+fn repend_claude_cache_review_for_context_change(
+    thread_id: &str,
+    review: &Value,
+    observation: Option<&Value>,
+    created_at: &str,
+) -> bool {
+    let old_review_id = review
+        .get("reviewId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if old_review_id.is_empty() {
+        return true;
+    }
+    let mut next = review.as_object().cloned().unwrap_or_default();
+    next.insert(
+        "reviewId".into(),
+        json!(renew_claude_cache_review_id(old_review_id)),
+    );
+    if let Some(observation) = observation {
+        next.insert("assessment".into(), observation.clone());
+    }
+    next.insert("status".into(), json!("pending"));
+    next.insert(
+        "error".into(),
+        json!("Claude's context changed. Review it before compacting."),
+    );
+    next.remove("compactionTurnId");
+    next.remove("compactionResponseEventSequence");
+    let command = claude_cache_set_server_command(
+        thread_id,
+        Value::Object(next),
+        Some(old_review_id),
+        created_at,
+    );
+    // If another writer won the review race, suppressing this compaction is
+    // the safe outcome; the newer review owns any user-visible error.
+    let _ = claude_cache_set(&command);
+    true
+}
+
 fn begin_claude_cache_compaction(
     thread_id: &str,
     original_review: &Value,
@@ -7947,6 +8168,53 @@ fn begin_claude_cache_compaction(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if let Ok(conn) = open_state_rw() {
+        let mut cancellation_review = original_review.clone();
+        cancellation_review["compactionResponseEventSequence"] = json!(response_event_sequence);
+        if claude_cache_compaction_cancelled(&conn, thread_id, &cancellation_review) {
+            let _ = fail_claude_cache_review(
+                thread_id,
+                original_review,
+                "Claude compaction preparation was cancelled. Try again.",
+                created_at,
+            );
+            return Ok(());
+        }
+        if !claude_cache_source_event_valid(&conn, thread_id, original_review)
+            || claude_cache_live_turn(&conn, thread_id)
+        {
+            let _ = fail_claude_cache_review(
+                thread_id,
+                original_review,
+                "The saved message is unavailable or Claude is busy. Nothing was sent.",
+                created_at,
+            );
+            return Ok(());
+        }
+        if claude_cache_compaction_busy(&conn, thread_id)
+            || claude_cache_compaction_message_unavailable(&conn, thread_id, original_review)
+        {
+            let _ = fail_claude_cache_review(
+                thread_id,
+                original_review,
+                "Native compaction is unavailable or Claude still has active work. The saved message was not sent.",
+                created_at,
+            );
+            return Ok(());
+        }
+        let observation = claude_cache_observation_for_thread(&conn, thread_id);
+        let assessment = original_review.get("assessment").cloned().unwrap_or(Value::Null);
+        if observation.as_ref().is_none_or(|current| !same_claude_cache_context(&assessment, current))
+            && repend_claude_cache_review_for_context_change(
+                thread_id,
+                original_review,
+                observation.as_ref(),
+                created_at,
+            )
+        {
+            return Ok(());
+        }
+    }
     let compaction_turn_id = uuid_v4();
     let mut compacting = original_review
         .as_object()
@@ -8292,6 +8560,22 @@ pub fn recover_claude_cache_reviews() -> usize {
                     |row| row.get(0),
                 )
                 .ok();
+            if claude_cache_compaction_cancelled(&conn, &thread_id, &review) {
+                if matches!(state.as_deref(), Some("pending") | Some("running")) {
+                    crate::claude_runner::cancel_turn(&thread_id);
+                }
+                if fail_claude_cache_review(
+                    &thread_id,
+                    &review,
+                    "Claude compaction preparation was cancelled. Try again.",
+                    &now,
+                )
+                .is_ok()
+                {
+                    handled += 1;
+                }
+                continue;
+            }
             match state.as_deref() {
                 Some("completed")
                     if claude_cache_compaction_succeeded(&conn, &thread_id, &turn_id) =>
@@ -11878,6 +12162,121 @@ mod claude_cache_review_assessment_tests {
             claude_cache_held_turn(&conn, "t", "m"),
             Some((Some("bound".to_string()), "running".to_string()))
         );
+    }
+
+    #[test]
+    fn cache_compaction_context_requires_the_consented_observation() {
+        let now = 1_800_000_000_000;
+        let left = observation(now, 70 * 60, 100_000.0);
+        assert!(same_claude_cache_context(&left, &left));
+        let mut newer_same_context = left.clone();
+        newer_same_context["observedAt"] = json!(crate::todo::iso_from_ms(now + 60_000));
+        assert!(same_claude_cache_context(&left, &newer_same_context));
+        let mut integer_context_tokens = left.clone();
+        integer_context_tokens["contextTokens"] = json!(100_000);
+        assert!(same_claude_cache_context(&left, &integer_context_tokens));
+        let mut changed = left.clone();
+        changed["contextTokens"] = json!(100_001.0);
+        assert!(!same_claude_cache_context(&left, &changed));
+        let renewed = renew_claude_cache_review_id("claude-cache:event-1:uuid-1");
+        assert!(renewed.starts_with("claude-cache:event-1:"));
+        assert_ne!(renewed, "claude-cache:event-1:uuid-1");
+    }
+
+    #[test]
+    fn cache_compaction_cancel_fence_uses_events_after_the_response() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+               stream_id TEXT, event_type TEXT, payload_json TEXT
+             );",
+        )
+        .unwrap();
+        let review = json!({"sourceEventSequence": 1, "compactionResponseEventSequence": 2});
+        conn.execute(
+            "INSERT INTO orchestration_events VALUES ('t','thread.turn-interrupt-requested','{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events VALUES ('t','thread.claude-cache-response-requested','{}')",
+            [],
+        )
+        .unwrap();
+        assert!(!claude_cache_compaction_cancelled(&conn, "t", &review));
+        conn.execute(
+            "INSERT INTO orchestration_events VALUES ('t','thread.turn-interrupt-requested','{}')",
+            [],
+        )
+        .unwrap();
+        assert!(claude_cache_compaction_cancelled(&conn, "t", &review));
+        let missing_response_sequence = json!({"sourceEventSequence": 1});
+        assert!(!claude_cache_compaction_cancelled(
+            &conn,
+            "t",
+            &missing_response_sequence
+        ));
+    }
+
+    #[test]
+    fn cache_compaction_busy_includes_pending_interactions() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+               thread_id TEXT, state TEXT
+             );
+             CREATE TABLE projection_threads (
+               thread_id TEXT, pending_approval_count INTEGER, pending_user_input_count INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES ('t',0,0)",
+            [],
+        )
+        .unwrap();
+        assert!(!claude_cache_compaction_busy(&conn, "t"));
+        conn.execute(
+            "UPDATE projection_threads SET pending_user_input_count = 1 WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        assert!(claude_cache_compaction_busy(&conn, "t"));
+    }
+
+    #[test]
+    fn cache_compaction_source_and_message_validation_match_upstream() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+               stream_id TEXT, event_type TEXT, payload_json TEXT
+             );
+             CREATE TABLE projection_thread_messages (
+               thread_id TEXT, message_id TEXT, text TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_events VALUES ('t','thread.turn-start-requested',?1)",
+            params![r#"{"threadId":"t","messageId":"m"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages VALUES ('t','m','hello')",
+            [],
+        )
+        .unwrap();
+        let review = json!({"sourceEventSequence": 1, "messageId": "m"});
+        assert!(claude_cache_source_event_valid(&conn, "t", &review));
+        assert!(!claude_cache_compaction_message_unavailable(&conn, "t", &review));
+        conn.execute(
+            "UPDATE projection_thread_messages SET text = ' /compact please' WHERE message_id = 'm'",
+            [],
+        )
+        .unwrap();
+        assert!(claude_cache_compaction_message_unavailable(&conn, "t", &review));
+        let wrong_message = json!({"sourceEventSequence": 1, "messageId": "other"});
+        assert!(!claude_cache_source_event_valid(&conn, "t", &wrong_message));
     }
 
     #[test]
