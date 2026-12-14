@@ -376,6 +376,12 @@ pub fn supports_provider(provider: &str) -> bool {
     provider == "claudeAgent"
 }
 
+#[derive(Clone, Default)]
+pub struct ClaudeTurnOverrides {
+    pub model_selection: Option<Value>,
+    pub runtime_mode: Option<String>,
+}
+
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
     start_turn_with_id(thread_id, message_id, text, cwd, None);
 }
@@ -390,9 +396,34 @@ pub fn start_turn_with_id(
     cwd: String,
     explicit_turn_id: Option<String>,
 ) {
+    start_turn_with_config(
+        thread_id,
+        message_id,
+        text,
+        cwd,
+        explicit_turn_id,
+        ClaudeTurnOverrides::default(),
+    );
+}
+
+pub fn start_turn_with_config(
+    thread_id: String,
+    message_id: String,
+    text: String,
+    cwd: String,
+    explicit_turn_id: Option<String>,
+    overrides: ClaudeTurnOverrides,
+) {
     let text = crate::bots::provider_prompt_text(&thread_id, &message_id, &text);
     std::thread::spawn(move || {
-        if let Err(e) = run_turn(&thread_id, &message_id, &text, &cwd, explicit_turn_id) {
+        if let Err(e) = run_turn(
+            &thread_id,
+            &message_id,
+            &text,
+            &cwd,
+            explicit_turn_id,
+            overrides,
+        ) {
             eprintln!("claude_runner: turn failed for {thread_id}: {}", e.0);
         }
     });
@@ -1725,6 +1756,7 @@ fn run_turn(
     text: &str,
     cwd: &str,
     explicit_turn_id: Option<String>,
+    overrides: ClaudeTurnOverrides,
 ) -> Result<(), WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -1738,14 +1770,18 @@ fn run_turn(
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
-    let turn_runtime_mode: String = conn
+    let session_runtime_mode: String = conn
         .query_row(
             "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
             params![thread_id],
             |r| r.get(0),
         )
         .unwrap_or_else(|_| "full-access".to_string());
-    let model_selection: Value = conn
+    let turn_runtime_mode = overrides
+        .runtime_mode
+        .clone()
+        .unwrap_or(session_runtime_mode);
+    let stored_model_selection: Value = conn
         .query_row(
             "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
             params![thread_id],
@@ -1755,6 +1791,10 @@ fn run_turn(
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
+    let model_selection = overrides
+        .model_selection
+        .clone()
+        .unwrap_or(stored_model_selection);
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);

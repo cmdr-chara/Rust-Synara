@@ -7670,7 +7670,25 @@ fn uncertain_claude_cache_review(
     claude_cache_set(&command).map(|_| ())
 }
 
-fn start_held_claude_message(thread_id: &str, message_id: &str) -> Result<(), WsErr> {
+fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::ClaudeTurnOverrides {
+    crate::claude_runner::ClaudeTurnOverrides {
+        model_selection: source
+            .and_then(|payload| payload.get("modelSelection"))
+            .filter(|value| value.is_object())
+            .cloned(),
+        runtime_mode: source
+            .and_then(|payload| payload.get("runtimeMode"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string),
+    }
+}
+
+fn start_held_claude_message(
+    thread_id: &str,
+    message_id: &str,
+    source: Option<&Value>,
+) -> Result<(), WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
@@ -7715,11 +7733,13 @@ fn start_held_claude_message(thread_id: &str, message_id: &str) -> Result<(), Ws
         )
         .map_err(|e| err(format!("cache review send intent: {e}")))?;
     }
-    crate::claude_runner::start_turn(
+    crate::claude_runner::start_turn_with_config(
         thread_id.to_string(),
         message_id.to_string(),
         text,
         cwd,
+        None,
+        claude_cache_turn_overrides(source),
     );
     Ok(())
 }
@@ -7898,7 +7918,8 @@ fn release_claude_cache_compacted_message(
         );
         return true;
     }
-    match start_held_claude_message(thread_id, &message_id) {
+    let source = claude_cache_source_event(&conn, thread_id, review);
+    match start_held_claude_message(thread_id, &message_id, source.as_ref()) {
         Ok(()) => {
             spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
             true
@@ -8108,10 +8129,8 @@ fn claude_cache_compaction_busy(conn: &Connection, thread_id: &str) -> bool {
         > 0
 }
 
-fn claude_cache_source_event_valid(conn: &Connection, thread_id: &str, review: &Value) -> bool {
-    let Some(sequence) = review.get("sourceEventSequence").and_then(Value::as_i64) else {
-        return false;
-    };
+fn claude_cache_source_event(conn: &Connection, thread_id: &str, review: &Value) -> Option<Value> {
+    let sequence = review.get("sourceEventSequence").and_then(Value::as_i64)?;
     let message_id = review
         .get("messageId")
         .and_then(Value::as_str)
@@ -8124,13 +8143,15 @@ fn claude_cache_source_event_valid(conn: &Connection, thread_id: &str, review: &
     .ok()
     .and_then(|(event_type, raw)| {
         let payload = serde_json::from_str::<Value>(&raw).ok()?;
-        Some(
-            event_type == "thread.turn-start-requested"
-                && payload.get("threadId").and_then(Value::as_str) == Some(thread_id)
-                && payload.get("messageId").and_then(Value::as_str) == Some(message_id),
-        )
+        (event_type == "thread.turn-start-requested"
+            && payload.get("threadId").and_then(Value::as_str) == Some(thread_id)
+            && payload.get("messageId").and_then(Value::as_str) == Some(message_id))
+        .then_some(payload)
     })
-    .unwrap_or(false)
+}
+
+fn claude_cache_source_event_valid(conn: &Connection, thread_id: &str, review: &Value) -> bool {
+    claude_cache_source_event(conn, thread_id, review).is_some()
 }
 
 fn claude_cache_compaction_message_unavailable(
@@ -8462,7 +8483,8 @@ fn retry_claude_cache_send(
         );
         return true;
     }
-    match start_held_claude_message(thread_id, &message_id) {
+    let source = claude_cache_source_event(&conn, thread_id, review);
+    match start_held_claude_message(thread_id, &message_id, source.as_ref()) {
         Ok(()) => {
             spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
             true
@@ -12325,6 +12347,44 @@ mod claude_cache_review_assessment_tests {
         )
         .unwrap();
         assert!(claude_cache_thread_unavailable(&conn, "t"));
+    }
+
+    #[test]
+    fn cache_continue_turn_overrides_come_from_the_source_event() {
+        let source = json!({
+            "modelSelection": {
+                "provider": "claudeAgent",
+                "instanceId": "claudeAgent",
+                "model": "claude-opus-4-8",
+                "options": {"effort": "high"}
+            },
+            "runtimeMode": "approval-required"
+        });
+        let overrides = claude_cache_turn_overrides(Some(&source));
+        assert_eq!(
+            overrides
+                .model_selection
+                .as_ref()
+                .and_then(|selection| selection.get("model"))
+                .and_then(Value::as_str),
+            Some("claude-opus-4-8")
+        );
+        assert_eq!(
+            overrides
+                .model_selection
+                .as_ref()
+                .and_then(|selection| selection.pointer("/options/effort"))
+                .and_then(Value::as_str),
+            Some("high")
+        );
+        assert_eq!(overrides.runtime_mode.as_deref(), Some("approval-required"));
+
+        let empty = claude_cache_turn_overrides(Some(&json!({
+            "modelSelection": null,
+            "runtimeMode": ""
+        })));
+        assert!(empty.model_selection.is_none());
+        assert!(empty.runtime_mode.is_none());
     }
 
     #[test]
