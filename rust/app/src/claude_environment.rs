@@ -31,13 +31,54 @@ pub(crate) fn isolated_home_path(
     )
 }
 
+/// Expands both `~/account` and Windows-native `~\account` spellings,
+/// upstream `expandProviderAccountHomePath`.
+pub(crate) fn expand_account_home_path(input: &str, home_dir: &str) -> String {
+    if input == "~" {
+        return home_dir.to_string();
+    }
+    if !input.starts_with("~/") && !input.starts_with("~\\") {
+        return input.to_string();
+    }
+    let segments = input[2..]
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        return home_dir.to_string();
+    }
+    let mut path = std::path::PathBuf::from(home_dir);
+    for segment in segments {
+        path.push(segment);
+    }
+    path.to_string_lossy().into_owned()
+}
+
 /// Home environment map, upstream `claudeHomeEnvironment`. On non-Windows it
 /// is just HOME; Windows mirrors the profile variables because the CLI can
 /// read profile directories outside HOME.
 pub(crate) fn home_environment(home_path: &str) -> Vec<(String, String)> {
-    // This port targets macOS/Linux first; the Windows mirroring is a
-    // documented gap until the Windows runtime lands.
-    vec![("HOME".to_string(), home_path.to_string())]
+    let mut environment = vec![("HOME".to_string(), home_path.to_string())];
+    #[cfg(windows)]
+    {
+        environment.push(("USERPROFILE".to_string(), home_path.to_string()));
+        let normalized = home_path.replace('/', "\\");
+        let app_data = std::path::Path::new(&normalized).join("AppData");
+        environment.push((
+            "APPDATA".to_string(),
+            app_data.join("Roaming").to_string_lossy().into_owned(),
+        ));
+        environment.push((
+            "LOCALAPPDATA".to_string(),
+            app_data.join("Local").to_string_lossy().into_owned(),
+        ));
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+            environment.push(("HOMEDRIVE".to_string(), normalized[..2].to_string()));
+            environment.push(("HOMEPATH".to_string(), normalized[2..].to_string()));
+        }
+    }
+    environment
 }
 
 /// Whether an instance needs the isolated home: any explicit per-instance
@@ -82,6 +123,52 @@ mod tests {
             isolated_home_path("/home/u/.synara/userdata", Some("acc")),
             "/home/u/.synara/userdata/provider-homes/claude/instance-616363"
         );
+    }
+
+    #[test]
+    fn account_home_expansion_accepts_both_separator_spellings() {
+        assert_eq!(expand_account_home_path("~", "C:/Users/u"), "C:/Users/u");
+        assert_eq!(
+            expand_account_home_path("~/claude/work", "C:/Users/u"),
+            std::path::Path::new("C:/Users/u")
+                .join("claude")
+                .join("work")
+                .to_string_lossy()
+        );
+        assert_eq!(
+            expand_account_home_path("~\\claude\\work", "C:/Users/u"),
+            std::path::Path::new("C:/Users/u")
+                .join("claude")
+                .join("work")
+                .to_string_lossy()
+        );
+        assert_eq!(
+            expand_account_home_path("C:/elsewhere", "C:/Users/u"),
+            "C:/elsewhere"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_home_environment_mirrors_profile_variables() {
+        let env = home_environment("C:/provider-homes/work");
+        let value = |key: &str| {
+            env.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("HOME"), Some("C:/provider-homes/work"));
+        assert_eq!(value("USERPROFILE"), Some("C:/provider-homes/work"));
+        assert_eq!(
+            value("APPDATA"),
+            Some("C:\\provider-homes\\work\\AppData\\Roaming")
+        );
+        assert_eq!(
+            value("LOCALAPPDATA"),
+            Some("C:\\provider-homes\\work\\AppData\\Local")
+        );
+        assert_eq!(value("HOMEDRIVE"), Some("C:"));
+        assert_eq!(value("HOMEPATH"), Some("\\provider-homes\\work"));
     }
 
     #[test]

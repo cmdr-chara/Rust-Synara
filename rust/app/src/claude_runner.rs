@@ -406,6 +406,37 @@ pub(crate) fn claude_binary() -> String {
     claude_binary_for_instance(None, None)
 }
 
+fn user_home_dir() -> String {
+    std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| "/".to_string())
+}
+
+fn expanded_claude_home_path(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| crate::claude_environment::expand_account_home_path(path, &user_home_dir()))
+}
+
+fn claude_home_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> Option<String> {
+    if let Some(path) = expanded_claude_home_path(explicit) {
+        return Some(path);
+    }
+    let settings = crate::server_settings::current();
+    let instance =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))?;
+    expanded_claude_home_path(
+        crate::provider_instances::instance_home_path(&instance).as_deref(),
+    )
+}
+
 pub fn supports_provider(provider: &str) -> bool {
     provider == "claudeAgent"
 }
@@ -415,6 +446,7 @@ pub struct ClaudeTurnOverrides {
     pub model_selection: Option<Value>,
     pub runtime_mode: Option<String>,
     pub binary_path: Option<String>,
+    pub home_path: Option<String>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -1243,6 +1275,7 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
 
 fn claude_launch_key(
     binary_path: &str,
+    home_path: Option<&str>,
     cwd: &str,
     runtime_mode: &str,
     selected_model: Option<&str>,
@@ -1251,8 +1284,9 @@ fn claude_launch_key(
     instance_id: Option<&str>,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         binary_path,
+        home_path.unwrap_or(""),
         cwd,
         runtime_mode,
         selected_model.unwrap_or(""),
@@ -1265,6 +1299,7 @@ fn claude_launch_key(
 fn spawn_claude(
     cwd: &str,
     binary_path: &str,
+    home_path: Option<&str>,
     runtime_mode: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -1337,7 +1372,8 @@ fn spawn_claude(
         for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
             command.env(key, value);
         }
-        if !instance.is_default
+        if home_path.is_none()
+            && !instance.is_default
             && crate::provider_instances::instance_home_path(&instance).is_none()
         {
             let userdata = crate::todo::state_dir();
@@ -1349,6 +1385,11 @@ fn spawn_claude(
             for (key, value) in crate::claude_environment::home_environment(&home) {
                 command.env(key, value);
             }
+        }
+    }
+    if let Some(home) = home_path {
+        for (key, value) in crate::claude_environment::home_environment(home) {
+            command.env(key, value);
         }
     }
     let mut child = command
@@ -1541,9 +1582,11 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
     let binary_path = claude_binary();
+    let home_path = claude_home_for_instance(None, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
+        home_path.as_deref(),
         "approval-required",
         None,
         None,
@@ -1658,8 +1701,10 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let selected_settings = selected_claude_settings(&model_selection);
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, None);
+    let home_path = claude_home_for_instance(instance_id, None);
     let launch_key = claude_launch_key(
         &binary_path,
+        home_path.as_deref(),
         &cwd,
         &runtime_mode,
         selected_model.as_deref(),
@@ -1670,6 +1715,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
+        home_path.as_deref(),
         &runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
@@ -1848,8 +1894,10 @@ fn run_turn(
     };
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, overrides.binary_path.as_deref());
+    let home_path = claude_home_for_instance(instance_id, overrides.home_path.as_deref());
     let launch_key = claude_launch_key(
         &binary_path,
+        home_path.as_deref(),
         &cwd,
         &turn_runtime_mode,
         selected_model.as_deref(),
@@ -1912,6 +1960,7 @@ fn run_turn(
         let (child, stdin_raw, stdout) = spawn_claude(
             &cwd,
             &binary_path,
+            home_path.as_deref(),
             &turn_runtime_mode,
             selected_model.as_deref(),
             selected_effort.as_deref(),
@@ -2901,6 +2950,32 @@ fn run_turn(
 
 #[cfg(test)]
 mod subagent_tests {
+    #[test]
+    fn launch_key_includes_the_effective_home_identity() {
+        let settings = serde_json::Value::Null;
+        let first = super::claude_launch_key(
+            "claude",
+            Some("C:/homes/a"),
+            "C:/repo",
+            "full-access",
+            None,
+            None,
+            &settings,
+            Some("claudeAgent"),
+        );
+        let second = super::claude_launch_key(
+            "claude",
+            Some("C:/homes/b"),
+            "C:/repo",
+            "full-access",
+            None,
+            None,
+            &settings,
+            Some("claudeAgent"),
+        );
+        assert_ne!(first, second);
+    }
+
     #[test]
     fn claude_extended_context_windows_use_1m_api_model_suffix() {
         for window in ["400k", "1m"] {
