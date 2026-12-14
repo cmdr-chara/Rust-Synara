@@ -1645,8 +1645,448 @@ fn opencode_discovery_result(payload: &Value) -> Result<Value, WsErr> {
     }
 }
 
-/// `provider.listModels`: the upstream-normalized catalog cache keyed by a
-/// JSON array whose first two elements are provider and instanceId.
+/// Helpers for the upstream `provider.listModels` cache key. Instance provider
+/// options override payload options using the same shallow replacement rules as
+/// upstream discovery input resolution.
+fn trim_option(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn config_trim(config: &Value, key: &str) -> Option<String> {
+    trim_option(config.get(key).and_then(Value::as_str))
+}
+
+fn normalize_binary_path_override(provider: &str, value: Option<String>) -> Option<String> {
+    let value = value?;
+    let default = match provider {
+        "codex" => "codex",
+        "claudeAgent" => "claude",
+        "cursor" => "cursor-agent",
+        "devin" => "devin",
+        "antigravity" => "agy",
+        "grok" => "grok",
+        "droid" => "droid",
+        "opencode" => "opencode",
+        "pi" => "pi",
+        "omp" => "omp",
+        _ => "",
+    };
+    if value == default { None } else { Some(value) }
+}
+
+fn hash_cache_component(value: &str) -> String {
+    let mut hash = 0x811c9dc5u32;
+    for unit in value.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if hash == 0 {
+        return "0".to_string();
+    }
+    let mut encoded = Vec::new();
+    let mut value = hash;
+    while value > 0 {
+        encoded.push(DIGITS[(value % 36) as usize]);
+        value /= 36;
+    }
+    encoded.reverse();
+    String::from_utf8(encoded).unwrap_or_else(|_| "0".to_string())
+}
+
+fn environment_key_from_pairs(environment: &[(String, String)]) -> Value {
+    if environment.is_empty() {
+        return Value::Null;
+    }
+    let mut pairs = environment.to_vec();
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    Value::String(
+        serde_json::to_string(
+            &pairs
+                .into_iter()
+                .map(|(name, value)| json!([name, hash_cache_component(&value)]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_else(|_| "[]".to_string()),
+    )
+}
+
+fn payload_environment(payload: &Value) -> Vec<(String, String)> {
+    payload
+        .get("environment")
+        .and_then(Value::as_object)
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (name.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn claude_runtime_version(instance_id: &str) -> Value {
+    provider_statuses()
+        .iter()
+        .find(|status| {
+            status.get("provider").and_then(Value::as_str) == Some("claudeAgent")
+                && status
+                    .get("instanceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("claudeAgent")
+                    == instance_id
+        })
+        .and_then(|status| status.get("version").cloned())
+        .unwrap_or(Value::Null)
+}
+
+fn path_with_separator(directory: &str, file: &str) -> String {
+    if std::path::Path::new(file).is_absolute() {
+        return file.to_string();
+    }
+    if directory.ends_with('\\') || directory.ends_with('/') {
+        format!("{directory}{file}")
+    } else {
+        format!("{directory}{}{file}", std::path::MAIN_SEPARATOR)
+    }
+}
+
+fn push_unique_path(paths: &mut Vec<String>, path: String) {
+    if !paths.iter().any(|existing| existing == &path) {
+        paths.push(path);
+    }
+}
+
+fn metadata_time_ms(result: std::io::Result<std::time::SystemTime>) -> i64 {
+    result
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn opencode_config_fingerprint(payload: &Value, instance: &crate::provider_instances::ResolvedInstance) -> Value {
+    use sha2::Digest as _;
+
+    let cwd = opencode_discovery_cwd(payload);
+    let cwd = std::fs::canonicalize(&cwd)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or(cwd);
+    let explicit = crate::provider_instances::instance_start_environment(instance);
+    let env_value = |name: &str| -> Option<String> {
+        explicit
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+            .or_else(|| {
+                if instance.has_environment {
+                    None
+                } else {
+                    std::env::var(name).ok()
+                }
+            })
+            .filter(|value| !value.trim().is_empty())
+    };
+    let home = env_value("HOME")
+        .or_else(|| env_value("USERPROFILE"))
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_else(|| "/".to_string());
+    let mut paths = Vec::new();
+    let push_config_files = |paths: &mut Vec<String>, directory: String| {
+        for file_name in ["opencode.json", "opencode.jsonc"] {
+            push_unique_path(paths, path_with_separator(&directory, file_name));
+        }
+    };
+    if let Some(config_file) = env_value("OPENCODE_CONFIG") {
+        push_unique_path(&mut paths, path_with_separator(&cwd, config_file.trim()));
+    }
+    if let Some(config_dir) = env_value("OPENCODE_CONFIG_DIR") {
+        let directory = path_with_separator(&cwd, config_dir.trim());
+        push_config_files(&mut paths, directory);
+    }
+    let config_root = env_value("XDG_CONFIG_HOME")
+        .map(|value| path_with_separator(&cwd, value.trim()))
+        .unwrap_or_else(|| path_with_separator(&home, ".config"));
+    let global_dir = path_with_separator(&config_root, "opencode");
+    push_config_files(&mut paths, global_dir.clone());
+    push_unique_path(&mut paths, path_with_separator(&global_dir, "config.json"));
+    push_config_files(&mut paths, path_with_separator(&home, ".opencode"));
+    let disable_project = env_value("OPENCODE_DISABLE_PROJECT_CONFIG")
+        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false);
+    if !disable_project {
+        let mut directory = std::path::PathBuf::from(&cwd);
+        loop {
+            let directory_text = directory.to_string_lossy().to_string();
+            push_config_files(&mut paths, directory_text.clone());
+            push_config_files(&mut paths, path_with_separator(&directory_text, ".opencode"));
+            if !directory.pop() {
+                break;
+            }
+        }
+    }
+    let mut stamps = Vec::new();
+    for path in paths {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        stamps.push(json!([
+            path,
+            metadata.len(),
+            metadata_time_ms(metadata.modified()),
+            metadata_time_ms(metadata.created()),
+        ]));
+    }
+    if stamps.is_empty() {
+        return Value::Null;
+    }
+    let serialized = serde_json::to_string(&stamps).unwrap_or_else(|_| "[]".to_string());
+    let digest = sha2::Sha256::digest(serialized.as_bytes());
+    Value::String(format!("{digest:x}"))
+}
+
+#[derive(Default)]
+struct DiscoveryKeyInput {
+    binary_path: Option<String>,
+    home_path: Option<String>,
+    shadow_home_path: Option<String>,
+    account_id: Option<String>,
+    api_endpoint: Option<String>,
+    agent_dir: Option<String>,
+    server_url: Option<String>,
+    server_password: Option<String>,
+    experimental_web_sockets: bool,
+    environment: Vec<(String, String)>,
+    cwd: Option<String>,
+}
+
+fn payload_option(payload: &Value, key: &str) -> Option<String> {
+    trim_option(payload.get(key).and_then(Value::as_str))
+}
+
+fn clear_discovery_key_option(input: &mut DiscoveryKeyInput, key: &str) {
+    match key {
+        "binaryPath" => input.binary_path = None,
+        "homePath" => input.home_path = None,
+        "shadowHomePath" => input.shadow_home_path = None,
+        "accountId" => input.account_id = None,
+        "apiEndpoint" => input.api_endpoint = None,
+        "agentDir" => input.agent_dir = None,
+        "serverUrl" => input.server_url = None,
+        "serverPassword" => input.server_password = None,
+        "experimentalWebSockets" => input.experimental_web_sockets = false,
+        "environment" => input.environment.clear(),
+        _ => {}
+    }
+}
+
+fn dedupe_environment_pairs(environment: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut order = Vec::new();
+    let mut values = std::collections::HashMap::new();
+    for (name, value) in environment {
+        if !values.contains_key(&name) {
+            order.push(name.clone());
+        }
+        values.insert(name, value);
+    }
+    order
+        .into_iter()
+        .filter_map(|name| values.get(&name).map(|value| (name, value.clone())))
+        .collect()
+}
+
+fn cache_os_home() -> Option<String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
+fn expand_cache_home_path(input: &str) -> String {
+    let Some(home) = cache_os_home() else {
+        return input.to_string();
+    };
+    if input == "~" {
+        return home;
+    }
+    if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix("~\\")) {
+        return std::path::Path::new(&home).join(rest).to_string_lossy().to_string();
+    }
+    input.to_string()
+}
+
+fn opencode_discovery_cwd(payload: &Value) -> String {
+    let cwd = payload_option(payload, "cwd").or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .map(|path| path.to_string_lossy().to_string())
+    });
+    cwd.map(|cwd| expand_cache_home_path(&cwd))
+        .unwrap_or_else(|| "/".to_string())
+}
+
+fn discovery_key_input(
+    payload: &Value,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> DiscoveryKeyInput {
+    let provider = instance.driver.as_str();
+    let config = &instance.config;
+    let replace_payload_options = payload.get("instanceId").and_then(Value::as_str).is_some()
+        || provider == "pi";
+    let mut input = DiscoveryKeyInput {
+        binary_path: payload_option(payload, "binaryPath"),
+        home_path: payload_option(payload, "homePath"),
+        shadow_home_path: payload_option(payload, "shadowHomePath"),
+        account_id: payload_option(payload, "accountId"),
+        api_endpoint: payload_option(payload, "apiEndpoint"),
+        agent_dir: payload_option(payload, "agentDir"),
+        server_url: payload_option(payload, "serverUrl"),
+        server_password: payload_option(payload, "serverPassword"),
+        experimental_web_sockets: payload
+            .get("experimentalWebSockets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        environment: payload_environment(payload),
+        cwd: payload_option(payload, "cwd"),
+    };
+    if replace_payload_options {
+        let keys: &[&str] = match provider {
+            "codex" => &["binaryPath", "homePath", "shadowHomePath", "accountId", "environment"],
+            "claudeAgent" => &["binaryPath", "homePath", "environment"],
+            "cursor" => &["binaryPath", "apiEndpoint", "environment"],
+            "devin" | "antigravity" | "grok" | "droid" => &["binaryPath", "environment"],
+            "opencode" => &[
+                "binaryPath",
+                "serverUrl",
+                "serverPassword",
+                "experimentalWebSockets",
+                "environment",
+            ],
+            "pi" | "omp" => &["binaryPath", "agentDir", "environment"],
+            _ => &["binaryPath", "environment"],
+        };
+        for key in keys {
+            clear_discovery_key_option(&mut input, key);
+        }
+    }
+
+    if let Some(binary_path) = normalize_binary_path_override(
+        provider,
+        config_trim(config, "binaryPath"),
+    ) {
+        input.binary_path = Some(binary_path);
+    }
+    let profile_dir = config_trim(config, "profileDir");
+    match provider {
+        "codex" => {
+            if let Some(home_path) = config_trim(config, "homePath").or_else(|| profile_dir.clone()) {
+                input.home_path = Some(home_path);
+            }
+            if let Some(shadow_home_path) = config_trim(config, "shadowHomePath") {
+                input.shadow_home_path = Some(shadow_home_path);
+            }
+            let shadow_home = input.shadow_home_path.is_some();
+            if let Some(account_id) = config_trim(config, "accountId").or_else(|| {
+                if !instance.is_default && !shadow_home {
+                    Some(instance.instance_id.clone())
+                } else {
+                    None
+                }
+            }) {
+                input.account_id = Some(account_id);
+            }
+        }
+        "claudeAgent" => {
+            if let Some(home_path) = config_trim(config, "homePath") {
+                input.home_path = Some(home_path);
+            }
+        }
+        "cursor" => {
+            if let Some(api_endpoint) = config_trim(config, "apiEndpoint") {
+                input.api_endpoint = Some(api_endpoint);
+            }
+        }
+        "opencode" => {
+            if let Some(server_url) = config_trim(config, "serverUrl") {
+                input.server_url = Some(server_url);
+            }
+            if let Some(server_password) = config_trim(config, "serverPassword") {
+                input.server_password = Some(server_password);
+            }
+            if config
+                .get("experimentalWebSockets")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                input.experimental_web_sockets = true;
+            }
+        }
+        "pi" | "omp" => {
+            if let Some(agent_dir) = config_trim(config, "agentDir").or_else(|| profile_dir.clone()) {
+                input.agent_dir = Some(agent_dir);
+            }
+        }
+        _ => {}
+    }
+    if instance.has_environment || !instance.environment.is_empty() {
+        input.environment = dedupe_environment_pairs(
+            crate::provider_instances::instance_start_environment(instance),
+        );
+    }
+
+    if provider == "antigravity" {
+        input.cwd = None;
+    } else if provider == "opencode" {
+        input.cwd = Some(opencode_discovery_cwd(payload));
+    }
+    input
+}
+
+fn provider_model_cache_key(payload: &Value, instance: &crate::provider_instances::ResolvedInstance) -> String {
+    let provider = instance.driver.as_str();
+    let input = discovery_key_input(payload, instance);
+    let mut fields = vec![
+        json!(provider),
+        json!(instance.instance_id),
+        input.binary_path.map(Value::from).unwrap_or(Value::Null),
+        input.home_path.map(Value::from).unwrap_or(Value::Null),
+        input.shadow_home_path.map(Value::from).unwrap_or(Value::Null),
+        input.account_id.map(Value::from).unwrap_or(Value::Null),
+        input.api_endpoint.map(Value::from).unwrap_or(Value::Null),
+        input.agent_dir.map(Value::from).unwrap_or(Value::Null),
+        input.server_url.map(Value::from).unwrap_or(Value::Null),
+        input.server_password
+            .as_deref()
+            .map(hash_cache_component)
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        json!(input.experimental_web_sockets),
+        environment_key_from_pairs(&input.environment),
+        input.cwd.map(Value::from).unwrap_or(Value::Null),
+    ];
+    if provider == "claudeAgent" {
+        fields.push(claude_runtime_version(&instance.instance_id));
+    }
+    if provider == "opencode" {
+        fields.push(opencode_config_fingerprint(payload, instance));
+    }
+    serde_json::to_string(&Value::Array(fields)).unwrap_or_else(|_| "[]".to_string())
+}
+
 fn dynamic_discovery_result(provider: &str, payload: &Value) -> Option<Result<Value, WsErr>> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let force_reload = payload
@@ -1753,59 +2193,47 @@ fn list_models(payload: &Value) -> Result<Value, WsErr> {
     if provider.is_empty() {
         return Err(err("provider is required"));
     }
-    let instance = payload
-        .get("instanceId")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| provider.clone());
-    if !discovery_instance(payload, &provider)?.enabled {
+    let resolved_instance = discovery_instance(payload, &provider)?;
+    if !resolved_instance.enabled {
         return Ok(json!({
             "models": [],
             "source": "disabled",
             "cached": false,
         }));
     }
-    let path = std::path::PathBuf::from(state_dir())
-        .join("provider-models")
-        .join("catalogs.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let refresh = match payload.get("refresh") {
+        None => None,
+        Some(value) if value.as_str() == Some("if-stale") => Some("if-stale"),
+        Some(value) if value.as_str() == Some("now") => Some("now"),
+        Some(_) => {
+            return Err(err(
+                "provider.listModels refresh must be \"if-stale\" or \"now\"",
+            ));
+        }
+    };
+    // OMP owns its five-minute adapter cache upstream and deliberately bypasses
+    // the shared thirty-minute/persisted catalog cache.
+    if provider == "omp" {
         if let Some(result) = dynamic_discovery_result(&provider, payload) {
             return result;
         }
-        return Err(err("no provider model catalog cache"));
-    };
-    let doc: Value = serde_json::from_str(&text).map_err(|e| err(e.to_string()))?;
-    let entries = doc.get("entries").and_then(|e| e.as_array());
-    let Some(entries) = entries else {
-        return Err(err("malformed provider model catalog cache"));
-    };
-    for entry in entries {
-        let key = entry.get("key").and_then(|k| k.as_str()).unwrap_or("");
-        let Ok(parts) = serde_json::from_str::<Vec<Value>>(key) else {
-            continue;
-        };
-        let k_provider = parts.first().and_then(|v| v.as_str()).unwrap_or("");
-        let k_instance = parts.get(1).and_then(|v| v.as_str()).unwrap_or("");
-        if k_provider != provider || k_instance != instance {
-            continue;
-        }
-        let models = entry
-            .get("result")
-            .and_then(|r| r.get("models"))
-            .cloned()
-            .unwrap_or(json!([]));
-        return Ok(json!({
-            "models": models,
-            "source": "cache",
-            "cached": true,
-        }));
+        return Err(err("OMP model discovery is unsupported"));
     }
-    if let Some(result) = dynamic_discovery_result(&provider, payload) {
-        return result;
-    }
-    Err(err(format!(
-        "no cached model catalog for {provider}/{instance}"
-    )))
+
+    let cache_key = provider_model_cache_key(payload, &resolved_instance);
+    let discovery_provider = provider.clone();
+    let discovery_payload = payload.clone();
+    let missing_error = format!("no cached model catalog for {provider}/{}", resolved_instance.instance_id);
+    crate::provider_model_cache::lookup_shared(
+        &cache_key,
+        Box::new(move || {
+            dynamic_discovery_result_uncached(&discovery_provider, &discovery_payload)
+                .unwrap_or_else(|| Err(err(missing_error.clone())))
+                .map_err(|error| error.0)
+        }),
+        refresh,
+    )
+    .map_err(err)
 }
 
 fn composer_capabilities(payload: &Value) -> Result<Value, WsErr> {
@@ -3626,6 +4054,70 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_model_cache_key_uses_upstream_field_order_and_instance_options() {
+        let claude = crate::provider_instances::ResolvedInstance {
+            instance_id: "claude-work".to_string(),
+            driver: "claudeAgent".to_string(),
+            enabled: true,
+            is_default: false,
+            config: json!({
+                "binaryPath": "claude-alt",
+                "homePath": "D:/claude-home",
+                "environment": [{"name":"CLAUDE_TOKEN","value":"secret"}]
+            }),
+            environment: vec![("CLAUDE_TOKEN".to_string(), "secret".to_string())],
+            has_environment: true,
+        };
+        let payload = json!({
+            "provider": "claudeAgent",
+            "instanceId": "claude-work",
+            "cwd": "D:/repo",
+            "binaryPath": "payload-ignored",
+            "apiEndpoint": "payload-endpoint-survives"
+        });
+        let key = provider_model_cache_key(&payload, &claude);
+        let fields: Vec<Value> = serde_json::from_str(&key).unwrap();
+        assert_eq!(fields.len(), 14, "Claude always carries the runtimeVersion slot");
+        assert_eq!(fields[0], json!("claudeAgent"));
+        assert_eq!(fields[1], json!("claude-work"));
+        assert_eq!(fields[2], json!("claude-alt"));
+        assert_eq!(fields[3], json!("D:/claude-home"));
+        assert_eq!(
+            fields[6],
+            json!("payload-endpoint-survives"),
+            "instance replacement only deletes the provider-specific key set"
+        );
+        assert_eq!(fields[12], json!("D:/repo"));
+        let environment_key: Vec<Vec<Value>> = serde_json::from_str(
+            fields[11].as_str().expect("environment key is serialized"),
+        )
+        .unwrap();
+        assert_eq!(environment_key[0][0], json!("CLAUDE_TOKEN"));
+        assert_eq!(environment_key[0][1], json!(hash_cache_component("secret")));
+
+        let opencode = crate::provider_instances::ResolvedInstance {
+            instance_id: "opencode".to_string(),
+            driver: "opencode".to_string(),
+            enabled: true,
+            is_default: true,
+            config: json!({
+                "serverUrl": "http://127.0.0.1:4096",
+                "serverPassword": "secret",
+                "experimentalWebSockets": true
+            }),
+            environment: Vec::new(),
+            has_environment: false,
+        };
+        let payload = json!({"provider":"opencode","instanceId":"opencode","cwd":"D:/repo"});
+        let fields: Vec<Value> = serde_json::from_str(&provider_model_cache_key(&payload, &opencode)).unwrap();
+        assert_eq!(fields.len(), 14, "OpenCode always carries the config fingerprint slot");
+        assert_eq!(fields[8], json!("http://127.0.0.1:4096"));
+        assert_eq!(fields[9], json!(hash_cache_component("secret")));
+        assert_eq!(fields[10], json!(true));
+        assert!(fields[13].is_string() || fields[13].is_null());
+    }
 
     #[test]
     fn claude_artifact_state_and_rows_match_upstream() {

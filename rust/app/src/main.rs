@@ -110,6 +110,7 @@ mod provider_attachments;
 mod provider_cache;
 mod provider_env;
 mod provider_instances;
+mod provider_model_cache;
 mod quota_failover;
 mod provider_resume;
 mod provider_usage;
