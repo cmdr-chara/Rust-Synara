@@ -46,6 +46,28 @@ pub(crate) fn disabled_providers_from_settings(settings: &serde_json::Value) -> 
     disabled
 }
 
+fn claude_binary_path_display(value: &str) -> String {
+    // Upstream's local settings drop the default command name so it does not
+    // look like a custom path; blank means "use claude from PATH".
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "claude" {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sync_claude_text_setting(
+    input: &mut rune::TextEdit,
+    committed: &mut String,
+    value: String,
+) {
+    *committed = value.clone();
+    if !input.focused && input.text != value {
+        *input = rune::TextEdit::new(value);
+    }
+}
+
 pub(crate) fn apply_server_provider_settings(
     settings: &serde_json::Value,
     handle: &AppHandle<ShellState>,
@@ -62,6 +84,17 @@ pub(crate) fn apply_server_provider_settings(
         .pointer("/providers/claudeAgent/enableArtifacts")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let claude_binary_path = claude_binary_path_display(
+        settings
+            .pointer("/providers/claudeAgent/binaryPath")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+    );
+    let claude_home_path = settings
+        .pointer("/providers/claudeAgent/homePath")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
@@ -71,6 +104,16 @@ pub(crate) fn apply_server_provider_settings(
         s.codex_selected_account_id = codex_selected_account_id;
         s.claude_confirm_cold_cache_resume = claude_confirm_cold_cache_resume;
         s.claude_enable_artifacts = claude_enable_artifacts;
+        sync_claude_text_setting(
+            &mut s.claude_binary_path_input,
+            &mut s.claude_binary_path_committed,
+            claude_binary_path,
+        );
+        sync_claude_text_setting(
+            &mut s.claude_home_path_input,
+            &mut s.claude_home_path_committed,
+            claude_home_path,
+        );
         if s.selected_thread.is_none() && !crate::apply_sticky_model_selection(s) {
             crate::apply_default_or_available_model_selection(s);
         }

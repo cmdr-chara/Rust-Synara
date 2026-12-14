@@ -373,38 +373,63 @@ fn non_empty_binary_path(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn claude_binary_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> String {
+fn custom_binary_override(value: Option<&str>) -> Option<String> {
+    non_empty_binary_path(value).filter(|path| path != "claude")
+}
+
+fn claude_binary_from_settings(
+    settings: &Value,
+    instance_id: Option<&str>,
+    explicit: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> String {
     if let Some(path) = non_empty_binary_path(explicit) {
         return path;
     }
-    for key in ["SYNARA_CLAUDE_CLI", "CLAUDE_BINARY_PATH"] {
-        if let Ok(path) = std::env::var(key) {
-            if let Some(path) = non_empty_binary_path(Some(&path)) {
-                return path;
-            }
-        }
+    let instance_binary = crate::provider_instances::resolve_instance(
+        settings,
+        instance_id,
+        Some("claudeAgent"),
+    )
+    .and_then(|instance| {
+        instance
+            .config
+            .get("binaryPath")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let provider_binary = settings
+        .pointer("/providers/claudeAgent/binaryPath")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    // Settings are the user's explicit launch choice. The CLI environment
+    // variables are development/test fallbacks, so they yield to a custom
+    // setting but still provide the default command used in harnesses.
+    if let Some(path) = custom_binary_override(instance_binary.as_deref()) {
+        return path;
     }
-    let settings = crate::server_settings::current();
-    if let Some(instance) =
-        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
-    {
-        if let Some(path) = non_empty_binary_path(
-            instance
-                .config
-                .get("binaryPath")
-                .and_then(Value::as_str),
-        ) {
+    if let Some(path) = custom_binary_override(provider_binary.as_deref()) {
+        return path;
+    }
+    for key in ["SYNARA_CLAUDE_CLI", "CLAUDE_BINARY_PATH"] {
+        if let Some(path) = env(key).and_then(|path| non_empty_binary_path(Some(&path))) {
             return path;
         }
     }
-    if let Some(path) = non_empty_binary_path(
-        settings
-            .pointer("/providers/claudeAgent/binaryPath")
-            .and_then(Value::as_str),
-    ) {
+    if let Some(path) = non_empty_binary_path(instance_binary.as_deref()) {
+        return path;
+    }
+    if let Some(path) = non_empty_binary_path(provider_binary.as_deref()) {
         return path;
     }
     "claude".to_string()
+}
+
+fn claude_binary_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> String {
+    let settings = crate::server_settings::current();
+    claude_binary_from_settings(&settings, instance_id, explicit, |key| {
+        std::env::var(key).ok()
+    })
 }
 
 pub(crate) fn claude_binary() -> String {
@@ -3332,6 +3357,35 @@ fn run_turn(
 
 #[cfg(test)]
 mod subagent_tests {
+    #[test]
+    fn custom_binary_settings_override_test_environment_fallback() {
+        let default_settings = serde_json::json!({
+            "providers": {"claudeAgent": {"binaryPath": "claude"}}
+        });
+        let env = |key: &str| (key == "SYNARA_CLAUDE_CLI").then(|| "C:/env-claude".to_string());
+        assert_eq!(
+            super::claude_binary_from_settings(&default_settings, None, None, env),
+            "C:/env-claude"
+        );
+
+        let custom_settings = serde_json::json!({
+            "providers": {"claudeAgent": {"binaryPath": "C:/configured-claude"}}
+        });
+        assert_eq!(
+            super::claude_binary_from_settings(&custom_settings, None, None, env),
+            "C:/configured-claude"
+        );
+        assert_eq!(
+            super::claude_binary_from_settings(
+                &custom_settings,
+                None,
+                Some("C:/turn-claude"),
+                env,
+            ),
+            "C:/turn-claude"
+        );
+    }
+
     #[test]
     fn launch_key_includes_the_effective_home_identity() {
         let settings = serde_json::Value::Null;

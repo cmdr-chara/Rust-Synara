@@ -33,6 +33,8 @@ pub enum ShellCommand {
     SetProviderEnabled(String, bool),
     SetClaudeConfirmColdCacheResume(bool),
     SetClaudeEnableArtifacts(bool),
+    SetClaudeBinaryPath(String, String),
+    SetClaudeHomePath(String, String),
     ResetProviderEnablement(Vec<String>, Vec<String>),
     UpdateCustomModels(Vec<(String, Vec<String>, Vec<String>)>),
     RefreshProviders,
@@ -1359,6 +1361,40 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         Ok(_) => {}
                         Err(error) => handle.update(move |s, _tx| {
                             s.claude_enable_artifacts = !enabled;
+                            push_error_toast(s, "Claude setting update failed", &error);
+                        }),
+                    }
+                }
+                ShellCommand::SetClaudeBinaryPath(value, rollback) => {
+                    match client.call_result(
+                        "server.updateSettings",
+                        json!({"providers": {"claudeAgent": {"binaryPath": value.clone()}}}),
+                    ) {
+                        Ok(_) => {}
+                        Err(error) => handle.update(move |s, _tx| {
+                            s.claude_binary_path_committed = rollback.clone();
+                            if !s.claude_binary_path_input.focused
+                                || s.claude_binary_path_input.text == value
+                            {
+                                s.claude_binary_path_input = rune::TextEdit::new(rollback.clone());
+                            }
+                            push_error_toast(s, "Claude setting update failed", &error);
+                        }),
+                    }
+                }
+                ShellCommand::SetClaudeHomePath(value, rollback) => {
+                    match client.call_result(
+                        "server.updateSettings",
+                        json!({"providers": {"claudeAgent": {"homePath": value.clone()}}}),
+                    ) {
+                        Ok(_) => {}
+                        Err(error) => handle.update(move |s, _tx| {
+                            s.claude_home_path_committed = rollback.clone();
+                            if !s.claude_home_path_input.focused
+                                || s.claude_home_path_input.text == value
+                            {
+                                s.claude_home_path_input = rune::TextEdit::new(rollback.clone());
+                            }
                             push_error_toast(s, "Claude setting update failed", &error);
                         }),
                     }

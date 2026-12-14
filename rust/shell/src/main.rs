@@ -1508,6 +1508,14 @@ mod state {
         pub disabled_providers: Vec<String>,
         pub claude_confirm_cold_cache_resume: bool,
         pub claude_enable_artifacts: bool,
+        pub claude_binary_path_input: TextEdit,
+        pub claude_home_path_input: TextEdit,
+        pub claude_binary_path_committed: String,
+        pub claude_home_path_committed: String,
+        pub claude_binary_path_due_clock: f64,
+        pub claude_home_path_due_clock: f64,
+        pub claude_binary_path_was_focused: bool,
+        pub claude_home_path_was_focused: bool,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -2238,6 +2246,14 @@ mod state {
             disabled_providers: crate::load_disabled_providers(),
                 claude_confirm_cold_cache_resume: true,
                 claude_enable_artifacts: false,
+                claude_binary_path_input: TextEdit::new(""),
+                claude_home_path_input: TextEdit::new(""),
+                claude_binary_path_committed: String::new(),
+                claude_home_path_committed: String::new(),
+                claude_binary_path_due_clock: 0.0,
+                claude_home_path_due_clock: 0.0,
+                claude_binary_path_was_focused: false,
+                claude_home_path_was_focused: false,
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),
@@ -10614,6 +10630,8 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("providers", "Providers", "Providers", "coding agents codex claude cursor opencode devin", "Enable and manage coding agents."),
         settings_entry!("providers", "Providers", "Codex", "openai codex cli agent provider", "Configure Codex."),
         settings_entry!("providers", "Providers", "Claude", "anthropic claude code cli agent provider", "Configure Claude."),
+        settings_entry!("providers", "Providers", "Claude binary path", "claude binary path cli executable command", "Leave blank to use claude from your PATH."),
+        settings_entry!("providers", "Providers", "Claude HOME path", "claude home directory config account", "Optional HOME directory for this Claude account."),
         settings_entry!("providers", "Providers", "Artifacts and /slides", "claude artifacts design slides artifact commands", "Let Claude publish /slides artifacts and open /design in Synara Design."),
         settings_entry!("providers", "Providers", "Ask before resuming a long idle session", "claude cache cold resume summary 70 minutes 100k tokens", "Hold a message before resuming a large long-idle Claude session and offer a summary."),
         settings_entry!("providers", "Providers", "OpenCode", "opencode cli agent provider", "Configure OpenCode."),
@@ -12806,6 +12824,102 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeTextSetting {
+    BinaryPath,
+    HomePath,
+}
+
+fn claude_text_input(s: &ShellState, setting: ClaudeTextSetting) -> &TextEdit {
+    match setting {
+        ClaudeTextSetting::BinaryPath => &s.claude_binary_path_input,
+        ClaudeTextSetting::HomePath => &s.claude_home_path_input,
+    }
+}
+
+fn claude_text_input_mut(s: &mut ShellState, setting: ClaudeTextSetting) -> &mut TextEdit {
+    match setting {
+        ClaudeTextSetting::BinaryPath => &mut s.claude_binary_path_input,
+        ClaudeTextSetting::HomePath => &mut s.claude_home_path_input,
+    }
+}
+
+fn claude_text_committed(s: &ShellState, setting: ClaudeTextSetting) -> &str {
+    match setting {
+        ClaudeTextSetting::BinaryPath => &s.claude_binary_path_committed,
+        ClaudeTextSetting::HomePath => &s.claude_home_path_committed,
+    }
+}
+
+fn claude_text_due_clock_mut(s: &mut ShellState, setting: ClaudeTextSetting) -> &mut f64 {
+    match setting {
+        ClaudeTextSetting::BinaryPath => &mut s.claude_binary_path_due_clock,
+        ClaudeTextSetting::HomePath => &mut s.claude_home_path_due_clock,
+    }
+}
+
+fn claude_text_was_focused_mut(s: &mut ShellState, setting: ClaudeTextSetting) -> &mut bool {
+    match setting {
+        ClaudeTextSetting::BinaryPath => &mut s.claude_binary_path_was_focused,
+        ClaudeTextSetting::HomePath => &mut s.claude_home_path_was_focused,
+    }
+}
+
+fn schedule_claude_text_commit(s: &mut ShellState, setting: ClaudeTextSetting, tx: &mut rune::Tx) {
+    // upstream DebouncedSettingTextInput commits 200ms after the trailing
+    // keystroke, then immediately on blur/unmount.
+    *claude_text_due_clock_mut(s, setting) = tx.clock() + 0.2;
+    tx.wake_after(std::time::Duration::from_millis(200));
+}
+
+fn commit_claude_text_setting(s: &mut ShellState, setting: ClaudeTextSetting) -> bool {
+    let value = claude_text_input_mut(s, setting).text.clone();
+    let rollback = claude_text_committed(s, setting).to_string();
+    if value == rollback {
+        return false;
+    }
+    match setting {
+        ClaudeTextSetting::BinaryPath => {
+            s.claude_binary_path_committed = value.clone();
+            crate::commands::send(crate::commands::ShellCommand::SetClaudeBinaryPath(
+                value, rollback,
+            ));
+        }
+        ClaudeTextSetting::HomePath => {
+            s.claude_home_path_committed = value.clone();
+            crate::commands::send(crate::commands::ShellCommand::SetClaudeHomePath(
+                value, rollback,
+            ));
+        }
+    }
+    true
+}
+
+fn claude_settings_text_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = false;
+    for setting in [ClaudeTextSetting::BinaryPath, ClaudeTextSetting::HomePath] {
+        let focused = claude_text_input_mut(s, setting).focused;
+        let was_focused = *claude_text_was_focused_mut(s, setting);
+        let due = *claude_text_due_clock_mut(s, setting);
+        let unmounted = s.surface != "settings" || s.settings_section != "providers";
+        let blur_flush = was_focused && !focused;
+        let unmount_flush = unmounted && due > 0.0;
+        let due_flush = due > 0.0 && due <= clock;
+        if due > clock && !unmounted {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
+        if blur_flush || unmount_flush || due_flush {
+            *claude_text_due_clock_mut(s, setting) = 0.0;
+            changed |= commit_claude_text_setting(s, setting);
+        }
+        if was_focused != focused {
+            *claude_text_was_focused_mut(s, setting) = focused;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn claude_provider_toggle_setting_row(
     key_prefix: &str,
     label: &str,
@@ -12875,6 +12989,85 @@ fn claude_artifacts_setting_row(s: &ShellState, k: &Kit) -> El {
         crate::commands::ShellCommand::SetClaudeEnableArtifacts,
         |s| s.claude_enable_artifacts,
         |s, value| s.claude_enable_artifacts = value,
+        k,
+    )
+}
+
+fn claude_text_setting_row(
+    setting: ClaudeTextSetting,
+    key_prefix: &str,
+    label: &str,
+    placeholder: &str,
+    description: &str,
+    s: &ShellState,
+    k: &Kit,
+) -> El {
+    let input_state = claude_text_input(s, setting);
+    let input = rune::text_input(input_state, type_::UI_SM)
+        .key(format!("{key_prefix}-input"))
+        .single_line()
+        .label(label.to_string())
+        .placeholder(placeholder.to_string(), k.c.text_faint)
+        .grow(1.0)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+        .on_edit(move |s: &mut ShellState| claude_text_input_mut(s, setting))
+        .on_input_change(move |s: &mut ShellState, tx: &mut rune::Tx| {
+            schedule_claude_text_commit(s, setting, tx);
+        });
+    col().key(setting_row_anchor_id(label))
+        .w_full()
+        .py(6.0)
+        .gap(4.0)
+        .child(
+            text(label.to_string())
+                .key(format!("{key_prefix}-label"))
+                .font(type_::LABEL)
+                .color(k.c.text_base),
+        )
+        .child(
+            el().key(format!("{key_prefix}-input-shell"))
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(
+                    1.0,
+                    if input_state.focused { k.c.border_focus } else { k.c.border_base },
+                )
+                .child(input),
+        )
+        .child(
+            text(description.to_string())
+                .w(480.0)
+                .wrap()
+                .font(type_::MONO_CAPTION)
+                .color(k.c.text_muted),
+        )
+        .into()
+}
+
+fn claude_binary_path_setting_row(s: &ShellState, k: &Kit) -> El {
+    claude_text_setting_row(
+        ClaudeTextSetting::BinaryPath,
+        "claude-binary-path",
+        "Claude binary path",
+        "Claude binary path",
+        "Leave blank to use claude from your PATH.",
+        s,
+        k,
+    )
+}
+
+fn claude_home_path_setting_row(s: &ShellState, k: &Kit) -> El {
+    claude_text_setting_row(
+        ClaudeTextSetting::HomePath,
+        "claude-home-path",
+        "Claude HOME path",
+        "Claude HOME",
+        "Optional HOME directory for this Claude account.",
+        s,
         k,
     )
 }
@@ -13618,6 +13811,8 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     k,
                     density_scale,
                     vec![
+                        claude_binary_path_setting_row(s, k),
+                        claude_home_path_setting_row(s, k),
                         claude_artifacts_setting_row(s, k),
                         claude_cache_resume_setting_row(s, k),
                     ],
@@ -19638,6 +19833,7 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= fast_badge_tooltip_poll(s, clock, tx);
     changed |= context_meter_tooltip_poll(s, clock, tx);
     changed |= model_chip_tooltip_poll(s, clock, tx);
+    changed |= claude_settings_text_poll(s, clock, tx);
     changed
 }
 
@@ -21180,6 +21376,21 @@ mod sidebar_palette_tests {
             .expect("artifact settings row");
         assert_eq!(row.group, "Settings");
         assert_eq!(row.meta, "Providers");
+    }
+
+    #[test]
+    fn claude_text_settings_commit_only_when_the_draft_changes() {
+        let mut s = palette_fixture();
+        assert!(!commit_claude_text_setting(&mut s, ClaudeTextSetting::BinaryPath));
+        s.claude_binary_path_input = rune::TextEdit::new("C:/tools/claude-alt.cmd");
+        assert!(commit_claude_text_setting(&mut s, ClaudeTextSetting::BinaryPath));
+        assert_eq!(s.claude_binary_path_committed, "C:/tools/claude-alt.cmd");
+        assert!(!commit_claude_text_setting(&mut s, ClaudeTextSetting::BinaryPath));
+
+        s.claude_home_path_input = rune::TextEdit::new("C:/claude-home");
+        assert!(commit_claude_text_setting(&mut s, ClaudeTextSetting::HomePath));
+        assert_eq!(s.claude_home_path_committed, "C:/claude-home");
+        assert!(!commit_claude_text_setting(&mut s, ClaudeTextSetting::HomePath));
     }
 
     #[test]
