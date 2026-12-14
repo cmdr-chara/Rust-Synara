@@ -36,6 +36,14 @@ struct ClaudeSessionDiscovery {
 
 type SharedClaudeSessionDiscovery = Arc<Mutex<ClaudeSessionDiscovery>>;
 
+#[derive(Clone, PartialEq, Eq)]
+struct ClaudeFlagState {
+    always_thinking_enabled: Option<bool>,
+    effort: Option<String>,
+    ultracode: bool,
+    fast_mode: bool,
+}
+
 struct RunningTurn {
     stdin: Arc<Mutex<ChildStdin>>,
     cancelled: Arc<AtomicBool>,
@@ -67,6 +75,7 @@ struct ParkedClaude {
     first_turn_spawn_mode_authoritative: bool,
     last_interaction_mode: Option<String>,
     discovery: SharedClaudeSessionDiscovery,
+    flag_state: ClaudeFlagState,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -1327,6 +1336,11 @@ fn selected_claude_settings(model_selection: &Value) -> Value {
     if effort == "ultracode" {
         settings.insert("ultracode".to_string(), json!(true));
     }
+    if let Some(effective_effort) = selected_claude_effort(model_selection) {
+        if effective_effort != "max" {
+            settings.insert("effortLevel".to_string(), json!(effective_effort));
+        }
+    }
     let window = model_selection
         .pointer("/options/autoCompactWindow")
         .and_then(Value::as_str)
@@ -1723,6 +1737,89 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
     }
 }
 
+fn selected_claude_flag_state(model_selection: &Value) -> ClaudeFlagState {
+    let raw_effort = model_selection
+        .pointer("/options/effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            model_selection
+                .pointer("/options/reasoningEffort")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    ClaudeFlagState {
+        always_thinking_enabled: model_selection
+            .pointer("/options/thinking")
+            .and_then(Value::as_bool),
+        effort: selected_claude_effort(model_selection),
+        ultracode: raw_effort == "ultracode",
+        fast_mode: model_selection
+            .pointer("/options/fastMode")
+            .and_then(Value::as_bool)
+            == Some(true),
+    }
+}
+
+fn spawn_fixed_claude_settings(settings: &Value) -> Value {
+    let mut fixed = serde_json::Map::new();
+    if let Some(object) = settings.as_object() {
+        for (key, value) in object {
+            if !matches!(
+                key.as_str(),
+                "alwaysThinkingEnabled" | "effortLevel" | "fastMode" | "ultracode"
+            ) {
+                fixed.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(fixed)
+}
+
+fn claude_flag_settings_updates(
+    current: &ClaudeFlagState,
+    requested: &ClaudeFlagState,
+) -> (Option<Value>, Option<Value>) {
+    let thinking = if current.always_thinking_enabled != requested.always_thinking_enabled {
+        Some(json!({
+            "alwaysThinkingEnabled": requested
+                .always_thinking_enabled
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        }))
+    } else {
+        None
+    };
+
+    let mut combined = serde_json::Map::new();
+    let effort_changed = current.effort != requested.effort
+        && current.effort.as_deref() != Some("max")
+        && requested.effort.as_deref() != Some("max");
+    if effort_changed {
+        combined.insert(
+            "effortLevel".to_string(),
+            requested
+                .effort
+                .as_deref()
+                .map(|effort| json!(effort))
+                .unwrap_or(Value::Null),
+        );
+    }
+    if current.ultracode != requested.ultracode {
+        combined.insert(
+            "ultracode".to_string(),
+            if requested.ultracode { json!(true) } else { Value::Null },
+        );
+    }
+    if current.fast_mode != requested.fast_mode {
+        combined.insert(
+            "fastMode".to_string(),
+            if requested.fast_mode { json!(true) } else { Value::Null },
+        );
+    }
+    let combined = (!combined.is_empty()).then(|| Value::Object(combined));
+    (thinking, combined)
+}
+
 fn claude_enable_artifacts_from_settings(settings: &Value) -> bool {
     settings
         .pointer("/providers/claudeAgent/enableArtifacts")
@@ -1799,7 +1896,9 @@ fn spawn_claude(
         args.push("--model".to_string());
         args.push(model.to_string());
     }
-    if let Some(effort) = effort {
+    // Only `max` is spawn-fixed. Lower efforts live in the mutable Settings
+    // layer (`effortLevel`) so a later selection can apply without a restart.
+    if let Some(effort) = effort.filter(|effort| *effort == "max") {
         args.push("--effort".to_string());
         args.push(effort.to_string());
     }
@@ -1944,6 +2043,21 @@ fn set_permission_mode(
         &format!("synara-permission-{}", uuid_v4()),
         json!({"subtype": "set_permission_mode", "mode": mode}),
         "setPermissionMode",
+    )
+    .map(|_| ())
+}
+
+fn apply_flag_settings(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    reader: &mut BufReader<ChildStdout>,
+    settings: Value,
+) -> Result<(), WsErr> {
+    control_request_response(
+        stdin,
+        reader,
+        &format!("synara-flag-settings-{}", uuid_v4()),
+        json!({"subtype": "apply_flag_settings", "settings": settings}),
+        "applyFlagSettings",
     )
     .map(|_| ())
 }
@@ -2264,6 +2378,8 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let account_plan = claude_account_plan(instance_id, None);
     let prewarm_enable_artifacts = server_claude_enable_artifacts();
     let prewarm_permission_mode = configured_permission_mode(&runtime_mode, None);
+    let prewarm_spawn_settings = spawn_fixed_claude_settings(&selected_settings);
+    let prewarm_spawn_effort = selected_effort.as_deref().filter(|effort| *effort == "max");
     let launch_key = claude_launch_key(
         &binary_path,
         account_plan.home_path.as_deref(),
@@ -2271,8 +2387,8 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &cwd,
         &runtime_mode,
         selected_model.as_deref(),
-        selected_effort.as_deref(),
-        &selected_settings,
+        prewarm_spawn_effort,
+        &prewarm_spawn_settings,
         instance_id,
         prewarm_enable_artifacts,
         None,
@@ -2318,6 +2434,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 first_turn_spawn_mode_authoritative: true,
                 last_interaction_mode: None,
                 discovery,
+                flag_state: selected_claude_flag_state(&model_selection),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -2542,6 +2659,8 @@ fn run_turn(
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, overrides.binary_path.as_deref());
     let account_plan = claude_account_plan(instance_id, overrides.home_path.as_deref());
+    let spawn_settings = spawn_fixed_claude_settings(&selected_settings);
+    let spawn_effort = selected_effort.as_deref().filter(|effort| *effort == "max");
     let launch_key = claude_launch_key(
         &binary_path,
         account_plan.home_path.as_deref(),
@@ -2549,8 +2668,8 @@ fn run_turn(
         &cwd,
         &turn_runtime_mode,
         selected_model.as_deref(),
-        selected_effort.as_deref(),
-        &selected_settings,
+        spawn_effort,
+        &spawn_settings,
         instance_id,
         enable_artifacts,
         requested_permission_mode,
@@ -2603,6 +2722,7 @@ fn run_turn(
         first_turn_spawn_mode_authoritative,
         process_last_interaction_mode,
         session_discovery,
+        mut current_flag_state,
     ) = if let Some(parked) = parked {
         (
             parked.child,
@@ -2616,6 +2736,7 @@ fn run_turn(
             parked.first_turn_spawn_mode_authoritative,
             parked.last_interaction_mode,
             parked.discovery,
+            parked.flag_state,
         )
     } else {
         let (child, stdin_raw, stdout) = spawn_claude(
@@ -2655,6 +2776,7 @@ fn run_turn(
             true,
             None,
             discovery,
+            selected_claude_flag_state(&model_selection),
         )
     };
 
@@ -2679,6 +2801,17 @@ fn run_turn(
             }
         }
     }
+
+    let requested_flag_state = selected_claude_flag_state(&model_selection);
+    let (thinking_update, combined_update) =
+        claude_flag_settings_updates(&current_flag_state, &requested_flag_state);
+    if let Some(update) = thinking_update {
+        apply_flag_settings(&stdin, &mut reader, update)?;
+    }
+    if let Some(update) = combined_update {
+        apply_flag_settings(&stdin, &mut reader, update)?;
+    }
+    current_flag_state = requested_flag_state;
 
     let prompt_text = if fresh && stored_session.is_none() {
         format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
@@ -3509,6 +3642,7 @@ fn run_turn(
                 first_turn_spawn_mode_authoritative: false,
                 last_interaction_mode: Some(effective_interaction_mode.clone()),
                 discovery: session_discovery.clone(),
+                flag_state: current_flag_state.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -4504,6 +4638,109 @@ for line in sys.stdin:
             std::env::remove_var("SYNARA_CLAUDE_CLI");
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_settings_put_nonmax_effort_in_flag_layer() {
+        let low = super::selected_claude_settings(&serde_json::json!({
+            "model": "claude-opus-4-8",
+            "options": {"effort": "low", "fastMode": true},
+        }));
+        assert_eq!(low["effortLevel"], serde_json::json!("low"));
+        assert_eq!(low["fastMode"], serde_json::json!(true));
+
+        let max = super::selected_claude_settings(&serde_json::json!({
+            "model": "claude-opus-4-8",
+            "options": {"effort": "max"},
+        }));
+        assert!(max.get("effortLevel").is_none());
+
+        let ultracode = super::selected_claude_settings(&serde_json::json!({
+            "model": "claude-opus-4-8",
+            "options": {"effort": "ultracode"},
+        }));
+        assert_eq!(ultracode["effortLevel"], serde_json::json!("xhigh"));
+        assert_eq!(ultracode["ultracode"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn spawn_fixed_settings_exclude_live_flag_layer() {
+        let settings = serde_json::json!({
+            "alwaysThinkingEnabled": true,
+            "effortLevel": "high",
+            "fastMode": true,
+            "ultracode": true,
+            "autoCompactWindow": 1000000,
+        });
+        assert_eq!(
+            super::spawn_fixed_claude_settings(&settings),
+            serde_json::json!({"autoCompactWindow": 1000000})
+        );
+    }
+
+    #[test]
+    fn flag_settings_updates_match_live_claude_semantics() {
+        let low = super::ClaudeFlagState {
+            always_thinking_enabled: None,
+            effort: Some("low".to_string()),
+            ultracode: false,
+            fast_mode: false,
+        };
+        let high_fast = super::ClaudeFlagState {
+            always_thinking_enabled: Some(true),
+            effort: Some("high".to_string()),
+            ultracode: false,
+            fast_mode: true,
+        };
+        let (thinking, combined) = super::claude_flag_settings_updates(&low, &high_fast);
+        assert_eq!(
+            thinking,
+            Some(serde_json::json!({"alwaysThinkingEnabled": true}))
+        );
+        assert_eq!(
+            combined,
+            Some(serde_json::json!({"effortLevel": "high", "fastMode": true}))
+        );
+
+        let (thinking, combined) = super::claude_flag_settings_updates(&high_fast, &low);
+        assert_eq!(
+            thinking,
+            Some(serde_json::json!({"alwaysThinkingEnabled": serde_json::Value::Null}))
+        );
+        assert_eq!(
+            combined,
+            Some(serde_json::json!({
+                "effortLevel": "low",
+                "fastMode": serde_json::Value::Null,
+            }))
+        );
+
+        let ultracode = super::ClaudeFlagState {
+            always_thinking_enabled: None,
+            effort: Some("xhigh".to_string()),
+            ultracode: true,
+            fast_mode: false,
+        };
+        let xhigh = super::ClaudeFlagState {
+            always_thinking_enabled: None,
+            effort: Some("xhigh".to_string()),
+            ultracode: false,
+            fast_mode: false,
+        };
+        let (_, combined) = super::claude_flag_settings_updates(&ultracode, &xhigh);
+        assert_eq!(
+            combined,
+            Some(serde_json::json!({"ultracode": serde_json::Value::Null}))
+        );
+
+        let max = super::ClaudeFlagState {
+            always_thinking_enabled: None,
+            effort: Some("max".to_string()),
+            ultracode: false,
+            fast_mode: false,
+        };
+        let (_, combined) = super::claude_flag_settings_updates(&max, &low);
+        assert_eq!(combined, None, "max transitions must restart, not live-apply");
     }
 
     #[test]
