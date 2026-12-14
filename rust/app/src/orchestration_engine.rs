@@ -7709,6 +7709,9 @@ fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string),
+        max_thinking_tokens: source
+            .and_then(|payload| payload.pointer("/providerOptions/claudeAgent/maxThinkingTokens"))
+            .and_then(Value::as_u64),
     }
 }
 
@@ -12412,7 +12415,7 @@ mod claude_cache_review_assessment_tests {
             },
             "runtimeMode": "approval-required",
             "interactionMode": "plan",
-            "providerOptions": {"claudeAgent": {"binaryPath": "claude-alt", "homePath": "~/claude-home", "permissionMode": "acceptEdits"}}
+            "providerOptions": {"claudeAgent": {"binaryPath": "claude-alt", "homePath": "~/claude-home", "permissionMode": "acceptEdits", "maxThinkingTokens": 4096}}
         });
         let overrides = claude_cache_turn_overrides(Some(&source));
         assert_eq!(
@@ -12436,12 +12439,13 @@ mod claude_cache_review_assessment_tests {
         assert_eq!(overrides.home_path.as_deref(), Some("~/claude-home"));
         assert_eq!(overrides.interaction_mode.as_deref(), Some("plan"));
         assert_eq!(overrides.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(overrides.max_thinking_tokens, Some(4096));
 
         let empty = claude_cache_turn_overrides(Some(&json!({
             "modelSelection": null,
             "runtimeMode": "",
             "interactionMode": "  ",
-            "providerOptions": {"claudeAgent": {"binaryPath": "  ", "homePath": "  ", "permissionMode": "  "}}
+            "providerOptions": {"claudeAgent": {"binaryPath": "  ", "homePath": "  ", "permissionMode": "  ", "maxThinkingTokens": -1}}
         })));
         assert!(empty.model_selection.is_none());
         assert!(empty.runtime_mode.is_none());
@@ -12449,6 +12453,7 @@ mod claude_cache_review_assessment_tests {
         assert!(empty.home_path.is_none());
         assert!(empty.interaction_mode.is_none());
         assert!(empty.permission_mode.is_none());
+        assert!(empty.max_thinking_tokens.is_none());
     }
 
     #[test]

@@ -478,6 +478,17 @@ fn permission_spawn_args(configured_permission_mode: Option<&str>) -> Vec<String
     args
 }
 
+fn max_thinking_spawn_args(max_thinking_tokens: Option<u64>) -> Vec<String> {
+    match max_thinking_tokens {
+        Some(0) => vec!["--thinking=disabled".to_string()],
+        Some(tokens) => vec![
+            "--max-thinking-tokens".to_string(),
+            tokens.to_string(),
+        ],
+        None => Vec::new(),
+    }
+}
+
 fn desired_permission_mode<'a>(
     interaction_mode: &str,
     base_permission_mode: Option<&'a str>,
@@ -673,6 +684,7 @@ pub struct ClaudeTurnOverrides {
     pub home_path: Option<String>,
     pub interaction_mode: Option<String>,
     pub permission_mode: Option<String>,
+    pub max_thinking_tokens: Option<u64>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -1529,6 +1541,7 @@ fn spawn_claude(
     binary_path: &str,
     account_plan: &ClaudeAccountPlan,
     permission_mode: Option<&str>,
+    max_thinking_tokens: Option<u64>,
     model: Option<&str>,
     effort: Option<&str>,
     settings: Option<&Value>,
@@ -1545,6 +1558,7 @@ fn spawn_claude(
         "stream-json".to_string(),
     ];
     args.extend(permission_spawn_args(permission_mode));
+    args.extend(max_thinking_spawn_args(max_thinking_tokens));
     if let Some(model) = model {
         args.push("--model".to_string());
         args.push(model.to_string());
@@ -1837,6 +1851,7 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
         None,
         None,
         None,
+        None,
     )?;
     let stdin = Arc::new(Mutex::new(stdin_raw));
     let mut reader = BufReader::new(stdout);
@@ -1962,6 +1977,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &binary_path,
         &account_plan,
         prewarm_permission_mode,
+        None,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         Some(&selected_settings),
@@ -2112,6 +2128,12 @@ fn payload_claude_permission_mode(payload: Option<&Value>) -> Option<&'static st
         .and_then(parse_permission_mode)
 }
 
+fn payload_claude_max_thinking_tokens(payload: Option<&Value>) -> Option<u64> {
+    payload
+        .and_then(|value| value.pointer("/providerOptions/claudeAgent/maxThinkingTokens"))
+        .and_then(Value::as_u64)
+}
+
 fn run_turn(
     thread_id: &str,
     message_id: &str,
@@ -2175,6 +2197,9 @@ fn run_turn(
     };
     let configured_turn_permission_mode =
         configured_permission_mode(&turn_runtime_mode, requested_permission_mode);
+    let max_thinking_tokens = overrides
+        .max_thinking_tokens
+        .or_else(|| payload_claude_max_thinking_tokens(turn_start_payload.as_ref()));
     let model_selection = overrides
         .model_selection
         .clone()
@@ -2266,6 +2291,7 @@ fn run_turn(
             &binary_path,
             &account_plan,
             configured_turn_permission_mode,
+            max_thinking_tokens,
             selected_model.as_deref(),
             selected_effort.as_deref(),
             Some(&selected_settings),
@@ -3396,6 +3422,46 @@ mod subagent_tests {
             ]
         );
         assert!(super::permission_spawn_args(None).is_empty());
+    }
+
+    #[test]
+    fn max_thinking_spawn_args_follow_the_sdk_budget_contract() {
+        assert_eq!(
+            super::max_thinking_spawn_args(Some(4096)),
+            vec![
+                "--max-thinking-tokens".to_string(),
+                "4096".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::max_thinking_spawn_args(Some(0)),
+            vec!["--thinking=disabled".to_string()]
+        );
+        assert!(super::max_thinking_spawn_args(None).is_empty());
+    }
+
+    #[test]
+    fn payload_max_thinking_tokens_requires_a_nonnegative_integer() {
+        let payload = serde_json::json!({
+            "providerOptions": {"claudeAgent": {"maxThinkingTokens": 2048}}
+        });
+        assert_eq!(
+            super::payload_claude_max_thinking_tokens(Some(&payload)),
+            Some(2048)
+        );
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("2048"),
+        ] {
+            let invalid = serde_json::json!({
+                "providerOptions": {"claudeAgent": {"maxThinkingTokens": value}}
+            });
+            assert_eq!(
+                super::payload_claude_max_thinking_tokens(Some(&invalid)),
+                None
+            );
+        }
     }
 
     #[test]
