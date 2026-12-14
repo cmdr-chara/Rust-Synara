@@ -2434,7 +2434,52 @@ type SharedDiscoverySlot = Arc<(Mutex<Option<Result<Value, String>>>, std::sync:
 
 static CLAUDE_DISCOVERY_IN_FLIGHT: LazyLock<Mutex<HashMap<String, SharedDiscoverySlot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static CLAUDE_DISCOVERY_SERIAL: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+struct ClaudeDiscoverySerialState {
+    next_ticket: u64,
+    serving: u64,
+}
+
+static CLAUDE_DISCOVERY_SERIAL: LazyLock<(Mutex<ClaudeDiscoverySerialState>, std::sync::Condvar)> =
+    LazyLock::new(|| {
+        (
+            Mutex::new(ClaudeDiscoverySerialState {
+                next_ticket: 0,
+                serving: 0,
+            }),
+            std::sync::Condvar::new(),
+        )
+    });
+
+/// FIFO equivalent of upstream `commandDiscoveryTail`. The permit releases
+/// the queue mutex while the process runs and always advances the tail on
+/// drop, including error paths.
+struct ClaudeDiscoverySerialPermit;
+
+impl Drop for ClaudeDiscoverySerialPermit {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*CLAUDE_DISCOVERY_SERIAL;
+        if let Ok(mut state) = lock.lock() {
+            state.serving = state.serving.wrapping_add(1);
+        }
+        condvar.notify_all();
+    }
+}
+
+fn acquire_claude_discovery_serial() -> Result<ClaudeDiscoverySerialPermit, WsErr> {
+    let (lock, condvar) = &*CLAUDE_DISCOVERY_SERIAL;
+    let mut state = lock
+        .lock()
+        .map_err(|_| err("claude discovery serial"))?;
+    let ticket = state.next_ticket;
+    state.next_ticket = state.next_ticket.wrapping_add(1);
+    while ticket != state.serving {
+        state = condvar
+            .wait(state)
+            .map_err(|_| err("claude discovery serial"))?;
+    }
+    drop(state);
+    Ok(ClaudeDiscoverySerialPermit)
+}
 
 /// Run one temporary discovery process at a time while callers for the same
 /// process identity join the in-flight result, upstream pendingCommandDiscoveries
@@ -2471,9 +2516,7 @@ fn shared_json_discovery_result(
     }
 
     let result = {
-        let _serial = CLAUDE_DISCOVERY_SERIAL
-            .lock()
-            .map_err(|_| err("claude discovery serial"))?;
+        let _serial = acquire_claude_discovery_serial()?;
         discover().map_err(|error| error.0)
     };
     {
@@ -4733,6 +4776,82 @@ mod subagent_tests {
         }
         assert_eq!(starts.load(Ordering::SeqCst), 2, "same key joins; distinct key runs once");
         assert_eq!(max_active.load(Ordering::SeqCst), 1, "temporary discovery processes serialize");
+    }
+
+    #[test]
+    fn cold_discovery_serial_tail_is_fifo() {
+        let suffix = super::uuid_v4();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let started = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let first = {
+            let order = order.clone();
+            let started = started.clone();
+            let key = format!("fifo-first-{suffix}");
+            std::thread::spawn(move || {
+                super::shared_json_discovery_result(&key, || {
+                    let (lock, condvar) = &*started;
+                    *lock.lock().expect("started lock") = true;
+                    condvar.notify_all();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    order.lock().expect("order lock").push("first".to_string());
+                    Ok(serde_json::json!({"ok": true}))
+                })
+                .expect("first discovery")
+            })
+        };
+        let (lock, condvar) = &*started;
+        let mut is_started = lock.lock().expect("started lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !*is_started {
+            let (next, timeout) = condvar
+                .wait_timeout(is_started, std::time::Duration::from_millis(10))
+                .expect("started wait");
+            is_started = next;
+            assert!(!timeout.timed_out() || std::time::Instant::now() < deadline, "first discovery starts");
+        }
+        drop(is_started);
+        let ticket_after_first = super::CLAUDE_DISCOVERY_SERIAL
+            .0
+            .lock()
+            .expect("serial lock")
+            .next_ticket;
+        let wait_ticket = |ticket: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let current = super::CLAUDE_DISCOVERY_SERIAL
+                    .0
+                    .lock()
+                    .expect("serial lock")
+                    .next_ticket;
+                if current >= ticket {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "discovery ticket is taken");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let run_distinct = |label: &'static str| {
+            let order = order.clone();
+            let key = format!("fifo-{label}-{suffix}");
+            std::thread::spawn(move || {
+                super::shared_json_discovery_result(&key, || {
+                    order.lock().expect("order lock").push(label.to_string());
+                    Ok(serde_json::json!({"ok": true}))
+                })
+                .expect("distinct discovery")
+            })
+        };
+        let second = run_distinct("second");
+        wait_ticket(ticket_after_first + 1);
+        let third = run_distinct("third");
+        wait_ticket(ticket_after_first + 2);
+        for thread in [first, second, third] {
+            thread.join().expect("discovery thread");
+        }
+        assert_eq!(
+            order.lock().expect("order lock").as_slice(),
+            ["first".to_string(), "second".to_string(), "third".to_string()]
+        );
     }
 
     #[test]
