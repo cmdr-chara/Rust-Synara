@@ -23306,6 +23306,7 @@ fn main() {
         }
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
+        let physical_key = tx.physical_key();
         let primary_chord = |key: char, shift: bool, alt: bool| {
             // Windows keeps Ctrl+Alt chords as text input because that pair is
             // also AltGr; `cmd` can therefore be false even though Ctrl is the
@@ -23317,7 +23318,10 @@ fn main() {
                     primary && text.len() == 1 && text.eq_ignore_ascii_case(&key.to_string())
                 }
                 _ => false,
-            };
+            } || (primary
+                && physical_key
+                    .and_then(crate::keybindings::shortcut_key_from_physical_key)
+                    .is_some_and(|pressed| pressed.eq_ignore_ascii_case(&key.to_string())));
             key_matches && ev.mods.shift == shift && ev.mods.alt == alt
         };
         let terminal_chord_blocked = s.terminal_input.focused || s.workspace_terminal_input.focused;
