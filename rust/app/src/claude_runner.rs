@@ -41,6 +41,8 @@ struct ParkedClaude {
     session_id: Option<String>,
     launch_key: String,
     fast_mode_signature: Option<String>,
+    cache_observation: Option<Value>,
+    cache_request_usage_totals: HashMap<String, f64>,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -886,39 +888,170 @@ fn normalize_claude_context_usage(usage: Option<&Value>, max_tokens: f64) -> Opt
     Some(Value::Object(payload))
 }
 
+fn rounded_token_count(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite() && *number >= 0.0)
+        .map(f64::round)
+}
+
+fn json_string_field<'a>(value: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+}
+
+fn observed_claude_cache_ttl(usage: &serde_json::Map<String, Value>) -> Option<f64> {
+    let creation = usage.get("cache_creation").and_then(Value::as_object)?;
+    // A short-lived tail does not expire a longer-lived prefix.
+    if rounded_token_count(creation.get("ephemeral_1h_input_tokens")).unwrap_or(0.0) > 0.0 {
+        return Some(3_600.0);
+    }
+    if rounded_token_count(creation.get("ephemeral_5m_input_tokens")).unwrap_or(0.0) > 0.0 {
+        return Some(300.0);
+    }
+    None
+}
+
 fn claude_cache_observation(
     model: Option<&str>,
     session_id: Option<&str>,
+    process_id: Option<&str>,
     assistant_message_id: Option<&str>,
     assistant_usage: Option<&Value>,
-) -> Value {
+    cache_reference_at: Option<&str>,
+    previous: Option<&Value>,
+) -> Option<Value> {
+    let usage = assistant_usage?.as_object()?;
+    let message_id = assistant_message_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let input_tokens = rounded_token_count(usage.get("input_tokens"));
+    let cache_read_input_tokens = rounded_token_count(usage.get("cache_read_input_tokens"));
+    let cache_creation_input_tokens = rounded_token_count(usage.get("cache_creation_input_tokens"));
+    let output_tokens = rounded_token_count(usage.get("output_tokens"));
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
+    let session_id = session_id.map(str::trim).filter(|value| !value.is_empty());
+    let previous_model = json_string_field(previous, "model");
+    let previous_session_id = json_string_field(previous, "nativeSessionId");
+    let same_identity = previous.is_some()
+        && previous_session_id == session_id
+        && previous_model == model;
+    let observed_ttl = observed_claude_cache_ttl(usage);
+    let previous_request = previous.filter(|previous| {
+        same_identity
+            && json_string_field(
+                previous.get("lastRequest"),
+                "messageId",
+            ) == Some(message_id)
+    });
+    let retained_lifetime = previous.filter(|previous| {
+        same_identity
+            && (previous_request.is_some()
+                || cache_read_input_tokens.unwrap_or(0.0) > 0.0
+                || observed_ttl.is_none())
+    });
+    let creation = usage.get("cache_creation").and_then(Value::as_object);
+    let mut lifetimes = Vec::new();
+    if let Some(ttl) = observed_ttl {
+        lifetimes.push(ttl);
+    }
+    if creation.is_some_and(|creation| {
+        rounded_token_count(creation.get("ephemeral_5m_input_tokens")).unwrap_or(0.0) > 0.0
+    }) {
+        lifetimes.push(300.0);
+    }
+    if let Some(ttl) = retained_lifetime
+        .and_then(|previous| previous.get("ttlSeconds"))
+        .and_then(Value::as_f64)
+        .filter(|ttl| ttl.is_finite() && *ttl > 0.0)
+    {
+        lifetimes.push(ttl);
+        if let Some(partial) = retained_lifetime
+            .and_then(|previous| previous.get("partialTtlSeconds"))
+            .and_then(Value::as_f64)
+            .filter(|ttl| ttl.is_finite() && *ttl > 0.0)
+        {
+            lifetimes.push(partial);
+        }
+    }
+    let ttl_seconds = lifetimes.iter().copied().reduce(f64::max);
+    let partial_ttl_seconds = lifetimes.iter().copied().reduce(f64::min).filter(|partial| {
+        ttl_seconds.is_some_and(|ttl| (*partial - ttl).abs() > f64::EPSILON)
+    });
+    let counts = [
+        input_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+        output_tokens,
+    ];
+    let context_tokens = if counts.iter().all(Option::is_some) {
+        Some(counts.iter().flatten().sum::<f64>())
+    } else {
+        None
+    };
+    let cached = cache_read_input_tokens.unwrap_or(0.0) + cache_creation_input_tokens.unwrap_or(0.0)
+        > 0.0;
+    let observed_at = iso_now_ms();
+    let cache_reference_at = if let Some(previous) = previous_request {
+        json_string_field(Some(previous), "cacheReferenceAt")
+            .or_else(|| json_string_field(Some(previous), "observedAt"))
+            .unwrap_or(observed_at.as_str())
+            .to_string()
+    } else {
+        cache_reference_at
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(observed_at.as_str())
+            .to_string()
+    };
+
     let mut cache = serde_json::Map::new();
-    if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
+    if let Some(session_id) = session_id {
         cache.insert("nativeSessionId".to_string(), json!(session_id));
     }
-    if let Some(model) = model.filter(|value| !value.trim().is_empty()) {
+    if let Some(model) = model {
         cache.insert("model".to_string(), json!(model));
     }
-    cache.insert("observedAt".to_string(), json!(iso_now_ms()));
-    cache.insert("state".to_string(), json!("unknown"));
-    cache.insert("source".to_string(), json!("request-usage"));
-    if let Some(message_id) = assistant_message_id.filter(|value| !value.trim().is_empty()) {
-        let mut last_request = serde_json::Map::new();
-        last_request.insert("messageId".to_string(), json!(message_id));
-        if let Some(usage) = assistant_usage.and_then(Value::as_object) {
-            for (raw_key, key) in [
-                ("input_tokens", "inputTokens"),
-                ("cache_read_input_tokens", "cacheReadInputTokens"),
-                ("cache_creation_input_tokens", "cacheCreationInputTokens"),
-            ] {
-                if let Some(value) = nonnegative_json_number_option(usage.get(raw_key)) {
-                    last_request.insert(key.to_string(), json_token_number(value));
-                }
-            }
-        }
-        cache.insert("lastRequest".to_string(), Value::Object(last_request));
+    if let Some(process_id) = process_id.map(str::trim).filter(|value| !value.is_empty()) {
+        cache.insert("processId".to_string(), json!(process_id));
     }
-    Value::Object(cache)
+    cache.insert("observedAt".to_string(), json!(observed_at.clone()));
+    cache.insert("lastResponseAt".to_string(), json!(observed_at));
+    cache.insert("cacheReferenceAt".to_string(), json!(cache_reference_at));
+    if let Some(context_tokens) = context_tokens {
+        cache.insert("contextTokens".to_string(), json_token_number(context_tokens));
+    }
+    if cached {
+        if let Some(ttl_seconds) = ttl_seconds {
+            cache.insert("ttlSeconds".to_string(), json_token_number(ttl_seconds));
+        }
+        if let Some(partial_ttl_seconds) = partial_ttl_seconds {
+            cache.insert(
+                "partialTtlSeconds".to_string(),
+                json_token_number(partial_ttl_seconds),
+            );
+        }
+    }
+    cache.insert(
+        "state".to_string(),
+        json!(if cached { "likely-warm" } else { "unknown" }),
+    );
+    cache.insert("source".to_string(), json!("request-usage"));
+
+    let mut last_request = serde_json::Map::new();
+    last_request.insert("messageId".to_string(), json!(message_id));
+    for (value, key) in [
+        (input_tokens, "inputTokens"),
+        (cache_read_input_tokens, "cacheReadInputTokens"),
+        (cache_creation_input_tokens, "cacheCreationInputTokens"),
+    ] {
+        if let Some(value) = value {
+            last_request.insert(key.to_string(), json_token_number(value));
+        }
+    }
+    cache.insert("lastRequest".to_string(), Value::Object(last_request));
+    Some(Value::Object(cache))
 }
 
 fn append_context_window_usage_activity(
@@ -928,10 +1061,7 @@ fn append_context_window_usage_activity(
     result: &Value,
     selected_settings: &Value,
     selected_model: Option<&str>,
-    session_id: Option<&str>,
-    assistant_model: Option<&str>,
-    assistant_message_id: Option<&str>,
-    assistant_usage: Option<&Value>,
+    claude_cache: Option<&Value>,
 ) {
     let usage = result.get("usage").filter(|value| value.is_object());
     let Some(mut payload) = normalize_claude_context_usage(
@@ -948,15 +1078,12 @@ fn append_context_window_usage_activity(
         return;
     };
     object.insert("provider".to_string(), json!("claudeAgent"));
-    object.insert(
-        "claudeCache".to_string(),
-        claude_cache_observation(
-            assistant_model.or(selected_model),
-            session_id,
-            assistant_message_id,
-            assistant_usage,
-        ),
-    );
+    // `compactsAutomatically` is deliberately absent until Rune implements the
+    // Claude `getContextUsage` control request; per-request usage cannot prove
+    // whether auto-compaction is enabled.
+    if let Some(claude_cache) = claude_cache {
+        object.insert("claudeCache".to_string(), claude_cache.clone());
+    }
     let _ = append_activity(
         conn,
         thread_id,
@@ -1424,6 +1551,8 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                         session_id: stored_session,
                         launch_key,
                         fast_mode_signature: None,
+                        cache_observation: None,
+                        cache_request_usage_totals: HashMap::new(),
                     },
                 );
                 crate::parked_lru::register(thread_id, "claude");
@@ -1600,12 +1729,21 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .unwrap_or_default();
         crate::claude_monitor::iso_from_ms(now.as_millis() as i64)
     };
-    let (mut child, stdin, mut reader, mut session_id) = if let Some(parked) = parked {
+    let (
+        mut child,
+        stdin,
+        mut reader,
+        mut session_id,
+        initial_cache_observation,
+        initial_cache_request_usage_totals,
+    ) = if let Some(parked) = parked {
         (
             parked.child,
             parked.stdin,
             parked.reader,
             parked.session_id.or_else(|| stored_session.clone()),
+            parked.cache_observation,
+            parked.cache_request_usage_totals,
         )
     } else {
         let (child, stdin_raw, stdout) = spawn_claude(
@@ -1621,7 +1759,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         let stdin = Arc::new(Mutex::new(stdin_raw));
         let mut reader = BufReader::new(stdout);
         initialize_cli(&stdin, &mut reader)?;
-        (child, stdin, reader, stored_session.clone())
+        (
+            child,
+            stdin,
+            reader,
+            stored_session.clone(),
+            None,
+            HashMap::new(),
+        )
     };
 
     let prompt_text = if fresh && stored_session.is_none() {
@@ -1655,6 +1800,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut latest_assistant_model: Option<String> = None;
     let mut latest_assistant_message_id: Option<String> = None;
     let mut latest_assistant_usage: Option<Value> = None;
+    let cache_process_id = child.id().to_string();
+    let mut cache_request_started_at: Option<(String, String)> = None;
+    let mut cache_request_usage_totals = initial_cache_request_usage_totals;
+    let mut cache_observation = initial_cache_observation;
     let mut streamed_text_in_msg = false;
     let result = (|| -> Result<String, WsErr> {
         loop {
@@ -1672,6 +1821,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     .unwrap_or("");
                 if ev_type == "message_start" {
                     streamed_text_in_msg = false;
+                    if let Some(message_id) = v
+                        .pointer("/event/message/id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|message_id| !message_id.is_empty())
+                    {
+                        cache_request_started_at =
+                            Some((message_id.to_string(), iso_now_ms()));
+                    }
                 } else if ev_type == "content_block_delta"
                     && v.pointer("/event/delta/type").and_then(Value::as_str) == Some("text_delta")
                 {
@@ -1864,6 +2022,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         if let Some(message_id) = v
                             .pointer("/message/id")
                             .and_then(Value::as_str)
+                            .or_else(|| v.get("request_id").and_then(Value::as_str))
+                            .or_else(|| v.get("uuid").and_then(Value::as_str))
                             .filter(|message_id| !message_id.trim().is_empty())
                         {
                             latest_assistant_message_id = Some(message_id.trim().to_string());
@@ -1873,28 +2033,67 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                             .filter(|usage| usage.is_object())
                         {
                             latest_assistant_usage = Some(usage.clone());
-                            if let Some(mut payload) = normalize_claude_context_usage(
+                            let normalized_usage = normalize_claude_context_usage(
                                 Some(usage),
                                 effective_claude_context_budget(
                                     None,
                                     &selected_settings,
                                     selected_model.as_deref(),
                                 ),
-                            ) {
+                            );
+                            let request_total = normalized_usage.as_ref().and_then(|payload| {
+                                payload
+                                    .get("totalProcessedTokens")
+                                    .or_else(|| payload.get("usedTokens"))
+                                    .and_then(Value::as_f64)
+                            });
+                            let added_tokens = latest_assistant_message_id
+                                .as_deref()
+                                .zip(request_total)
+                                .map(|(message_id, total)| {
+                                    let previous = cache_request_usage_totals
+                                        .get(message_id)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    if total > previous {
+                                        cache_request_usage_totals
+                                            .insert(message_id.to_string(), total);
+                                        total - previous
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                                .unwrap_or(0.0);
+                            if added_tokens > 0.0 {
+                                let cache_reference_at = cache_request_started_at
+                                    .as_ref()
+                                    .and_then(|(started_message_id, at)| {
+                                        (Some(started_message_id.as_str())
+                                            == latest_assistant_message_id.as_deref())
+                                        .then_some(at.as_str())
+                                    });
+                                let previous_cache = cache_observation.clone();
+                                if let Some(observation) = claude_cache_observation(
+                                    latest_assistant_model
+                                        .as_deref()
+                                        .or(selected_model.as_deref()),
+                                    session_id.as_deref(),
+                                    Some(cache_process_id.as_str()),
+                                    latest_assistant_message_id.as_deref(),
+                                    Some(usage),
+                                    cache_reference_at,
+                                    previous_cache.as_ref(),
+                                ) {
+                                    cache_observation = Some(observation);
+                                }
+                            }
+                            if let Some(mut payload) = normalized_usage {
                                 if let Some(object) = payload.as_object_mut() {
                                     object.insert("provider".to_string(), json!("claudeAgent"));
                                     object.insert("tokenAccountingVersion".to_string(), json!(1));
-                                    object.insert(
-                                        "claudeCache".to_string(),
-                                        claude_cache_observation(
-                                            latest_assistant_model
-                                                .as_deref()
-                                                .or(selected_model.as_deref()),
-                                            session_id.as_deref(),
-                                            latest_assistant_message_id.as_deref(),
-                                            Some(usage),
-                                        ),
-                                    );
+                                    if let Some(cache) = cache_observation.as_ref() {
+                                        object.insert("claudeCache".to_string(), cache.clone());
+                                    }
                                 }
                                 let _ = append_activity(
                                     &conn,
@@ -2194,10 +2393,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         &v,
                         &selected_settings,
                         selected_model.as_deref(),
-                        session_id.as_deref(),
-                        latest_assistant_model.as_deref(),
-                        latest_assistant_message_id.as_deref(),
-                        latest_assistant_usage.as_ref(),
+                        cache_observation.as_ref(),
                     );
                     // Results carry the fast mode state that actually served the
                     // request. Claude can refuse a requested speed, so publish
@@ -2270,6 +2466,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         session_id: session_id.clone(),
                         launch_key,
                         fast_mode_signature: last_fast_mode_signature.clone(),
+                        cache_observation: cache_observation.clone(),
+                        cache_request_usage_totals: cache_request_usage_totals.clone(),
                     },
                 );
                 crate::parked_lru::register(thread_id, "claude");
@@ -2541,6 +2739,139 @@ mod subagent_tests {
             super::context_window_configured_payload(&serde_json::json!({})),
             serde_json::json!({"cleared":true}),
         );
+    }
+
+    #[test]
+    fn claude_cache_observation_derives_request_lifetime_and_context() {
+        let usage = serde_json::json!({
+            "input_tokens": 1000,
+            "cache_read_input_tokens": 3000,
+            "cache_creation_input_tokens": 2000,
+            "output_tokens": 1000,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 500,
+                "ephemeral_1h_input_tokens": 1500
+            }
+        });
+        let observation = super::claude_cache_observation(
+            Some("claude-opus-5"),
+            Some("claude-root-1"),
+            Some("process-1"),
+            Some("msg_1"),
+            Some(&usage),
+            Some("2026-12-14T06:00:00.000Z"),
+            None,
+        )
+        .expect("cache observation");
+        assert_eq!(observation["nativeSessionId"], serde_json::json!("claude-root-1"));
+        assert_eq!(observation["processId"], serde_json::json!("process-1"));
+        assert_eq!(observation["state"], serde_json::json!("likely-warm"));
+        assert_eq!(observation["source"], serde_json::json!("request-usage"));
+        assert_eq!(observation["contextTokens"], serde_json::json!(7000));
+        assert_eq!(observation["ttlSeconds"], serde_json::json!(3600));
+        assert_eq!(observation["partialTtlSeconds"], serde_json::json!(300));
+        assert_eq!(
+            observation["cacheReferenceAt"],
+            serde_json::json!("2026-12-14T06:00:00.000Z")
+        );
+        assert_eq!(observation["lastResponseAt"], observation["observedAt"]);
+        assert_eq!(observation["lastRequest"]["messageId"], serde_json::json!("msg_1"));
+        assert_eq!(observation["lastRequest"]["inputTokens"], serde_json::json!(1000));
+        assert_eq!(
+            observation["lastRequest"]["cacheReadInputTokens"],
+            serde_json::json!(3000)
+        );
+        assert_eq!(
+            observation["lastRequest"]["cacheCreationInputTokens"],
+            serde_json::json!(2000)
+        );
+    }
+
+    #[test]
+    fn claude_cache_observation_retains_lifetime_only_for_same_request_identity() {
+        let first_usage = serde_json::json!({
+            "input_tokens": 1000,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 500,
+            "output_tokens": 100,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 100,
+                "ephemeral_1h_input_tokens": 400
+            }
+        });
+        let first = super::claude_cache_observation(
+            Some("claude-opus-5"),
+            Some("claude-root-1"),
+            Some("process-1"),
+            Some("msg_1"),
+            Some(&first_usage),
+            Some("2026-12-14T06:00:00.000Z"),
+            None,
+        )
+        .expect("first observation");
+        let repeated_usage = serde_json::json!({
+            "input_tokens": 1000,
+            "cache_read_input_tokens": 600,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 200
+        });
+        let repeated = super::claude_cache_observation(
+            Some("claude-opus-5"),
+            Some("claude-root-1"),
+            Some("process-1"),
+            Some("msg_1"),
+            Some(&repeated_usage),
+            None,
+            Some(&first),
+        )
+        .expect("repeated observation");
+        assert_eq!(
+            repeated["cacheReferenceAt"],
+            serde_json::json!("2026-12-14T06:00:00.000Z")
+        );
+        assert_eq!(repeated["ttlSeconds"], serde_json::json!(3600));
+        assert_eq!(repeated["partialTtlSeconds"], serde_json::json!(300));
+
+        let model_changed = super::claude_cache_observation(
+            Some("claude-sonnet-5"),
+            Some("claude-root-1"),
+            Some("process-1"),
+            Some("msg_1"),
+            Some(&repeated_usage),
+            None,
+            Some(&first),
+        )
+        .expect("model-changed observation");
+        assert!(model_changed.get("ttlSeconds").is_none());
+        assert!(model_changed.get("partialTtlSeconds").is_none());
+        assert_ne!(
+            model_changed["cacheReferenceAt"],
+            serde_json::json!("2026-12-14T06:00:00.000Z")
+        );
+    }
+
+    #[test]
+    fn claude_cache_observation_without_cached_tokens_is_unknown() {
+        let usage = serde_json::json!({
+            "input_tokens": 1000,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 100,
+            "cache_creation": {"ephemeral_5m_input_tokens": 100}
+        });
+        let observation = super::claude_cache_observation(
+            Some("claude-opus-5"),
+            Some("claude-root-1"),
+            Some("process-1"),
+            Some("msg_1"),
+            Some(&usage),
+            None,
+            None,
+        )
+        .expect("cache observation");
+        assert_eq!(observation["state"], serde_json::json!("unknown"));
+        assert!(observation.get("ttlSeconds").is_none());
+        assert_eq!(observation["contextTokens"], serde_json::json!(1100));
     }
 
     /// End-to-end verification of claude subagent mirroring: a fake `claude`
