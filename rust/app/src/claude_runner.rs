@@ -44,6 +44,9 @@ struct ParkedClaude {
     fast_mode_signature: Option<String>,
     cache_observation: Option<Value>,
     cache_request_usage_totals: HashMap<String, f64>,
+    spawn_permission_mode: String,
+    first_turn_spawn_mode_authoritative: bool,
+    last_interaction_mode: Option<String>,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -426,6 +429,42 @@ fn expanded_claude_home_path(value: Option<&str>) -> Option<String> {
         .map(|path| crate::claude_environment::expand_account_home_path(path, &user_home_dir()))
 }
 
+fn base_permission_mode(runtime_mode: &str) -> Option<&'static str> {
+    match runtime_mode {
+        "auto" => Some("auto"),
+        "full-access" => Some("bypassPermissions"),
+        "approval-required" => Some("default"),
+        _ => None,
+    }
+}
+
+fn spawn_permission_mode(runtime_mode: &str) -> String {
+    base_permission_mode(runtime_mode)
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn desired_permission_mode(
+    interaction_mode: &str,
+    base_permission_mode: Option<&'static str>,
+    last_interaction_mode: Option<&str>,
+) -> Option<&'static str> {
+    if interaction_mode == "plan" {
+        return Some("plan");
+    }
+    if base_permission_mode.is_some() || last_interaction_mode == Some("plan") {
+        return Some(base_permission_mode.unwrap_or("default"));
+    }
+    None
+}
+
+fn is_claude_compaction_command(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed == "/compact"
+        || trimmed
+            .strip_prefix("/compact")
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+}
 
 fn canonical_environment_key(key: &str) -> String {
     if cfg!(windows) {
@@ -598,6 +637,7 @@ pub struct ClaudeTurnOverrides {
     pub runtime_mode: Option<String>,
     pub binary_path: Option<String>,
     pub home_path: Option<String>,
+    pub interaction_mode: Option<String>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -1471,9 +1511,16 @@ fn spawn_claude(
     ];
     if runtime_mode == "full-access" {
         args.push("--dangerously-skip-permissions".to_string());
-    } else if runtime_mode == "auto" {
+    } else if runtime_mode == "auto" || runtime_mode == "approval-required" {
         args.push("--permission-mode".to_string());
-        args.push("auto".to_string());
+        args.push(
+            if runtime_mode == "auto" {
+                "auto"
+            } else {
+                "default"
+            }
+            .to_string(),
+        );
     }
     if let Some(model) = model {
         args.push("--model".to_string());
@@ -1562,25 +1609,27 @@ fn read_json_line(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>, 
     }
 }
 
-fn initialize_cli_response(
+fn control_request_response(
     stdin: &Arc<Mutex<ChildStdin>>,
     reader: &mut BufReader<ChildStdout>,
+    request_id: &str,
+    request: Value,
+    operation: &str,
 ) -> Result<Value, WsErr> {
     write_line(
         stdin,
         &json!({
-            "request_id": "synara-initialize",
+            "request_id": request_id,
             "type": "control_request",
-            "request": {"subtype": "initialize"},
+            "request": request,
         }),
     )?;
     loop {
         let Some(v) = read_json_line(reader)? else {
-            return Err(err("claude exited during initialize"));
+            return Err(err(format!("claude exited during {operation}")));
         };
         if v.get("type").and_then(Value::as_str) == Some("control_response")
-            && v.pointer("/response/request_id").and_then(Value::as_str)
-                == Some("synara-initialize")
+            && v.pointer("/response/request_id").and_then(Value::as_str) == Some(request_id)
         {
             if v.pointer("/response/subtype").and_then(Value::as_str) == Some("success") {
                 return Ok(v
@@ -1591,10 +1640,38 @@ fn initialize_cli_response(
             let msg = v
                 .pointer("/response/error")
                 .and_then(Value::as_str)
-                .unwrap_or("claude initialize failed");
+                .unwrap_or("claude control request failed");
             return Err(err(msg));
         }
     }
+}
+
+fn initialize_cli_response(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    reader: &mut BufReader<ChildStdout>,
+) -> Result<Value, WsErr> {
+    control_request_response(
+        stdin,
+        reader,
+        "synara-initialize",
+        json!({"subtype": "initialize"}),
+        "initialize",
+    )
+}
+
+fn set_permission_mode(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    reader: &mut BufReader<ChildStdout>,
+    mode: &str,
+) -> Result<(), WsErr> {
+    control_request_response(
+        stdin,
+        reader,
+        &format!("synara-permission-{}", uuid_v4()),
+        json!({"subtype": "set_permission_mode", "mode": mode}),
+        "setPermissionMode",
+    )
+    .map(|_| ())
 }
 
 fn initialize_cli(
@@ -1881,6 +1958,9 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 fast_mode_signature: None,
                 cache_observation: None,
                 cache_request_usage_totals: HashMap::new(),
+                spawn_permission_mode: spawn_permission_mode(&runtime_mode),
+                first_turn_spawn_mode_authoritative: true,
+                last_interaction_mode: None,
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -2024,6 +2104,17 @@ fn run_turn(
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
+    let stored_interaction_mode: String = conn
+        .query_row(
+            "SELECT interaction_mode FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "default".to_string());
+    let requested_interaction_mode = overrides
+        .interaction_mode
+        .clone()
+        .unwrap_or(stored_interaction_mode);
     let model_selection = overrides
         .model_selection
         .clone()
@@ -2092,6 +2183,9 @@ fn run_turn(
         mut session_id,
         initial_cache_observation,
         initial_cache_request_usage_totals,
+        process_spawn_permission_mode,
+        first_turn_spawn_mode_authoritative,
+        process_last_interaction_mode,
     ) = if let Some(parked) = parked {
         (
             parked.child,
@@ -2100,6 +2194,9 @@ fn run_turn(
             parked.session_id.or_else(|| stored_session.clone()),
             parked.cache_observation,
             parked.cache_request_usage_totals,
+            parked.spawn_permission_mode,
+            parked.first_turn_spawn_mode_authoritative,
+            parked.last_interaction_mode,
         )
     } else {
         let (child, stdin_raw, stdout) = spawn_claude(
@@ -2124,8 +2221,34 @@ fn run_turn(
             stored_session.clone(),
             None,
             HashMap::new(),
+            spawn_permission_mode(&turn_runtime_mode),
+            true,
+            None,
         )
     };
+
+    let is_compaction = is_claude_compaction_command(text);
+    let effective_interaction_mode = if is_compaction {
+        process_last_interaction_mode
+            .clone()
+            .unwrap_or_else(|| "default".to_string())
+    } else {
+        requested_interaction_mode.clone()
+    };
+    if !is_compaction {
+        let base_mode = base_permission_mode(&turn_runtime_mode);
+        if let Some(mode) = desired_permission_mode(
+            &effective_interaction_mode,
+            base_mode,
+            process_last_interaction_mode.as_deref(),
+        ) {
+            let can_skip_redundant_spawn_mode_request =
+                first_turn_spawn_mode_authoritative && mode == process_spawn_permission_mode;
+            if !can_skip_redundant_spawn_mode_request {
+                set_permission_mode(&stdin, &mut reader, mode)?;
+            }
+        }
+    }
 
     let prompt_text = if fresh && stored_session.is_none() {
         format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
@@ -2933,6 +3056,9 @@ fn run_turn(
                 fast_mode_signature: last_fast_mode_signature.clone(),
                 cache_observation: cache_observation.clone(),
                 cache_request_usage_totals: cache_request_usage_totals.clone(),
+                spawn_permission_mode: process_spawn_permission_mode.clone(),
+                first_turn_spawn_mode_authoritative: false,
+                last_interaction_mode: Some(effective_interaction_mode.clone()),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -3145,6 +3271,34 @@ mod subagent_tests {
         let first = super::environment_fingerprint(&[("A".to_string(), "1".to_string())]);
         let second = super::environment_fingerprint(&[("A".to_string(), "2".to_string())]);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn permission_mode_tracks_plan_and_runtime_base() {
+        assert_eq!(
+            super::desired_permission_mode("plan", Some("bypassPermissions"), None),
+            Some("plan")
+        );
+        assert_eq!(
+            super::desired_permission_mode("default", Some("bypassPermissions"), Some("plan")),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            super::desired_permission_mode("default", Some("default"), None),
+            Some("default")
+        );
+        assert_eq!(super::desired_permission_mode("default", None, None), None);
+        assert_eq!(
+            super::desired_permission_mode("default", None, Some("plan")),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn compaction_command_detection_matches_native_slash_command() {
+        assert!(super::is_claude_compaction_command("/compact"));
+        assert!(super::is_claude_compaction_command("  /compact concise"));
+        assert!(!super::is_claude_compaction_command("/compaction"));
     }
 
     #[test]
