@@ -1900,6 +1900,51 @@ fn list_agents(payload: &Value) -> Result<Value, WsErr> {
     Ok(json!({"agents": [], "source": "unsupported", "cached": false}))
 }
 
+fn claude_artifacts_enabled() -> bool {
+    crate::server_settings::current()
+        .pointer("/providers/claudeAgent/enableArtifacts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn claude_artifacts_state(enable_artifacts: bool, commands: &[Value]) -> &'static str {
+    if !enable_artifacts {
+        return "disabled";
+    }
+    // `/slides` registers only while Claude's Artifact tool is live. Cold
+    // discovery has no tool list, so the command is the availability probe,
+    // upstream `resolveClaudeArtifactsState`.
+    if commands
+        .iter()
+        .any(|command| command.get("name").and_then(Value::as_str) == Some("slides"))
+    {
+        "available"
+    } else {
+        "unavailable"
+    }
+}
+
+fn claude_commands_with_artifact_rows(commands: &[Value], artifacts: &str) -> Vec<Value> {
+    let mut out = commands.to_vec();
+    // Claude hides these commands while the Artifact tool is off. Keep rows
+    // for them so the composer can explain the state instead of losing the
+    // feature silently, upstream `mapSupportedCommands`.
+    if artifacts != "available" {
+        for (name, description) in [
+            ("design", "Make a new Design artifact from a brief"),
+            ("slides", "Make a new Slides deck artifact from a brief"),
+        ] {
+            if !out
+                .iter()
+                .any(|command| command.get("name").and_then(Value::as_str) == Some(name))
+            {
+                out.push(json!({"name": name, "description": description}));
+            }
+        }
+    }
+    out
+}
+
 fn list_commands(payload: &Value) -> Result<Value, WsErr> {
     let provider = payload
         .get("provider")
@@ -1930,10 +1975,20 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
     }
     if provider == "claudeAgent" {
         let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-        let catalog = crate::claude_runner::discover_catalog(cwd)?;
+        let enable_artifacts = claude_artifacts_enabled();
+        let catalog = crate::claude_runner::discover_catalog_with_artifacts(
+            cwd,
+            Some(enable_artifacts),
+        )?;
+        let discovered = catalog
+            .get("commands")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let artifacts = claude_artifacts_state(enable_artifacts, &discovered);
         return Ok(json!({
-            "commands": catalog.get("commands").cloned().unwrap_or(json!([])),
-            "artifacts": "unavailable",
+            "commands": claude_commands_with_artifact_rows(&discovered, artifacts),
+            "artifacts": artifacts,
             "source": "sdk",
             "cached": false,
         }));
@@ -3501,6 +3556,39 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_artifact_state_and_rows_match_upstream() {
+        let compact = vec![json!({"name": "compact"})];
+        assert_eq!(claude_artifacts_state(false, &compact), "disabled");
+        assert_eq!(claude_artifacts_state(true, &compact), "unavailable");
+        let with_slides = vec![json!({"name": "slides"})];
+        assert_eq!(claude_artifacts_state(true, &with_slides), "available");
+
+        let rows = claude_commands_with_artifact_rows(&compact, "disabled");
+        assert_eq!(
+            rows.iter()
+                .filter_map(|row| row.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            vec!["compact", "design", "slides"]
+        );
+        assert_eq!(
+            rows[1].get("description").and_then(Value::as_str),
+            Some("Make a new Design artifact from a brief")
+        );
+        let available = claude_commands_with_artifact_rows(&with_slides, "available");
+        assert_eq!(available.len(), 1);
+
+        let partial =
+            claude_commands_with_artifact_rows(&[json!({"name": "design"})], "unavailable");
+        assert_eq!(
+            partial
+                .iter()
+                .filter_map(|row| row.get("name").and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            vec!["design", "slides"]
+        );
+    }
 
     #[test]
     fn devin_doctor_impact_maps_failures() {

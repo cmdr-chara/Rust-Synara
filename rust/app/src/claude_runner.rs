@@ -1836,6 +1836,13 @@ fn claude_catalog_from_initialize(init: &Value) -> Value {
 /// stream-json process. The process exits before any user prompt and only the
 /// official binary reads its configured credentials.
 pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
+    discover_catalog_with_artifacts(cwd, None)
+}
+
+pub fn discover_catalog_with_artifacts(
+    cwd: &str,
+    enable_artifacts: Option<bool>,
+) -> Result<Value, WsErr> {
     let cwd = if !cwd.trim().is_empty() && std::path::Path::new(cwd).is_dir() {
         cwd.to_string()
     } else {
@@ -1849,7 +1856,7 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
         &account_plan,
         configured_permission_mode("approval-required", None),
         None,
-        None,
+        enable_artifacts,
         None,
         None,
         None,
