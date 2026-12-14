@@ -5336,6 +5336,46 @@ fn context_window_cache_observation_is_parsed_and_reassessed() {
 }
 
 #[test]
+fn cumulative_cost_matches_upstream_turn_completed_derivation() {
+    let activity = |payload: serde_json::Value| json!({"kind":"turn.completed","payload":payload});
+    let deltas = vec![
+        activity(json!({"totalCostUsd":0.01})),
+        json!({"kind":"context-window.updated","payload":{"totalCostUsd":99}}),
+        activity(json!({"totalCostUsd":0.02})),
+    ];
+    assert_eq!(crate::context_window::cumulative_cost_usd(&deltas), Some(0.03));
+    let mixed = vec![
+        activity(json!({"totalCostUsd":0.1})),
+        activity(json!({"cumulativeCostUsd":0.5})),
+        activity(json!({"totalCostUsd":0.2})),
+    ];
+    assert_eq!(crate::context_window::cumulative_cost_usd(&mixed), Some(0.8));
+    assert_eq!(
+        crate::context_window::cumulative_cost_usd(&[activity(json!({"totalCostUsd":"0.2"}))]),
+        None,
+    );
+}
+
+#[test]
+fn cost_formatting_matches_upstream_precision_ladder() {
+    assert_eq!(crate::context_window::format_cost_usd(0.00001), "$0.000010");
+    assert_eq!(crate::context_window::format_cost_usd(0.0002), "$0.00020");
+    assert_eq!(crate::context_window::format_cost_usd(0.002), "$0.0020");
+    assert_eq!(crate::context_window::format_cost_usd(0.02), "$0.020");
+    assert_eq!(crate::context_window::format_cost_usd(0.2), "$0.20");
+}
+
+#[test]
+fn context_meter_tooltip_includes_session_cost_when_reported() {
+    let mut state = composer_footer_test_state();
+    state.cumulative_cost_usd = Some(0.01234);
+    state.context_meter_tooltip_open = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("context-meter-session-cost").is_some());
+}
+
+#[test]
 fn context_meter_tooltip_includes_cache_rows_when_observed() {
     let mut state = composer_footer_test_state();
     let cache = crate::context_window::ClaudeCacheObservation {

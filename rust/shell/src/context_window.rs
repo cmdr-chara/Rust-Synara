@@ -386,6 +386,33 @@ fn applied_value(activities: &[Value]) -> Option<String> {
     }
 }
 
+/// Upstream `deriveCumulativeCostUsd`: provider-reported running totals win,
+/// while providers that only report per-turn deltas are summed.
+pub(crate) fn cumulative_cost_usd(activities: &[Value]) -> Option<f64> {
+    let mut turn_delta_total = 0.0;
+    let mut latest_cumulative = None;
+    let mut found_turn_delta = false;
+    for activity in activities {
+        if activity.get("kind").and_then(Value::as_str) != Some("turn.completed") {
+            continue;
+        }
+        let payload = activity.get("payload");
+        if let Some(cumulative) = finite_number(payload.and_then(|payload| payload.get("cumulativeCostUsd"))) {
+            latest_cumulative = Some(cumulative);
+            continue;
+        }
+        let Some(cost) = finite_number(payload.and_then(|payload| payload.get("totalCostUsd"))) else {
+            continue;
+        };
+        turn_delta_total += cost;
+        found_turn_delta = true;
+    }
+    if let Some(latest_cumulative) = latest_cumulative {
+        return Some(latest_cumulative + turn_delta_total);
+    }
+    found_turn_delta.then_some(turn_delta_total)
+}
+
 pub(crate) fn runtime_from_activities(activities: &[Value]) -> ContextWindowRuntime {
     let (usage, latest_cache_model, claude_cache) = latest_snapshot(activities);
     let latest_max_tokens = usage.as_ref().and_then(|usage| usage.max_tokens);
@@ -497,6 +524,22 @@ pub(crate) fn format_cache_tokens(value: Option<f64>) -> String {
     value
         .map(|value| format!("{} tokens", format_tokens(Some(value))))
         .unwrap_or_else(|| "Unavailable".to_string())
+}
+
+pub(crate) fn format_cost_usd(value: f64) -> String {
+    if value < 0.0001 {
+        return format!("${value:.6}");
+    }
+    if value < 0.001 {
+        return format!("${value:.5}");
+    }
+    if value < 0.01 {
+        return format!("${value:.4}");
+    }
+    if value < 0.1 {
+        return format!("${value:.3}");
+    }
+    format!("${value:.2}")
 }
 
 pub(crate) fn format_tokens(value: Option<f64>) -> String {

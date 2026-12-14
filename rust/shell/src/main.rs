@@ -1693,6 +1693,7 @@ mod state {
         pub fast_mode_notice_thread_id: String,
         pub context_window_runtime: Option<crate::context_window::ContextWindowRuntime>,
         pub context_window_runtime_thread_id: String,
+        pub cumulative_cost_usd: Option<f64>,
         pub expanded_turns: std::collections::HashSet<String>,
     pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
@@ -2405,6 +2406,7 @@ mod state {
                 fast_mode_notice_thread_id: String::new(),
                 context_window_runtime: None,
                 context_window_runtime_thread_id: String::new(),
+                cumulative_cost_usd: None,
             expanded_turns: std::collections::HashSet::new(),
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
@@ -2596,6 +2598,11 @@ mod state {
             .and_then(|t| t.get("activities"))
             .and_then(Value::as_array)
             .map(|activities| crate::context_window::runtime_from_activities(activities));
+        s.cumulative_cost_usd = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+            .and_then(|activities| crate::context_window::cumulative_cost_usd(activities));
         let mut rows: Vec<(String, MessageRow)> = messages
             .iter()
             .filter_map(|m| {

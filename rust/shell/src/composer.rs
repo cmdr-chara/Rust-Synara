@@ -165,6 +165,15 @@ pub(crate) fn composer_context_window_usage(
     composer_context_window_runtime(s)?.usage.as_ref()
 }
 
+pub(crate) fn composer_cumulative_cost_usd(s: &ShellState) -> Option<f64> {
+    if !s.selected_thread.as_deref().is_some_and(|thread_id| {
+        thread_id == s.context_window_runtime_thread_id
+    }) {
+        return None;
+    }
+    s.cumulative_cost_usd
+}
+
 pub(crate) fn composer_selected_context_window_value(s: &ShellState) -> Option<String> {
     let (provider, _, slug, descriptor) = crate::selected_model_runtime_context(s)?;
     if provider != "claudeAgent" {
@@ -1892,6 +1901,8 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
     let selected_value = composer_selected_context_window_value(s);
     let status = crate::context_window::selection_status(runtime, selected_value.as_deref());
     let show_claude_cache = composer_show_claude_cache(s);
+    let cost_label = composer_cumulative_cost_usd(s)
+        .map(|cost| format!("Session cost: {}", crate::context_window::format_cost_usd(cost)));
     let cache_details_visible = show_claude_cache
         || runtime.and_then(|runtime| runtime.claude_cache.as_ref()).is_some();
     let width = if cache_details_visible {
@@ -1920,6 +1931,9 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         }
         if usage.compacts_automatically {
             longest = longest.max("Automatically compacts its context when needed.".chars().count());
+        }
+        if let Some(cost_label) = cost_label.as_ref() {
+            longest = longest.max(cost_label.chars().count());
         }
         (longest as f32 * 6.1 + 24.0).clamp(132.0, 320.0)
     };
@@ -1998,6 +2012,15 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
             text("Automatically compacts its context when needed.")
                 .font(type_::BODY)
                 .color(t.muted_foreground),
+        );
+    }
+    if let Some(cost_label) = cost_label.as_ref() {
+        lines = lines.child(
+            el().key("context-meter-session-cost").child(
+                text(cost_label.clone())
+                    .font(type_::BODY)
+                    .color(t.muted_foreground),
+            ),
         );
     }
 
