@@ -118,6 +118,14 @@ pub fn shared_client() -> Option<Arc<Client>> {
     client_cell().lock().ok()?.clone()
 }
 
+static SIDEBAR_PALETTE_QUERY_SIGNAL: OnceLock<Sender<()>> = OnceLock::new();
+
+pub(crate) fn signal_sidebar_palette_query_changed() {
+    if let Some(tx) = SIDEBAR_PALETTE_QUERY_SIGNAL.get() {
+        let _ = tx.send(());
+    }
+}
+
 pub fn send(cmd: ShellCommand) {
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.send(cmd);
@@ -834,13 +842,28 @@ fn fetch_recap(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 }
 
 fn start_sidebar_palette_search_watcher(handle: AppHandle<ShellState>) {
+    let (signal_tx, signal_rx) = channel::<()>();
+    let _ = SIDEBAR_PALETTE_QUERY_SIGNAL.set(signal_tx);
     std::thread::spawn(move || {
         let mut in_flight_or_completed_query = String::new();
         let mut browse_in_flight_or_completed_query = String::new();
         loop {
-            std::thread::sleep(Duration::from_millis(180));
+            // Input edits and programmatic browse navigation signal this worker.
+            // Block while the palette is quiet instead of waking the UI thread on a
+            // fixed polling cadence, then coalesce keystrokes into one trailing-edge
+            // lookup after the debounce window.
+            if signal_rx.recv().is_err() {
+                break;
+            }
+            loop {
+                match signal_rx.recv_timeout(Duration::from_millis(180)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
             let (tx, rx) = channel();
-            handle.update(move |s, _tx| {
+            handle.update_if(move |s, _tx| {
                 let cwd = s
                     .selected_thread
                     .as_ref()
@@ -863,6 +886,7 @@ fn start_sidebar_palette_search_watcher(handle: AppHandle<ShellState>) {
                     s.sidebar_palette_browse_query.clone(),
                     cwd,
                 ));
+                false
             });
             let Ok((open, query, server_query, browse_server_query, browse_cwd)) = rx.recv() else {
                 continue;

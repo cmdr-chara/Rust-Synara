@@ -16204,6 +16204,7 @@ fn activate_sidebar_palette_target_inner(
             if let Some(parent) = sidebar_palette_browse_parent(&s.sidebar_palette_input.text) {
                 s.sidebar_palette_input = rune::TextEdit::new(&parent);
                 s.sidebar_palette_selected = 0;
+                crate::commands::signal_sidebar_palette_query_changed();
             }
             return;
         }
@@ -16214,6 +16215,7 @@ fn activate_sidebar_palette_target_inner(
                 sidebar_palette_normalize_project_path(&path)
             ));
             s.sidebar_palette_selected = 0;
+            crate::commands::signal_sidebar_palette_query_changed();
             return;
         }
         _ => {}
@@ -16564,9 +16566,10 @@ fn sidebar_palette_overlay(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> E
         .color(k.c.text_base)
         .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
         .autofocus()
-        .on_edit(|s: &mut ShellState| {
+        .on_edit(|s: &mut ShellState| &mut s.sidebar_palette_input)
+        .on_input_change(|s: &mut ShellState, _tx| {
             s.sidebar_palette_selected = 0;
-            &mut s.sidebar_palette_input
+            crate::commands::signal_sidebar_palette_query_changed();
         });
     let add_button: El = if browsing {
         let has_highlighted_folder = rows
