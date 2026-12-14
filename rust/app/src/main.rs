@@ -348,6 +348,12 @@ async fn main() {
             eprintln!("startup recovery: cancelled {cancelled_secret_requests} orphaned secret request(s)");
         }
         let orphans = orchestration_engine::recover_orphaned_turns();
+        let recovered_cache_reviews = orchestration_engine::recover_claude_cache_reviews();
+        if recovered_cache_reviews > 0 {
+            eprintln!(
+                "startup recovery: recovered {recovered_cache_reviews} Claude cache review(s)"
+            );
+        }
         if !orphans.is_empty() {
             let crash_resumed = orchestration_engine::resume_orphaned_turns(&orphans);
             eprintln!(
