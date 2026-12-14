@@ -7889,6 +7889,15 @@ fn release_claude_cache_compacted_message(
         let _ = clear_claude_cache_review(thread_id, review_id, created_at);
         return true;
     }
+    if claude_cache_saved_send_unavailable(&conn, thread_id, review) {
+        let _ = fail_claude_cache_review(
+            thread_id,
+            review,
+            "The saved message is unavailable or Claude is busy. Nothing was sent.",
+            created_at,
+        );
+        return true;
+    }
     match start_held_claude_message(thread_id, &message_id) {
         Ok(()) => {
             spawn_claude_cache_send_watchdog(thread_id.to_string(), review.clone(), message_id);
@@ -8040,6 +8049,48 @@ fn claude_cache_live_turn(conn: &Connection, thread_id: &str) -> bool {
     )
     .unwrap_or(0)
         > 0
+}
+
+fn claude_cache_live_turn_blocking_saved_send(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> bool {
+    if crate::claude_runner::has_running_turn(thread_id) {
+        return true;
+    }
+    // A null-turn row for the saved message is Rust's durable send intent, not
+    // foreign provider work. It must not make startup recovery reject the
+    // only send it is trying to continue.
+    conn.query_row(
+        "SELECT COUNT(*) FROM projection_turns
+         WHERE thread_id = ?1 AND state IN ('pending', 'running')
+           AND NOT (turn_id IS NULL AND pending_message_id = ?2)",
+        params![thread_id, message_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+fn claude_cache_saved_send_unavailable(conn: &Connection, thread_id: &str, review: &Value) -> bool {
+    let message_id = review
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !claude_cache_source_event_valid(conn, thread_id, review)
+        || claude_cache_live_turn_blocking_saved_send(conn, thread_id, message_id)
+}
+
+fn claude_cache_thread_unavailable(conn: &Connection, thread_id: &str) -> bool {
+    let archived: bool = conn
+        .query_row(
+            "SELECT archived_at IS NOT NULL FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    archived || sidechat_expired(conn, thread_id)
 }
 
 fn claude_cache_compaction_busy(conn: &Connection, thread_id: &str) -> bool {
@@ -8340,6 +8391,15 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
             ("updated_at", json!(created_at)),
         ],
     )?;
+    if !compacted && claude_cache_thread_unavailable(&conn, &thread_id) {
+        let _ = fail_claude_cache_review(
+            &thread_id,
+            &original_review,
+            "This task is unavailable. The saved message was not sent.",
+            &created_at,
+        );
+        return Ok(json!({ "sequence": seq }));
+    }
     if !compacted {
         let review_id = original_review
             .get("reviewId")
@@ -8351,28 +8411,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
                 clear_claude_cache_review(&thread_id, &review_id, &created_at)?;
             }
             "continue" => {
-                let message_id = original_review
-                    .get("messageId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                match start_held_claude_message(&thread_id, &message_id) {
-                    Ok(()) => {
-                        spawn_claude_cache_send_watchdog(
-                            thread_id.clone(),
-                            original_review.clone(),
-                            message_id,
-                        );
-                    }
-                    Err(_) => {
-                        let _ = fail_claude_cache_review(
-                            &thread_id,
-                            &original_review,
-                            "The saved message is unavailable or Claude is busy. Nothing was sent.",
-                            &created_at,
-                        );
-                    }
-                }
+                let _ = retry_claude_cache_send(&thread_id, &original_review, &created_at);
             }
             "compact" => {
                 begin_claude_cache_compaction(&thread_id, &original_review, seq, &created_at)?;
@@ -8412,6 +8451,15 @@ fn retry_claude_cache_send(
         Some((Some(_), _))
     ) {
         let _ = clear_claude_cache_review(thread_id, review_id, created_at);
+        return true;
+    }
+    if claude_cache_saved_send_unavailable(&conn, thread_id, review) {
+        let _ = fail_claude_cache_review(
+            thread_id,
+            review,
+            "The saved message is unavailable or Claude is busy. Nothing was sent.",
+            created_at,
+        );
         return true;
     }
     match start_held_claude_message(thread_id, &message_id) {
@@ -8503,7 +8551,7 @@ pub fn recover_claude_cache_reviews() -> usize {
             continue;
         }
         let now = crate::todo::iso_now_ms();
-        if archived_at.is_some() || deleted_at.is_some() {
+        if archived_at.is_some() || deleted_at.is_some() || sidechat_expired(&conn, &thread_id) {
             if fail_claude_cache_review(
                 &thread_id,
                 &review,
@@ -12242,6 +12290,41 @@ mod claude_cache_review_assessment_tests {
         )
         .unwrap();
         assert!(claude_cache_compaction_busy(&conn, "t"));
+    }
+
+    #[test]
+    fn cache_continue_busy_ignores_the_saved_send_intent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+               thread_id TEXT, turn_id TEXT, pending_message_id TEXT, state TEXT
+             );
+             CREATE TABLE projection_threads (
+               thread_id TEXT, archived_at TEXT, sidechat_expired_at TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns VALUES ('t',NULL,'m','pending')",
+            [],
+        )
+        .unwrap();
+        assert!(!claude_cache_live_turn_blocking_saved_send(&conn, "t", "m"));
+        conn.execute(
+            "INSERT INTO projection_turns VALUES ('t','foreign-turn',NULL,'running')",
+            [],
+        )
+        .unwrap();
+        assert!(claude_cache_live_turn_blocking_saved_send(&conn, "t", "m"));
+        conn.execute("INSERT INTO projection_threads VALUES ('t',NULL,NULL)", [])
+            .unwrap();
+        assert!(!claude_cache_thread_unavailable(&conn, "t"));
+        conn.execute(
+            "UPDATE projection_threads SET archived_at = '2026-01-01T00:00:00.000Z' WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        assert!(claude_cache_thread_unavailable(&conn, "t"));
     }
 
     #[test]
