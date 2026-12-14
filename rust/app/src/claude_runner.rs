@@ -76,6 +76,7 @@ struct ParkedClaude {
     last_interaction_mode: Option<String>,
     discovery: SharedClaudeSessionDiscovery,
     flag_state: ClaudeFlagState,
+    api_model: Option<String>,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -1576,6 +1577,26 @@ fn observed_claude_cache_ttl(usage: &serde_json::Map<String, Value>) -> Option<f
     None
 }
 
+/// Model changes invalidate an otherwise fresh cache prefix, upstream
+/// `claudeCacheForModel`: retain the evidence but downgrade it to a local
+/// likely-expired estimate and drop the now-stale price estimate.
+fn claude_cache_for_model(observation: Option<Value>, model: Option<&str>) -> Option<Value> {
+    let mut observation = observation?;
+    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
+        return Some(observation);
+    };
+    let observed_model = observation.get("model").and_then(Value::as_str);
+    if observed_model.is_none() || observed_model == Some(model) {
+        return Some(observation);
+    }
+    if let Some(object) = observation.as_object_mut() {
+        object.remove("estimatedCacheWriteUsd");
+        object.insert("state".to_string(), json!("likely-expired"));
+        object.insert("source".to_string(), json!("local-estimate"));
+    }
+    Some(observation)
+}
+
 fn claude_cache_observation(
     model: Option<&str>,
     session_id: Option<&str>,
@@ -1899,7 +1920,6 @@ fn claude_launch_key(
     environment_fingerprint: &str,
     cwd: &str,
     runtime_mode: &str,
-    selected_model: Option<&str>,
     selected_effort: Option<&str>,
     selected_settings: &Value,
     instance_id: Option<&str>,
@@ -1908,13 +1928,12 @@ fn claude_launch_key(
     max_thinking_tokens: Option<u64>,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         binary_path,
         home_path.unwrap_or(""),
         environment_fingerprint,
         cwd,
         runtime_mode,
-        selected_model.unwrap_or(""),
         selected_effort.unwrap_or(""),
         selected_settings,
         instance_id.unwrap_or(""),
@@ -2101,6 +2120,21 @@ fn set_permission_mode(
         &format!("synara-permission-{}", uuid_v4()),
         json!({"subtype": "set_permission_mode", "mode": mode}),
         "setPermissionMode",
+    )
+    .map(|_| ())
+}
+
+fn set_model(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    reader: &mut BufReader<ChildStdout>,
+    model: &str,
+) -> Result<(), WsErr> {
+    control_request_response(
+        stdin,
+        reader,
+        &format!("synara-model-{}", uuid_v4()),
+        json!({"subtype": "set_model", "model": model}),
+        "setModel",
     )
     .map(|_| ())
 }
@@ -2444,7 +2478,6 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &account_plan.environment_fingerprint,
         &cwd,
         &runtime_mode,
-        selected_model.as_deref(),
         prewarm_spawn_effort,
         &prewarm_spawn_settings,
         instance_id,
@@ -2493,6 +2526,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 last_interaction_mode: None,
                 discovery,
                 flag_state: selected_claude_flag_state(&model_selection),
+                api_model: selected_model.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -2753,7 +2787,6 @@ fn run_turn(
         &account_plan.environment_fingerprint,
         &cwd,
         &turn_runtime_mode,
-        selected_model.as_deref(),
         spawn_effort,
         &spawn_settings,
         instance_id,
@@ -2809,6 +2842,7 @@ fn run_turn(
         process_last_interaction_mode,
         session_discovery,
         mut current_flag_state,
+        mut current_api_model,
     ) = if let Some(parked) = parked {
         (
             parked.child,
@@ -2823,6 +2857,7 @@ fn run_turn(
             parked.last_interaction_mode,
             parked.discovery,
             parked.flag_state,
+            parked.api_model,
         )
     } else {
         let (child, stdin_raw, stdout) = spawn_claude(
@@ -2863,10 +2898,24 @@ fn run_turn(
             None,
             discovery,
             selected_claude_flag_state(&model_selection),
+            selected_model.clone(),
         )
     };
 
     let is_compaction = is_claude_compaction_command(text);
+    // Model selection is not spawn-fixed upstream: an established streaming
+    // session switches through the SDK control channel and keeps its native
+    // context. Compaction deliberately leaves the established model untouched.
+    let mut api_model_changed = false;
+    if !is_compaction {
+        if let Some(model) = selected_model.as_deref() {
+            if current_api_model.as_deref() != Some(model) {
+                set_model(&stdin, &mut reader, model)?;
+                current_api_model = Some(model.to_string());
+                api_model_changed = true;
+            }
+        }
+    }
     let effective_interaction_mode = if is_compaction {
         process_last_interaction_mode
             .clone()
@@ -2934,7 +2983,11 @@ fn run_turn(
     let cache_process_id = child.id().to_string();
     let mut cache_request_started_at: Option<(String, String)> = None;
     let mut cache_request_usage_totals = initial_cache_request_usage_totals;
-    let mut cache_observation = initial_cache_observation;
+    let mut cache_observation = if api_model_changed {
+        claude_cache_for_model(initial_cache_observation, current_api_model.as_deref())
+    } else {
+        initial_cache_observation
+    };
     let mut compaction_in_progress = false;
     let mut compaction_boundary_observed = false;
     let mut token_usage_state = "current";
@@ -3729,6 +3782,7 @@ fn run_turn(
                 last_interaction_mode: Some(effective_interaction_mode.clone()),
                 discovery: session_discovery.clone(),
                 flag_state: current_flag_state.clone(),
+                api_model: current_api_model.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -3931,7 +3985,6 @@ mod subagent_tests {
                 "C:/repo",
                 "full-access",
                 None,
-                None,
                 &settings,
                 Some("claudeAgent"),
                 artifacts,
@@ -3948,6 +4001,35 @@ mod subagent_tests {
             key(Some("C:/homes/a"), false, Some("bypassPermissions"), Some(0)),
             key(Some("C:/homes/a"), false, Some("bypassPermissions"), None)
         );
+    }
+
+    #[test]
+    fn launch_key_tracks_spawn_fixed_profile_but_not_model_identity() {
+        let key_for = |selection: serde_json::Value| {
+            let settings = super::spawn_fixed_claude_settings(&super::selected_claude_settings(&selection));
+            let effort = super::selected_claude_effort(&selection);
+            super::claude_launch_key(
+                "claude",
+                None,
+                "env-a",
+                "C:/repo",
+                "full-access",
+                effort.as_deref().filter(|effort| *effort == "max"),
+                &settings,
+                Some("claudeAgent"),
+                false,
+                None,
+                None,
+            )
+        };
+        let opus_four = serde_json::json!({"model":"claude-opus-4-8","options":{"effort":"high"}});
+        let opus_five = serde_json::json!({"model":"claude-opus-5","options":{"effort":"high"}});
+        assert_eq!(key_for(opus_four.clone()), key_for(opus_five));
+
+        let windowed = serde_json::json!({"model":"claude-opus-4-8","options":{"effort":"high","autoCompactWindow":"1m"}});
+        assert_ne!(key_for(opus_four.clone()), key_for(windowed));
+        let max_effort = serde_json::json!({"model":"claude-opus-4-8","options":{"effort":"max"}});
+        assert_ne!(key_for(opus_four), key_for(max_effort));
     }
 
     #[test]
@@ -4401,6 +4483,28 @@ mod subagent_tests {
         assert_eq!(
             super::context_window_configured_payload(&serde_json::json!({})),
             serde_json::json!({"cleared":true}),
+        );
+    }
+
+    #[test]
+    fn claude_cache_model_switch_downgrades_cross_model_evidence() {
+        let previous = serde_json::json!({
+            "model": "claude-opus-4-8",
+            "state": "likely-warm",
+            "source": "request-usage",
+            "estimatedCacheWriteUsd": 0.02,
+            "ttlSeconds": 300.0
+        });
+        let changed = super::claude_cache_for_model(Some(previous.clone()), Some("claude-opus-5"))
+            .expect("cross-model evidence stays present");
+        assert_eq!(changed.get("state").and_then(serde_json::Value::as_str), Some("likely-expired"));
+        assert_eq!(changed.get("source").and_then(serde_json::Value::as_str), Some("local-estimate"));
+        assert!(changed.get("estimatedCacheWriteUsd").is_none());
+        assert_eq!(changed.get("ttlSeconds").and_then(serde_json::Value::as_f64), Some(300.0));
+        assert_eq!(
+            super::claude_cache_for_model(Some(previous), Some("claude-opus-4-8"))
+                .and_then(|value| value.get("state").cloned()),
+            Some(serde_json::json!("likely-warm"))
         );
     }
 
