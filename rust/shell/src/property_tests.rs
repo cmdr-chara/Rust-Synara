@@ -5226,6 +5226,175 @@ fn context_window_meter_formats_upstream_token_and_percentage_labels() {
 }
 
 #[test]
+fn context_window_cache_model_is_optional_but_nonempty_when_present() {
+    let valid_without_model = vec![context_activity("context-window.updated", json!({
+        "usedTokens":1,
+        "claudeCache":{
+            "observedAt":"2026-09-17T00:00:00.000Z",
+            "state":"unknown",
+            "source":"request-usage"
+        }
+    }))];
+    let cache = crate::context_window::runtime_from_activities(&valid_without_model)
+        .claude_cache
+        .expect("cache observations do not require a model");
+    assert_eq!(cache.model, None);
+
+    let whitespace_model = vec![context_activity("context-window.updated", json!({
+        "usedTokens":1,
+        "claudeCache":{
+            "model":"   ",
+            "observedAt":"2026-09-17T00:00:00.000Z",
+            "state":"unknown",
+            "source":"request-usage"
+        }
+    }))];
+    assert!(crate::context_window::runtime_from_activities(&whitespace_model)
+        .claude_cache
+        .is_none());
+}
+
+#[test]
+fn context_window_selection_status_exposes_current_and_next_labels() {
+    let activities = vec![
+        context_activity("context-window.configured", json!({"maxTokens":1_000_000})),
+        context_activity("context-window.updated", json!({
+            "usedTokens":20_000,
+            "maxTokens":1_000_000,
+        })),
+    ];
+    let runtime = crate::context_window::runtime_from_activities(&activities);
+    let status = crate::context_window::selection_status(Some(&runtime), Some("200k"));
+    assert_eq!(status.active_label.as_deref(), Some("1M"));
+    assert_eq!(status.selected_label.as_deref(), Some("200k"));
+    assert_eq!(status.pending_selected_label.as_deref(), Some("200k"));
+    let settled = crate::context_window::selection_status(Some(&runtime), Some("1m"));
+    assert!(settled.pending_selected_label.is_none());
+}
+
+#[test]
+fn context_window_cache_observation_is_parsed_and_reassessed() {
+    let cache = json!({
+        "nativeSessionId":"native-session-1",
+        "lifecycleGeneration":"generation-1",
+        "model":"claude-opus-5",
+        "observedAt":"2026-09-17T00:00:00.000Z",
+        "state":"likely-warm",
+        "source":"request-usage",
+        "contextTokens":120_000,
+        "ttlSeconds":3_600,
+        "partialTtlSeconds":600,
+        "lastResponseAt":"2026-09-17T00:00:00.000Z",
+        "cacheReferenceAt":"2026-09-17T00:00:00.000Z",
+        "processId":"process-1",
+        "estimatedCacheWriteUsd":0.0123,
+        "lastRequest":{
+            "messageId":"message-1",
+            "inputTokens":1_000,
+            "cacheReadInputTokens":80_000,
+            "cacheCreationInputTokens":20_000
+        }
+    });
+    let activities = vec![context_activity("context-window.updated", json!({
+        "usedTokens":20_000,
+        "maxTokens":1_000_000,
+        "totalProcessedTokens":50_000,
+        "tokenAccountingVersion":1,
+        "compactsAutomatically":true,
+        "claudeCache":cache,
+    }))];
+    let runtime = crate::context_window::runtime_from_activities(&activities);
+    let cache = runtime.claude_cache.as_ref().expect("valid cache observation");
+    assert_eq!(cache.context_tokens, Some(120_000.0));
+    assert_eq!(cache.ttl_seconds, Some(3_600.0));
+    assert_eq!(cache.partial_ttl_seconds, Some(600.0));
+    assert_eq!(cache.native_session_id.as_deref(), Some("native-session-1"));
+    assert_eq!(cache.lifecycle_generation.as_deref(), Some("generation-1"));
+    assert_eq!(cache.process_id.as_deref(), Some("process-1"));
+    assert_eq!(cache.estimated_cache_write_usd, Some(0.0123));
+    let request = cache.last_request.as_ref().expect("last request");
+    assert_eq!(request.message_id, "message-1");
+    assert_eq!(request.cache_read_input_tokens, Some(80_000.0));
+    let usage = runtime.usage.as_ref().expect("usage snapshot");
+    assert!(usage.compacts_automatically);
+    assert_eq!(usage.total_processed_tokens, Some(50_000.0));
+    assert_eq!(usage.token_accounting_version, Some(1));
+
+    let observed_ms = chrono::DateTime::parse_from_rfc3339("2026-09-17T00:00:00.000Z")
+        .expect("fixture timestamp")
+        .timestamp_millis() as u64;
+    let warm = crate::context_window::assess_claude_cache(Some(cache), observed_ms + 300_000);
+    assert_eq!(warm.state, "likely-warm");
+    assert_eq!(warm.idle_seconds, Some(300));
+    let partial = crate::context_window::assess_claude_cache(Some(cache), observed_ms + 600_000);
+    assert_eq!(partial.state, "unknown");
+    let expired = crate::context_window::assess_claude_cache(Some(cache), observed_ms + 3_600_000);
+    assert_eq!(expired.state, "likely-expired");
+    assert_eq!(crate::context_window::format_cache_duration(30), "less than a minute");
+    assert_eq!(crate::context_window::format_cache_duration(60), "1 minute");
+    assert_eq!(crate::context_window::format_cache_duration(3_900), "1 hour 5 min");
+}
+
+#[test]
+fn context_meter_tooltip_includes_cache_rows_when_observed() {
+    let mut state = composer_footer_test_state();
+    let cache = crate::context_window::ClaudeCacheObservation {
+        model: Some("claude-opus-5".into()),
+        observed_at: "2026-09-17T00:00:00.000Z".into(),
+        state: "likely-warm".into(),
+        source: "request-usage".into(),
+        context_tokens: Some(120_000.0),
+        ttl_seconds: Some(3_600.0),
+        partial_ttl_seconds: Some(600.0),
+        last_response_at: Some("2026-09-17T00:00:00.000Z".into()),
+        cache_reference_at: Some("2026-09-17T00:00:00.000Z".into()),
+        last_request: Some(crate::context_window::ClaudeCacheRequest {
+            message_id: "message-1".into(),
+            input_tokens: Some(1_000.0),
+            cache_read_input_tokens: Some(80_000.0),
+            cache_creation_input_tokens: Some(20_000.0),
+        }),
+        ..Default::default()
+    };
+    state
+        .context_window_runtime
+        .as_mut()
+        .expect("fixture runtime")
+        .claude_cache = Some(cache);
+    state.context_meter_tooltip_open = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("context-meter-cache-divider").is_some());
+    assert!(rt.presented("context-meter-cache-read").is_some());
+    assert!(rt.presented("context-meter-cache-written").is_some());
+    assert!(rt.presented("context-meter-cache-outside").is_some());
+}
+
+#[test]
+fn context_meter_cache_details_follow_any_valid_cache_observation() {
+    let mut state = composer_footer_test_state();
+    state
+        .context_window_runtime
+        .as_mut()
+        .expect("fixture runtime")
+        .claude_cache = Some(crate::context_window::ClaudeCacheObservation {
+            model: Some("claude-opus-5".into()),
+            observed_at: "2026-09-17T00:00:00.000Z".into(),
+            state: "likely-warm".into(),
+            source: "request-usage".into(),
+            ..Default::default()
+        });
+    state.context_meter_tooltip_open = true;
+    if let Some(thread) = state.threads.iter_mut().find(|thread| thread.id == "thread-fast") {
+        thread.provider = "codex".into();
+    }
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("context-meter-tooltip").is_some());
+    assert!(rt.presented("context-meter-cache-divider").is_some());
+}
+
+#[test]
 fn context_meter_requires_an_actual_usage_snapshot() {
     let mut state = composer_footer_test_state();
     assert!(crate::composer::composer_has_context_meter(&state));
@@ -5245,6 +5414,27 @@ fn context_meter_tooltip_renders_above_usage_ring() {
     rt.frame(0.0);
     assert!(rt.presented("context-meter").is_some());
     assert!(rt.presented("context-meter-tooltip").is_some());
+}
+
+#[test]
+fn context_meter_keyboard_press_toggles_tooltip() {
+    let state = composer_footer_test_state();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|_s, tx| tx.focus("context-meter", true));
+    rt.frame(0.016);
+    assert_eq!(rt.presented_focus_key(), Some("context-meter"));
+    assert!(!rt.state.context_meter_tooltip_open);
+
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert!(rt.state.context_meter_tooltip_open, "Enter opens the meter popover");
+    assert!(rt.presented("context-meter-tooltip").is_some());
+
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert!(!rt.state.context_meter_tooltip_open, "pressing Enter again closes it");
 }
 
 #[test]
@@ -5345,9 +5535,14 @@ fn context_window_compaction_invalidates_latest_usage_but_not_observed_budget() 
             "source":"request-usage"
         }
     }));
-    assert!(crate::context_window::runtime_from_activities(&invalid_cache)
-        .observed_model
-        .is_none());
+    let invalid_runtime = crate::context_window::runtime_from_activities(&invalid_cache);
+    assert_eq!(invalid_runtime.observed_model.as_deref(), Some(model));
+    let invalid_cache_runtime = crate::context_window::runtime_from_activities(&[invalid_cache[1].clone()]);
+    let invalid_cache = invalid_cache_runtime.claude_cache.as_ref().expect("opaque upstream timestamp");
+    assert_eq!(
+        crate::context_window::assess_claude_cache(Some(invalid_cache), crate::context_window::now_ms()).state,
+        "unknown",
+    );
 }
 
 #[test]
@@ -5871,6 +6066,9 @@ fn composer_footer_test_state() -> crate::state::ShellState {
             max_tokens: Some(200_000.0),
             remaining_tokens: Some(196_000.0),
             used_percentage: Some(2.0),
+            total_processed_tokens: None,
+            token_accounting_version: None,
+            compacts_automatically: false,
         }),
         observed_model: Some("claude-opus-5".into()),
         observed_max_tokens: Some(200_000.0),

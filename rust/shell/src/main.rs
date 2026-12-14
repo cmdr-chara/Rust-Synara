@@ -1755,6 +1755,14 @@ mod state {
         pub context_meter_hover_due_clock: f64,
         /// Whether the context-window meter tooltip is open.
         pub context_meter_tooltip_open: bool,
+        /// Shell clock when the current popover open state began.
+        pub context_meter_opened_clock: f64,
+        /// Whether the current popover open state came from hover rather than press.
+        pub context_meter_opened_by_hover: bool,
+        /// Wall-clock timestamp used by the cache details while the tooltip is open.
+        pub context_meter_cache_now_ms: u64,
+        /// Shell-clock deadline for the next live cache reassessment.
+        pub context_meter_cache_refresh_due_clock: f64,
         /// Hover deadline for the model-chip shortcut tooltip, in shell clock seconds.
         pub model_chip_tooltip_due_clock: f64,
         /// Whether the model-chip shortcut tooltip is open.
@@ -2439,6 +2447,10 @@ mod state {
                 fast_badge_tooltip_open: false,
                 context_meter_hover_due_clock: 0.0,
                 context_meter_tooltip_open: false,
+                context_meter_opened_clock: 0.0,
+                context_meter_opened_by_hover: false,
+                context_meter_cache_now_ms: 0,
+                context_meter_cache_refresh_due_clock: 0.0,
                 model_chip_tooltip_due_clock: 0.0,
                 model_chip_tooltip_open: false,
                 model_chip_focused: false,
@@ -19356,6 +19368,10 @@ fn context_meter_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx)
             s.context_meter_hover_due_clock = 0.0;
             if crate::composer::composer_context_window_usage(s).is_some() {
                 s.context_meter_tooltip_open = true;
+                s.context_meter_opened_clock = clock;
+                s.context_meter_opened_by_hover = true;
+                s.context_meter_cache_now_ms = crate::context_window::now_ms();
+                s.context_meter_cache_refresh_due_clock = clock + 10.0;
             }
             changed = true;
         } else {
@@ -19365,9 +19381,31 @@ fn context_meter_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx)
     if s.context_meter_tooltip_open && crate::composer::composer_context_window_usage(s).is_none() {
         s.context_meter_tooltip_open = false;
         s.context_meter_hover_due_clock = 0.0;
+        s.context_meter_opened_clock = 0.0;
+        s.context_meter_opened_by_hover = false;
+        s.context_meter_cache_refresh_due_clock = 0.0;
         changed = true;
     }
+    if s.context_meter_tooltip_open
+        && composer_cache_details_visible(s)
+        && s.context_meter_cache_refresh_due_clock > 0.0
+    {
+        let due = s.context_meter_cache_refresh_due_clock;
+        if due <= clock {
+            s.context_meter_cache_now_ms = crate::context_window::now_ms();
+            s.context_meter_cache_refresh_due_clock = clock + 10.0;
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
+    }
     changed
+}
+
+fn composer_cache_details_visible(s: &ShellState) -> bool {
+    crate::composer::composer_context_window_runtime(s)
+        .and_then(|runtime| runtime.claude_cache.as_ref())
+        .is_some()
 }
 
 fn terminal_search_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {

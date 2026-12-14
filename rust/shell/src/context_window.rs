@@ -7,6 +7,9 @@ pub struct ContextWindowUsage {
     pub max_tokens: Option<f64>,
     pub remaining_tokens: Option<f64>,
     pub used_percentage: Option<f64>,
+    pub total_processed_tokens: Option<f64>,
+    pub token_accounting_version: Option<u8>,
+    pub compacts_automatically: bool,
 }
 
 impl ContextWindowUsage {
@@ -25,9 +28,42 @@ pub struct ContextWindowRuntime {
     pub latest_max_tokens: Option<f64>,
     pub latest_cache_model: Option<String>,
     pub usage: Option<ContextWindowUsage>,
+    pub claude_cache: Option<ClaudeCacheObservation>,
     pub observed_model: Option<String>,
     pub observed_max_tokens: Option<f64>,
     pub applied_value: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeCacheRequest {
+    pub message_id: String,
+    pub input_tokens: Option<f64>,
+    pub cache_read_input_tokens: Option<f64>,
+    pub cache_creation_input_tokens: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeCacheObservation {
+    pub native_session_id: Option<String>,
+    pub lifecycle_generation: Option<String>,
+    pub model: Option<String>,
+    pub observed_at: String,
+    pub state: String,
+    pub source: String,
+    pub context_tokens: Option<f64>,
+    pub ttl_seconds: Option<f64>,
+    pub partial_ttl_seconds: Option<f64>,
+    pub last_response_at: Option<String>,
+    pub cache_reference_at: Option<String>,
+    pub process_id: Option<String>,
+    pub estimated_cache_write_usd: Option<f64>,
+    pub last_request: Option<ClaudeCacheRequest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaudeCacheAssessment {
+    pub state: &'static str,
+    pub idle_seconds: Option<u64>,
 }
 
 fn finite_number(value: Option<&Value>) -> Option<f64> {
@@ -38,12 +74,6 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
 
 fn positive_number(value: Option<&Value>) -> Option<f64> {
     finite_number(value).filter(|value| *value > 0.0)
-}
-
-fn valid_iso_date_time(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_str)
-        .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
 }
 
 fn valid_nonnegative_int(value: Option<&Value>) -> bool {
@@ -62,9 +92,9 @@ fn valid_positive_int(value: Option<&Value>) -> bool {
     })
 }
 
-fn valid_cache_model(value: Option<&Value>) -> Option<String> {
+fn read_cache_observation(value: Option<&Value>) -> Option<ClaudeCacheObservation> {
     let cache = value?.as_object()?;
-    if !valid_iso_date_time(cache.get("observedAt")) {
+    if cache.get("observedAt").and_then(Value::as_str).is_none() {
         return None;
     }
     if !matches!(
@@ -98,11 +128,11 @@ fn valid_cache_model(value: Option<&Value>) -> Option<String> {
         }
     }
     for key in ["lastResponseAt", "cacheReferenceAt"] {
-        if cache.get(key).is_some() && !valid_iso_date_time(cache.get(key)) {
+        if cache.get(key).is_some_and(|value| value.as_str().is_none()) {
             return None;
         }
     }
-    if let Some(last_request) = cache.get("lastRequest") {
+    let last_request = if let Some(last_request) = cache.get("lastRequest") {
         let Some(request) = last_request.as_object() else {
             return None;
         };
@@ -119,13 +149,65 @@ fn valid_cache_model(value: Option<&Value>) -> Option<String> {
                 return None;
             }
         }
-    }
-    cache
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        Some(ClaudeCacheRequest {
+            message_id: request
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+            input_tokens: finite_number(request.get("inputTokens")),
+            cache_read_input_tokens: finite_number(request.get("cacheReadInputTokens")),
+            cache_creation_input_tokens: finite_number(request.get("cacheCreationInputTokens")),
+        })
+    } else {
+        None
+    };
+    let model = if let Some(value) = cache.get("model") {
+        let Some(value) = value.as_str() else {
+            return None;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        Some(value.to_string())
+    } else {
+        None
+    };
+    let trimmed_string = |key: &str| {
+        cache
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_string)
+    };
+    Some(ClaudeCacheObservation {
+        native_session_id: trimmed_string("nativeSessionId"),
+        lifecycle_generation: trimmed_string("lifecycleGeneration"),
+        model,
+        observed_at: cache.get("observedAt").and_then(Value::as_str)?.to_string(),
+        state: cache.get("state").and_then(Value::as_str)?.to_string(),
+        source: cache.get("source").and_then(Value::as_str)?.to_string(),
+        context_tokens: finite_number(cache.get("contextTokens")),
+        ttl_seconds: finite_number(cache.get("ttlSeconds")),
+        partial_ttl_seconds: finite_number(cache.get("partialTtlSeconds")),
+        last_response_at: cache
+            .get("lastResponseAt")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        cache_reference_at: cache
+            .get("cacheReferenceAt")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        process_id: trimmed_string("processId"),
+        estimated_cache_write_usd: finite_number(cache.get("estimatedCacheWriteUsd")),
+        last_request,
+    })
+}
+
+fn valid_cache_model(value: Option<&Value>) -> Option<String> {
+    read_cache_observation(value).and_then(|cache| cache.model)
 }
 
 fn completed_compaction(activity: &Value) -> bool {
@@ -163,11 +245,13 @@ fn configured_key(activity: &Value) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn latest_snapshot(activities: &[Value]) -> (Option<ContextWindowUsage>, Option<String>) {
+fn latest_snapshot(
+    activities: &[Value],
+) -> (Option<ContextWindowUsage>, Option<String>, Option<ClaudeCacheObservation>) {
     for activity in activities.iter().rev() {
         let kind = activity.get("kind").and_then(Value::as_str);
         if kind == Some("context-window.configured") || completed_compaction(activity) {
-            return (None, None);
+            return (None, None, None);
         }
         if kind != Some("context-window.updated") {
             continue;
@@ -195,6 +279,26 @@ fn latest_snapshot(activities: &[Value]) -> (Option<ContextWindowUsage>, Option<
         } else {
             None
         };
+        let cache = read_cache_observation(payload.and_then(|value| value.get("claudeCache")));
+        let token_accounting_version = if payload
+            .and_then(|value| value.get("tokenAccountingVersion"))
+            .and_then(Value::as_f64)
+            == Some(1.0)
+        {
+            Some(1)
+        } else {
+            None
+        };
+        let total_processed_tokens = if payload
+            .and_then(|value| value.get("provider"))
+            .and_then(Value::as_str)
+            == Some("claudeAgent")
+            && token_accounting_version != Some(1)
+        {
+            None
+        } else {
+            finite_number(payload.and_then(|value| value.get("totalProcessedTokens")))
+        };
         return (
             Some(ContextWindowUsage {
                 used_tokens,
@@ -202,11 +306,18 @@ fn latest_snapshot(activities: &[Value]) -> (Option<ContextWindowUsage>, Option<
                 max_tokens,
                 remaining_tokens,
                 used_percentage,
+                total_processed_tokens,
+                token_accounting_version,
+                compacts_automatically: payload
+                    .and_then(|value| value.get("compactsAutomatically"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             }),
-            valid_cache_model(payload.and_then(|value| value.get("claudeCache"))),
+            cache.as_ref().and_then(|cache| cache.model.clone()),
+            cache,
         );
     }
-    (None, None)
+    (None, None, None)
 }
 
 fn observed_budget(activities: &[Value]) -> Option<(String, f64)> {
@@ -276,17 +387,116 @@ fn applied_value(activities: &[Value]) -> Option<String> {
 }
 
 pub(crate) fn runtime_from_activities(activities: &[Value]) -> ContextWindowRuntime {
-    let (usage, latest_cache_model) = latest_snapshot(activities);
+    let (usage, latest_cache_model, claude_cache) = latest_snapshot(activities);
     let latest_max_tokens = usage.as_ref().and_then(|usage| usage.max_tokens);
     let observed = observed_budget(activities);
     ContextWindowRuntime {
         latest_max_tokens,
         latest_cache_model,
         usage,
+        claude_cache,
         observed_model: observed.as_ref().map(|(model, _)| model.clone()),
         observed_max_tokens: observed.map(|(_, max_tokens)| max_tokens),
         applied_value: applied_value(activities),
     }
+}
+
+fn timestamp_ms(value: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value?)
+        .ok()
+        .map(|value| value.timestamp_millis())
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Time-based cache reassessment, behaviorally matching upstream
+/// `assessClaudeCache` for the display fields Rune exposes.
+pub(crate) fn assess_claude_cache(
+    observation: Option<&ClaudeCacheObservation>,
+    now_ms: u64,
+) -> ClaudeCacheAssessment {
+    let Some(observation) = observation else {
+        return ClaudeCacheAssessment { state: "unknown", idle_seconds: None };
+    };
+    let now_ms = now_ms as i64;
+    let observed_at = timestamp_ms(Some(observation.observed_at.as_str()));
+    let last_response_at = observation
+        .last_response_at
+        .as_deref()
+        .and_then(|value| timestamp_ms(Some(value)));
+    let cache_reference_at = observation
+        .cache_reference_at
+        .as_deref()
+        .and_then(|value| timestamp_ms(Some(value)))
+        .or(last_response_at);
+    let clock_valid = observed_at.is_some_and(|observed_at| {
+        now_ms >= observed_at
+            && last_response_at.is_none_or(|last_response_at| last_response_at <= observed_at)
+            && cache_reference_at
+                .is_none_or(|cache_reference_at| cache_reference_at <= last_response_at.unwrap_or(observed_at))
+    });
+    let Some(observed_at) = observed_at.filter(|_| clock_valid) else {
+        return ClaudeCacheAssessment { state: "unknown", idle_seconds: None };
+    };
+    let idle_seconds = last_response_at.map(|last_response_at| ((now_ms - last_response_at) / 1_000).max(0) as u64);
+    let cache_age_seconds = cache_reference_at.map(|cache_reference_at| ((now_ms - cache_reference_at) / 1_000).max(0) as u64);
+    let state = if observation.state == "likely-expired" {
+        "likely-expired"
+    } else if cache_age_seconds.is_some() && observation.ttl_seconds.is_some() {
+        let cache_age_seconds = cache_age_seconds.unwrap_or_default();
+        if observation.ttl_seconds.is_some_and(|ttl| cache_age_seconds as f64 >= ttl) {
+            "likely-expired"
+        } else if observation
+            .partial_ttl_seconds
+            .is_some_and(|partial| cache_age_seconds as f64 >= partial)
+        {
+            "unknown"
+        } else {
+            "likely-warm"
+        }
+    } else if now_ms == observed_at {
+        match observation.state.as_str() {
+            "likely-warm" => "likely-warm",
+            "likely-expired" => "likely-expired",
+            _ => "unknown",
+        }
+    } else {
+        "unknown"
+    };
+    ClaudeCacheAssessment { state, idle_seconds }
+}
+
+pub(crate) fn format_cache_duration(seconds: u64) -> String {
+    if seconds < 60 {
+        return "less than a minute".to_string();
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return if minutes == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{minutes} minutes")
+        };
+    }
+    let hours = minutes / 60;
+    let remaining_minutes = minutes % 60;
+    let hour_label = if hours == 1 { "hour" } else { "hours" };
+    if remaining_minutes > 0 {
+        format!("{hours} {hour_label} {remaining_minutes} min")
+    } else {
+        format!("{hours} {hour_label}")
+    }
+}
+
+pub(crate) fn format_cache_tokens(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{} tokens", format_tokens(Some(value))))
+        .unwrap_or_else(|| "Unavailable".to_string())
 }
 
 pub(crate) fn format_tokens(value: Option<f64>) -> String {
@@ -344,6 +554,10 @@ pub(crate) fn format_selection_label(value: &str) -> Option<String> {
     Some(normalized)
 }
 
+pub(crate) fn infer_selection_label(max_tokens: Option<f64>) -> Option<String> {
+    infer_selection_value(max_tokens).and_then(|value| format_selection_label(&value))
+}
+
 fn infer_selection_value(max_tokens: Option<f64>) -> Option<String> {
     let max_tokens = max_tokens.filter(|value| value.is_finite() && *value > 0.0)?;
     let mut best: Option<(&str, f64)> = None;
@@ -366,6 +580,36 @@ fn claude_model_base(value: &str) -> String {
     crate::model_metadata::strip_claude_context_window_suffix(&normalized)
         .0
         .to_string()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ContextWindowSelectionStatus {
+    pub active_label: Option<String>,
+    pub selected_label: Option<String>,
+    pub pending_selected_label: Option<String>,
+}
+
+pub(crate) fn selection_status(
+    runtime: Option<&ContextWindowRuntime>,
+    selected_value: Option<&str>,
+) -> ContextWindowSelectionStatus {
+    let applied_value = runtime.and_then(|runtime| runtime.applied_value.as_deref());
+    let active_label = applied_value.and_then(format_selection_label);
+    let selected_label = selected_value.and_then(format_selection_label);
+    let pending_selected_label = match (applied_value, selected_value, selected_label.as_ref()) {
+        (Some(active), Some(selected), Some(label))
+            if !selected.trim().is_empty()
+                && selected.trim().to_lowercase() != active.trim().to_lowercase() =>
+        {
+            Some(label.clone())
+        }
+        _ => None,
+    };
+    ContextWindowSelectionStatus {
+        active_label,
+        selected_label,
+        pending_selected_label,
+    }
 }
 
 /// Composer context budget label, behaviorally ported from upstream

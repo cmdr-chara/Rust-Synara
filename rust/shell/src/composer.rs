@@ -148,16 +148,38 @@ pub(crate) fn composer_footer_uses_status_row(s: &ShellState) -> bool {
     s.surface == "chat" && s.selected_thread.is_some()
 }
 
-pub(crate) fn composer_context_window_usage(
+pub(crate) fn composer_context_window_runtime(
     s: &ShellState,
-) -> Option<&crate::context_window::ContextWindowUsage> {
-    let runtime = s.context_window_runtime.as_ref()?;
+) -> Option<&crate::context_window::ContextWindowRuntime> {
     if !s.selected_thread.as_deref().is_some_and(|thread_id| {
         thread_id == s.context_window_runtime_thread_id
     }) {
         return None;
     }
-    runtime.usage.as_ref()
+    s.context_window_runtime.as_ref()
+}
+
+pub(crate) fn composer_context_window_usage(
+    s: &ShellState,
+) -> Option<&crate::context_window::ContextWindowUsage> {
+    composer_context_window_runtime(s)?.usage.as_ref()
+}
+
+pub(crate) fn composer_selected_context_window_value(s: &ShellState) -> Option<String> {
+    let (provider, _, slug, descriptor) = crate::selected_model_runtime_context(s)?;
+    if provider != "claudeAgent" {
+        return None;
+    }
+    let options = crate::model_options::current_model_options(s);
+    let explicit = crate::model_options::option_string(options, "autoCompactWindow")
+        .or_else(|| crate::model_options::option_string(options, "contextWindow"))
+        .map(str::to_string);
+    crate::model_traits::context_window_trait_for_model(&provider, &slug, descriptor)
+        .and_then(|trait_| {
+            explicit
+                .or(trait_.runtime_current.clone())
+                .or_else(|| crate::model_traits::select_trait_default(&trait_))
+        })
 }
 
 pub(crate) fn composer_has_context_meter(s: &ShellState) -> bool {
@@ -915,27 +937,11 @@ pub(crate) fn composer_model_chip_summary(s: &ShellState) -> ComposerModelChipSu
         && crate::model_traits::supports_fast_control(&provider, &slug, descriptor);
 
     let context_window_label = if provider == "claudeAgent" {
-        let options = crate::model_options::current_model_options(s);
-        let explicit = crate::model_options::option_string(options, "autoCompactWindow")
-            .or_else(|| crate::model_options::option_string(options, "contextWindow"))
-            .map(str::to_string);
-        let selected_context = crate::model_traits::context_window_trait_for_model(
-            &provider, &slug, descriptor,
-        )
-        .and_then(|trait_| {
-            explicit
-                .or(trait_.runtime_current.clone())
-                .or_else(|| crate::model_traits::select_trait_default(&trait_))
-        });
-        let runtime = s.context_window_runtime.as_ref().filter(|_| {
-            s.selected_thread.as_deref().is_some_and(|thread_id| {
-                thread_id == s.context_window_runtime_thread_id
-            })
-        });
+        let selected_context = composer_selected_context_window_value(s);
         crate::context_window::composer_label(
             &provider,
             &slug,
-            runtime,
+            composer_context_window_runtime(s),
             selected_context.as_deref(),
         )
     } else {
@@ -1769,7 +1775,7 @@ pub(crate) fn context_meter_ring_pixels(percent: f64, dark: bool) -> rune::Pixel
 
 /// upstream context meter: a small ring beside the model chip showing context
 /// window usage. The ring is absent until the runtime reports a usage snapshot.
-fn context_meter(s: &ShellState) -> El {
+fn context_meter(s: &ShellState, t: &Synara) -> El {
     let Some(usage) = composer_context_window_usage(s) else {
         return el().key("context-meter-none");
     };
@@ -1780,6 +1786,32 @@ fn context_meter(s: &ShellState) -> El {
         .label(aria_label)
         .size(20.0, 20.0)
         .center()
+        .focusable(true)
+        .focus_on_press()
+        .press_on_return()
+        .focus_ring(2.0, 0.0, t.accent_orange)
+        .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
+            s.context_meter_hover_due_clock = 0.0;
+            let clock = tx.clock();
+            if s.context_meter_tooltip_open {
+                // Base UI keeps a hover-opened popover open for the first patient click
+                // within 500ms, so an eager click does not immediately dismiss it.
+                let patient_click = s.context_meter_opened_by_hover
+                    && clock - s.context_meter_opened_clock < 0.5;
+                if !patient_click {
+                    s.context_meter_tooltip_open = false;
+                    s.context_meter_opened_clock = 0.0;
+                    s.context_meter_opened_by_hover = false;
+                    s.context_meter_cache_refresh_due_clock = 0.0;
+                }
+            } else {
+                s.context_meter_cache_now_ms = crate::context_window::now_ms();
+                s.context_meter_tooltip_open = true;
+                s.context_meter_opened_clock = clock;
+                s.context_meter_opened_by_hover = false;
+                s.context_meter_cache_refresh_due_clock = clock + 10.0;
+            }
+        })
         .on_hover_change(|s: &mut ShellState, inside: bool, tx: &mut rune::Tx| {
             if inside {
                 s.context_meter_hover_due_clock = tx.clock() + 0.15;
@@ -1787,6 +1819,9 @@ fn context_meter(s: &ShellState) -> El {
             } else {
                 s.context_meter_hover_due_clock = 0.0;
                 s.context_meter_tooltip_open = false;
+                s.context_meter_opened_clock = 0.0;
+                s.context_meter_opened_by_hover = false;
+                s.context_meter_cache_refresh_due_clock = 0.0;
             }
         })
         .on_layout_tx(|s: &mut ShellState, rect, tx| {
@@ -1803,8 +1838,38 @@ fn context_meter(s: &ShellState) -> El {
         )
 }
 
-/// Upstream `ContextWindowMeter` popup content for the token-usage subset Rune
-/// currently models: exact percentage/token ratio and context limit.
+pub(crate) fn composer_show_claude_cache(s: &ShellState) -> bool {
+    s.selected_thread.as_deref().and_then(|thread_id| {
+        s.threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .map(|thread| thread.provider.as_str())
+    }) == Some("claudeAgent")
+}
+
+fn cache_state_label(state: &str) -> &'static str {
+    match state {
+        "likely-warm" => "Likely warm",
+        "likely-expired" => "Likely expired",
+        _ => "Unknown",
+    }
+}
+
+fn cache_token_row(key: &str, label: &str, value: Option<f64>, width: f32, t: &Synara) -> El {
+    row().key(format!("context-meter-cache-{key}"))
+        .w(width)
+        .justify_between()
+        .gap(16.0)
+        .child(text(label.to_string()).font(type_::BODY).color(t.muted_foreground))
+        .child(
+            text(crate::context_window::format_cache_tokens(value))
+                .font(type_::BODY)
+                .color(t.muted_foreground),
+        )
+}
+
+/// Upstream `ContextWindowMeter` popup: usage ratio, window selection state,
+/// automatic compaction note, and Claude prompt-cache details.
 pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
     if !s.context_meter_tooltip_open {
         return el().key("context-meter-tooltip-none");
@@ -1812,6 +1877,7 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
     let Some(usage) = composer_context_window_usage(s) else {
         return el().key("context-meter-tooltip-none");
     };
+    let runtime = composer_context_window_runtime(s);
     let (percentage_label, token_usage_label, _, _) = crate::context_window::meter_display(usage);
     let max_label = crate::context_window::format_tokens(usage.max_tokens);
     let usage_line = if let Some(percentage_label) = percentage_label {
@@ -1823,47 +1889,232 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
     } else {
         format!("{token_usage_label} tokens used so far")
     };
-    let limit_line = if usage.max_tokens.is_some() && !usage.has_reliable_token_ratio() {
-        Some(format!("Active context limit {max_label} tokens"))
+    let selected_value = composer_selected_context_window_value(s);
+    let status = crate::context_window::selection_status(runtime, selected_value.as_deref());
+    let show_claude_cache = composer_show_claude_cache(s);
+    let cache_details_visible = show_claude_cache
+        || runtime.and_then(|runtime| runtime.claude_cache.as_ref()).is_some();
+    let width = if cache_details_visible {
+        312.0
     } else {
-        None
+        let mut longest = ["Context window", usage_line.as_str()]
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        if usage.max_tokens.is_some() && !usage.has_reliable_token_ratio() {
+            longest = longest.max(format!("Active context limit {max_label} tokens").chars().count());
+        }
+        if let Some(total_processed_tokens) = usage
+            .total_processed_tokens
+            .filter(|total| *total > usage.used_tokens)
+        {
+            longest = longest.max(
+                format!(
+                    "Estimated total processed: {} tokens",
+                    crate::context_window::format_tokens(Some(total_processed_tokens)),
+                )
+                .chars()
+                .count(),
+            );
+        }
+        if usage.compacts_automatically {
+            longest = longest.max("Automatically compacts its context when needed.".chars().count());
+        }
+        (longest as f32 * 6.1 + 24.0).clamp(132.0, 320.0)
     };
-    let longest = ["Context window", usage_line.as_str(), limit_line.as_deref().unwrap_or("")]
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0);
-    let width = (longest as f32 * 6.1 + 18.0).clamp(132.0, 320.0);
+    let content_width = width - 24.0;
     let mut lines = col().key("context-meter-tooltip-lines")
-        .gap(5.0)
+        .gap(6.0)
         .child(
             text("Context window")
-                .font(type_::UI_SM)
+                .font(rune::TextStyle::new(12.0, 500.0).lh(18.0))
                 .color(t.muted_foreground),
-        )
-        .child(
-            text(usage_line)
-                .font(type_::BODY)
-                .color(t.foreground),
         );
-    if let Some(limit_line) = limit_line {
+    if status.pending_selected_label.is_some() {
         lines = lines.child(
-            text(limit_line)
+            text(format!(
+                "Current session: {}",
+                status.active_label.as_deref().unwrap_or("Unknown"),
+            ))
                 .font(type_::BODY)
                 .color(t.muted_foreground),
         );
     }
+    lines = lines.child(
+        text(usage_line)
+            .font(rune::TextStyle::new(13.0, 500.0).lh(19.5))
+            .color(t.foreground),
+    );
+    if usage.max_tokens.is_some() && !usage.has_reliable_token_ratio() {
+        lines = lines.child(
+            text(format!("Active context limit {max_label} tokens"))
+                .font(type_::BODY)
+                .color(t.muted_foreground),
+        );
+    }
+    if show_claude_cache {
+        if let Some(active_label) = status.active_label.as_ref() {
+            let target = if active_label == "Auto" {
+                crate::context_window::infer_selection_label(usage.max_tokens)
+                    .unwrap_or_else(|| active_label.clone())
+            } else {
+                active_label.clone()
+            };
+            lines = lines.child(
+                text(format!("Auto-compact target: {target}"))
+                    .font(type_::BODY)
+                    .color(t.muted_foreground),
+            );
+        }
+    }
+    if let Some(pending_label) = status.pending_selected_label.as_ref() {
+        lines = lines.child(
+            text(format!("Next turn: {pending_label}"))
+                .font(type_::BODY)
+                .color(t.muted_foreground),
+        );
+    }
+    if let Some(total_processed_tokens) = usage
+        .total_processed_tokens
+        .filter(|total| *total > usage.used_tokens)
+    {
+        let label = if usage.token_accounting_version == Some(1) {
+            "Estimated total processed"
+        } else {
+            "Total processed"
+        };
+        lines = lines.child(
+            text(format!(
+                "{label}: {} tokens",
+                crate::context_window::format_tokens(Some(total_processed_tokens)),
+            ))
+                .font(type_::BODY)
+                .color(t.muted_foreground),
+        );
+    }
+    if usage.compacts_automatically {
+        lines = lines.child(
+            text("Automatically compacts its context when needed.")
+                .font(type_::BODY)
+                .color(t.muted_foreground),
+        );
+    }
+
+    if cache_details_visible {
+        let cache = runtime.and_then(|runtime| runtime.claude_cache.as_ref());
+        let now_ms = if s.context_meter_cache_now_ms == 0 {
+            crate::context_window::now_ms()
+        } else {
+            s.context_meter_cache_now_ms
+        };
+        let assessment = crate::context_window::assess_claude_cache(cache, now_ms);
+        lines = lines.child(
+            el().key("context-meter-cache-divider")
+                .h(1.0)
+                .w(content_width)
+                .fill(t.border),
+        );
+        lines = lines.child(
+            text(format!("Claude prompt cache: {}", cache_state_label(assessment.state)))
+                .font(rune::TextStyle::new(13.0, 500.0).lh(19.5))
+                .color(t.foreground),
+        );
+        if let Some(cache) = cache {
+            if let Some(ttl_seconds) = cache.ttl_seconds {
+                let partial = cache.partial_ttl_seconds.map(|seconds| {
+                    format!("{} to ", crate::context_window::format_cache_duration(seconds as u64))
+                }).unwrap_or_default();
+                lines = lines.child(
+                    text(format!(
+                        "Observed lifetime: {partial}{}",
+                        crate::context_window::format_cache_duration(ttl_seconds as u64),
+                    ))
+                        .font(type_::BODY)
+                        .color(t.muted_foreground),
+                );
+            } else {
+                lines = lines.child(
+                    text("Cache lifetime is unavailable.")
+                        .font(type_::BODY)
+                        .color(t.muted_foreground),
+                );
+            }
+            if let Some(idle_seconds) = assessment.idle_seconds {
+                lines = lines.child(
+                    text(format!(
+                        "Last response: {} ago",
+                        crate::context_window::format_cache_duration(idle_seconds),
+                    ))
+                        .font(type_::BODY)
+                        .color(t.muted_foreground),
+                );
+            }
+            if assessment.state == "likely-expired" {
+                if let Some(context_tokens) = cache.context_tokens {
+                    lines = lines.child(
+                        text(format!(
+                            "The next request may reprocess about {} tokens.",
+                            crate::context_window::format_tokens(Some(context_tokens)),
+                        ))
+                            .font(type_::BODY)
+                            .color(t.muted_foreground)
+                            .w(content_width)
+                            .wrap(),
+                    );
+                }
+            }
+            if let Some(request) = cache.last_request.as_ref() {
+                lines = lines
+                    .child(cache_token_row(
+                        "read",
+                        "Last request · cache read",
+                        request.cache_read_input_tokens,
+                        content_width,
+                        t,
+                    ))
+                    .child(cache_token_row(
+                        "written",
+                        "Cache written",
+                        request.cache_creation_input_tokens,
+                        content_width,
+                        t,
+                    ))
+                    .child(cache_token_row(
+                        "outside",
+                        "Input outside cache",
+                        request.input_tokens,
+                        content_width,
+                        t,
+                    ));
+            }
+        } else {
+            lines = lines.child(
+                text("Cache lifetime is unavailable.")
+                    .font(type_::BODY)
+                    .color(t.muted_foreground),
+            );
+        }
+        lines = lines.child(
+            text("Cache state is estimated. It does not measure your plan's remaining usage.")
+                .font(type_::BODY)
+                .color(t.muted_foreground)
+                .w(content_width)
+                .wrap(),
+        );
+    }
+
     let panel = el().key("context-meter-tooltip")
         .w(width)
-        .px(8.0)
-        .py(6.0)
+        .px(12.0)
+        .py(8.0)
         .child(lines);
     rune_kit::popover::anchored(
         k,
         rune_kit::popover::raised(k, panel, 6.0),
         "context-meter",
         rune_kit::Placement::TopEnd,
-        6.0,
+        4.0,
     )
 }
 
@@ -1958,7 +2209,7 @@ fn started_status_right_controls(s: &ShellState, t: &Synara) -> El {
         && s.selected_thread.is_some()
         && composer_footer_controls_plan(s).show_context_meter
     {
-        right = right.child(context_meter(s));
+        right = right.child(context_meter(s, t));
     }
     right
 }
