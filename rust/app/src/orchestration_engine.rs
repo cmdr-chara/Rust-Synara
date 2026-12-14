@@ -7801,7 +7801,11 @@ fn spawn_claude_cache_send_watchdog(thread_id: String, review: Value, message_id
     });
 }
 
-fn start_claude_cache_compaction(thread_id: &str, turn_id: &str) -> Result<(), WsErr> {
+fn start_claude_cache_compaction(
+    thread_id: &str,
+    turn_id: &str,
+    source: Option<&Value>,
+) -> Result<(), WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
@@ -7824,12 +7828,13 @@ fn start_claude_cache_compaction(thread_id: &str, turn_id: &str) -> Result<(), W
             "Native compaction is unavailable or Claude still has active work. The saved message was not sent.",
         ));
     };
-    crate::claude_runner::start_turn_with_id(
+    crate::claude_runner::start_turn_with_config(
         thread_id.to_string(),
         format!("claude-cache-compaction:{turn_id}"),
         "/compact".to_string(),
         cwd,
         Some(turn_id.to_string()),
+        claude_cache_turn_overrides(source),
     );
     Ok(())
 }
@@ -8240,6 +8245,7 @@ fn begin_claude_cache_compaction(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let mut compaction_source = None;
     if let Ok(conn) = open_state_rw() {
         let mut cancellation_review = original_review.clone();
         cancellation_review["compactionResponseEventSequence"] = json!(response_event_sequence);
@@ -8252,9 +8258,8 @@ fn begin_claude_cache_compaction(
             );
             return Ok(());
         }
-        if !claude_cache_source_event_valid(&conn, thread_id, original_review)
-            || claude_cache_live_turn(&conn, thread_id)
-        {
+        let source = claude_cache_source_event(&conn, thread_id, original_review);
+        if source.is_none() || claude_cache_live_turn(&conn, thread_id) {
             let _ = fail_claude_cache_review(
                 thread_id,
                 original_review,
@@ -8286,6 +8291,7 @@ fn begin_claude_cache_compaction(
         {
             return Ok(());
         }
+        compaction_source = source;
     }
     let compaction_turn_id = uuid_v4();
     let mut compacting = original_review
@@ -8307,7 +8313,11 @@ fn begin_claude_cache_compaction(
         created_at,
     );
     claude_cache_set(&set_command)?;
-    match start_claude_cache_compaction(thread_id, &compaction_turn_id) {
+    match start_claude_cache_compaction(
+        thread_id,
+        &compaction_turn_id,
+        compaction_source.as_ref(),
+    ) {
         Ok(()) => spawn_claude_cache_compaction_watchdog(
             thread_id.to_string(),
             compacting_review,
