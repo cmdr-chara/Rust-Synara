@@ -1537,6 +1537,21 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
     }
 }
 
+fn claude_enable_artifacts_from_settings(settings: &Value) -> bool {
+    settings
+        .pointer("/providers/claudeAgent/enableArtifacts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn server_claude_enable_artifacts() -> bool {
+    claude_enable_artifacts_from_settings(&crate::server_settings::current())
+}
+
+fn effective_claude_enable_artifacts(explicit: Option<bool>) -> bool {
+    explicit.unwrap_or_else(server_claude_enable_artifacts)
+}
+
 fn claude_launch_key(
     binary_path: &str,
     home_path: Option<&str>,
@@ -1547,9 +1562,10 @@ fn claude_launch_key(
     selected_effort: Option<&str>,
     selected_settings: &Value,
     instance_id: Option<&str>,
+    enable_artifacts: bool,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         binary_path,
         home_path.unwrap_or(""),
         environment_fingerprint,
@@ -1558,7 +1574,8 @@ fn claude_launch_key(
         selected_model.unwrap_or(""),
         selected_effort.unwrap_or(""),
         selected_settings,
-        instance_id.unwrap_or("")
+        instance_id.unwrap_or(""),
+        enable_artifacts
     )
 }
 
@@ -1996,6 +2013,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, None);
     let account_plan = claude_account_plan(instance_id, None);
+    let prewarm_enable_artifacts = server_claude_enable_artifacts();
     let launch_key = claude_launch_key(
         &binary_path,
         account_plan.home_path.as_deref(),
@@ -2006,6 +2024,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         selected_effort.as_deref(),
         &selected_settings,
         instance_id,
+        prewarm_enable_artifacts,
     );
     let prewarm_permission_mode = configured_permission_mode(&runtime_mode, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
@@ -2014,7 +2033,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &account_plan,
         prewarm_permission_mode,
         None,
-        None,
+        Some(prewarm_enable_artifacts),
         selected_model.as_deref(),
         selected_effort.as_deref(),
         Some(&selected_settings),
@@ -2243,9 +2262,11 @@ fn run_turn(
     let max_thinking_tokens = overrides
         .max_thinking_tokens
         .or_else(|| payload_claude_max_thinking_tokens(turn_start_payload.as_ref()));
-    let enable_artifacts = overrides
-        .enable_artifacts
-        .or_else(|| payload_claude_enable_artifacts(turn_start_payload.as_ref()));
+    let enable_artifacts = effective_claude_enable_artifacts(
+        overrides
+            .enable_artifacts
+            .or_else(|| payload_claude_enable_artifacts(turn_start_payload.as_ref())),
+    );
     let model_selection = overrides
         .model_selection
         .clone()
@@ -2271,6 +2292,7 @@ fn run_turn(
         selected_effort.as_deref(),
         &selected_settings,
         instance_id,
+        enable_artifacts,
     );
 
     let turn_id = explicit_turn_id.unwrap_or_else(uuid_v4);
@@ -2338,7 +2360,7 @@ fn run_turn(
             &account_plan,
             configured_turn_permission_mode,
             max_thinking_tokens,
-            enable_artifacts,
+            Some(enable_artifacts),
             selected_model.as_deref(),
             selected_effort.as_deref(),
             Some(&selected_settings),
@@ -3387,7 +3409,7 @@ mod subagent_tests {
     }
 
     #[test]
-    fn launch_key_includes_the_effective_home_identity() {
+    fn launch_key_includes_home_and_artifact_identity() {
         let settings = serde_json::Value::Null;
         let first = super::claude_launch_key(
             "claude",
@@ -3399,8 +3421,9 @@ mod subagent_tests {
             None,
             &settings,
             Some("claudeAgent"),
+            false,
         );
-        let second = super::claude_launch_key(
+        let second_home = super::claude_launch_key(
             "claude",
             Some("C:/homes/b"),
             "env-a",
@@ -3410,8 +3433,30 @@ mod subagent_tests {
             None,
             &settings,
             Some("claudeAgent"),
+            false,
         );
-        assert_ne!(first, second);
+        let artifacts_on = super::claude_launch_key(
+            "claude",
+            Some("C:/homes/a"),
+            "env-a",
+            "C:/repo",
+            "full-access",
+            None,
+            None,
+            &settings,
+            Some("claudeAgent"),
+            true,
+        );
+        assert_ne!(first, second_home);
+        assert_ne!(first, artifacts_on);
+    }
+
+    #[test]
+    fn claude_artifacts_setting_defaults_off_and_reads_server_value() {
+        assert!(!super::claude_enable_artifacts_from_settings(&serde_json::json!({})));
+        assert!(super::claude_enable_artifacts_from_settings(&serde_json::json!({
+            "providers": {"claudeAgent": {"enableArtifacts": true}}
+        })));
     }
 
     #[cfg(windows)]
