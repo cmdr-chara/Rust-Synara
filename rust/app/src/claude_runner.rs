@@ -685,6 +685,7 @@ pub struct ClaudeTurnOverrides {
     pub interaction_mode: Option<String>,
     pub permission_mode: Option<String>,
     pub max_thinking_tokens: Option<u64>,
+    pub enable_artifacts: Option<bool>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -1542,6 +1543,7 @@ fn spawn_claude(
     account_plan: &ClaudeAccountPlan,
     permission_mode: Option<&str>,
     max_thinking_tokens: Option<u64>,
+    enable_artifacts: Option<bool>,
     model: Option<&str>,
     effort: Option<&str>,
     settings: Option<&Value>,
@@ -1619,6 +1621,7 @@ fn spawn_claude(
             command.env(key, value);
         }
     }
+    crate::provider_env::apply_claude_artifact_opt_in(&mut command, enable_artifacts);
     let mut child = command
         .spawn()
         .map_err(|e| err(format!("could not launch `claude` CLI: {e}")))?;
@@ -1852,6 +1855,7 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
         None,
         None,
         None,
+        None,
     )?;
     let stdin = Arc::new(Mutex::new(stdin_raw));
     let mut reader = BufReader::new(stdout);
@@ -1977,6 +1981,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &binary_path,
         &account_plan,
         prewarm_permission_mode,
+        None,
         None,
         selected_model.as_deref(),
         selected_effort.as_deref(),
@@ -2134,6 +2139,12 @@ fn payload_claude_max_thinking_tokens(payload: Option<&Value>) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+fn payload_claude_enable_artifacts(payload: Option<&Value>) -> Option<bool> {
+    payload
+        .and_then(|value| value.pointer("/providerOptions/claudeAgent/enableArtifacts"))
+        .and_then(Value::as_bool)
+}
+
 fn run_turn(
     thread_id: &str,
     message_id: &str,
@@ -2200,6 +2211,9 @@ fn run_turn(
     let max_thinking_tokens = overrides
         .max_thinking_tokens
         .or_else(|| payload_claude_max_thinking_tokens(turn_start_payload.as_ref()));
+    let enable_artifacts = overrides
+        .enable_artifacts
+        .or_else(|| payload_claude_enable_artifacts(turn_start_payload.as_ref()));
     let model_selection = overrides
         .model_selection
         .clone()
@@ -2292,6 +2306,7 @@ fn run_turn(
             &account_plan,
             configured_turn_permission_mode,
             max_thinking_tokens,
+            enable_artifacts,
             selected_model.as_deref(),
             selected_effort.as_deref(),
             Some(&selected_settings),
@@ -3462,6 +3477,24 @@ mod subagent_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn payload_enable_artifacts_requires_a_boolean() {
+        let payload = serde_json::json!({
+            "providerOptions": {"claudeAgent": {"enableArtifacts": true}}
+        });
+        assert_eq!(
+            super::payload_claude_enable_artifacts(Some(&payload)),
+            Some(true)
+        );
+        let invalid = serde_json::json!({
+            "providerOptions": {"claudeAgent": {"enableArtifacts": "true"}}
+        });
+        assert_eq!(
+            super::payload_claude_enable_artifacts(Some(&invalid)),
+            None
+        );
     }
 
     #[test]

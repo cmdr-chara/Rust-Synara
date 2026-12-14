@@ -235,6 +235,20 @@ pub(crate) fn sanitize_claude_child(command: &mut Command) {
     }
 }
 
+/// Apply Claude's Artifact opt-in after the deliberate instance environment.
+/// The provider option is authoritative: an inherited or instance-level
+/// `CLAUDE_CODE_ARTIFACT` must not enable Artifacts while the option is off,
+/// upstream `withClaudeArtifactOptIn`.
+pub(crate) fn apply_claude_artifact_opt_in(
+    command: &mut Command,
+    enable_artifacts: Option<bool>,
+) {
+    command.env_remove("CLAUDE_CODE_ARTIFACT");
+    if enable_artifacts == Some(true) {
+        command.env("CLAUDE_CODE_ARTIFACT", "1");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +260,28 @@ mod tests {
         let mut cmd = Command::new("true");
         sanitize_provider_child(&mut cmd);
         sanitize_claude_child(&mut cmd);
+    }
+
+    #[test]
+    fn artifact_opt_in_is_authoritative_over_inherited_environment() {
+        let mut cmd = Command::new("true");
+        cmd.env("CLAUDE_CODE_ARTIFACT", "inherited");
+        apply_claude_artifact_opt_in(&mut cmd, Some(false));
+        assert_eq!(
+            cmd.get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_ARTIFACT")
+                .and_then(|(_, value)| value),
+            None
+        );
+
+        let mut cmd = Command::new("true");
+        apply_claude_artifact_opt_in(&mut cmd, Some(true));
+        assert_eq!(
+            cmd.get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_ARTIFACT")
+                .and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new("1"))
+        );
     }
 
     #[test]
