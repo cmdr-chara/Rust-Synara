@@ -7670,6 +7670,14 @@ fn uncertain_claude_cache_review(
     claude_cache_set(&command).map(|_| ())
 }
 
+fn claude_cache_source_created_at(source: Option<&Value>) -> Option<String> {
+    source
+        .and_then(|payload| payload.get("createdAt"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+}
+
 fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::ClaudeTurnOverrides {
     crate::claude_runner::ClaudeTurnOverrides {
         model_selection: source
@@ -7733,13 +7741,15 @@ fn start_held_claude_message(
     // after a restart the presence/absence of a bound turn id is reliable
     // evidence for exactly-once recovery.
     if claude_cache_held_turn(&conn, thread_id, message_id).is_none() {
-        let now = iso_now_ms();
+        // The continuation replays the original turn-start event: its request
+        // timestamp stays durable while adoption supplies the real start time.
+        let requested_at = claude_cache_source_created_at(source).unwrap_or_else(iso_now_ms);
         conn.execute(
             "INSERT INTO projection_turns
              (thread_id, turn_id, pending_message_id, assistant_message_id, state,
               requested_at, checkpoint_files_json)
              VALUES (?1, NULL, ?2, NULL, 'pending', ?3, '[]')",
-            params![thread_id, message_id, now],
+            params![thread_id, message_id, requested_at],
         )
         .map_err(|e| err(format!("cache review send intent: {e}")))?;
     }
@@ -12160,6 +12170,18 @@ mod claude_cache_review_assessment_tests {
         let now = 1_800_000_000_000;
         assert!(!assess_claude_cache(&observation(now, 70 * 60, 99_999.0), now).2);
         assert!(!assess_claude_cache(&observation(now, 69 * 60, 100_000.0), now).2);
+    }
+
+    #[test]
+    fn cache_review_source_created_at_requires_a_nonempty_string() {
+        let source = json!({"createdAt":"2026-01-01T00:00:00.000Z"});
+        assert_eq!(
+            claude_cache_source_created_at(Some(&source)).as_deref(),
+            Some("2026-01-01T00:00:00.000Z")
+        );
+        let blank = json!({"createdAt":"  "});
+        assert_eq!(claude_cache_source_created_at(Some(&blank)), None);
+        assert_eq!(claude_cache_source_created_at(None), None);
     }
 
     #[test]
