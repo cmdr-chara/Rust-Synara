@@ -1541,6 +1541,9 @@ fn prop_hist_c3b349db4_phase_summary_total_and_capitalization() {
         let mut s = crate::state::ShellState::default();
         for i in 0..n {
             s.tools.push(crate::state::ToolRow {
+                activity_kind: "command_execution".into(),
+                turn_id: String::new(),
+                sequence: None,
                 tool_call_id: format!("t-{i}"),
                 tool_name: kinds[rng.range(kinds.len())].into(),
                 label: format!("op {i}"),
@@ -6409,4 +6412,255 @@ fn composer_footer_max_tier_relocates_home_leading_controls_icon_only() {
     assert!(relocated.0[1] >= footer.0[1] + footer.0[3], "relocated row is outside/below the composer footer");
     assert!(runtime_chip.0[1] >= relocated.0[1], "runtime chip is in the relocated row");
     assert!(runtime_chip.0[2] < 40.0, "icon-only runtime chip sheds label and chevron: {:?}", runtime_chip.0);
+}
+
+#[test]
+fn context_compaction_activities_collapse_progress_into_terminal() {
+    let mut s = crate::state::ShellState::default();
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread":{
+                "id":"thread-compact",
+                "messages":[{"role":"user","text":"/compact","createdAt":"2026-12-14T00:00:00.000Z"}],
+                "activities":[
+                    {
+                        "id":"compact-progress",
+                        "kind":"context-compaction",
+                        "summary":"Compacting context",
+                        "createdAt":"2026-12-14T00:00:01.000Z",
+                        "payload":{"itemType":"context_compaction","status":"inProgress"}
+                    },
+                    {
+                        "id":"compact-terminal",
+                        "kind":"context-compaction",
+                        "summary":"Context compacted manually",
+                        "createdAt":"2026-12-14T00:00:02.000Z",
+                        "payload":{"state":"compacted"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    assert_eq!(s.tools.len(), 1);
+    let row = &s.tools[0];
+    assert_eq!(row.tool_call_id, "compact-progress");
+    assert_eq!(row.created_at, "2026-12-14T00:00:01.000Z");
+    assert_eq!(row.activity_kind, "context-compaction");
+    assert_eq!(row.label, "Context compacted manually");
+    assert_eq!(row.status, "completed");
+}
+
+#[test]
+fn context_compaction_failure_uses_failed_status_and_later_progress_stays_separate() {
+    let mut s = crate::state::ShellState::default();
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread":{
+                "id":"thread-compact",
+                "messages":[{"role":"user","text":"/compact","createdAt":"2026-12-14T00:00:00.000Z"}],
+                "activities":[
+                    {
+                        "id":"first-progress",
+                        "kind":"context-compaction",
+                        "summary":"Compacting context",
+                        "createdAt":"2026-12-14T00:00:01.000Z",
+                        "payload":{"status":"inProgress"}
+                    },
+                    {
+                        "id":"first-failure",
+                        "kind":"context-compaction",
+                        "summary":"Context compaction failed",
+                        "tone":"error",
+                        "createdAt":"2026-12-14T00:00:02.000Z",
+                        "payload":{"status":"failed"}
+                    },
+                    {
+                        "id":"second-progress",
+                        "kind":"context-compaction",
+                        "summary":"Compacting context",
+                        "createdAt":"2026-12-14T00:00:03.000Z",
+                        "payload":{"status":"inProgress"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    assert_eq!(s.tools.len(), 2);
+    assert_eq!(s.tools[0].label, "Context compaction failed");
+    assert_eq!(s.tools[0].status, "failed");
+    assert_eq!(s.tools[0].tool_call_id, "first-progress");
+    assert_eq!(s.tools[1].label, "Compacting context");
+    assert_eq!(s.tools[1].status, "inProgress");
+    assert_eq!(s.tools[1].tool_call_id, "second-progress");
+}
+
+#[test]
+fn context_compaction_renders_as_standalone_transcript_row() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread-compact".into());
+    s.messages.push(crate::state::MessageRow {
+        role: "user".into(),
+        body: "/compact".into(),
+        created_at: "2026-12-14T00:00:00.000Z".into(),
+    });
+    s.tools.push(crate::state::ToolRow {
+        activity_kind: "context-compaction".into(),
+        turn_id: String::new(),
+        sequence: None,
+        tool_call_id: "compact-1".into(),
+        tool_name: "context-compaction".into(),
+        command: String::new(),
+        label: "Context compacted manually".into(),
+        output: String::new(),
+        status: "completed".into(),
+        created_at: "2026-12-14T00:00:01.000Z".into(),
+    });
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("context-compaction-row-1000").is_some());
+    assert!(rt.presented("tg-0-row").is_none(), "notices must not collapse into command phase rows");
+}
+
+#[test]
+fn context_compaction_interleaves_with_tool_rows_in_timestamp_order() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.onboarding_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread-compact".into());
+    s.messages.push(crate::state::MessageRow {
+        role: "user".into(),
+        body: "inspect".into(),
+        created_at: "2026-12-14T00:00:00.000Z".into(),
+    });
+    s.messages.push(crate::state::MessageRow {
+        role: "assistant".into(),
+        body: "done".into(),
+        created_at: "2026-12-14T00:00:04.000Z".into(),
+    });
+    fn push_tool(tools: &mut Vec<crate::state::ToolRow>, id: &str, created_at: &str) {
+        tools.push(crate::state::ToolRow {
+            activity_kind: "command_execution".into(),
+            turn_id: String::new(),
+            sequence: None,
+            tool_call_id: id.into(),
+            tool_name: "shell".into(),
+            command: format!("echo {id}"),
+            label: String::new(),
+            output: String::new(),
+            status: "completed".into(),
+            created_at: created_at.into(),
+        });
+    }
+    push_tool(&mut s.tools, "tool-before", "2026-12-14T00:00:01.000Z");
+    s.tools.push(crate::state::ToolRow {
+        activity_kind: "context-compaction".into(),
+        turn_id: String::new(),
+        sequence: None,
+        tool_call_id: "compact-1".into(),
+        tool_name: "context-compaction".into(),
+        command: String::new(),
+        label: "Context compacted manually".into(),
+        output: String::new(),
+        status: "completed".into(),
+        created_at: "2026-12-14T00:00:02.000Z".into(),
+    });
+    push_tool(&mut s.tools, "tool-after", "2026-12-14T00:00:03.000Z");
+    s.expanded_turns.insert("turn-2026-12-14T00:00:04.000Z".into());
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let before = rt.presented("tg-0-row").expect("first command phase").0[1];
+    let compaction = rt
+        .presented("context-compaction-row-1001")
+        .expect("standalone compaction row")
+        .0[1];
+    let after = rt.presented("tg-2-row").expect("second command phase").0[1];
+    assert!(before < compaction, "before={before} compaction={compaction}");
+    assert!(compaction < after, "compaction={compaction} after={after}");
+}
+
+#[test]
+fn context_compaction_collapse_is_scoped_to_the_same_turn() {
+    let mut s = crate::state::ShellState::default();
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread":{
+                "id":"thread-compact",
+                "messages":[{"role":"user","text":"/compact","createdAt":"2026-12-14T00:00:00.000Z"}],
+                "activities":[
+                    {
+                        "id":"progress-turn-a",
+                        "turnId":"turn-a",
+                        "kind":"context-compaction",
+                        "summary":"Compacting context",
+                        "createdAt":"2026-12-14T00:00:01.000Z",
+                        "payload":{"status":"inProgress"}
+                    },
+                    {
+                        "id":"terminal-turn-b",
+                        "turnId":"turn-b",
+                        "kind":"context-compaction",
+                        "summary":"Context compacted manually",
+                        "createdAt":"2026-12-14T00:00:02.000Z",
+                        "payload":{"state":"compacted"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    assert_eq!(s.tools.len(), 2);
+    assert_eq!(s.tools[0].label, "Compacting context");
+    assert_eq!(s.tools[0].status, "inProgress");
+    assert_eq!(s.tools[1].label, "Context compacted manually");
+    assert_eq!(s.tools[1].status, "completed");
+}
+
+#[test]
+fn context_compaction_same_timestamp_rows_collapse_regardless_of_id_order() {
+    let mut s = crate::state::ShellState::default();
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread":{
+                "id":"thread-compact",
+                "messages":[{"role":"user","text":"/compact","createdAt":"2026-12-14T00:00:00.000Z"}],
+                "activities":[
+                    {
+                        "id":"a-compaction-completed",
+                        "turnId":"turn-a",
+                        "kind":"context-compaction",
+                        "summary":"Context compacted",
+                        "createdAt":"2026-12-14T00:00:01.000Z",
+                        "payload":{"state":"compacted"}
+                    },
+                    {
+                        "id":"b-compaction-progress",
+                        "turnId":"turn-a",
+                        "kind":"context-compaction",
+                        "summary":"Compacting context",
+                        "createdAt":"2026-12-14T00:00:01.000Z",
+                        "payload":{"status":"inProgress"}
+                    }
+                ]
+            }
+        }),
+    );
+
+    assert_eq!(s.tools.len(), 1);
+    assert_eq!(s.tools[0].tool_call_id, "b-compaction-progress");
+    assert_eq!(s.tools[0].label, "Context compacted");
+    assert_eq!(s.tools[0].status, "completed");
 }

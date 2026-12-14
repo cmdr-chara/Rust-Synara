@@ -2176,6 +2176,9 @@ mod state {
     #[derive(Clone)]
     pub struct ToolRow {
         pub tool_call_id: String,
+        pub activity_kind: String,
+        pub turn_id: String,
+        pub sequence: Option<i64>,
         pub tool_name: String,
         pub command: String,
         pub label: String,
@@ -2696,10 +2699,65 @@ mod state {
             .and_then(Value::as_array)
         {
             for a in acts {
-                if a.get("kind").and_then(Value::as_str) != Some("command_execution") {
+                let activity_kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
+                let pl = a.get("payload").cloned().unwrap_or(serde_json::json!({}));
+                if activity_kind == "context-compaction" {
+                    let summary = a
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if summary.is_empty() {
+                        continue;
+                    }
+                    let status = pl
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let progress = status == "inProgress"
+                        || summary == "Compacting context"
+                        || summary == "Compacting conversation...";
+                    let failed = status == "failed"
+                        || a.get("tone").and_then(Value::as_str) == Some("error");
+                    let created = a
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let turn_id = a
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sequence = a.get("sequence").and_then(Value::as_i64);
+                    let terminal_status = if failed { "failed" } else { "completed" };
+                    let activity_id = a
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    tools.push(ToolRow {
+                        tool_call_id: activity_id,
+                        activity_kind: activity_kind.to_string(),
+                        turn_id,
+                        sequence,
+                        tool_name: "context-compaction".to_string(),
+                        command: String::new(),
+                        label: summary,
+                        output: String::new(),
+                        status: if progress {
+                            "inProgress".to_string()
+                        } else {
+                            terminal_status.to_string()
+                        },
+                        created_at: created,
+                    });
                     continue;
                 }
-                let pl = a.get("payload").cloned().unwrap_or(serde_json::json!({}));
+                if activity_kind != "command_execution" {
+                    continue;
+                }
                 let tcid = pl
                     .get("toolCallId")
                     .and_then(Value::as_str)
@@ -2715,6 +2773,12 @@ mod state {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let turn_id = a
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let sequence = a.get("sequence").and_then(Value::as_i64);
                 let input = pl.get("input").cloned().unwrap_or(serde_json::json!({}));
                 let command = input
                     .get("command")
@@ -2736,7 +2800,9 @@ mod state {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                match tools.iter().position(|t: &ToolRow| t.tool_call_id == tcid) {
+                match tools.iter().position(|t: &ToolRow| {
+                        t.activity_kind == "command_execution" && t.tool_call_id == tcid
+                    }) {
                     Some(i) => {
                         let t = &mut tools[i];
                         if status == "completed" || status == "failed" {
@@ -2755,6 +2821,9 @@ mod state {
                     None => {
                         tools.push(ToolRow {
                             tool_call_id: tcid,
+                            activity_kind: activity_kind.to_string(),
+                            turn_id,
+                            sequence,
                             tool_name,
                             command,
                             label,
@@ -2766,8 +2835,52 @@ mod state {
                 }
             }
         }
-        tools.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        s.tools = tools;
+        // Upstream activity ordering uses causal sequence first; the journal's
+        // sequence is reflected in input order here, while equal-millisecond
+        // compaction rows rank progress before terminal so random activity ids
+        // cannot split the pair. The final collapse pass therefore owns merging
+        // independent of insertion order.
+        let compaction_rank = |row: &ToolRow| {
+            if row.activity_kind == "context-compaction"
+                && (row.label == "Compacting context" || row.label == "Compacting conversation...")
+            {
+                0
+            } else {
+                1
+            }
+        };
+        let sequence_order = |a: &ToolRow, b: &ToolRow| match (a.sequence, b.sequence) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        tools.sort_by(|a, b| {
+            sequence_order(a, b)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| compaction_rank(a).cmp(&compaction_rank(b)))
+                .then_with(|| a.tool_call_id.cmp(&b.tool_call_id))
+        });
+        let mut collapsed: Vec<ToolRow> = Vec::with_capacity(tools.len());
+        for row in tools {
+            if row.activity_kind == "context-compaction" {
+                if let Some(previous) = collapsed.last_mut() {
+                    if previous.activity_kind == "context-compaction"
+                        && previous.turn_id == row.turn_id
+                        && (previous.label == "Compacting context"
+                            || previous.label == "Compacting conversation...")
+                    {
+                        // Fold the terminal row into the progress row while retaining
+                        // the progress row's id/time, matching upstream workLog.
+                        previous.label = row.label;
+                        previous.status = row.status;
+                        continue;
+                    }
+                }
+            }
+            collapsed.push(row);
+        }
+        s.tools = collapsed;
         // visual.shown activities: keep any spec already fetched, merge by id.
         if let Some(acts) = detail
             .get("thread")
@@ -4895,7 +5008,7 @@ fn phase_summary(s: &crate::state::ShellState, group: &[usize]) -> String {
         .join(", ")
 }
 
-fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
+fn emit_tool_phase_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
     // upstream live: the turn's tools collapse into phase summary rows
     // ("Ran 1 command, searched once ›"); expanding a phase shows the individual
     // rows. At most 4 rows render inline; the rest fold behind "more tool calls (N)".
@@ -5023,11 +5136,61 @@ fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &
     list
 }
 
+fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
+    // Runtime notices interleave with tool calls in timestamp order. They are
+    // standalone rows rather than members of the collapsible command phase.
+    let mut tool_segment: Vec<usize> = Vec::new();
+    for &ti in batch {
+        if s.tools[ti].activity_kind == "context-compaction" {
+            if !tool_segment.is_empty() {
+                list = emit_tool_phase_batch(list, s, k, &tool_segment);
+                tool_segment.clear();
+            }
+            list = list.child(tool_row(&s.tools[ti], k, 1000 + ti, s));
+        } else {
+            tool_segment.push(ti);
+        }
+    }
+    if !tool_segment.is_empty() {
+        list = emit_tool_phase_batch(list, s, k, &tool_segment);
+    }
+    list
+}
+
+fn compaction_row(tl: &crate::state::ToolRow, k: &Kit, i: usize) -> El {
+    // Upstream TimelineWorkEntryRow for context-compaction: one quiet line,
+    // 16px icon slot at compact density, arrows-hide glyph, truncated muted copy.
+    row().key(format!("context-compaction-row-{i}"))
+        .gap(6.0)
+        .items_center()
+        .py(2.0)
+        .child(
+            el().w(16.0)
+                .h(16.0)
+                .justify_center()
+                .items_center()
+                .child(
+                    rune::icon(&crate::central_icons::CI_ARROWS_HIDE, 14.0)
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(
+            text(tl.label.clone())
+                .font(type_::BODY)
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+        .into()
+}
+
 fn tool_row(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState) -> El {
     tool_row_density(tl, k, i, s, true)
 }
 
 fn tool_row_density(tl: &crate::state::ToolRow, k: &Kit, i: usize, s: &crate::state::ShellState, compact: bool) -> El {
+    if tl.activity_kind == "context-compaction" {
+        return compaction_row(tl, k, i);
+    }
     // upstream work rows: compact single line — small glyph + truncated sentence,
     // muted; in-progress rows read as the working state, failures tint destructive.
     let failed = tl.status == "failed";
@@ -23101,12 +23264,12 @@ fn main() {
             state::MessageRow { role: "assistant".into(), body: if std::env::var("SNAP_TOOLS_DEBUG").is_ok() { "Done.".to_string() } else { "## Parity pass complete\n\nWired the upstream motion tokens and upgraded the composer. The remaining gaps:\n\n- provider detection for **Pi** and *Antigravity*\n- transcript streaming states\n\n> Keep the chat column at 736px and never shrink it.\n\n```rust\nfn chat_margin() -> f32 {\n    0.65 * 16.0 // upstream .chat-markdown rhythm\n}\n```\n\n1. Tour popover anchored\n2. Composer auto-grow\n\nRoot of `apps/server` (`@synara/cli`):\n\n| Type | Entries |\n| --- | --- |\n| **Source** | `src/`, `scripts/`, `integration/`, `perf/` |\n| **Config** | `package.json`, `tsconfig.json`, `vitest.config.ts` |\n| **Build artifacts** | `dist/`, `node_modules/`, `.turbo/` |\n\nDone with `cargo check` clean.".to_string() }, created_at: "2026-12-07T21:56:00Z".into() },
         ];
         s_thread.tools = if std::env::var("SNAP_SHORT").is_ok() { vec![] } else { vec![
-            state::ToolRow { tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "\u{1b}[35mdrwxr-xr-x\u{1b}[0m  \u{1b}[34m4096\u{1b}[0m Dec  7 21:55 \u{1b}[32msrc\u{1b}[0m/\n\u{1b}[35m-rw-r--r--\u{1b}[0m  \u{1b}[34m1240\u{1b}[0m Dec  7 21:50 Cargo.toml\n    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:15Z".into() },
-            state::ToolRow { tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:18Z".into() },
-            state::ToolRow { tool_call_id: "tc3".into(), tool_name: "shell".into(), label: String::new(), command: "git push origin Rune".into(), output: String::new(), status: "inProgress".into(), created_at: "2026-12-07T21:55:34Z".into() },
-            state::ToolRow { tool_call_id: "tc4".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/main.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:36Z".into() },
-            state::ToolRow { tool_call_id: "tc5".into(), tool_name: "edit".into(), label: "src/visuals.rs".into(), command: String::new(), output: "+42 -7".into(), status: "completed".into(), created_at: "2026-12-07T21:55:38Z".into() },
-            state::ToolRow { tool_call_id: "tc6".into(), tool_name: "shell".into(), label: String::new(), command: "cargo test -q".into(), output: String::new(), status: "failed".into(), created_at: "2026-12-07T21:55:40Z".into() },
+            state::ToolRow { activity_kind: "command_execution".into(), turn_id: String::new(), sequence: None, tool_call_id: "tc1".into(), tool_name: "shell".into(), label: String::new(), command: "cargo check --manifest-path rust/shell/Cargo.toml".into(), output: "\u{1b}[35mdrwxr-xr-x\u{1b}[0m  \u{1b}[34m4096\u{1b}[0m Dec  7 21:55 \u{1b}[32msrc\u{1b}[0m/\n\u{1b}[35m-rw-r--r--\u{1b}[0m  \u{1b}[34m1240\u{1b}[0m Dec  7 21:50 Cargo.toml\n    Finished `dev` profile [unoptimized] target(s) in 4.20s".into(), status: "completed".into(), created_at: "2026-12-07T21:55:15Z".into() },
+            state::ToolRow { activity_kind: "command_execution".into(), turn_id: String::new(), sequence: None, tool_call_id: "tc2".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/visuals.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:18Z".into() },
+            state::ToolRow { activity_kind: "command_execution".into(), turn_id: String::new(), sequence: None, tool_call_id: "tc3".into(), tool_name: "shell".into(), label: String::new(), command: "git push origin Rune".into(), output: String::new(), status: "inProgress".into(), created_at: "2026-12-07T21:55:34Z".into() },
+            state::ToolRow { activity_kind: "command_execution".into(), turn_id: String::new(), sequence: None, tool_call_id: "tc4".into(), tool_name: "file_read".into(), label: String::new(), command: "cat src/main.rs".into(), output: String::new(), status: "completed".into(), created_at: "2026-12-07T21:55:36Z".into() },
+            state::ToolRow { activity_kind: "command_execution".into(), turn_id: String::new(), sequence: None, tool_call_id: "tc5".into(), tool_name: "edit".into(), label: "src/visuals.rs".into(), command: String::new(), output: "+42 -7".into(), status: "completed".into(), created_at: "2026-12-07T21:55:38Z".into() },
+            state::ToolRow { activity_kind: "command_execution".into(), turn_id: String::new(), sequence: None, tool_call_id: "tc6".into(), tool_name: "shell".into(), label: String::new(), command: "cargo test -q".into(), output: String::new(), status: "failed".into(), created_at: "2026-12-07T21:55:40Z".into() },
         ] };
         s_thread.working = true;
         s_thread.expanded_tool = Some("tc1".into());
