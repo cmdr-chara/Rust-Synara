@@ -28,6 +28,7 @@ pub(crate) struct ClaudeLiveCommands {
 
 struct ClaudeSessionDiscovery {
     commands: Vec<Value>,
+    agents: Option<Vec<Value>>,
     init_tool_names: Option<Vec<String>>,
     artifacts_enabled: bool,
     command_discovery_key: String,
@@ -312,6 +313,101 @@ pub(crate) fn discover_live_commands(
                             enable_artifacts,
                             false,
                         );
+                    }
+                }
+                _ => dead_threads.push(thread_id.clone()),
+            }
+        }
+        for thread_id in dead_threads {
+            if let Some(parked) = parked_map.remove(&thread_id) {
+                drop_parked(parked);
+            }
+        }
+    }
+    found
+}
+
+pub(crate) fn agent_discovery_key_for_input(instance_id: Option<&str>) -> String {
+    let binary_path = claude_binary_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
+    claude_discovery_key(
+        instance_id,
+        &binary_path,
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
+        None,
+    )
+}
+
+fn discovery_agents(
+    discovery: &SharedClaudeSessionDiscovery,
+    account_key: &str,
+) -> Option<Vec<Value>> {
+    let snapshot = discovery.lock().ok()?;
+    if snapshot.account_discovery_key != account_key {
+        return None;
+    }
+    snapshot.agents.clone()
+}
+
+static CLAUDE_AGENTS_CACHE: LazyLock<Mutex<HashMap<String, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn cached_claude_agents(discovery_key: &str) -> Option<Value> {
+    let mut cached = CLAUDE_AGENTS_CACHE.lock().ok()?.get(discovery_key)?.clone();
+    cached["cached"] = json!(true);
+    Some(cached)
+}
+
+fn prime_session_agents_cache(discovery: &SharedClaudeSessionDiscovery) {
+    let Ok(snapshot) = discovery.lock() else {
+        return;
+    };
+    if let Some(agents) = snapshot.agents.clone() {
+        let result = json!({"agents": agents, "source": "sdk", "cached": false});
+        if let Ok(mut cache) = CLAUDE_AGENTS_CACHE.lock() {
+            cache.entry(snapshot.account_discovery_key.clone()).or_insert(result);
+        }
+    }
+}
+
+/// Read agent metadata already discovered by live Claude sessions. Upstream
+/// `listAgents` never spawns a temporary process: it only samples an existing
+/// session for the same account and answers `pending` until that asynchronous
+/// read has populated the adapter cache.
+pub(crate) fn discover_and_cache_live_agents(account_key: &str) {
+    if let Some(agents) = discover_live_agents(account_key) {
+        let result = json!({"agents": agents, "source": "sdk", "cached": false});
+        if let Ok(mut cache) = CLAUDE_AGENTS_CACHE.lock() {
+            cache.entry(account_key.to_string()).or_insert(result);
+        }
+    }
+}
+
+fn discover_live_agents(account_key: &str) -> Option<Vec<Value>> {
+    let running = RUNNING
+        .lock()
+        .ok()
+        .map(|map| {
+            map.values()
+                .map(|running| running.discovery.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for discovery in running {
+        if let Some(agents) = discovery_agents(&discovery, account_key) {
+            return Some(agents);
+        }
+    }
+
+    let mut dead_threads = Vec::new();
+    let mut found = None;
+    if let Ok(mut parked_map) = PARKED.lock() {
+        for (thread_id, parked) in parked_map.iter_mut() {
+            match parked.child.try_wait() {
+                Ok(None) => {
+                    if found.is_none() {
+                        found = discovery_agents(&parked.discovery, account_key);
                     }
                 }
                 _ => dead_threads.push(thread_id.clone()),
@@ -2196,6 +2292,31 @@ fn normalize_claude_commands(commands: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn normalize_claude_agents(agents: &[Value]) -> Vec<Value> {
+    agents
+        .iter()
+        .filter_map(|agent| {
+            let name = agent.get("name").and_then(Value::as_str)?;
+            let mut object = json!({"name": name, "displayName": name});
+            if let Some(description) = agent
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|description| !description.is_empty())
+            {
+                object["description"] = json!(description);
+            }
+            if let Some(model) = agent
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.is_empty())
+            {
+                object["model"] = json!(model);
+            }
+            Some(object)
+        })
+        .collect()
+}
+
 fn claude_catalog_from_initialize(init: &Value) -> Value {
     let commands = normalize_claude_commands(
         &init
@@ -2248,33 +2369,13 @@ fn claude_catalog_from_initialize(init: &Value) -> Value {
             Some(object)
         })
         .collect::<Vec<_>>();
-    let agents = init
-        .get("agents")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|agent| {
-            let name = agent
-                .get("name")
-                .and_then(Value::as_str)?
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let mut object = json!({"name": name, "displayName": name});
-            if let Some(description) = agent.get("description").and_then(Value::as_str) {
-                if !description.trim().is_empty() {
-                    object["description"] = json!(description);
-                }
-            }
-            if let Some(model) = agent.get("model").and_then(Value::as_str) {
-                object["model"] = json!(model);
-            }
-            Some(object)
-        })
-        .collect::<Vec<_>>();
+    let agents = normalize_claude_agents(
+        &init
+            .get("agents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    );
     json!({"commands": commands, "models": models, "agents": agents})
 }
 
@@ -2300,8 +2401,13 @@ fn new_session_discovery(
             .map(str::to_string)
             .collect::<Vec<_>>()
     });
+    let agents = init
+        .get("agents")
+        .and_then(Value::as_array)
+        .map(|agents| normalize_claude_agents(agents));
     Arc::new(Mutex::new(ClaudeSessionDiscovery {
         commands,
+        agents,
         init_tool_names,
         artifacts_enabled: enable_artifacts,
         command_discovery_key: claude_discovery_key(
@@ -2592,6 +2698,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 &cwd,
                 prewarm_enable_artifacts,
             );
+            prime_session_agents_cache(&discovery);
             let parked = ParkedClaude {
                 child,
                 stdin,
@@ -2966,6 +3073,7 @@ fn run_turn(
             &cwd,
             enable_artifacts,
         );
+        prime_session_agents_cache(&discovery);
         (
             child,
             stdin,
@@ -4137,7 +4245,11 @@ mod subagent_tests {
                 {"name": "slides"},
                 {"name": ""}
             ],
-            "tools": ["Artifact", "Bash"]
+            "tools": ["Artifact", "Bash"],
+            "agents": [
+                {"name":" build ","description":"Build agent","model":"claude-opus-4-8"},
+                {"name":""}
+            ]
         });
         let discovery = super::new_session_discovery(
             &init,
@@ -4160,6 +4272,15 @@ mod subagent_tests {
             assert_eq!(
                 snapshot.init_tool_names,
                 Some(vec!["Artifact".to_string(), "Bash".to_string()])
+            );
+            assert_eq!(
+                snapshot.agents,
+                Some(vec![serde_json::json!({
+                    "name":" build ",
+                    "displayName":" build ",
+                    "description":"Build agent",
+                    "model":"claude-opus-4-8"
+                }), serde_json::json!({"name":"","displayName":""})])
             );
             assert_eq!(
                 snapshot.command_discovery_key,
@@ -4186,6 +4307,15 @@ mod subagent_tests {
             "env-a",
             Some("C:/repo"),
         );
+        assert_eq!(
+            super::discovery_agents(&discovery, &account_key),
+            Some(vec![serde_json::json!({"name":" build ","displayName":" build ","description":"Build agent","model":"claude-opus-4-8"}), serde_json::json!({"name":"","displayName":""})])
+        );
+        super::prime_session_agents_cache(&discovery);
+        let cached = super::cached_claude_agents(&account_key).expect("primed agent cache");
+        assert_eq!(cached.get("source").and_then(serde_json::Value::as_str), Some("sdk"));
+        assert_eq!(cached.get("cached").and_then(serde_json::Value::as_bool), Some(true));
+        assert!(super::discovery_agents(&discovery, &command_key).is_none());
         assert!(super::discovery_matches(&discovery, &account_key, true, true).is_some());
         assert!(super::discovery_matches(&discovery, &account_key, false, true).is_some());
         assert!(super::discovery_matches(&discovery, &command_key, true, false).is_some());

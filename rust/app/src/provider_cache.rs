@@ -1877,7 +1877,8 @@ fn list_agents(payload: &Value) -> Result<Value, WsErr> {
         .and_then(Value::as_str)
         .ok_or_else(|| err("provider is required"))?;
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    if !discovery_instance(payload, provider)?.enabled {
+    let resolved_instance = discovery_instance(payload, provider)?;
+    if !resolved_instance.enabled {
         return Ok(json!({"agents": [], "source": "disabled", "cached": false}));
     }
     if provider == "opencode" {
@@ -1899,13 +1900,17 @@ fn list_agents(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     if provider == "claudeAgent" {
-        let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-        let catalog = crate::claude_runner::discover_catalog(cwd)?;
-        return Ok(json!({
-            "agents": catalog.get("agents").cloned().unwrap_or(json!([])),
-            "source": "sdk",
-            "cached": false,
-        }));
+        let discovery_key = crate::claude_runner::agent_discovery_key_for_input(Some(
+            resolved_instance.instance_id.as_str(),
+        ));
+        if let Some(cached) = crate::claude_runner::cached_claude_agents(&discovery_key) {
+            return Ok(cached);
+        }
+        // `supportedAgents()` is initialization metadata upstream, but the
+        // adapter still reads it asynchronously and answers pending first.
+        // Fill that cache only from a live session; never cold-spawn here.
+        crate::claude_runner::discover_and_cache_live_agents(&discovery_key);
+        return Ok(json!({"agents": [], "source": "pending", "cached": false}));
     }
     Ok(json!({"agents": [], "source": "unsupported", "cached": false}))
 }
