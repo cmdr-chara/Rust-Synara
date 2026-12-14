@@ -51,6 +51,145 @@ const CLAUDE_DIRECT_CREDENTIAL_KEYS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
+/// Claude account-scoped direct/auth/routing inputs, upstream
+/// `CLAUDE_ACCOUNT_ISOLATION_ENV_KEYS`. A provider-instance home or explicit
+/// environment is an account boundary: these values must not leak in from
+/// the server process merely because both processes run as the same OS user.
+const CLAUDE_ACCOUNT_ISOLATION_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_WORKSPACE_ID",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_WORKSPACE_ID",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_API_KEY",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_BEDROCK_SERVICE_TIER",
+    "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ACCOUNT_ID",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_AUTH_SCHEME_PREFERENCE",
+    "AWS_EC2_METADATA_DISABLED",
+    "AWS_EC2_METADATA_IPV4_ADDRESS",
+    "AWS_EC2_METADATA_IPV6_ADDRESS",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+    "AWS_EC2_METADATA_V1_DISABLED",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "AWS_SDK_LOAD_CONFIG",
+    "AWS_SIGV4A_SIGNING_REGION_SET",
+    "AWS_USE_DUALSTACK_ENDPOINT",
+    "AWS_USE_FIPS_ENDPOINT",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "CLOUD_ML_REGION",
+    "CLOUDSDK_CONFIG",
+    "GCLOUD_PROJECT",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_API_CERTIFICATE_CONFIG",
+    "GOOGLE_API_USE_CLIENT_CERTIFICATE",
+    "GOOGLE_API_USE_MTLS_ENDPOINT",
+    "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+    "GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE",
+    "GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL",
+    "GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE",
+    "GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE",
+    "GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE",
+    "GOOGLE_TOKEN_INFO_URL",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "AZURE_ADDITIONALLY_ALLOWED_TENANTS",
+    "AZURE_AUTHORITY_HOST",
+    "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+    "AZURE_CLIENT_CERTIFICATE_PATH",
+    "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_CLIENT_SEND_CERTIFICATE_CHAIN",
+    "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_IDENTITY_DISABLE_MULTITENANTAUTH",
+    "AZURE_PASSWORD",
+    "AZURE_POD_IDENTITY_AUTHORITY_HOST",
+    "AZURE_REGIONAL_AUTHORITY_NAME",
+    "AZURE_REGION_AUTO_DISCOVER_FLAG",
+    "AZURE_TENANT_ID",
+    "AZURE_TOKEN_CREDENTIALS",
+    "AZURE_USERNAME",
+    "IDENTITY_ENDPOINT",
+    "IDENTITY_HEADER",
+    "IDENTITY_SERVER_THUMBPRINT",
+    "IMDS_ENDPOINT",
+    "MSI_ENDPOINT",
+    "MSI_SECRET",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+];
+
+fn canonical_isolation_key(key: &str) -> String {
+    if cfg!(windows) {
+        key.to_uppercase()
+    } else {
+        key.to_string()
+    }
+}
+
+fn is_claude_account_isolation_key(key: &str) -> bool {
+    let key = canonical_isolation_key(key);
+    CLAUDE_ACCOUNT_ISOLATION_KEYS.contains(&key.as_str())
+        || key.starts_with("AWS_ENDPOINT_URL_")
+        || key.starts_with("VERTEX_REGION_CLAUDE_")
+}
+
+/// Remove server-account Claude state before overlaying a deliberate provider
+/// instance environment. Dynamic AWS/Vertex service names are included by
+/// scanning the parent environment because `Command` has no env iteration API.
+pub(crate) fn isolate_claude_account_child(command: &mut Command) {
+    for key in CLAUDE_ACCOUNT_ISOLATION_KEYS {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars() {
+        if is_claude_account_isolation_key(&key) {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn env_flag_enabled(value: Option<String>) -> bool {
     value
         .map(|v| {
@@ -107,6 +246,22 @@ mod tests {
         let mut cmd = Command::new("true");
         sanitize_provider_child(&mut cmd);
         sanitize_claude_child(&mut cmd);
+    }
+
+    #[test]
+    fn claude_account_isolation_matches_static_and_dynamic_keys() {
+        assert!(is_claude_account_isolation_key("AWS_PROFILE"));
+        assert!(is_claude_account_isolation_key("AWS_ENDPOINT_URL_FUTURE"));
+        assert!(is_claude_account_isolation_key("VERTEX_REGION_CLAUDE_FUTURE"));
+        assert!(is_claude_account_isolation_key("CLAUDE_CONFIG_DIR"));
+        assert!(!is_claude_account_isolation_key("HTTPS_PROXY"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_account_isolation_keys_are_case_insensitive() {
+        assert!(is_claude_account_isolation_key("aws_profile"));
+        assert!(is_claude_account_isolation_key("Vertex_Region_Claude_Test"));
     }
 
     #[test]

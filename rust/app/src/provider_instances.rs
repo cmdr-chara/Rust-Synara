@@ -39,6 +39,9 @@ pub(crate) struct ResolvedInstance {
     pub config: Value,
     /// Materialized environment: redacted variables are never present.
     pub environment: Vec<(String, String)>,
+    /// Whether the instance deliberately configures an environment boundary,
+    /// including an empty environment or a profileDir-derived one.
+    pub has_environment: bool,
 }
 
 fn materialize_environment(raw: &Value) -> Vec<(String, String)> {
@@ -364,9 +367,12 @@ pub(crate) fn derive_instances(settings: &Value) -> Vec<ResolvedInstance> {
 
     let mut out = Vec::new();
     for (instance_id, (driver, enabled, config, raw)) in merged {
+        let has_environment = raw.get("environment").and_then(Value::as_array).is_some()
+            || trim_config(&config, "profileDir").is_some();
         out.push(ResolvedInstance {
             is_default: instance_id == driver,
             environment: materialize_environment(&raw),
+            has_environment,
             instance_id,
             driver,
             enabled,

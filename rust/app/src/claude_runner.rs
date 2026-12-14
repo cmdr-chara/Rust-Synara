@@ -4,6 +4,7 @@
 //! tokens/cookies are never extracted or replayed outside it.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -425,16 +426,166 @@ fn expanded_claude_home_path(value: Option<&str>) -> Option<String> {
         .map(|path| crate::claude_environment::expand_account_home_path(path, &user_home_dir()))
 }
 
-fn claude_home_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> Option<String> {
-    if let Some(path) = expanded_claude_home_path(explicit) {
-        return Some(path);
+
+fn canonical_environment_key(key: &str) -> String {
+    if cfg!(windows) {
+        key.to_uppercase()
+    } else {
+        key.to_string()
     }
+}
+
+/// Canonicalize one environment overlay. Windows environment names are
+/// case-insensitive and upstream normalizes them to uppercase with a
+/// deterministic last-wins rule; Unix names remain case-sensitive.
+fn normalize_environment_entries(entries: &[(String, String)]) -> Vec<(String, String)> {
+    let mut map = std::collections::BTreeMap::<String, (String, String)>::new();
+    for (name, value) in entries {
+        let canonical = canonical_environment_key(name);
+        map.insert(canonical.clone(), (canonical, value.clone()));
+    }
+    map.into_values().collect()
+}
+
+fn environment_value<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    let key = canonical_environment_key(key);
+    entries
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn upsert_environment(entries: &mut Vec<(String, String)>, key: &str, value: String) {
+    let key = canonical_environment_key(key);
+    if let Some((_, existing)) = entries.iter_mut().find(|(name, _)| *name == key) {
+        *existing = value;
+    } else {
+        entries.push((key, value));
+    }
+}
+
+fn environment_home_path(entries: &[(String, String)]) -> Option<String> {
+    let home = environment_value(entries, "HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if cfg!(windows) {
+                environment_value(entries, "USERPROFILE")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            } else {
+                None
+            }
+        });
+    expanded_claude_home_path(home)
+}
+
+fn environment_fingerprint(entries: &[(String, String)]) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (key, value) in entries {
+        key.hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+    format!("{:x}", hasher.finish())
+}
+
+#[derive(Clone, Default)]
+struct ClaudeAccountPlan {
+    environment: Vec<(String, String)>,
+    home_path: Option<String>,
+    home_overrides: Vec<(String, String)>,
+    home_is_isolated: bool,
+    account_boundary: bool,
+    environment_fingerprint: String,
+}
+
+/// Resolve the Claude account boundary for a launch, upstream
+/// `buildClaudeInstanceProcessEnv` reduced to process-spawn decisions. The
+/// instance environment already contains profileDir/configDir-derived keys
+/// in upstream order, so it is both the overlay and the source of an
+/// environment-selected home.
+fn claude_account_plan(instance_id: Option<&str>, explicit_home: Option<&str>) -> ClaudeAccountPlan {
     let settings = crate::server_settings::current();
-    let instance =
-        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))?;
-    expanded_claude_home_path(
-        crate::provider_instances::instance_home_path(&instance).as_deref(),
-    )
+    let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
+    else {
+        return ClaudeAccountPlan::default();
+    };
+    let mut environment = normalize_environment_entries(
+        &crate::provider_instances::instance_start_environment(&instance),
+    );
+    let configured_home = expanded_claude_home_path(explicit_home).or_else(|| {
+        expanded_claude_home_path(
+            crate::provider_instances::instance_home_path(&instance).as_deref(),
+        )
+    });
+    let environment_home = environment_home_path(&environment);
+    let needs_isolated_home = configured_home.is_none()
+        && environment_home.is_none()
+        && (instance.has_environment || !instance.is_default);
+    let isolated_home = needs_isolated_home.then(|| {
+        crate::claude_environment::isolated_home_path(
+            &crate::todo::state_dir(),
+            Some(&instance.instance_id),
+        )
+    });
+    let use_macos_config_isolation = cfg!(target_os = "macos") && isolated_home.is_some();
+    let home_path = configured_home.clone().or_else(|| environment_home.clone()).or_else(|| {
+        if use_macos_config_isolation {
+            None
+        } else {
+            isolated_home.clone()
+        }
+    });
+    if use_macos_config_isolation {
+        let isolated = isolated_home.clone().unwrap_or_default();
+        upsert_environment(&mut environment, "HOME", user_home_dir());
+        if environment_value(&environment, "CLAUDE_CONFIG_DIR").is_none() {
+            let config = std::path::Path::new(&isolated)
+                .join(".claude")
+                .to_string_lossy()
+                .into_owned();
+            upsert_environment(&mut environment, "CLAUDE_CONFIG_DIR", config);
+        }
+        if environment_value(&environment, "CLAUDE_SECURESTORAGE_CONFIG_DIR").is_none() {
+            let config = environment_value(&environment, "CLAUDE_CONFIG_DIR")
+                .unwrap_or_default()
+                .to_string();
+            upsert_environment(&mut environment, "CLAUDE_SECURESTORAGE_CONFIG_DIR", config);
+        }
+    }
+
+    let home_from_environment = configured_home.is_none() && environment_home.is_some();
+    let mut home_overrides = Vec::new();
+    if home_from_environment {
+        if let Some(home) = environment_home.clone() {
+            home_overrides.push(("HOME".to_string(), home.clone()));
+            if cfg!(windows) {
+                for key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH"] {
+                    let Some(value) = environment_value(&environment, key) else {
+                        continue;
+                    };
+                    let value = if key == "USERPROFILE" && !value.trim().is_empty() {
+                        crate::claude_environment::expand_account_home_path(value, &user_home_dir())
+                    } else {
+                        value.to_string()
+                    };
+                    home_overrides.push((key.to_string(), value));
+                }
+            }
+        }
+    }
+
+    let environment_fingerprint = environment_fingerprint(&environment);
+    ClaudeAccountPlan {
+        account_boundary: home_path.is_some() || isolated_home.is_some() || instance.has_environment,
+        home_is_isolated: isolated_home.is_some()
+            && home_path.as_deref() == isolated_home.as_deref(),
+        environment,
+        home_path,
+        home_overrides,
+        environment_fingerprint,
+    }
 }
 
 pub fn supports_provider(provider: &str) -> bool {
@@ -1276,6 +1427,7 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
 fn claude_launch_key(
     binary_path: &str,
     home_path: Option<&str>,
+    environment_fingerprint: &str,
     cwd: &str,
     runtime_mode: &str,
     selected_model: Option<&str>,
@@ -1284,9 +1436,10 @@ fn claude_launch_key(
     instance_id: Option<&str>,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         binary_path,
         home_path.unwrap_or(""),
+        environment_fingerprint,
         cwd,
         runtime_mode,
         selected_model.unwrap_or(""),
@@ -1299,14 +1452,14 @@ fn claude_launch_key(
 fn spawn_claude(
     cwd: &str,
     binary_path: &str,
-    home_path: Option<&str>,
+    account_plan: &ClaudeAccountPlan,
     runtime_mode: &str,
     model: Option<&str>,
     effort: Option<&str>,
     settings: Option<&Value>,
     resume: Option<&str>,
     thread_id: Option<&str>,
-    instance_id: Option<&str>,
+    _instance_id: Option<&str>,
 ) -> Result<(Child, ChildStdin, ChildStdout), WsErr> {
     let mut args = vec![
         "--output-format".to_string(),
@@ -1361,34 +1514,24 @@ fn spawn_claude(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_claude_child(&mut command);
-    // Provider instance environment, applied after sanitization so deliberate
-    // per-account configuration always wins over ambient filtering. A
-    // non-default instance without an explicit home is forced into its
-    // isolated provider home, upstream `buildClaudeInstanceProcessEnv`.
-    let settings = crate::server_settings::current();
-    if let Some(instance) =
-        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
-    {
-        for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
+    // A configured home or deliberate environment is an account boundary.
+    // Strip server-account routing first, then overlay only the selected
+    // instance environment and finally the effective home/profile mapping,
+    // upstream `buildClaudeInstanceProcessEnv`.
+    if account_plan.account_boundary {
+        crate::provider_env::isolate_claude_account_child(&mut command);
+    }
+    for (key, value) in &account_plan.environment {
+        command.env(key, value);
+    }
+    if let Some(home) = account_plan.home_path.as_deref() {
+        if account_plan.home_is_isolated {
+            let _ = std::fs::create_dir_all(home);
+        }
+        for (key, value) in crate::claude_environment::home_environment(home) {
             command.env(key, value);
         }
-        if home_path.is_none()
-            && !instance.is_default
-            && crate::provider_instances::instance_home_path(&instance).is_none()
-        {
-            let userdata = crate::todo::state_dir();
-            let home = crate::claude_environment::isolated_home_path(
-                &userdata,
-                Some(&instance.instance_id),
-            );
-            let _ = std::fs::create_dir_all(&home);
-            for (key, value) in crate::claude_environment::home_environment(&home) {
-                command.env(key, value);
-            }
-        }
-    }
-    if let Some(home) = home_path {
-        for (key, value) in crate::claude_environment::home_environment(home) {
+        for (key, value) in &account_plan.home_overrides {
             command.env(key, value);
         }
     }
@@ -1582,11 +1725,11 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
     let binary_path = claude_binary();
-    let home_path = claude_home_for_instance(None, None);
+    let account_plan = claude_account_plan(None, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
-        home_path.as_deref(),
+        &account_plan,
         "approval-required",
         None,
         None,
@@ -1701,10 +1844,11 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let selected_settings = selected_claude_settings(&model_selection);
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, None);
-    let home_path = claude_home_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
     let launch_key = claude_launch_key(
         &binary_path,
-        home_path.as_deref(),
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
         &cwd,
         &runtime_mode,
         selected_model.as_deref(),
@@ -1715,7 +1859,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
-        home_path.as_deref(),
+        &account_plan,
         &runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
@@ -1894,10 +2038,11 @@ fn run_turn(
     };
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, overrides.binary_path.as_deref());
-    let home_path = claude_home_for_instance(instance_id, overrides.home_path.as_deref());
+    let account_plan = claude_account_plan(instance_id, overrides.home_path.as_deref());
     let launch_key = claude_launch_key(
         &binary_path,
-        home_path.as_deref(),
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
         &cwd,
         &turn_runtime_mode,
         selected_model.as_deref(),
@@ -1960,7 +2105,7 @@ fn run_turn(
         let (child, stdin_raw, stdout) = spawn_claude(
             &cwd,
             &binary_path,
-            home_path.as_deref(),
+            &account_plan,
             &turn_runtime_mode,
             selected_model.as_deref(),
             selected_effort.as_deref(),
@@ -2956,6 +3101,7 @@ mod subagent_tests {
         let first = super::claude_launch_key(
             "claude",
             Some("C:/homes/a"),
+            "env-a",
             "C:/repo",
             "full-access",
             None,
@@ -2966,6 +3112,7 @@ mod subagent_tests {
         let second = super::claude_launch_key(
             "claude",
             Some("C:/homes/b"),
+            "env-a",
             "C:/repo",
             "full-access",
             None,
@@ -2973,6 +3120,30 @@ mod subagent_tests {
             &settings,
             Some("claudeAgent"),
         );
+        assert_ne!(first, second);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_environment_overlay_is_case_insensitive_and_last_wins() {
+        let normalized = super::normalize_environment_entries(&[
+            ("Home".to_string(), "first".to_string()),
+            ("HOME".to_string(), "second".to_string()),
+            ("Marker".to_string(), "yes".to_string()),
+        ]);
+        assert_eq!(
+            normalized,
+            vec![
+                ("HOME".to_string(), "second".to_string()),
+                ("MARKER".to_string(), "yes".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn environment_fingerprint_tracks_overlay_changes() {
+        let first = super::environment_fingerprint(&[("A".to_string(), "1".to_string())]);
+        let second = super::environment_fingerprint(&[("A".to_string(), "2".to_string())]);
         assert_ne!(first, second);
     }
 
