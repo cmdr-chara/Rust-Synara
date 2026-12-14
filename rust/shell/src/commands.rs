@@ -31,6 +31,7 @@ pub enum ShellCommand {
     TerminalAckOutput(String, String, u64),
     UpdateProvider(String),
     SetProviderEnabled(String, bool),
+    SetClaudeConfirmColdCacheResume(bool),
     ResetProviderEnablement(Vec<String>, Vec<String>),
     UpdateCustomModels(Vec<(String, Vec<String>, Vec<String>)>),
     RefreshProviders,
@@ -55,6 +56,13 @@ pub enum ShellCommand {
     ToggleTodo(String, bool),
     StopTurn,
     CompactThread(String),
+    RespondClaudeCacheReview {
+        thread_id: String,
+        review_id: String,
+        message_id: String,
+        decision: String,
+        disable_future_reviews: bool,
+    },
     ArchiveThread(String),
     UnarchiveThread(String),
     PinThread(String, bool),
@@ -1087,6 +1095,21 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::SaveExplorerFile => save_explorer_file(&client, &handle),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::CompactThread(tid) => compact_thread(&client, &handle, tid),
+                ShellCommand::RespondClaudeCacheReview {
+                    thread_id,
+                    review_id,
+                    message_id,
+                    decision,
+                    disable_future_reviews,
+                } => respond_claude_cache_review(
+                    &client,
+                    &handle,
+                    thread_id,
+                    review_id,
+                    message_id,
+                    decision,
+                    disable_future_reviews,
+                ),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
                         "type": "thread.meta.update",
@@ -1312,6 +1335,18 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             }
                             crate::save_disabled_providers(&s.disabled_providers);
                             push_error_toast(s, "Provider update failed", &error);
+                        }),
+                    }
+                }
+                ShellCommand::SetClaudeConfirmColdCacheResume(enabled) => {
+                    match client.call_result(
+                        "server.updateSettings",
+                        json!({"providers": {"claudeAgent": {"confirmColdCacheResume": enabled}}}),
+                    ) {
+                        Ok(_) => {}
+                        Err(error) => handle.update(move |s, _tx| {
+                            s.claude_confirm_cold_cache_resume = !enabled;
+                            push_error_toast(s, "Claude setting update failed", &error);
                         }),
                     }
                 }
@@ -3713,6 +3748,53 @@ fn compaction_message_observed(client: &Arc<Client>, thread_id: &str, message_id
                 message.get("id").and_then(Value::as_str) == Some(message_id)
             })
         })
+}
+
+fn respond_claude_cache_review(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    thread_id: String,
+    review_id: String,
+    message_id: String,
+    decision: String,
+    disable_future_reviews: bool,
+) {
+    // Upstream maps the panel-only "never" choice to a continue response plus
+    // the provider setting write; the orchestration contract itself only knows
+    // continue/compact/cancel.
+    if disable_future_reviews {
+        let _ = client.call_result(
+            "server.updateSettings",
+            json!({
+                "providers": {
+                    "claudeAgent": {
+                        "confirmColdCacheResume": false,
+                    }
+                }
+            }),
+        );
+    }
+    let result = client.call_result(
+        "orchestration.dispatchCommand",
+        json!({
+            "type": "thread.claude-cache.respond",
+            "commandId": uuid(),
+            "threadId": thread_id,
+            "reviewId": review_id,
+            "messageId": message_id,
+            "decision": decision,
+            "createdAt": now_iso(),
+        }),
+    );
+    match result {
+        Ok(Some(_)) => {}
+        Ok(None) => handle.update(move |s, _tx| {
+            push_error_toast(s, "Cache review not updated", "The backend returned an empty reply.");
+        }),
+        Err(error) => handle.update(move |s, _tx| {
+            push_error_toast(s, "Cache review not updated", &error);
+        }),
+    }
 }
 
 fn compact_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, thread_id: String) {

@@ -2878,6 +2878,105 @@ fn resume_precondition_violation(
     }
 }
 
+const CLAUDE_LARGE_CONTEXT_TOKENS: f64 = 100_000.0;
+const CLAUDE_RESUME_REVIEW_IDLE_SECONDS: i64 = 70 * 60;
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Port of upstream shared/claudeCache.assessClaudeCache: evaluate persisted
+/// evidence without making a request or extending its TTL.
+fn assess_claude_cache(observation: &Value, now_ms: i64) -> (String, Option<i64>, bool) {
+    let unknown = || ("unknown".to_string(), None, false);
+    let Some(observed_at) = observation
+        .get("observedAt")
+        .and_then(Value::as_str)
+        .and_then(iso_ms)
+    else {
+        return unknown();
+    };
+    let last_response_at = observation
+        .get("lastResponseAt")
+        .and_then(Value::as_str)
+        .and_then(iso_ms);
+    let cache_reference_at = observation
+        .get("cacheReferenceAt")
+        .and_then(Value::as_str)
+        .and_then(iso_ms)
+        .or(last_response_at);
+    if now_ms < observed_at {
+        return unknown();
+    }
+    if let Some(last) = last_response_at {
+        if last > observed_at {
+            return unknown();
+        }
+    }
+    if let Some(reference) = cache_reference_at {
+        if reference > last_response_at.unwrap_or(observed_at) {
+            return unknown();
+        }
+    }
+    let idle_seconds = last_response_at.map(|last| ((now_ms - last) / 1_000).max(0));
+    let cache_age_seconds = cache_reference_at.map(|reference| ((now_ms - reference) / 1_000).max(0));
+    let ttl_seconds = observation
+        .get("ttlSeconds")
+        .and_then(Value::as_f64);
+    let partial_ttl_seconds = observation
+        .get("partialTtlSeconds")
+        .and_then(Value::as_f64);
+    let observed_state = observation
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let state = if observed_state == "likely-expired" {
+        "likely-expired".to_string()
+    } else if let (Some(age), Some(ttl)) = (cache_age_seconds, ttl_seconds) {
+        if age as f64 >= ttl {
+            "likely-expired".to_string()
+        } else if partial_ttl_seconds.is_some_and(|partial| age as f64 >= partial) {
+            "unknown".to_string()
+        } else {
+            "likely-warm".to_string()
+        }
+    } else if now_ms == observed_at {
+        observed_state.to_string()
+    } else {
+        "unknown".to_string()
+    };
+    let requires_confirmation = idle_seconds
+        .is_some_and(|idle| idle >= CLAUDE_RESUME_REVIEW_IDLE_SECONDS)
+        && observation
+            .get("contextTokens")
+            .and_then(Value::as_f64)
+            .is_some_and(|tokens| tokens >= CLAUDE_LARGE_CONTEXT_TOKENS);
+    (state, idle_seconds, requires_confirmation)
+}
+
+fn claude_cache_observation_for_thread(conn: &Connection, thread_id: &str) -> Option<Value> {
+    if let Some(observation) = crate::claude_runner::cache_observation(thread_id) {
+        return Some(observation);
+    }
+    // The runner mirrors the same observation into context-window.updated.
+    // That durable row is the restart fallback; a post-compaction update has
+    // no claudeCache object and therefore correctly yields no evidence.
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM projection_thread_activities              WHERE thread_id = ?1 AND kind = 'context-window.updated'              ORDER BY sequence DESC LIMIT 1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok();
+    payload
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|payload| payload.get("claudeCache").cloned())
+        .filter(|cache| cache.is_object())
+}
+
 fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
@@ -3025,6 +3124,61 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         || crate::opencode_runner::has_running_turn(&thread_id)
         || crate::pi_runner::has_running_turn(&thread_id)
         || crate::commandcode_runner::has_running_turn(&thread_id);
+    // Upstream ProviderCommandReactor cold-cache preflight: only direct user
+    // sends (never steers, queued work, agents, automations, or /compact) are
+    // held when the live Claude cache evidence is both large and long idle.
+    let claude_cache_hold_assessment: Option<Value> = if row.parent_thread_id.is_none()
+        && row.claude_cache_review.is_none()
+        && dispatch_mode != "steer"
+        && dispatch_origin == "user"
+        && active_provider.as_deref() == Some("claudeAgent")
+        && !provider_turn_live
+        && {
+            let trimmed = text.trim();
+            trimmed != "/compact"
+                && !trimmed
+                    .strip_prefix("/compact")
+                    .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+        }
+        && crate::server_settings::current()
+            .pointer("/providers/claudeAgent/confirmColdCacheResume")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    {
+        let fallback_selection = row
+            .model_selection_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|value| value.is_object());
+        let selected_model = command
+            .get("modelSelection")
+            .filter(|value| value.is_object())
+            .or(fallback_selection.as_ref())
+            .and_then(|selection| selection.get("model"))
+            .and_then(Value::as_str);
+        claude_cache_observation_for_thread(&conn, &thread_id)
+            .filter(|observation| {
+                selected_model.is_none_or(|model| {
+                    model.is_empty()
+                        || observation
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .is_none_or(|observed| observed == model)
+                })
+            })
+            .and_then(|observation| {
+                let (state, _idle_seconds, requires_confirmation) =
+                    assess_claude_cache(&observation, current_epoch_ms());
+                if !requires_confirmation {
+                    return None;
+                }
+                let mut assessed = observation.as_object().cloned().unwrap_or_default();
+                assessed.insert("state".into(), json!(state));
+                Some(Value::Object(assessed))
+            })
+    } else {
+        None
+    };
     // Codex app-server and Claude streaming-input both accept native mid-turn
     // input. Unsupported steers queue and interrupt the active turn instead
     // of spawning a parallel provider turn.
@@ -3204,7 +3358,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 "createdAt": created_at,
             }),
         );
-        interrupt_ev.causation_event_id = Some(queued_turn_event_id);
+        interrupt_ev.causation_event_id = Some(queued_turn_event_id.clone());
         events.push(interrupt_ev);
     }
 
@@ -3307,6 +3461,76 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     update_projection(&conn, &thread_id, &sets)?;
 
+    let mut cache_review_created = false;
+    if let Some(assessment) = claude_cache_hold_assessment {
+        let review_created_at = crate::todo::iso_now_ms();
+        let review_id = format!(
+            "claude-cache:{}:{}",
+            queued_turn_event_id,
+            uuid_v4()
+        );
+        let mut review = Map::new();
+        review.insert("reviewId".into(), json!(review_id.clone()));
+        review.insert("messageId".into(), json!(message_id));
+        // The non-queued start request is the final journaled event in this
+        // command, so commit_events' returned rowid is its source sequence.
+        review.insert("sourceEventSequence".into(), json!(seq));
+        review.insert("assessment".into(), assessment);
+        review.insert("status".into(), json!("pending"));
+        review.insert("requestedAt".into(), json!(created_at));
+        if let Some(plan) = command.get("sourceProposedPlan") {
+            review.insert("sourceProposedPlan".into(), plan.clone());
+        }
+        review.insert("createdAt".into(), json!(review_created_at));
+        let existing_session = conn
+            .query_row(
+                "SELECT provider_session_id, provider_thread_id, provider_instance_id                  FROM projection_thread_sessions WHERE thread_id = ?1",
+                params![thread_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .ok()
+            .unwrap_or((None, None, None));
+        let mut hold = Map::new();
+        hold.insert("sourceEventSequence".into(), json!(seq));
+        hold.insert(
+            "session".into(),
+            json!({
+                "threadId": thread_id,
+                "runtimeMode": runtime_mode.clone(),
+                "providerName": active_provider.clone(),
+                "providerSessionId": existing_session.0,
+                "providerThreadId": existing_session.1,
+                "providerInstanceId": existing_session.2,
+                "status": "ready",
+                "lastError": null,
+                "activeTurnId": null,
+                "updatedAt": review_created_at,
+            }),
+        );
+        let mut hold_command = Map::new();
+        hold_command.insert(
+            "commandId".into(),
+            json!(format!("server:claude-cache-hold:{review_id}")),
+        );
+        hold_command.insert("threadId".into(), json!(thread_id));
+        hold_command.insert("review".into(), Value::Object(review));
+        hold_command.insert("hold".into(), Value::Object(hold));
+        hold_command.insert("createdAt".into(), json!(review_created_at));
+        match claude_cache_set(&hold_command) {
+            Ok(_) => cache_review_created = true,
+            Err(error) => eprintln!(
+                "orchestration: failed to hold Claude cache review for {thread_id}: {}",
+                error.0
+            ),
+        }
+    }
+
     if interrupt_after_queue {
         cancel_any_provider_turn(&thread_id);
     }
@@ -3327,7 +3551,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
 
     // Drive a real provider turn unless the message queued or rode the live turn.
-    if !should_queue && !native_steer {
+    if !should_queue && !native_steer && !cache_review_created {
         conn.execute(
             "DELETE FROM projection_turns \
              WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
@@ -4247,9 +4471,13 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         return;
     };
     let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    // Cache-review holds are durable user messages too, but they are not
+    // ordinary queue entries: cancel must mean "never send", and compact must
+    // release the message only through the review continuation. The immutable
+    // review journal is the durable tombstone even after the row is cleared.
     let next: Option<(String, String)> = conn
         .query_row(
-            "SELECT message_id, text FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY created_at ASC LIMIT 1",
+            "SELECT message_id, text FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              AND message_id NOT IN (                SELECT COALESCE(json_extract(payload_json, '$.review.messageId'), '')                FROM orchestration_events                WHERE stream_id = ?1 AND event_type = 'thread.claude-cache-set'              )              ORDER BY created_at ASC LIMIT 1",
             params![thread_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
@@ -7238,6 +7466,245 @@ fn claude_cache_review_thread(conn: &Connection, thread_id: &str) -> Option<Valu
     .filter(|v: &Value| !v.is_null())
 }
 
+fn claude_cache_set_server_command(
+    thread_id: &str,
+    review: Value,
+    expected_review_id: Option<&str>,
+    created_at: &str,
+) -> Map<String, Value> {
+    let mut command = Map::new();
+    command.insert(
+        "commandId".into(),
+        json!(format!(
+            "server:claude-cache-set:{}:{}",
+            thread_id,
+            uuid_v4()
+        )),
+    );
+    command.insert("threadId".into(), json!(thread_id));
+    command.insert("review".into(), review);
+    if let Some(expected) = expected_review_id {
+        command.insert("expectedReviewId".into(), json!(expected));
+    }
+    command.insert("createdAt".into(), json!(created_at));
+    command
+}
+
+fn clear_claude_cache_review(
+    thread_id: &str,
+    review_id: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    let command = claude_cache_set_server_command(
+        thread_id,
+        Value::Null,
+        Some(review_id),
+        created_at,
+    );
+    claude_cache_set(&command).map(|_| ())
+}
+
+fn fail_claude_cache_review(
+    thread_id: &str,
+    review: &Value,
+    error_message: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    let mut failed = review.as_object().cloned().unwrap_or_default();
+    failed.insert("status".into(), json!("failed"));
+    failed.insert("error".into(), json!(error_message));
+    let review_id = review
+        .get("reviewId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let command = claude_cache_set_server_command(
+        thread_id,
+        Value::Object(failed),
+        Some(&review_id),
+        created_at,
+    );
+    claude_cache_set(&command).map(|_| ())
+}
+
+fn start_held_claude_message(thread_id: &str, message_id: &str) -> Result<(), WsErr> {
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT text FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2 AND role = 'user'",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(text) = text else {
+        return Err(err("The saved message is unavailable. Nothing was sent."));
+    };
+    if crate::claude_runner::has_running_turn(thread_id) {
+        return Err(err("Claude is busy. Nothing was sent."));
+    }
+    let cwd: Option<String> = conn
+        .query_row(
+            "SELECT p.workspace_root FROM projection_projects p \
+             JOIN projection_threads t ON t.project_id = p.project_id \
+             WHERE t.thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(cwd) = cwd else {
+        return Err(err("The saved message is unavailable. Nothing was sent."));
+    };
+    crate::claude_runner::start_turn(
+        thread_id.to_string(),
+        message_id.to_string(),
+        text,
+        cwd,
+    );
+    Ok(())
+}
+
+fn start_claude_cache_compaction(thread_id: &str, turn_id: &str) -> Result<(), WsErr> {
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    if crate::claude_runner::has_running_turn(thread_id) {
+        return Err(err(
+            "Native compaction is unavailable or Claude still has active work. The saved message was not sent.",
+        ));
+    }
+    let cwd: Option<String> = conn
+        .query_row(
+            "SELECT p.workspace_root FROM projection_projects p \
+             JOIN projection_threads t ON t.project_id = p.project_id \
+             WHERE t.thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(cwd) = cwd else {
+        return Err(err(
+            "Native compaction is unavailable or Claude still has active work. The saved message was not sent.",
+        ));
+    };
+    crate::claude_runner::start_turn_with_id(
+        thread_id.to_string(),
+        format!("claude-cache-compaction:{turn_id}"),
+        "/compact".to_string(),
+        cwd,
+        Some(turn_id.to_string()),
+    );
+    Ok(())
+}
+
+fn claude_cache_compaction_succeeded(conn: &Connection, thread_id: &str, turn_id: &str) -> bool {
+    let mut statement = match conn.prepare(
+        "SELECT payload_json FROM projection_thread_activities \
+         WHERE thread_id = ?1 AND turn_id = ?2 AND kind = 'context-compaction' \
+         ORDER BY sequence DESC",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return false,
+    };
+    let rows = statement.query_map(params![thread_id, turn_id], |row| row.get::<_, String>(0));
+    let Ok(rows) = rows else {
+        return false;
+    };
+    rows.flatten().any(|raw| {
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|payload| {
+                payload
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .as_deref()
+            == Some("compacted")
+    })
+}
+
+/// Rust's provider runners are started directly rather than through the
+/// upstream event reactor. This small watcher is the continuation edge for a
+/// cache-review compaction: once its explicit turn settles, the held user
+/// message is released as a fresh Claude turn.
+fn spawn_claude_cache_compaction_watchdog(thread_id: String, review: Value, turn_id: String) {
+    std::thread::spawn(move || {
+        for _ in 0..2400 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let Ok(conn) = open_state_rw() else {
+                continue;
+            };
+            let state: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+                    params![thread_id, turn_id],
+                    |row| row.get(0),
+                )
+                .ok();
+            let Some(state) = state else {
+                continue;
+            };
+            if matches!(state.as_str(), "pending" | "running") {
+                continue;
+            }
+            let now = crate::todo::iso_now_ms();
+            let review_id = review
+                .get("reviewId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let message_id = review
+                .get("messageId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if state == "completed" && claude_cache_compaction_succeeded(&conn, &thread_id, &turn_id) {
+                match start_held_claude_message(&thread_id, &message_id) {
+                    Ok(()) => {
+                        if let Err(error) =
+                            clear_claude_cache_review(&thread_id, &review_id, &now)
+                        {
+                            eprintln!(
+                                "orchestration: failed to clear compacted Claude cache review: {}",
+                                error.0
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let _ = fail_claude_cache_review(
+                            &thread_id,
+                            &review,
+                            &format!(
+                                "The saved message is unavailable or Claude is busy. Nothing was sent. {}",
+                                error.0
+                            ),
+                            &now,
+                        );
+                    }
+                }
+            } else {
+                let _ = fail_claude_cache_review(
+                    &thread_id,
+                    &review,
+                    "Native compaction did not complete. The saved message was not sent.",
+                    &now,
+                );
+            }
+            return;
+        }
+        let now = crate::todo::iso_now_ms();
+        let _ = fail_claude_cache_review(
+            &thread_id,
+            &review,
+            "Compaction could not be confirmed. The saved message was not sent.",
+            &now,
+        );
+    });
+}
+
 fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
@@ -7288,6 +7755,15 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
     } else {
         command.get("decision").cloned().unwrap_or(Value::Null)
     };
+    if !compacted
+        && !matches!(
+            decision.as_str(),
+            Some("continue") | Some("compact") | Some("cancel")
+        )
+    {
+        return Err(err("claude cache decision must be continue, compact, or cancel"));
+    }
+    let original_review = review.clone();
     let set_ev = out_event(
         "thread.claude-cache-set",
         &thread_id,
@@ -7312,10 +7788,80 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
         &conn,
         &thread_id,
         &[
-            ("claude_cache_review_json", next_review),
+            ("claude_cache_review_json", next_review.clone()),
             ("updated_at", json!(created_at)),
         ],
     )?;
+    if !compacted {
+        let review_id = original_review
+            .get("reviewId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match decision.as_str().unwrap_or("") {
+            "cancel" => {
+                clear_claude_cache_review(&thread_id, &review_id, &created_at)?;
+            }
+            "continue" => {
+                let message_id = original_review
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match start_held_claude_message(&thread_id, &message_id) {
+                    Ok(()) => {
+                        clear_claude_cache_review(&thread_id, &review_id, &created_at)?;
+                    }
+                    Err(error) => {
+                        let _ = fail_claude_cache_review(
+                            &thread_id,
+                            &original_review,
+                            &format!(
+                                "The saved message is unavailable or Claude is busy. Nothing was sent. {}",
+                                error.0
+                            ),
+                            &created_at,
+                        );
+                    }
+                }
+            }
+            "compact" => {
+                let compaction_turn_id = uuid_v4();
+                let mut compacting = original_review
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                compacting.insert("status".into(), json!("compacting"));
+                compacting.insert("compactionTurnId".into(), json!(compaction_turn_id.clone()));
+                compacting.insert("compactionResponseEventSequence".into(), json!(seq));
+                compacting.remove("error");
+                let compacting_review = Value::Object(compacting);
+                let set_command = claude_cache_set_server_command(
+                    &thread_id,
+                    compacting_review.clone(),
+                    Some(&review_id),
+                    &created_at,
+                );
+                claude_cache_set(&set_command)?;
+                match start_claude_cache_compaction(&thread_id, &compaction_turn_id) {
+                    Ok(()) => spawn_claude_cache_compaction_watchdog(
+                        thread_id.clone(),
+                        compacting_review,
+                        compaction_turn_id,
+                    ),
+                    Err(error) => {
+                        let _ = fail_claude_cache_review(
+                            &thread_id,
+                            &compacting_review,
+                            &error.0,
+                            &created_at,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let _ = command_type;
     Ok(json!({ "sequence": seq }))
 }
@@ -10710,5 +11256,67 @@ mod sidechat_import_tests {
         );
         assert_eq!(strip_trailing_browser_annotations(&input, "msg-1"), "question");
         assert_eq!(strip_trailing_browser_annotations(&input, "other"), input);
+    }
+}
+
+
+#[cfg(test)]
+mod claude_cache_review_assessment_tests {
+    use super::*;
+
+    fn observation(now_ms: i64, idle_seconds: i64, context_tokens: f64) -> Value {
+        let last = crate::todo::iso_from_ms(now_ms - idle_seconds * 1_000);
+        json!({
+            "nativeSessionId": "session",
+            "lifecycleGeneration": 1,
+            "model": "claude-opus-5",
+            "observedAt": crate::todo::iso_from_ms(now_ms),
+            "contextTokens": context_tokens,
+            "lastResponseAt": last,
+            "cacheReferenceAt": last,
+            "ttlSeconds": 3600,
+            "partialTtlSeconds": 300,
+            "state": "unknown",
+            "source": "request-usage",
+        })
+    }
+
+    #[test]
+    fn cache_review_requires_confirmation_at_upstream_boundaries() {
+        let now = 1_800_000_000_000;
+        let (state, idle, required) = assess_claude_cache(&observation(now, 70 * 60, 100_000.0), now);
+        assert_eq!(idle, Some(70 * 60));
+        assert!(required);
+        assert_eq!(state, "likely-expired");
+    }
+
+    #[test]
+    fn cache_review_warm_cache_still_requires_user_choice_when_large_and_idle() {
+        let now = 1_800_000_000_000;
+        let (state, _, required) = assess_claude_cache(&observation(now, 70 * 60, 100_000.0), now + 3_600_000);
+        assert_eq!(state, "likely-expired");
+        assert!(required);
+        let mut warm_observation = observation(now, 70 * 60, 100_000.0);
+        warm_observation["ttlSeconds"] = json!(7_200);
+        warm_observation.as_object_mut().unwrap().remove("partialTtlSeconds");
+        let (state, _, required) = assess_claude_cache(&warm_observation, now);
+        assert_eq!(state, "likely-warm");
+        assert!(required);
+    }
+
+    #[test]
+    fn cache_review_ignores_small_or_fresh_sessions() {
+        let now = 1_800_000_000_000;
+        assert!(!assess_claude_cache(&observation(now, 70 * 60, 99_999.0), now).2);
+        assert!(!assess_claude_cache(&observation(now, 69 * 60, 100_000.0), now).2);
+    }
+
+    #[test]
+    fn cache_review_rejects_impossible_clock_ordering() {
+        let now = 1_800_000_000_000;
+        let mut value = observation(now, 70 * 60, 100_000.0);
+        value["observedAt"] = json!(crate::todo::iso_from_ms(now + 1_000));
+        assert_eq!(assess_claude_cache(&value, now).0, "unknown");
+        assert!(!assess_claude_cache(&value, now).2);
     }
 }

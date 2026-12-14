@@ -45,6 +45,9 @@ pub fn register(thread_id: &str, kind: &'static str) {
             evictions.push(order.remove(0));
         }
     }
+    // Runners call this after releasing their own PARKED map lock: eviction
+    // re-enters that map and therefore must stay synchronous so a just-parked
+    // process cannot be resurrected before the cap is enforced.
     for (victim, victim_kind) in evictions {
         evict(&victim, victim_kind);
     }

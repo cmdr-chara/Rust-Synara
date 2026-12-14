@@ -2758,6 +2758,7 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
         .grow(1.0)
         .max_w(chat_column_max(s.appearance_chat_width))
         .min_w(0.0)
+        .child(crate::cache_review::panel(s, t))
         .child(crate::mods_ui::render_composer_bands(s, t))
         .child(composer(s, t));
     row().key("composer-wrap")

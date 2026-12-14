@@ -9,6 +9,7 @@ mod provider_icons;
 mod rail_icons;
 mod logo;
 mod composer;
+mod cache_review;
 mod context_window;
 mod model_metadata;
 mod model_options;
@@ -1505,6 +1506,7 @@ mod state {
         pub import_running: bool,
         pub import_done: bool,
         pub disabled_providers: Vec<String>,
+        pub claude_confirm_cold_cache_resume: bool,
         pub canvas: crate::design_canvas::CanvasEditorState,
         pub browser_url_input: rune::TextEdit,
         pub browser_current_url: String,
@@ -2036,6 +2038,7 @@ mod state {
         pub has_pending_approval: bool,
         pub has_pending_user_input: bool,
         pub has_claude_cache_review: bool,
+        pub claude_cache_review: Value,
         pub has_thread_error: bool,
         pub time_display: String,
         pub provider: String,
@@ -2232,6 +2235,7 @@ mod state {
             import_running: false,
             import_done: false,
             disabled_providers: crate::load_disabled_providers(),
+                claude_confirm_cold_cache_resume: true,
                 canvas: crate::design_canvas::CanvasEditorState::starter_workspace(),
                 browser_url_input: rune::TextEdit::new(""),
                 browser_current_url: String::new(),
@@ -2644,10 +2648,11 @@ mod state {
                     .get("hasPendingUserInput")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                row.has_claude_cache_review = thread
+                row.claude_cache_review = thread
                     .get("claudeCacheReview")
-                    .map(|value| !value.is_null())
-                    .unwrap_or(false);
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                row.has_claude_cache_review = !row.claude_cache_review.is_null();
             }
         }
         s.fast_mode_notice = detail
@@ -3327,6 +3332,7 @@ mod state {
                             has_pending_approval: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false),
                             has_pending_user_input: r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false),
                             has_claude_cache_review: r.get("claudeCacheReview").map(|value| !value.is_null()).unwrap_or(false),
+                            claude_cache_review: r.get("claudeCacheReview").cloned().unwrap_or(Value::Null),
                             has_thread_error: r.get("error").map(|value| !value.is_null()).unwrap_or(false),
                             provider: r.get("session")
                                 .and_then(|se| se.get("providerName").or_else(|| se.get("provider_name")))
@@ -5857,7 +5863,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
     // heights reliably in the real window, so the composer gets pushed out.
     // window minus the 36pt tab strip, the composer wrap (112) and slack.
     col().key("transcript")
-        .h((win_h - 160.0).max(120.0))
+        .h((win_h - 160.0 - crate::cache_review::estimated_panel_height(s)).max(120.0))
         .w_full()
         .px(20.0 * crate::type_scale::ui_density_scale(s.appearance_density))
         .items_center()
@@ -10606,6 +10612,7 @@ fn settings_search_entries() -> &'static [SettingsSearchEntry] {
         settings_entry!("providers", "Providers", "Providers", "coding agents codex claude cursor opencode devin", "Enable and manage coding agents."),
         settings_entry!("providers", "Providers", "Codex", "openai codex cli agent provider", "Configure Codex."),
         settings_entry!("providers", "Providers", "Claude", "anthropic claude code cli agent provider", "Configure Claude."),
+        settings_entry!("providers", "Providers", "Ask before resuming a long idle session", "claude cache cold resume summary 70 minutes 100k tokens", "Hold a message before resuming a large long-idle Claude session and offer a summary."),
         settings_entry!("providers", "Providers", "OpenCode", "opencode cli agent provider", "Configure OpenCode."),
         settings_entry!("providers", "Providers", "Command Code", "command code cli agent provider", "Configure Command Code."),
         settings_entry!("models", "Models", "Add Synara attribution", "created with synara pull requests commits attribution", "Add Synara attribution to pull requests and commits."),
@@ -12796,6 +12803,47 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
+fn claude_cache_resume_setting_row(s: &ShellState, k: &Kit) -> El {
+    let on = s.claude_confirm_cold_cache_resume;
+    col().key(setting_row_anchor_id("Ask before resuming a long idle session"))
+        .w_full()
+        .py(6.0)
+        .gap(4.0)
+        .child(
+            row().key("claude-cache-resume-row")
+                .w_full()
+                .items_center()
+                .child(
+                    el().key("claude-cache-resume-label")
+                        .grow(1.0)
+                        .child(
+                            text("Ask before resuming a long idle session".to_string())
+                                .font(type_::LABEL)
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(
+                    rune_kit::Switch::new(on).hide_label()
+                        .on_toggle(move |s: &mut ShellState| {
+                            let next = !s.claude_confirm_cold_cache_resume;
+                            s.claude_confirm_cold_cache_resume = next;
+                            crate::commands::send(
+                                crate::commands::ShellCommand::SetClaudeConfirmColdCacheResume(next),
+                            );
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            text("On by default. After 70 minutes without a response in a session of 100k tokens or more, hold your message and offer to resume from a summary. Messages from agents and automations are never held.".to_string())
+                .w(480.0)
+                .wrap()
+                .font(type_::MONO_CAPTION)
+                .color(k.c.text_muted),
+        )
+        .into()
+}
+
 fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_appearance_bg_intensity: u8, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], _s_browser_engine: &str, s_installed_plugins_len: usize, s: &ShellState) -> El {
     let density_scale = crate::type_scale::ui_density_scale(s_appearance_density);
     // per-section content: rows rendered in upstream's label-left/control-right shape.
@@ -13529,6 +13577,13 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                         ),
                 )
                 .child(set_card("sb-providers-card", k, density_scale, vec![listc.into()]))
+                .child(set_subhead("Claude", k))
+                .child(set_card(
+                    "sb-claude-cache-card",
+                    k,
+                    density_scale,
+                    vec![claude_cache_resume_setting_row(s, k)],
+                ))
                 .into()
         }
         "general" => col().key("sb-general")

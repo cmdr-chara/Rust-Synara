@@ -1913,16 +1913,20 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     })();
     match prepared {
         Ok(provider_thread_id) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
-                parked_map.insert(
-                    thread_id.to_string(),
-                    ParkedCodex {
-                        child,
-                        rpc,
-                        provider_thread_id,
-                        launch_key,
-                    },
-                );
+            let parked = ParkedCodex {
+                child,
+                rpc,
+                provider_thread_id,
+                launch_key,
+            };
+            let registered = if let Ok(mut parked_map) = PARKED.lock() {
+                parked_map.insert(thread_id.to_string(), parked);
+                true
+            } else {
+                drop_parked(parked);
+                false
+            };
+            if registered {
                 crate::parked_lru::register(thread_id, "codex");
             }
             Ok(true)
@@ -1960,9 +1964,15 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
         .map(|_| true);
     let alive = matches!(parked.child.try_wait(), Ok(None));
     if alive {
-        if let Ok(mut parked_map) = PARKED.lock() {
-            parked.rpc.approval_ctx = None;
+        parked.rpc.approval_ctx = None;
+        let registered = if let Ok(mut parked_map) = PARKED.lock() {
             parked_map.insert(thread_id.to_string(), parked);
+            true
+        } else {
+            drop_parked(parked);
+            false
+        };
+        if registered {
             crate::parked_lru::register(thread_id, "codex");
         }
     } else {
@@ -2533,7 +2543,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         && !cancelled_flag
         && child.try_wait().ok().flatten().is_none();
     if parkable {
-        if let (Some(provider_thread_id), Ok(mut parked_map)) =
+        let registered = if let (Some(provider_thread_id), Ok(mut parked_map)) =
             (active_provider_thread_id.clone(), PARKED.lock())
         {
             rpc.approval_ctx = None;
@@ -2546,6 +2556,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     launch_key,
                 },
             );
+            true
+        } else {
+            false
+        };
+        if registered {
             crate::parked_lru::register(thread_id, "codex");
         }
     } else {

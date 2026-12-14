@@ -54,6 +54,10 @@ pub(crate) fn apply_server_provider_settings(
     let account_options = crate::derive_provider_account_options(settings, &disabled);
     let custom_models = custom_models_by_provider(settings);
     let codex_selected_account_id = crate::resolve_selected_codex_account_id(settings);
+    let claude_confirm_cold_cache_resume = settings
+        .pointer("/providers/claudeAgent/confirmColdCacheResume")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
@@ -61,6 +65,7 @@ pub(crate) fn apply_server_provider_settings(
         s.provider_account_options = account_options;
         s.custom_models_by_provider = custom_models;
         s.codex_selected_account_id = codex_selected_account_id;
+        s.claude_confirm_cold_cache_resume = claude_confirm_cold_cache_resume;
         if s.selected_thread.is_none() && !crate::apply_sticky_model_selection(s) {
             crate::apply_default_or_available_model_selection(s);
         }

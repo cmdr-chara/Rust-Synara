@@ -70,6 +70,36 @@ fn take_parked(thread_id: &str, launch_key: &str) -> Option<ParkedClaude> {
     }
 }
 
+/// Latest cache evidence owned by the parked live Claude process for a thread.
+/// The observation stays provider-memory-only here, matching upstream's live
+/// session service; durable activity history is the orchestration layer's
+/// fallback after a restart.
+pub fn cache_observation(thread_id: &str) -> Option<Value> {
+    let mut dead = false;
+    let observation = if let Ok(mut parked_map) = PARKED.lock() {
+        match parked_map.get_mut(thread_id) {
+            Some(parked) => match parked.child.try_wait() {
+                Ok(None) => parked.cache_observation.clone(),
+                _ => {
+                    dead = true;
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    if dead {
+        if let Ok(mut parked_map) = PARKED.lock() {
+            if let Some(parked) = parked_map.remove(thread_id) {
+                drop_parked(parked);
+            }
+        }
+    }
+    observation
+}
+
 pub fn drop_thread_resources(thread_id: &str) {
     if let Ok(mut parked_map) = PARKED.lock() {
         if let Some(parked) = parked_map.remove(thread_id) {
@@ -347,9 +377,22 @@ pub fn supports_provider(provider: &str) -> bool {
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
+    start_turn_with_id(thread_id, message_id, text, cwd, None);
+}
+
+/// Starts a turn whose boundary id is chosen by orchestration. Upstream's
+/// cache-review compaction uses this so the review can point at the exact
+/// compaction turn before the provider accepts it.
+pub fn start_turn_with_id(
+    thread_id: String,
+    message_id: String,
+    text: String,
+    cwd: String,
+    explicit_turn_id: Option<String>,
+) {
     let text = crate::bots::provider_prompt_text(&thread_id, &message_id, &text);
     std::thread::spawn(move || {
-        if let Err(e) = run_turn(&thread_id, &message_id, &text, &cwd) {
+        if let Err(e) = run_turn(&thread_id, &message_id, &text, &cwd, explicit_turn_id) {
             eprintln!("claude_runner: turn failed for {thread_id}: {}", e.0);
         }
     });
@@ -1482,11 +1525,15 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
     })();
     match result {
         Ok(value) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
-                crate::parked_lru::register(thread_id, "claude");
+                true
             } else {
                 drop_parked(parked);
+                false
+            };
+            if registered {
+                crate::parked_lru::register(thread_id, "claude");
             }
             Ok(value)
         }
@@ -1561,20 +1608,24 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let mut reader = BufReader::new(stdout);
     match initialize_cli(&stdin, &mut reader) {
         Ok(()) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
-                parked_map.insert(
-                    thread_id.to_string(),
-                    ParkedClaude {
-                        child,
-                        stdin,
-                        reader,
-                        session_id: stored_session,
-                        launch_key,
-                        fast_mode_signature: None,
-                        cache_observation: None,
-                        cache_request_usage_totals: HashMap::new(),
-                    },
-                );
+            let parked = ParkedClaude {
+                child,
+                stdin,
+                reader,
+                session_id: stored_session,
+                launch_key,
+                fast_mode_signature: None,
+                cache_observation: None,
+                cache_request_usage_totals: HashMap::new(),
+            };
+            let registered = if let Ok(mut parked_map) = PARKED.lock() {
+                parked_map.insert(thread_id.to_string(), parked);
+                true
+            } else {
+                drop_parked(parked);
+                false
+            };
+            if registered {
                 crate::parked_lru::register(thread_id, "claude");
             }
             Ok(true)
@@ -1668,7 +1719,13 @@ fn fast_mode_state_report(message: &Value) -> Option<(String, Value)> {
     Some((signature, Value::Object(payload)))
 }
 
-fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<(), WsErr> {
+fn run_turn(
+    thread_id: &str,
+    message_id: &str,
+    text: &str,
+    cwd: &str,
+    explicit_turn_id: Option<String>,
+) -> Result<(), WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
@@ -1715,7 +1772,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         model_selection.get("instanceId").and_then(Value::as_str),
     );
 
-    let turn_id = uuid_v4();
+    let turn_id = explicit_turn_id.unwrap_or_else(uuid_v4);
     let assistant_msg_id = uuid_v4();
     let now = iso_now_ms();
     crate::acp_runner::adopt_or_insert_turn(
@@ -2586,20 +2643,24 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let clean = matches!(result, Ok(ref reason) if reason == "completed") && !cancelled_flag;
     if clean {
         if child.try_wait().ok().flatten().is_none() {
-            if let Ok(mut parked_map) = PARKED.lock() {
-                parked_map.insert(
-                    thread_id.to_string(),
-                    ParkedClaude {
-                        child,
-                        stdin,
-                        reader,
-                        session_id: session_id.clone(),
-                        launch_key,
-                        fast_mode_signature: last_fast_mode_signature.clone(),
-                        cache_observation: cache_observation.clone(),
-                        cache_request_usage_totals: cache_request_usage_totals.clone(),
-                    },
-                );
+            let parked = ParkedClaude {
+                child,
+                stdin,
+                reader,
+                session_id: session_id.clone(),
+                launch_key,
+                fast_mode_signature: last_fast_mode_signature.clone(),
+                cache_observation: cache_observation.clone(),
+                cache_request_usage_totals: cache_request_usage_totals.clone(),
+            };
+            let registered = if let Ok(mut parked_map) = PARKED.lock() {
+                parked_map.insert(thread_id.to_string(), parked);
+                true
+            } else {
+                drop_parked(parked);
+                false
+            };
+            if registered {
                 crate::parked_lru::register(thread_id, "claude");
             }
         } else {

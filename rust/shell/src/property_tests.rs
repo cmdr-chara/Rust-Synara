@@ -6718,3 +6718,70 @@ fn context_compaction_same_timestamp_rows_collapse_regardless_of_id_order() {
     assert_eq!(s.tools[0].label, "Context compacted");
     assert_eq!(s.tools[0].status, "completed");
 }
+
+
+#[test]
+fn claude_cache_review_panel_compact_reason_excludes_the_hold_it_resolves() {
+    let mut state = composer_footer_test_state();
+    state.threads[0].has_claude_cache_review = true;
+    assert_eq!(crate::cache_review::compact_disabled_reason(&state), None);
+    state.threads[0].has_pending_user_input = true;
+    assert_eq!(
+        crate::cache_review::compact_disabled_reason(&state),
+        Some("Resolve the pending request before compacting."),
+    );
+    state.threads[0].has_pending_user_input = false;
+    state.threads[0].session_status = "waiting".into();
+    assert_eq!(
+        crate::cache_review::compact_disabled_reason(&state),
+        Some("Wait for Claude and its background tasks to finish."),
+    );
+}
+
+#[test]
+fn claude_cache_review_duration_labels_match_upstream_plural_forms() {
+    assert_eq!(crate::cache_review::duration_label_for_test(30), "less than a minute");
+    assert_eq!(crate::cache_review::duration_label_for_test(60), "1 minute");
+    assert_eq!(crate::cache_review::duration_label_for_test(70 * 60), "1 hour 10 min");
+    assert_eq!(crate::cache_review::duration_label_for_test(2 * 3600), "2 hours");
+}
+
+#[test]
+fn claude_cache_review_panel_renders_pending_choices_and_hides_responding() {
+    let mut state = composer_footer_test_state();
+    state.threads[0].has_claude_cache_review = true;
+    state.threads[0].claude_cache_review = json!({
+        "reviewId": "review-1",
+        "messageId": "message-1",
+        "status": "pending",
+        "createdAt": "2026-12-14T12:10:00.000Z",
+        "assessment": {
+            "contextTokens": 120000.0,
+            "lastResponseAt": "2026-12-14T11:00:00.000Z"
+        }
+    });
+    let panel_height = crate::cache_review::estimated_panel_height(&state);
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("claude-cache-review-panel").is_some());
+    assert!(rt.presented("claude-cache-choice-compact").is_some());
+    assert!(rt.presented("claude-cache-choice-continue").is_some());
+    assert!(rt.presented("claude-cache-choice-never").is_some());
+    assert!(rt.presented("claude-cache-choice-cancel").is_some());
+    assert!(panel_height > 250.0);
+
+    let mut state = composer_footer_test_state();
+    state.threads[0].has_claude_cache_review = true;
+    state.threads[0].claude_cache_review = json!({
+        "reviewId": "review-1",
+        "messageId": "message-1",
+        "status": "responding",
+        "createdAt": "2026-12-14T12:10:00.000Z",
+        "assessment": {"contextTokens": 120000.0, "lastResponseAt": "2026-12-14T11:00:00.000Z"}
+    });
+    let hidden_panel_height = crate::cache_review::estimated_panel_height(&state);
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("claude-cache-review-panel").is_none());
+    assert_eq!(hidden_panel_height, 0.0);
+}
