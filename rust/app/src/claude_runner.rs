@@ -44,6 +44,7 @@ struct ParkedClaude {
     fast_mode_signature: Option<String>,
     cache_observation: Option<Value>,
     cache_request_usage_totals: HashMap<String, f64>,
+    base_permission_mode: Option<String>,
     spawn_permission_mode: String,
     first_turn_spawn_mode_authoritative: bool,
     last_interaction_mode: Option<String>,
@@ -438,17 +439,50 @@ fn base_permission_mode(runtime_mode: &str) -> Option<&'static str> {
     }
 }
 
-fn spawn_permission_mode(runtime_mode: &str) -> String {
-    base_permission_mode(runtime_mode)
-        .unwrap_or("default")
-        .to_string()
+fn parse_permission_mode(value: &str) -> Option<&'static str> {
+    match value {
+        "default" => Some("default"),
+        "acceptEdits" => Some("acceptEdits"),
+        "bypassPermissions" => Some("bypassPermissions"),
+        "plan" => Some("plan"),
+        "dontAsk" => Some("dontAsk"),
+        _ => None,
+    }
 }
 
-fn desired_permission_mode(
-    interaction_mode: &str,
-    base_permission_mode: Option<&'static str>,
-    last_interaction_mode: Option<&str>,
+fn configured_permission_mode(
+    runtime_mode: &str,
+    provider_permission_mode: Option<&str>,
 ) -> Option<&'static str> {
+    if runtime_mode == "auto" {
+        return Some("auto");
+    }
+    provider_permission_mode
+        .and_then(parse_permission_mode)
+        .or_else(|| base_permission_mode(runtime_mode))
+}
+
+fn spawn_permission_mode(configured_permission_mode: Option<&str>) -> String {
+    configured_permission_mode.unwrap_or("default").to_string()
+}
+
+fn permission_spawn_args(configured_permission_mode: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(mode) = configured_permission_mode {
+        args.push("--permission-mode".to_string());
+        args.push(mode.to_string());
+        if mode == "bypassPermissions" {
+            args.push("--allow-dangerously-skip-permissions".to_string());
+        }
+    }
+    args
+}
+
+fn desired_permission_mode<'a>(
+    interaction_mode: &str,
+    base_permission_mode: Option<&'a str>,
+    last_interaction_mode: Option<&str>,
+) -> Option<&'a str> {
     if interaction_mode == "plan" {
         return Some("plan");
     }
@@ -638,6 +672,7 @@ pub struct ClaudeTurnOverrides {
     pub binary_path: Option<String>,
     pub home_path: Option<String>,
     pub interaction_mode: Option<String>,
+    pub permission_mode: Option<String>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -1493,7 +1528,7 @@ fn spawn_claude(
     cwd: &str,
     binary_path: &str,
     account_plan: &ClaudeAccountPlan,
-    runtime_mode: &str,
+    permission_mode: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
     settings: Option<&Value>,
@@ -1509,19 +1544,7 @@ fn spawn_claude(
         "--input-format".to_string(),
         "stream-json".to_string(),
     ];
-    if runtime_mode == "full-access" {
-        args.push("--dangerously-skip-permissions".to_string());
-    } else if runtime_mode == "auto" || runtime_mode == "approval-required" {
-        args.push("--permission-mode".to_string());
-        args.push(
-            if runtime_mode == "auto" {
-                "auto"
-            } else {
-                "default"
-            }
-            .to_string(),
-        );
-    }
+    args.extend(permission_spawn_args(permission_mode));
     if let Some(model) = model {
         args.push("--model".to_string());
         args.push(model.to_string());
@@ -1807,7 +1830,7 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
         &cwd,
         &binary_path,
         &account_plan,
-        "approval-required",
+        configured_permission_mode("approval-required", None),
         None,
         None,
         None,
@@ -1933,11 +1956,12 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &selected_settings,
         instance_id,
     );
+    let prewarm_permission_mode = configured_permission_mode(&runtime_mode, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
         &account_plan,
-        &runtime_mode,
+        prewarm_permission_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         Some(&selected_settings),
@@ -1958,7 +1982,8 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 fast_mode_signature: None,
                 cache_observation: None,
                 cache_request_usage_totals: HashMap::new(),
-                spawn_permission_mode: spawn_permission_mode(&runtime_mode),
+                base_permission_mode: prewarm_permission_mode.map(str::to_string),
+                spawn_permission_mode: spawn_permission_mode(prewarm_permission_mode),
                 first_turn_spawn_mode_authoritative: true,
                 last_interaction_mode: None,
             };
@@ -2063,6 +2088,30 @@ fn fast_mode_state_report(message: &Value) -> Option<(String, Value)> {
     Some((signature, Value::Object(payload)))
 }
 
+fn turn_start_payload(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+) -> Option<Value> {
+    conn.query_row(
+        "SELECT payload_json FROM orchestration_events
+         WHERE stream_id = ?1 AND event_type = 'thread.turn-start-requested'
+           AND json_extract(payload_json, '$.messageId') = ?2
+         ORDER BY rowid DESC LIMIT 1",
+        params![thread_id, message_id],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+}
+
+fn payload_claude_permission_mode(payload: Option<&Value>) -> Option<&'static str> {
+    payload
+        .and_then(|value| value.pointer("/providerOptions/claudeAgent/permissionMode"))
+        .and_then(Value::as_str)
+        .and_then(parse_permission_mode)
+}
+
 fn run_turn(
     thread_id: &str,
     message_id: &str,
@@ -2115,6 +2164,17 @@ fn run_turn(
         .interaction_mode
         .clone()
         .unwrap_or(stored_interaction_mode);
+    let turn_start_payload = turn_start_payload(&conn, thread_id, message_id);
+    let requested_permission_mode = if overrides.permission_mode.is_some() {
+        overrides
+            .permission_mode
+            .as_deref()
+            .and_then(parse_permission_mode)
+    } else {
+        payload_claude_permission_mode(turn_start_payload.as_ref())
+    };
+    let configured_turn_permission_mode =
+        configured_permission_mode(&turn_runtime_mode, requested_permission_mode);
     let model_selection = overrides
         .model_selection
         .clone()
@@ -2183,6 +2243,7 @@ fn run_turn(
         mut session_id,
         initial_cache_observation,
         initial_cache_request_usage_totals,
+        process_base_permission_mode,
         process_spawn_permission_mode,
         first_turn_spawn_mode_authoritative,
         process_last_interaction_mode,
@@ -2194,6 +2255,7 @@ fn run_turn(
             parked.session_id.or_else(|| stored_session.clone()),
             parked.cache_observation,
             parked.cache_request_usage_totals,
+            parked.base_permission_mode,
             parked.spawn_permission_mode,
             parked.first_turn_spawn_mode_authoritative,
             parked.last_interaction_mode,
@@ -2203,7 +2265,7 @@ fn run_turn(
             &cwd,
             &binary_path,
             &account_plan,
-            &turn_runtime_mode,
+            configured_turn_permission_mode,
             selected_model.as_deref(),
             selected_effort.as_deref(),
             Some(&selected_settings),
@@ -2221,7 +2283,8 @@ fn run_turn(
             stored_session.clone(),
             None,
             HashMap::new(),
-            spawn_permission_mode(&turn_runtime_mode),
+            configured_turn_permission_mode.map(str::to_string),
+            spawn_permission_mode(configured_turn_permission_mode),
             true,
             None,
         )
@@ -2236,10 +2299,9 @@ fn run_turn(
         requested_interaction_mode.clone()
     };
     if !is_compaction {
-        let base_mode = base_permission_mode(&turn_runtime_mode);
         if let Some(mode) = desired_permission_mode(
             &effective_interaction_mode,
-            base_mode,
+            process_base_permission_mode.as_deref(),
             process_last_interaction_mode.as_deref(),
         ) {
             let can_skip_redundant_spawn_mode_request =
@@ -3056,6 +3118,7 @@ fn run_turn(
                 fast_mode_signature: last_fast_mode_signature.clone(),
                 cache_observation: cache_observation.clone(),
                 cache_request_usage_totals: cache_request_usage_totals.clone(),
+                base_permission_mode: process_base_permission_mode.clone(),
                 spawn_permission_mode: process_spawn_permission_mode.clone(),
                 first_turn_spawn_mode_authoritative: false,
                 last_interaction_mode: Some(effective_interaction_mode.clone()),
@@ -3292,6 +3355,62 @@ mod subagent_tests {
             super::desired_permission_mode("default", None, Some("plan")),
             Some("default")
         );
+    }
+
+    #[test]
+    fn provider_permission_mode_overrides_runtime_except_auto() {
+        assert_eq!(
+            super::configured_permission_mode("approval-required", Some("acceptEdits")),
+            Some("acceptEdits")
+        );
+        assert_eq!(
+            super::configured_permission_mode("full-access", Some("plan")),
+            Some("plan")
+        );
+        assert_eq!(
+            super::configured_permission_mode("auto", Some("plan")),
+            Some("auto")
+        );
+        assert_eq!(
+            super::configured_permission_mode("approval-required", Some("invalid")),
+            Some("default")
+        );
+        assert_eq!(super::configured_permission_mode("unknown", Some("invalid")), None);
+    }
+
+    #[test]
+    fn permission_spawn_args_match_the_sdk_cli_contract() {
+        assert_eq!(
+            super::permission_spawn_args(Some("bypassPermissions")),
+            vec![
+                "--permission-mode".to_string(),
+                "bypassPermissions".to_string(),
+                "--allow-dangerously-skip-permissions".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::permission_spawn_args(Some("acceptEdits")),
+            vec![
+                "--permission-mode".to_string(),
+                "acceptEdits".to_string(),
+            ]
+        );
+        assert!(super::permission_spawn_args(None).is_empty());
+    }
+
+    #[test]
+    fn payload_permission_mode_reads_claude_provider_options() {
+        let payload = serde_json::json!({
+            "providerOptions": {"claudeAgent": {"permissionMode": "dontAsk"}}
+        });
+        assert_eq!(
+            super::payload_claude_permission_mode(Some(&payload)),
+            Some("dontAsk")
+        );
+        let invalid = serde_json::json!({
+            "providerOptions": {"claudeAgent": {"permissionMode": "sometimes"}}
+        });
+        assert_eq!(super::payload_claude_permission_mode(Some(&invalid)), None);
     }
 
     #[test]

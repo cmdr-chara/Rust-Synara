@@ -7704,6 +7704,11 @@ fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string),
+        permission_mode: source
+            .and_then(|payload| payload.pointer("/providerOptions/claudeAgent/permissionMode"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -12407,7 +12412,7 @@ mod claude_cache_review_assessment_tests {
             },
             "runtimeMode": "approval-required",
             "interactionMode": "plan",
-            "providerOptions": {"claudeAgent": {"binaryPath": "claude-alt", "homePath": "~/claude-home"}}
+            "providerOptions": {"claudeAgent": {"binaryPath": "claude-alt", "homePath": "~/claude-home", "permissionMode": "acceptEdits"}}
         });
         let overrides = claude_cache_turn_overrides(Some(&source));
         assert_eq!(
@@ -12430,18 +12435,20 @@ mod claude_cache_review_assessment_tests {
         assert_eq!(overrides.binary_path.as_deref(), Some("claude-alt"));
         assert_eq!(overrides.home_path.as_deref(), Some("~/claude-home"));
         assert_eq!(overrides.interaction_mode.as_deref(), Some("plan"));
+        assert_eq!(overrides.permission_mode.as_deref(), Some("acceptEdits"));
 
         let empty = claude_cache_turn_overrides(Some(&json!({
             "modelSelection": null,
             "runtimeMode": "",
             "interactionMode": "  ",
-            "providerOptions": {"claudeAgent": {"binaryPath": "  ", "homePath": "  "}}
+            "providerOptions": {"claudeAgent": {"binaryPath": "  ", "homePath": "  ", "permissionMode": "  "}}
         })));
         assert!(empty.model_selection.is_none());
         assert!(empty.runtime_mode.is_none());
         assert!(empty.binary_path.is_none());
         assert!(empty.home_path.is_none());
         assert!(empty.interaction_mode.is_none());
+        assert!(empty.permission_mode.is_none());
     }
 
     #[test]
