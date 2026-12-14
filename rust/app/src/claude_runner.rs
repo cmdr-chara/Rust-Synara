@@ -1749,9 +1749,11 @@ fn claude_launch_key(
     selected_settings: &Value,
     instance_id: Option<&str>,
     enable_artifacts: bool,
+    provider_permission_mode: Option<&str>,
+    max_thinking_tokens: Option<u64>,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         binary_path,
         home_path.unwrap_or(""),
         environment_fingerprint,
@@ -1761,7 +1763,11 @@ fn claude_launch_key(
         selected_effort.unwrap_or(""),
         selected_settings,
         instance_id.unwrap_or(""),
-        enable_artifacts
+        enable_artifacts,
+        provider_permission_mode.unwrap_or(""),
+        max_thinking_tokens
+            .map(|tokens| tokens.to_string())
+            .unwrap_or_default()
     )
 }
 
@@ -2257,6 +2263,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let binary_path = claude_binary_for_instance(instance_id, None);
     let account_plan = claude_account_plan(instance_id, None);
     let prewarm_enable_artifacts = server_claude_enable_artifacts();
+    let prewarm_permission_mode = configured_permission_mode(&runtime_mode, None);
     let launch_key = claude_launch_key(
         &binary_path,
         account_plan.home_path.as_deref(),
@@ -2268,8 +2275,9 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         &selected_settings,
         instance_id,
         prewarm_enable_artifacts,
+        None,
+        None,
     );
-    let prewarm_permission_mode = configured_permission_mode(&runtime_mode, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
@@ -2545,6 +2553,8 @@ fn run_turn(
         &selected_settings,
         instance_id,
         enable_artifacts,
+        requested_permission_mode,
+        max_thinking_tokens,
     );
 
     let turn_id = explicit_turn_id.unwrap_or_else(uuid_v4);
@@ -3691,46 +3701,33 @@ mod subagent_tests {
     }
 
     #[test]
-    fn launch_key_includes_home_and_artifact_identity() {
+    fn launch_key_includes_process_identity_inputs() {
         let settings = serde_json::Value::Null;
-        let first = super::claude_launch_key(
-            "claude",
-            Some("C:/homes/a"),
-            "env-a",
-            "C:/repo",
-            "full-access",
-            None,
-            None,
-            &settings,
-            Some("claudeAgent"),
-            false,
+        let key = |home: Option<&str>, artifacts: bool, permission: Option<&str>, thinking: Option<u64>| {
+            super::claude_launch_key(
+                "claude",
+                home,
+                "env-a",
+                "C:/repo",
+                "full-access",
+                None,
+                None,
+                &settings,
+                Some("claudeAgent"),
+                artifacts,
+                permission,
+                thinking,
+            )
+        };
+        let first = key(Some("C:/homes/a"), false, Some("bypassPermissions"), None);
+        assert_ne!(first, key(Some("C:/homes/b"), false, Some("bypassPermissions"), None));
+        assert_ne!(first, key(Some("C:/homes/a"), true, Some("bypassPermissions"), None));
+        assert_ne!(first, key(Some("C:/homes/a"), false, Some("default"), None));
+        assert_ne!(first, key(Some("C:/homes/a"), false, Some("bypassPermissions"), Some(4096)));
+        assert_ne!(
+            key(Some("C:/homes/a"), false, Some("bypassPermissions"), Some(0)),
+            key(Some("C:/homes/a"), false, Some("bypassPermissions"), None)
         );
-        let second_home = super::claude_launch_key(
-            "claude",
-            Some("C:/homes/b"),
-            "env-a",
-            "C:/repo",
-            "full-access",
-            None,
-            None,
-            &settings,
-            Some("claudeAgent"),
-            false,
-        );
-        let artifacts_on = super::claude_launch_key(
-            "claude",
-            Some("C:/homes/a"),
-            "env-a",
-            "C:/repo",
-            "full-access",
-            None,
-            None,
-            &settings,
-            Some("claudeAgent"),
-            true,
-        );
-        assert_ne!(first, second_home);
-        assert_ne!(first, artifacts_on);
     }
 
     #[test]
