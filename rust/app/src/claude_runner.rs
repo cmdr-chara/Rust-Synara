@@ -361,15 +361,49 @@ pub(crate) fn spawn_credential_keepalive() {
     eprintln!("claude credential keepalive: enabled every {minutes} minute(s)");
 }
 
-pub(crate) fn claude_binary() -> String {
+fn non_empty_binary_path(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+}
+
+fn claude_binary_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> String {
+    if let Some(path) = non_empty_binary_path(explicit) {
+        return path;
+    }
     for key in ["SYNARA_CLAUDE_CLI", "CLAUDE_BINARY_PATH"] {
-        if let Ok(p) = std::env::var(key) {
-            if !p.trim().is_empty() {
-                return p;
+        if let Ok(path) = std::env::var(key) {
+            if let Some(path) = non_empty_binary_path(Some(&path)) {
+                return path;
             }
         }
     }
+    let settings = crate::server_settings::current();
+    if let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
+    {
+        if let Some(path) = non_empty_binary_path(
+            instance
+                .config
+                .get("binaryPath")
+                .and_then(Value::as_str),
+        ) {
+            return path;
+        }
+    }
+    if let Some(path) = non_empty_binary_path(
+        settings
+            .pointer("/providers/claudeAgent/binaryPath")
+            .and_then(Value::as_str),
+    ) {
+        return path;
+    }
     "claude".to_string()
+}
+
+pub(crate) fn claude_binary() -> String {
+    claude_binary_for_instance(None, None)
 }
 
 pub fn supports_provider(provider: &str) -> bool {
@@ -380,6 +414,7 @@ pub fn supports_provider(provider: &str) -> bool {
 pub struct ClaudeTurnOverrides {
     pub model_selection: Option<Value>,
     pub runtime_mode: Option<String>,
+    pub binary_path: Option<String>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -1207,6 +1242,7 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
 }
 
 fn claude_launch_key(
+    binary_path: &str,
     cwd: &str,
     runtime_mode: &str,
     selected_model: Option<&str>,
@@ -1216,7 +1252,7 @@ fn claude_launch_key(
 ) -> String {
     format!(
         "{}|{}|{}|{}|{}|{}|{}",
-        claude_binary(),
+        binary_path,
         cwd,
         runtime_mode,
         selected_model.unwrap_or(""),
@@ -1228,6 +1264,7 @@ fn claude_launch_key(
 
 fn spawn_claude(
     cwd: &str,
+    binary_path: &str,
     runtime_mode: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -1281,7 +1318,7 @@ fn spawn_claude(
     args.push("--mcp-config".to_string());
     args.push(mcp_config.to_string());
 
-    let mut command = crate::acp_runner::provider_process_command(&claude_binary());
+    let mut command = crate::acp_runner::provider_process_command(binary_path);
     command
         .args(&args)
         .current_dir(cwd)
@@ -1503,8 +1540,10 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
+    let binary_path = claude_binary();
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
+        &binary_path,
         "approval-required",
         None,
         None,
@@ -1617,23 +1656,27 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
+    let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
+    let binary_path = claude_binary_for_instance(instance_id, None);
     let launch_key = claude_launch_key(
+        &binary_path,
         &cwd,
         &runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         &selected_settings,
-        model_selection.get("instanceId").and_then(Value::as_str),
+        instance_id,
     );
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
+        &binary_path,
         &runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         Some(&selected_settings),
         stored_session.as_deref(),
         Some(thread_id),
-        model_selection.get("instanceId").and_then(Value::as_str),
+        instance_id,
     )?;
     let stdin = Arc::new(Mutex::new(stdin_raw));
     let mut reader = BufReader::new(stdout);
@@ -1803,13 +1846,16 @@ fn run_turn(
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
+    let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
+    let binary_path = claude_binary_for_instance(instance_id, overrides.binary_path.as_deref());
     let launch_key = claude_launch_key(
+        &binary_path,
         &cwd,
         &turn_runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         &selected_settings,
-        model_selection.get("instanceId").and_then(Value::as_str),
+        instance_id,
     );
 
     let turn_id = explicit_turn_id.unwrap_or_else(uuid_v4);
@@ -1865,13 +1911,14 @@ fn run_turn(
     } else {
         let (child, stdin_raw, stdout) = spawn_claude(
             &cwd,
+            &binary_path,
             &turn_runtime_mode,
             selected_model.as_deref(),
             selected_effort.as_deref(),
             Some(&selected_settings),
             stored_session.as_deref(),
             Some(thread_id),
-            model_selection.get("instanceId").and_then(Value::as_str),
+            instance_id,
         )?;
         let stdin = Arc::new(Mutex::new(stdin_raw));
         let mut reader = BufReader::new(stdout);

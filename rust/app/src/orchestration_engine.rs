@@ -7681,6 +7681,11 @@ fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string),
+        binary_path: source
+            .and_then(|payload| payload.pointer("/providerOptions/claudeAgent/binaryPath"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -12368,7 +12373,8 @@ mod claude_cache_review_assessment_tests {
                 "model": "claude-opus-4-8",
                 "options": {"effort": "high"}
             },
-            "runtimeMode": "approval-required"
+            "runtimeMode": "approval-required",
+            "providerOptions": {"claudeAgent": {"binaryPath": "claude-alt"}}
         });
         let overrides = claude_cache_turn_overrides(Some(&source));
         assert_eq!(
@@ -12388,13 +12394,16 @@ mod claude_cache_review_assessment_tests {
             Some("high")
         );
         assert_eq!(overrides.runtime_mode.as_deref(), Some("approval-required"));
+        assert_eq!(overrides.binary_path.as_deref(), Some("claude-alt"));
 
         let empty = claude_cache_turn_overrides(Some(&json!({
             "modelSelection": null,
-            "runtimeMode": ""
+            "runtimeMode": "",
+            "providerOptions": {"claudeAgent": {"binaryPath": "  "}}
         })));
         assert!(empty.model_selection.is_none());
         assert!(empty.runtime_mode.is_none());
+        assert!(empty.binary_path.is_none());
     }
 
     #[test]
