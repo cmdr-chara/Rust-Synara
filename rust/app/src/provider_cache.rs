@@ -246,11 +246,35 @@ fn project_status_for_instance(
     projected
 }
 
+fn make_suppressed_provider_version_advisory(
+    status: &Value,
+    current_version: Option<Value>,
+) -> Value {
+    json!({
+        "status": "unknown",
+        "currentVersion": current_version.unwrap_or_else(|| {
+            status.get("version").cloned().unwrap_or(Value::Null)
+        }),
+        "latestVersion": Value::Null,
+        "updateCommand": Value::Null,
+        "canUpdate": false,
+        "checkedAt": status.get("checkedAt").cloned().unwrap_or(Value::Null),
+        "message": Value::Null,
+    })
+}
+
+fn suppress_provider_version_advisory(status: &Value) -> Value {
+    let mut suppressed = status.clone();
+    suppressed["versionAdvisory"] = make_suppressed_provider_version_advisory(status, None);
+    suppressed
+}
+
 fn disabled_provider_instance_status(
     instance: &crate::provider_instances::ResolvedInstance,
     checked_at: &str,
+    current_version: Option<Value>,
 ) -> Value {
-    json!({
+    let mut disabled = json!({
         "provider": instance.driver,
         "instanceId": instance.instance_id,
         "driver": instance.driver,
@@ -261,7 +285,10 @@ fn disabled_provider_instance_status(
         "authStatus": "unknown",
         "checkedAt": checked_at,
         "message": DISABLED_PROVIDER_STATUS_MESSAGE,
-    })
+    });
+    disabled["versionAdvisory"] =
+        make_suppressed_provider_version_advisory(&disabled, current_version);
+    disabled
 }
 
 fn unchecked_provider_instance_status(
@@ -308,8 +335,13 @@ fn project_provider_statuses(statuses: Vec<Value>, settings: &Value) -> Vec<Valu
             .and_then(Value::as_str)
             .unwrap_or(&checked_at);
         if provider_instances.iter().all(|instance| !instance.enabled) {
+            let default_version = default_status.and_then(|status| status.get("version").cloned());
             for instance in provider_instances.iter().copied() {
-                projected.push(disabled_provider_instance_status(instance, default_checked_at));
+                projected.push(disabled_provider_instance_status(
+                    instance,
+                    default_checked_at,
+                    default_version.clone(),
+                ));
             }
             continue;
         }
@@ -325,11 +357,29 @@ fn project_provider_statuses(statuses: Vec<Value>, settings: &Value) -> Vec<Valu
                     .and_then(|status| status.get("checkedAt"))
                     .and_then(Value::as_str)
                     .unwrap_or(default_checked_at);
-                projected.push(disabled_provider_instance_status(instance, checked));
+                let current_version = status
+                    .and_then(|status| status.get("version").cloned())
+                    .or_else(|| {
+                        default_status.and_then(|status| status.get("version").cloned())
+                    });
+                projected.push(disabled_provider_instance_status(
+                    instance,
+                    checked,
+                    current_version,
+                ));
                 continue;
             }
             if let Some(status) = status {
-                projected.push(project_status_for_instance(status, instance));
+                let visible = if settings
+                    .get("enableProviderUpdateChecks")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+                {
+                    suppress_provider_version_advisory(status)
+                } else {
+                    status.clone()
+                };
+                projected.push(project_status_for_instance(&visible, instance));
                 continue;
             }
             if !instance.is_default || provider_instances.len() > 1 {
@@ -361,13 +411,62 @@ fn project_provider_statuses(statuses: Vec<Value>, settings: &Value) -> Vec<Valu
     projected
 }
 
+fn provider_update_state_key(driver: &str, instance_id: &str) -> String {
+    format!("{driver}\0{instance_id}")
+}
+
+fn provider_update_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
+    static STATES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> =
+        std::sync::OnceLock::new();
+    STATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn set_provider_update_state(driver: &str, instance_id: &str, state: Value) {
+    if let Ok(mut states) = provider_update_states().lock() {
+        if state.get("status").and_then(Value::as_str) == Some("idle") {
+            states.remove(&provider_update_state_key(driver, instance_id));
+        } else {
+            states.insert(provider_update_state_key(driver, instance_id), state);
+        }
+    }
+}
+
+fn apply_volatile_provider_update_states(mut rows: Vec<Value>) -> Vec<Value> {
+    let states = provider_update_states()
+        .lock()
+        .map(|states| states.clone())
+        .unwrap_or_default();
+    for row in rows.iter_mut() {
+        let driver = row
+            .get("driver")
+            .and_then(Value::as_str)
+            .or_else(|| row.get("provider").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let instance_id = row
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or(&driver)
+            .to_string();
+        if let Some(state) = states.get(&provider_update_state_key(&driver, &instance_id)) {
+            row["updateState"] = state.clone();
+        } else if let Some(object) = row.as_object_mut() {
+            // Update state is volatile upstream: a value accidentally left in
+            // an older cache file must not become durable just because it was
+            // read back from disk.
+            object.remove("updateState");
+        }
+    }
+    rows
+}
+
 /// Provider statuses in upstream wire order, projected through the current
 /// provider-instance settings rather than exposing raw cache files directly.
 pub(crate) fn provider_statuses() -> Vec<Value> {
-    project_provider_statuses(
+    apply_volatile_provider_update_states(project_provider_statuses(
         read_provider_statuses_from_disk(),
         &crate::server_settings::current(),
-    )
+    ))
 }
 
 fn opencode_binary() -> String {
@@ -4045,7 +4144,11 @@ fn cli_provider_seeds() -> Vec<(&'static str, &'static str, &'static str)> {
 }
 
 fn write_provider_status_file(path: &std::path::Path, snap: &Value) {
-    let Ok(text) = serde_json::to_string_pretty(snap) else {
+    let mut persistent = snap.clone();
+    if let Some(object) = persistent.as_object_mut() {
+        object.remove("updateState");
+    }
+    let Ok(text) = serde_json::to_string_pretty(&persistent) else {
         return;
     };
     let file_name = path
@@ -4173,45 +4276,54 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 if let Some(version) = probe_cli_version(&binary) {
                     snap["version"] = json!(version);
                     snap["installedVersion"] = snap["version"].clone();
-                    let latest = npm_package_for(provider).and_then(npm_latest_version);
-                    let update_command = native_update_command(provider, &binary).or_else(|| {
-                        npm_package_for(provider).map(|pkg| format!("npm i -g {pkg}@latest"))
-                    });
-                    let registry_is_knowable = npm_package_for(provider).is_some();
-                    let (status, latest_value, latest_knowable) = if let Some(latest) = latest {
-                        let newer = is_newer_version(
-                            version.as_str(),
-                            latest.as_str(),
-                        );
-                        (
-                            if newer { "behind_latest" } else { "current" },
-                            Value::from(latest),
-                            true,
-                        )
+                    if settings
+                        .get("enableProviderUpdateChecks")
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                    {
+                        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                     } else {
-                        ("unknown", Value::Null, registry_is_knowable)
-                    };
-                    let advisory_message = if status == "behind_latest" {
-                        Value::from("Install the update now or review provider settings.")
-                    } else {
-                        Value::Null
-                    };
-                    let can_update = update_command
-                        .as_deref()
-                        .is_some_and(|command| !command.trim().is_empty());
-                    snap["versionAdvisory"] = json!({
-                        "status": status,
-                        "currentVersion": version,
-                        "latestVersion": latest_value,
-                        "latestVersionKnowable": latest_knowable,
-                        "updateCommand": update_command,
-                        "canUpdate": can_update,
-                        "checkedAt": iso_now(),
-                        "message": advisory_message,
-                    });
+                        let latest = npm_package_for(provider).and_then(npm_latest_version);
+                        let update_command = native_update_command(provider, &binary).or_else(|| {
+                            npm_package_for(provider).map(|pkg| format!("npm i -g {pkg}@latest"))
+                        });
+                        let registry_is_knowable = npm_package_for(provider).is_some();
+                        let (status, latest_value, latest_knowable) = if let Some(latest) = latest {
+                            let newer = is_newer_version(
+                                version.as_str(),
+                                latest.as_str(),
+                            );
+                            (
+                                if newer { "behind_latest" } else { "current" },
+                                Value::from(latest),
+                                true,
+                            )
+                        } else {
+                            ("unknown", Value::Null, registry_is_knowable)
+                        };
+                        let advisory_message = if status == "behind_latest" {
+                            Value::from("Install the update now or review provider settings.")
+                        } else {
+                            Value::Null
+                        };
+                        let can_update = update_command
+                            .as_deref()
+                            .is_some_and(|command| !command.trim().is_empty());
+                        snap["versionAdvisory"] = json!({
+                            "status": status,
+                            "currentVersion": version,
+                            "latestVersion": latest_value,
+                            "latestVersionKnowable": latest_knowable,
+                            "updateCommand": update_command,
+                            "canUpdate": can_update,
+                            "checkedAt": iso_now(),
+                            "message": advisory_message,
+                        });
+                    }
                 } else {
                     snap["version"] = Value::Null;
                     snap["installedVersion"] = Value::Null;
+                    snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                 }
             } else {
                 snap["status"] = json!("error");
@@ -4219,6 +4331,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 snap["authStatus"] = json!("unknown");
                 snap["version"] = Value::Null;
                 snap["installedVersion"] = Value::Null;
+                snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                 snap["message"] = json!(format!(
                     "{} CLI (`{}`) is not installed or not on PATH.",
                     display, binary
@@ -4446,6 +4559,7 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
             }
         }
     }
+    set_provider_update_state(&provider, &instance, snap["updateState"].clone());
     write_provider_status_file(&path, &snap);
     Ok(json!({"providers": provider_statuses()}))
 }
@@ -4721,6 +4835,98 @@ mod tests {
             claude["message"],
             json!(DISABLED_PROVIDER_STATUS_MESSAGE)
         );
+        assert_eq!(claude["versionAdvisory"]["status"], json!("unknown"));
+        assert_eq!(claude["versionAdvisory"]["canUpdate"], json!(false));
+        assert_eq!(claude["versionAdvisory"]["updateCommand"], Value::Null);
+    }
+
+    #[test]
+    fn provider_update_check_setting_suppresses_network_advisory_in_projection() {
+        let status = json!({
+            "provider": "claudeAgent",
+            "driver": "claudeAgent",
+            "instanceId": "claudeAgent",
+            "status": "ready",
+            "available": true,
+            "authStatus": "authenticated",
+            "version": "2.1.7",
+            "checkedAt": "2026-01-01T00:00:00Z",
+            "versionAdvisory": {
+                "status": "behind_latest",
+                "currentVersion": "2.1.7",
+                "latestVersion": "2.1.347",
+                "updateCommand": "claude update",
+                "canUpdate": true,
+                "checkedAt": "2026-01-01T00:00:00Z",
+                "message": "Install the update now or review provider settings."
+            }
+        });
+        let settings = json!({
+            "enableProviderUpdateChecks": false,
+            "providers": {},
+            "providerInstances": {}
+        });
+        let rows = project_provider_statuses(vec![status], &settings);
+        let claude = rows
+            .iter()
+            .find(|row| row.get("provider").and_then(Value::as_str) == Some("claudeAgent"))
+            .expect("Claude row");
+        assert_eq!(claude["versionAdvisory"]["status"], json!("unknown"));
+        assert_eq!(claude["versionAdvisory"]["currentVersion"], json!("2.1.7"));
+        assert_eq!(claude["versionAdvisory"]["latestVersion"], Value::Null);
+        assert_eq!(claude["versionAdvisory"]["updateCommand"], Value::Null);
+        assert_eq!(claude["versionAdvisory"]["canUpdate"], json!(false));
+    }
+
+    #[test]
+    fn provider_update_state_is_volatile_and_stripped_from_persistent_shape() {
+        let row = json!({
+            "provider": "claudeAgent",
+            "driver": "claudeAgent",
+            "instanceId": "claudeAgent",
+            "updateState": {"status": "failed", "startedAt": null, "finishedAt": null, "message": null, "output": null}
+        });
+        let rows = apply_volatile_provider_update_states(vec![row]);
+        assert!(rows[0].get("updateState").is_none());
+
+        let state = json!({
+            "status": "succeeded",
+            "startedAt": "2026-01-01T00:00:00Z",
+            "finishedAt": "2026-01-01T00:00:01Z",
+            "message": "Provider updated.",
+            "output": null,
+        });
+        set_provider_update_state("claudeAgent", "claudeAgent", state.clone());
+        let row = json!({
+            "provider": "claudeAgent",
+            "driver": "claudeAgent",
+            "instanceId": "claudeAgent"
+        });
+        let rows = apply_volatile_provider_update_states(vec![row]);
+        assert_eq!(rows[0]["updateState"], state);
+        set_provider_update_state(
+            "claudeAgent",
+            "claudeAgent",
+            json!({"status":"idle","startedAt":null,"finishedAt":null,"message":null,"output":null}),
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "rune-provider-status-test-{}.json",
+            std::process::id()
+        ));
+        write_provider_status_file(
+            &path,
+            &json!({
+                "provider": "claudeAgent",
+                "updateState": {"status":"failed","startedAt":null,"finishedAt":null,"message":null,"output":null}
+            }),
+        );
+        let persisted: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("provider status test file"),
+        )
+        .expect("provider status json");
+        assert!(persisted.get("updateState").is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
