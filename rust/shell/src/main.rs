@@ -1751,6 +1751,10 @@ mod state {
         pub fast_badge_hover_due_clock: f64,
         /// Whether the fast-badge detail tooltip is open.
         pub fast_badge_tooltip_open: bool,
+        /// Hover deadline for the context-window meter tooltip, in shell clock seconds.
+        pub context_meter_hover_due_clock: f64,
+        /// Whether the context-window meter tooltip is open.
+        pub context_meter_tooltip_open: bool,
         /// Hover deadline for the model-chip shortcut tooltip, in shell clock seconds.
         pub model_chip_tooltip_due_clock: f64,
         /// Whether the model-chip shortcut tooltip is open.
@@ -2433,6 +2437,8 @@ mod state {
                 effort_bars_ladder_open: false,
                 fast_badge_hover_due_clock: 0.0,
                 fast_badge_tooltip_open: false,
+                context_meter_hover_due_clock: 0.0,
+                context_meter_tooltip_open: false,
                 model_chip_tooltip_due_clock: 0.0,
                 model_chip_tooltip_open: false,
                 model_chip_focused: false,
@@ -18876,6 +18882,9 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     if s.fast_badge_tooltip_open {
         overlays.push(composer::fast_badge_tooltip_overlay(s, &th, &k));
     }
+    if s.context_meter_tooltip_open {
+        overlays.push(composer::context_meter_tooltip_overlay(s, &th, &k));
+    }
     if s.model_chip_tooltip_open {
         overlays.push(composer::model_chip_tooltip_overlay(s, &th, &k));
     }
@@ -19290,6 +19299,7 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= terminal_search_poll(s, clock, tx);
     changed |= effort_bars_ladder_poll(s, clock, tx);
     changed |= fast_badge_tooltip_poll(s, clock, tx);
+    changed |= context_meter_tooltip_poll(s, clock, tx);
     changed |= model_chip_tooltip_poll(s, clock, tx);
     changed
 }
@@ -19333,6 +19343,28 @@ fn fast_badge_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) ->
     if s.fast_badge_tooltip_open && crate::picker::composer_fast_mode_notice(s).is_none() {
         s.fast_badge_tooltip_open = false;
         s.fast_badge_hover_due_clock = 0.0;
+        changed = true;
+    }
+    changed
+}
+
+fn context_meter_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = false;
+    if s.context_meter_hover_due_clock > 0.0 {
+        let due = s.context_meter_hover_due_clock;
+        if due <= clock {
+            s.context_meter_hover_due_clock = 0.0;
+            if crate::composer::composer_context_window_usage(s).is_some() {
+                s.context_meter_tooltip_open = true;
+            }
+            changed = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
+    }
+    if s.context_meter_tooltip_open && crate::composer::composer_context_window_usage(s).is_none() {
+        s.context_meter_tooltip_open = false;
+        s.context_meter_hover_due_clock = 0.0;
         changed = true;
     }
     changed

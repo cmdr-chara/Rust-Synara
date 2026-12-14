@@ -148,18 +148,31 @@ pub(crate) fn composer_footer_uses_status_row(s: &ShellState) -> bool {
     s.surface == "chat" && s.selected_thread.is_some()
 }
 
+pub(crate) fn composer_context_window_usage(
+    s: &ShellState,
+) -> Option<&crate::context_window::ContextWindowUsage> {
+    let runtime = s.context_window_runtime.as_ref()?;
+    if !s.selected_thread.as_deref().is_some_and(|thread_id| {
+        thread_id == s.context_window_runtime_thread_id
+    }) {
+        return None;
+    }
+    runtime.usage.as_ref()
+}
+
+pub(crate) fn composer_has_context_meter(s: &ShellState) -> bool {
+    composer_footer_uses_status_row(s) && composer_context_window_usage(s).is_some()
+}
+
 pub(crate) fn composer_footer_controls_plan(s: &ShellState) -> ComposerFooterControlsPlan {
-    composer_footer_plan_for_tier(
-        s.composer_footer_tier,
-        s.surface == "chat" && s.selected_thread.is_some(),
-    )
+    composer_footer_plan_for_tier(s.composer_footer_tier, composer_has_context_meter(s))
 }
 
 pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
     let chip = composer_model_chip_summary(s);
     let bars = composer_effort_bars_summary(s);
     format!(
-        "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.surface,
         s.selected_thread,
         s.runtime_mode,
@@ -175,6 +188,7 @@ pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
         crate::type_scale::ui_density_scale(s.appearance_density).to_bits(),
         s.settings_toggles.get("chats-effort-bars").copied().unwrap_or(true),
         s.settings_toggles.get("chats-effort-label").copied().unwrap_or(true),
+        composer_has_context_meter(s),
     )
 }
 
@@ -302,7 +316,7 @@ pub(crate) fn composer_status_right_intrinsic_width(s: &ShellState) -> f32 {
     let meter_width = if composer_footer_uses_status_row(s)
         && composer_footer_controls_plan(s).show_context_meter
     {
-        8.0 + 13.0
+        8.0 + 20.0
     } else {
         0.0
     };
@@ -322,7 +336,7 @@ pub(crate) fn composer_status_row_needs_wrap(s: &ShellState, client_width: f32) 
 
 fn composer_footer_transition_changes_layout(s: &ShellState, from_tier: usize, to_tier: usize) -> bool {
     let summary = composer_model_chip_summary(s);
-    let has_meter = composer_footer_uses_status_row(s);
+    let has_meter = composer_has_context_meter(s);
     let has_account = summary.account_name.is_some();
     let has_context_or_bars = summary.context_window_label.is_some() || composer_effort_bars_summary(s).is_some();
     let uses_status_row = composer_footer_uses_status_row(s);
@@ -1703,15 +1717,78 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         })
 }
 
+pub(crate) fn context_meter_ring_pixels(percent: f64, dark: bool) -> rune::Pixels {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u8, bool), rune::Pixels>>,
+    > = std::sync::OnceLock::new();
+    let quantized = percent.clamp(0.0, 100.0).round() as u8;
+    let key = (quantized, dark);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(pixels) = cache.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
+        return pixels;
+    }
+
+    const SIZE: usize = 32;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let center = SIZE as f32 / 2.0;
+    let radius = 12.0;
+    let stroke = 4.0;
+    let arc_fraction = f64::from(quantized) / 100.0;
+    let (base, fill) = if dark {
+        ((138u8, 138u8, 138u8), (245u8, 245u8, 245u8))
+    } else {
+        ((82u8, 82u8, 82u8), (23u8, 23u8, 23u8))
+    };
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 + 0.5 - center;
+            let dy = y as f32 + 0.5 - center;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let outer = radius + stroke / 2.0 + 0.5 - distance;
+            let inner = distance - (radius - stroke / 2.0 - 0.5);
+            let coverage = outer.min(inner).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let angle = f64::from(dx).atan2(f64::from(-dy)).rem_euclid(std::f64::consts::TAU)
+                / std::f64::consts::TAU;
+            let color = if arc_fraction >= 1.0 || angle <= arc_fraction { fill } else { base };
+            let offset = (y * SIZE + x) * 4;
+            rgba[offset] = color.0;
+            rgba[offset + 1] = color.1;
+            rgba[offset + 2] = color.2;
+            rgba[offset + 3] = (coverage * 255.0).round() as u8;
+        }
+    }
+    let pixels = rune::Pixels::from_rgba(SIZE as u32, SIZE as u32, rgba);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, pixels.clone());
+    }
+    pixels
+}
+
 /// upstream context meter: a small ring beside the model chip showing context
-/// window usage; empty state is a plain ring outline.
-fn context_meter(t: &Synara) -> El {
+/// window usage. The ring is absent until the runtime reports a usage snapshot.
+fn context_meter(s: &ShellState) -> El {
+    let Some(usage) = composer_context_window_usage(s) else {
+        return el().key("context-meter-none");
+    };
+    let (_, _, normalized_percentage, aria_label) = crate::context_window::meter_display(usage);
+    let pixels = context_meter_ring_pixels(normalized_percentage, s.ui_dark_theme());
     el().key("context-meter")
         .role("button")
-        .label("Context usage")
-        .size(13.0, 13.0)
-        .radius(9999.0)
-        .border(1.5, t.muted_foreground)
+        .label(aria_label)
+        .size(20.0, 20.0)
+        .center()
+        .on_hover_change(|s: &mut ShellState, inside: bool, tx: &mut rune::Tx| {
+            if inside {
+                s.context_meter_hover_due_clock = tx.clock() + 0.15;
+                tx.wake_after(std::time::Duration::from_millis(150));
+            } else {
+                s.context_meter_hover_due_clock = 0.0;
+                s.context_meter_tooltip_open = false;
+            }
+        })
         .on_layout_tx(|s: &mut ShellState, rect, tx| {
             if composer_footer_uses_status_row(s) {
                 note_composer_footer_context_meter_right(s, rect);
@@ -1719,6 +1796,75 @@ fn context_meter(t: &Synara) -> El {
             }
             tx.live_only();
         })
+        .child(
+            el().key("context-meter-ring")
+                .size(16.0, 16.0)
+                .pixels_fit(&pixels, rune::SurfaceFit::Fit),
+        )
+}
+
+/// Upstream `ContextWindowMeter` popup content for the token-usage subset Rune
+/// currently models: exact percentage/token ratio and context limit.
+pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+    if !s.context_meter_tooltip_open {
+        return el().key("context-meter-tooltip-none");
+    }
+    let Some(usage) = composer_context_window_usage(s) else {
+        return el().key("context-meter-tooltip-none");
+    };
+    let (percentage_label, token_usage_label, _, _) = crate::context_window::meter_display(usage);
+    let max_label = crate::context_window::format_tokens(usage.max_tokens);
+    let usage_line = if let Some(percentage_label) = percentage_label {
+        if usage.has_reliable_token_ratio() {
+            format!("{percentage_label} ⋅ {token_usage_label}/{max_label} context used")
+        } else {
+            format!("{percentage_label} context used")
+        }
+    } else {
+        format!("{token_usage_label} tokens used so far")
+    };
+    let limit_line = if usage.max_tokens.is_some() && !usage.has_reliable_token_ratio() {
+        Some(format!("Active context limit {max_label} tokens"))
+    } else {
+        None
+    };
+    let longest = ["Context window", usage_line.as_str(), limit_line.as_deref().unwrap_or("")]
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = (longest as f32 * 6.1 + 18.0).clamp(132.0, 320.0);
+    let mut lines = col().key("context-meter-tooltip-lines")
+        .gap(5.0)
+        .child(
+            text("Context window")
+                .font(type_::UI_SM)
+                .color(t.muted_foreground),
+        )
+        .child(
+            text(usage_line)
+                .font(type_::BODY)
+                .color(t.foreground),
+        );
+    if let Some(limit_line) = limit_line {
+        lines = lines.child(
+            text(limit_line)
+                .font(type_::BODY)
+                .color(t.muted_foreground),
+        );
+    }
+    let panel = el().key("context-meter-tooltip")
+        .w(width)
+        .px(8.0)
+        .py(6.0)
+        .child(lines);
+    rune_kit::popover::anchored(
+        k,
+        rune_kit::popover::raised(k, panel, 6.0),
+        "context-meter",
+        rune_kit::Placement::TopEnd,
+        6.0,
+    )
 }
 
 fn plus_button(t: &Synara) -> El {
@@ -1812,7 +1958,7 @@ fn started_status_right_controls(s: &ShellState, t: &Synara) -> El {
         && s.selected_thread.is_some()
         && composer_footer_controls_plan(s).show_context_meter
     {
-        right = right.child(context_meter(t));
+        right = right.child(context_meter(s));
     }
     right
 }

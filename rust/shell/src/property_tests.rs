@@ -5170,6 +5170,84 @@ fn context_window_runtime_resets_across_handoff_and_configuration() {
 }
 
 #[test]
+fn context_window_usage_derives_meter_display_and_epoch_reset() {
+    let model = "claude-fable-5-1";
+    let activities = vec![
+        context_activity("context-window.configured", json!({"maxTokens":1_000_000})),
+        context_activity("context-window.updated", json!({
+            "usedTokens":20_000,
+            "maxTokens":1_000_000,
+            "claudeCache":context_cache(model)
+        })),
+    ];
+    let runtime = crate::context_window::runtime_from_activities(&activities);
+    let usage = runtime.usage.as_ref().expect("latest usage snapshot");
+    assert_eq!(usage.used_tokens, 20_000.0);
+    assert_eq!(usage.used_percentage, Some(2.0));
+    assert_eq!(usage.remaining_tokens, Some(980_000.0));
+    assert!(usage.has_reliable_token_ratio());
+    assert_eq!(
+        crate::context_window::meter_display(usage),
+        (
+            Some("2%".to_string()),
+            "20k".to_string(),
+            2.0,
+            "Context window 2% used".to_string(),
+        ),
+    );
+
+    let mut reconfigured = activities.clone();
+    reconfigured.push(context_activity(
+        "context-window.configured",
+        json!({"maxTokens":200_000}),
+    ));
+    assert!(crate::context_window::runtime_from_activities(&reconfigured)
+        .usage
+        .is_none());
+
+    let mut compacted = activities;
+    compacted.push(context_activity(
+        "context-compaction",
+        json!({"state":"compacted"}),
+    ));
+    assert!(crate::context_window::runtime_from_activities(&compacted)
+        .usage
+        .is_none());
+}
+
+#[test]
+fn context_window_meter_formats_upstream_token_and_percentage_labels() {
+    assert_eq!(crate::context_window::format_tokens(Some(999.0)), "999");
+    assert_eq!(crate::context_window::format_tokens(Some(9_900.0)), "9.9k");
+    assert_eq!(crate::context_window::format_tokens(Some(20_000.0)), "20k");
+    assert_eq!(crate::context_window::format_tokens(Some(1_000_000.0)), "1m");
+    assert_eq!(crate::context_window::format_percentage(Some(9.94)).as_deref(), Some("9.9%"));
+    assert_eq!(crate::context_window::format_percentage(Some(10.4)).as_deref(), Some("10%"));
+}
+
+#[test]
+fn context_meter_requires_an_actual_usage_snapshot() {
+    let mut state = composer_footer_test_state();
+    assert!(crate::composer::composer_has_context_meter(&state));
+    state
+        .context_window_runtime
+        .as_mut()
+        .expect("fixture runtime")
+        .usage = None;
+    assert!(!crate::composer::composer_has_context_meter(&state));
+}
+
+#[test]
+fn context_meter_tooltip_renders_above_usage_ring() {
+    let mut state = composer_footer_test_state();
+    state.context_meter_tooltip_open = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("context-meter").is_some());
+    assert!(rt.presented("context-meter-tooltip").is_some());
+}
+
+#[test]
 fn thread_detail_context_activities_drive_composer_chip_label() {
     let mut s = crate::state::ShellState::default();
     s.models = vec![crate::state::ModelOption {
@@ -5787,6 +5865,13 @@ fn composer_footer_test_state() -> crate::state::ShellState {
     }];
     s.context_window_runtime_thread_id = "thread-fast".into();
     s.context_window_runtime = Some(crate::context_window::ContextWindowRuntime {
+        usage: Some(crate::context_window::ContextWindowUsage {
+            used_tokens: 4_000.0,
+            used_percent: None,
+            max_tokens: Some(200_000.0),
+            remaining_tokens: Some(196_000.0),
+            used_percentage: Some(2.0),
+        }),
         observed_model: Some("claude-opus-5".into()),
         observed_max_tokens: Some(200_000.0),
         ..Default::default()
