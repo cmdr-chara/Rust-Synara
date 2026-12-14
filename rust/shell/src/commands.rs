@@ -54,6 +54,7 @@ pub enum ShellCommand {
     CreateTodo(String),
     ToggleTodo(String, bool),
     StopTurn,
+    CompactThread(String),
     ArchiveThread(String),
     UnarchiveThread(String),
     PinThread(String, bool),
@@ -1085,6 +1086,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenExplorerFile(path) => open_explorer_file(&client, &handle, path),
                 ShellCommand::SaveExplorerFile => save_explorer_file(&client, &handle),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::CompactThread(tid) => compact_thread(&client, &handle, tid),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
                         "type": "thread.meta.update",
@@ -3566,6 +3568,285 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
                 format!("send failed: {error}"),
                 format!("The backend rejected the message: {error}"),
             );
+        }
+    }
+}
+
+fn claude_compaction_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn claude_compaction_requests_path() -> std::path::PathBuf {
+    crate::desktop_identity::configured_home_dir().join("claude-compaction-requests.json")
+}
+
+fn read_claude_compaction_requests() -> Map<String, Value> {
+    let Ok(text) = std::fs::read_to_string(claude_compaction_requests_path()) else {
+        return Map::new();
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|doc| doc.get("requests").and_then(Value::as_object).cloned())
+        .unwrap_or_default()
+}
+
+fn write_claude_compaction_requests(requests: &Map<String, Value>) {
+    let path = claude_compaction_requests_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = json!({"version": 1, "requests": requests});
+    if let Ok(text) = serde_json::to_string_pretty(&body) {
+        let _ = std::fs::write(path, format!("{text}\n"));
+    }
+}
+
+pub(crate) fn pending_claude_compaction_command(thread_id: &str) -> Option<Value> {
+    let _guard = claude_compaction_lock().lock().ok()?;
+    read_claude_compaction_requests().get(thread_id).cloned()
+}
+
+pub(crate) fn remember_claude_compaction_command(thread_id: &str, command: &Value) {
+    if let Ok(_guard) = claude_compaction_lock().lock() {
+        let mut requests = read_claude_compaction_requests();
+        requests.insert(thread_id.to_string(), command.clone());
+        write_claude_compaction_requests(&requests);
+    }
+}
+
+pub(crate) fn forget_claude_compaction_command(thread_id: &str, command_id: &str) {
+    if let Ok(_guard) = claude_compaction_lock().lock() {
+        let mut requests = read_claude_compaction_requests();
+        let matches = requests
+            .get(thread_id)
+            .and_then(|command| command.get("commandId"))
+            .and_then(Value::as_str)
+            == Some(command_id);
+        if matches {
+            requests.remove(thread_id);
+            write_claude_compaction_requests(&requests);
+        }
+    }
+}
+
+/// Drop an uncertain persisted retry once the durable user message (or cache
+/// review row, when modeled) proves the original request was accepted.
+pub(crate) fn forget_observed_claude_compaction(thread_id: &str, thread: &Value) {
+    let Some(command) = pending_claude_compaction_command(thread_id) else {
+        return;
+    };
+    let Some(message_id) = command
+        .get("message")
+        .and_then(|message| message.get("messageId"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let in_messages = thread
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("id").and_then(Value::as_str) == Some(message_id)
+            })
+        });
+    let in_cache_review = thread
+        .get("claudeCacheReview")
+        .and_then(|review| review.get("messageId"))
+        .and_then(Value::as_str)
+        == Some(message_id);
+    if in_messages || in_cache_review {
+        let command_id = command
+            .get("commandId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        forget_claude_compaction_command(thread_id, &command_id);
+    }
+}
+
+pub(crate) fn new_claude_compact_command(
+    thread_id: &str,
+    runtime_mode: &str,
+    interaction_mode: &str,
+) -> Value {
+    json!({
+        "type": "thread.turn.start",
+        "commandId": uuid(),
+        "threadId": thread_id,
+        "message": {
+            "messageId": uuid(),
+            "role": "user",
+            "text": "/compact",
+            "attachments": [],
+        },
+        "dispatchMode": "queue",
+        "runtimeMode": runtime_mode,
+        "interactionMode": interaction_mode,
+        "createdAt": now_iso(),
+    })
+}
+
+fn compaction_message_observed(client: &Arc<Client>, thread_id: &str, message_id: &str) -> bool {
+    if message_id.is_empty() {
+        return false;
+    }
+    let Ok(Some(detail)) = client.call_result(
+        "orchestration.getThreadDetailSnapshot",
+        json!({"threadId": thread_id}),
+    ) else {
+        return false;
+    };
+    detail
+        .get("thread")
+        .and_then(|thread| thread.get("messages"))
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("id").and_then(Value::as_str) == Some(message_id)
+            })
+        })
+}
+
+fn compact_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, thread_id: String) {
+    let (tx, rx) = channel();
+    let thread_id_for_read = thread_id.clone();
+    handle.update(move |s, _tx| {
+        let row = s.threads.iter().find(|thread| thread.id == thread_id_for_read);
+        let _ = tx.send(row.map(|thread| {
+            let active_turn = s.working
+                || matches!(
+                    thread.turn_status.as_str(),
+                    "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending" | "started"
+                )
+                || matches!(thread.session_status.as_str(), "running" | "connecting");
+            let blocked = active_turn
+                || thread.has_pending_approval
+                || thread.has_pending_user_input
+                || thread.has_claude_cache_review
+                || !thread.archived_at.trim().is_empty()
+                || !thread.sidechat_expired_at.trim().is_empty()
+                || !thread.deleted_at.trim().is_empty();
+            (
+                if thread.runtime_mode.trim().is_empty() {
+                    s.runtime_mode.clone()
+                } else {
+                    thread.runtime_mode.clone()
+                },
+                if thread.interaction_mode.trim().is_empty() {
+                    s.interaction_mode.clone()
+                } else {
+                    thread.interaction_mode.clone()
+                },
+                blocked,
+            )
+        }));
+    });
+    let Some((runtime_mode, interaction_mode, blocked)) = rx.recv().ok().flatten() else {
+        let missing_thread_id = thread_id.clone();
+        handle.update(move |s, _tx| {
+            if s.claude_compact_submitting_thread_id == missing_thread_id {
+                s.claude_compact_submitting_thread_id.clear();
+            }
+        });
+        return;
+    };
+    if blocked {
+        let blocked_thread_id = thread_id.clone();
+        handle.update(move |s, _tx| {
+            if s.claude_compact_submitting_thread_id == blocked_thread_id {
+                s.claude_compact_submitting_thread_id.clear();
+            }
+        });
+        return;
+    }
+    let cmd = pending_claude_compaction_command(&thread_id).unwrap_or_else(|| {
+        new_claude_compact_command(&thread_id, &runtime_mode, &interaction_mode)
+    });
+    let command_id = cmd
+        .get("commandId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let message_id = cmd
+        .get("message")
+        .and_then(|message| message.get("messageId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    remember_claude_compaction_command(&thread_id, &cmd);
+    let optimistic_thread_id = thread_id.clone();
+    handle.update(move |s, _tx| {
+        if s.selected_thread.as_deref() == Some(optimistic_thread_id.as_str())
+            && !s.messages
+                .last()
+                .is_some_and(|message| message.role == "user" && message.body == "/compact")
+        {
+            s.messages.push(crate::state::MessageRow {
+                role: "user".into(),
+                body: "/compact".into(),
+                created_at: now_iso(),
+            });
+        }
+    });
+    let result = client.call_result("orchestration.dispatchCommand", cmd);
+    match result {
+        Ok(Some(_)) => {
+            forget_claude_compaction_command(&thread_id, &command_id);
+            let done_thread_id = thread_id.clone();
+            handle.update(move |s, _tx| {
+                if s.claude_compact_submitting_thread_id == done_thread_id {
+                    s.claude_compact_submitting_thread_id.clear();
+                }
+                s.status = "sent".into();
+            });
+        }
+        other => {
+            let error = match other {
+                Ok(None) => "empty reply".to_string(),
+                Err(e) => e,
+                _ => unreachable!(),
+            };
+            if compaction_message_observed(client, &thread_id, &message_id) {
+                forget_claude_compaction_command(&thread_id, &command_id);
+                let done_thread_id = thread_id.clone();
+                handle.update(move |s, _tx| {
+                    if s.claude_compact_submitting_thread_id == done_thread_id {
+                        s.claude_compact_submitting_thread_id.clear();
+                    }
+                    s.status = "sent".into();
+                });
+                return;
+            }
+            let rejected = error.to_ascii_lowercase().contains("rejected");
+            if rejected {
+                forget_claude_compaction_command(&thread_id, &command_id);
+            }
+            let title = if rejected {
+                "Could not request compaction"
+            } else {
+                "Could not confirm compaction"
+            };
+            let body = if rejected {
+                error.clone()
+            } else {
+                "Retry to confirm the same request. A second compaction will not be created.".to_string()
+            };
+            let failed_thread_id = thread_id.clone();
+            handle.update(move |s, _tx| {
+                if s.selected_thread.as_deref() == Some(failed_thread_id.as_str())
+                    && s.messages
+                        .last()
+                        .is_some_and(|message| message.role == "user" && message.body == "/compact")
+                {
+                    s.messages.pop();
+                }
+                if s.claude_compact_submitting_thread_id == failed_thread_id {
+                    s.claude_compact_submitting_thread_id.clear();
+                }
+                push_error_toast(s, title, &body);
+            });
         }
     }
 }

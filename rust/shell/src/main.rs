@@ -1694,6 +1694,7 @@ mod state {
         pub context_window_runtime: Option<crate::context_window::ContextWindowRuntime>,
         pub context_window_runtime_thread_id: String,
         pub cumulative_cost_usd: Option<f64>,
+        pub claude_compact_submitting_thread_id: String,
         pub expanded_turns: std::collections::HashSet<String>,
     pub visuals: Vec<VisualRow>,
         pub visual_tab_active: std::collections::HashMap<String, usize>,
@@ -1727,6 +1728,9 @@ mod state {
         pub model_instance_order: std::collections::BTreeMap<(String, String, String), usize>,
         pub model_runtime_descriptors:
             std::collections::BTreeMap<(String, String, String), serde_json::Value>,
+        /// Native slash commands discovered with each provider-instance model catalog.
+        pub model_native_commands:
+            std::collections::BTreeMap<(String, String), Vec<String>>,
         /// Runtime-discovered primary agents keyed by `(provider, instance)`.
         /// Only OpenCode exposes these as composer traits upstream.
         pub provider_agents:
@@ -1764,6 +1768,9 @@ mod state {
         pub context_meter_cache_now_ms: u64,
         /// Shell-clock deadline for the next live cache reassessment.
         pub context_meter_cache_refresh_due_clock: f64,
+        pub context_meter_tooltip_hovered: bool,
+        pub context_meter_trigger_hovered: bool,
+        pub context_meter_close_due_clock: f64,
         /// Hover deadline for the model-chip shortcut tooltip, in shell clock seconds.
         pub model_chip_tooltip_due_clock: f64,
         /// Whether the model-chip shortcut tooltip is open.
@@ -2028,6 +2035,7 @@ mod state {
         pub session_status: String,
         pub has_pending_approval: bool,
         pub has_pending_user_input: bool,
+        pub has_claude_cache_review: bool,
         pub has_thread_error: bool,
         pub time_display: String,
         pub provider: String,
@@ -2407,6 +2415,7 @@ mod state {
                 context_window_runtime: None,
                 context_window_runtime_thread_id: String::new(),
                 cumulative_cost_usd: None,
+                claude_compact_submitting_thread_id: String::new(),
             expanded_turns: std::collections::HashSet::new(),
             visuals: Vec::new(),
             visual_tab_active: std::collections::HashMap::new(),
@@ -2428,6 +2437,7 @@ mod state {
                 model_instances: std::collections::BTreeMap::new(),
                 model_instance_order: std::collections::BTreeMap::new(),
                 model_runtime_descriptors: std::collections::BTreeMap::new(),
+                model_native_commands: std::collections::BTreeMap::new(),
                 provider_agents: std::collections::BTreeMap::new(),
                 provider_agents_fetched_at: std::collections::BTreeMap::new(),
                 provider_agents_pending: std::collections::BTreeSet::new(),
@@ -2453,6 +2463,9 @@ mod state {
                 context_meter_opened_by_hover: false,
                 context_meter_cache_now_ms: 0,
                 context_meter_cache_refresh_due_clock: 0.0,
+                context_meter_tooltip_hovered: false,
+                context_meter_trigger_hovered: false,
+                context_meter_close_due_clock: 0.0,
                 model_chip_tooltip_due_clock: 0.0,
                 model_chip_tooltip_open: false,
                 model_chip_focused: false,
@@ -2586,6 +2599,12 @@ mod state {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if let Some(thread) = detail.get("thread") {
+            crate::commands::forget_observed_claude_compaction(
+                &s.fast_mode_notice_thread_id,
+                thread,
+            );
+        }
         s.fast_mode_notice = detail
             .get("thread")
             .and_then(|t| t.get("activities"))
@@ -3152,6 +3171,7 @@ mod state {
                                 .to_string(),
                             has_pending_approval: r.get("hasPendingApprovals").and_then(Value::as_bool).unwrap_or(false),
                             has_pending_user_input: r.get("hasPendingUserInput").and_then(Value::as_bool).unwrap_or(false),
+                            has_claude_cache_review: r.get("claudeCacheReview").map(|value| !value.is_null()).unwrap_or(false),
                             has_thread_error: r.get("error").map(|value| !value.is_null()).unwrap_or(false),
                             provider: r.get("session")
                                 .and_then(|se| se.get("providerName").or_else(|| se.get("provider_name")))
@@ -19391,7 +19411,27 @@ fn context_meter_tooltip_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx)
         s.context_meter_opened_clock = 0.0;
         s.context_meter_opened_by_hover = false;
         s.context_meter_cache_refresh_due_clock = 0.0;
+        s.context_meter_tooltip_hovered = false;
+        s.context_meter_close_due_clock = 0.0;
         changed = true;
+    }
+    if s.context_meter_close_due_clock > 0.0 {
+        let due = s.context_meter_close_due_clock;
+        if due <= clock {
+            s.context_meter_close_due_clock = 0.0;
+            if s.context_meter_opened_by_hover
+                && !s.context_meter_tooltip_hovered
+                && !s.context_meter_trigger_hovered
+            {
+                s.context_meter_tooltip_open = false;
+                s.context_meter_opened_clock = 0.0;
+                s.context_meter_opened_by_hover = false;
+                s.context_meter_cache_refresh_due_clock = 0.0;
+                changed = true;
+            }
+        } else {
+            tx.wake_after(std::time::Duration::from_secs_f64((due - clock).max(0.0)));
+        }
     }
     if s.context_meter_tooltip_open
         && composer_cache_details_visible(s)

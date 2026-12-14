@@ -3181,6 +3181,25 @@ fn cursor_dynamic_variants_normalize_to_catalog_base_rows() {
 }
 
 #[test]
+fn model_catalog_merge_preserves_native_command_names() {
+    let merged = crate::bridge::merge_model_catalog_results(vec![(
+        ("claudeAgent".to_string(), "claudeAgent".to_string()),
+        Some(json!({
+            "models": [],
+            "commands": [
+                {"name":"compact"},
+                {"name":"/compact"},
+                "model"
+            ]
+        })),
+    )]);
+    assert_eq!(
+        merged.native_commands_by_instance[&("claudeAgent".to_string(), "claudeAgent".to_string())],
+        vec!["compact".to_string(), "model".to_string()]
+    );
+}
+
+#[test]
 fn cursor_variant_collapse_unions_runtime_capabilities() {
     let collapsed = crate::bridge::collapse_cursor_model_variants(&[
         json!({
@@ -5376,6 +5395,79 @@ fn context_meter_tooltip_includes_session_cost_when_reported() {
 }
 
 #[test]
+fn composer_compact_action_matches_claude_thread_state() {
+    let mut state = composer_footer_test_state();
+    let action = crate::composer::composer_compact_action(&state).expect("compact action");
+    assert_eq!(action.thread_id, "thread-fast");
+    assert_eq!(action.disabled_reason, None);
+    assert!(!action.submitting);
+    state.working = true;
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Wait for Claude to finish before compacting."),
+    );
+    state.working = false;
+    state.threads[0].has_pending_user_input = true;
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Resolve the pending request before compacting."),
+    );
+    state.threads[0].has_pending_user_input = false;
+    state.threads[0].has_claude_cache_review = true;
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Choose how to resume the held message above."),
+    );
+    state.threads[0].has_claude_cache_review = false;
+    state.model_native_commands.remove(&("claude_work".into(), "claudeAgent".into()));
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Checking Claude's available commands..."),
+    );
+    state.model_native_commands.insert(("claude_work".into(), "claudeAgent".into()), Vec::new());
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Compaction is unavailable for this Claude session."),
+    );
+    state.threads[0].provider = "codex".into();
+    assert!(crate::composer::composer_compact_action(&state).is_none());
+}
+
+#[test]
+fn claude_compact_command_matches_upstream_durable_user_turn_shape() {
+    let command = crate::commands::new_claude_compact_command("thread-1", "full-access", "plan");
+    assert_eq!(command.get("type").and_then(serde_json::Value::as_str), Some("thread.turn.start"));
+    assert_eq!(command.get("threadId").and_then(serde_json::Value::as_str), Some("thread-1"));
+    assert_eq!(command.get("dispatchMode").and_then(serde_json::Value::as_str), Some("queue"));
+    assert_eq!(command.get("runtimeMode").and_then(serde_json::Value::as_str), Some("full-access"));
+    assert_eq!(command.get("interactionMode").and_then(serde_json::Value::as_str), Some("plan"));
+    assert!(command.get("modelSelection").is_none());
+    assert!(command.get("commandId").and_then(serde_json::Value::as_str).is_some_and(|id| !id.is_empty()));
+    assert!(command.get("createdAt").and_then(serde_json::Value::as_str).is_some_and(|id| !id.is_empty()));
+    let message = command.get("message").expect("message");
+    assert_eq!(message.get("role").and_then(serde_json::Value::as_str), Some("user"));
+    assert_eq!(message.get("text").and_then(serde_json::Value::as_str), Some("/compact"));
+    assert_eq!(message.get("attachments").and_then(serde_json::Value::as_array).map(Vec::len), Some(0));
+    assert!(message.get("messageId").and_then(serde_json::Value::as_str).is_some_and(|id| !id.is_empty()));
+}
+
+#[test]
+fn context_meter_compact_button_renders_and_starts_submission() {
+    let mut state = composer_footer_test_state();
+    state.context_meter_tooltip_open = true;
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("context-meter-compact-section").is_some());
+    assert!(rt.presented("context-meter-compact-button").is_some());
+    rt.update(|_s, tx| tx.focus("context-meter-compact-button", true));
+    rt.frame(0.016);
+    assert_eq!(rt.presented_focus_key(), Some("context-meter-compact-button"));
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.state.claude_compact_submitting_thread_id, "thread-fast");
+}
+
+#[test]
 fn context_meter_tooltip_includes_cache_rows_when_observed() {
     let mut state = composer_footer_test_state();
     let cache = crate::context_window::ClaudeCacheObservation {
@@ -6080,6 +6172,10 @@ fn composer_footer_test_state() -> crate::state::ShellState {
     s.model_runtime_descriptors.insert(
         ("claude_work".into(), "claudeAgent".into(), "claude-opus-5".into()),
         json!({}),
+    );
+    s.model_native_commands.insert(
+        ("claude_work".into(), "claudeAgent".into()),
+        vec!["compact".into()],
     );
     crate::commit_model_selection_for_instance(
         &mut s,

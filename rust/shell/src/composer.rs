@@ -174,6 +174,59 @@ pub(crate) fn composer_cumulative_cost_usd(s: &ShellState) -> Option<f64> {
     s.cumulative_cost_usd
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerCompactAction {
+    pub thread_id: String,
+    pub disabled_reason: Option<&'static str>,
+    pub submitting: bool,
+}
+
+/// Upstream standalone Claude compact action availability for the thread
+/// states Rune currently models. Cache-review holds and background-task
+/// detection remain separate provider-runtime gaps.
+pub(crate) fn composer_compact_action(s: &ShellState) -> Option<ComposerCompactAction> {
+    let thread_id = s.selected_thread.as_deref()?;
+    let thread = s.threads.iter().find(|thread| thread.id == thread_id)?;
+    if thread.provider != "claudeAgent" {
+        return None;
+    }
+    let (provider, instance_id, _, _) = crate::selected_model_runtime_context(s)?;
+    if provider != "claudeAgent" {
+        return None;
+    }
+    let native_key = (instance_id, provider);
+    let discovery_reason = match s.model_native_commands.get(&native_key) {
+        None => Some("Checking Claude's available commands..."),
+        Some(commands) if !commands.iter().any(|command| command == "compact") => {
+            Some("Compaction is unavailable for this Claude session.")
+        }
+        Some(_) => None,
+    };
+    let active_turn = s.working
+        || matches!(
+            thread.turn_status.as_str(),
+            "running" | "in-progress" | "in_progress" | "streaming" | "queued" | "pending" | "started"
+        )
+        || matches!(thread.session_status.as_str(), "running" | "connecting");
+    let submitting = s.claude_compact_submitting_thread_id == thread_id;
+    let disabled_reason = if thread.has_claude_cache_review {
+        Some("Choose how to resume the held message above.")
+    } else if active_turn {
+        Some("Wait for Claude to finish before compacting.")
+    } else if discovery_reason.is_some() {
+        discovery_reason
+    } else if thread.has_pending_approval || thread.has_pending_user_input {
+        Some("Resolve the pending request before compacting.")
+    } else {
+        None
+    };
+    Some(ComposerCompactAction {
+        thread_id: thread_id.to_string(),
+        disabled_reason,
+        submitting,
+    })
+}
+
 pub(crate) fn composer_selected_context_window_value(s: &ShellState) -> Option<String> {
     let (provider, _, slug, descriptor) = crate::selected_model_runtime_context(s)?;
     if provider != "claudeAgent" {
@@ -1812,6 +1865,8 @@ fn context_meter(s: &ShellState, t: &Synara) -> El {
                     s.context_meter_opened_clock = 0.0;
                     s.context_meter_opened_by_hover = false;
                     s.context_meter_cache_refresh_due_clock = 0.0;
+                    s.context_meter_tooltip_hovered = false;
+                    s.context_meter_close_due_clock = 0.0;
                 }
             } else {
                 s.context_meter_cache_now_ms = crate::context_window::now_ms();
@@ -1822,15 +1877,21 @@ fn context_meter(s: &ShellState, t: &Synara) -> El {
             }
         })
         .on_hover_change(|s: &mut ShellState, inside: bool, tx: &mut rune::Tx| {
+            s.context_meter_trigger_hovered = inside;
             if inside {
                 s.context_meter_hover_due_clock = tx.clock() + 0.15;
+                s.context_meter_close_due_clock = 0.0;
                 tx.wake_after(std::time::Duration::from_millis(150));
             } else {
                 s.context_meter_hover_due_clock = 0.0;
-                s.context_meter_tooltip_open = false;
-                s.context_meter_opened_clock = 0.0;
-                s.context_meter_opened_by_hover = false;
-                s.context_meter_cache_refresh_due_clock = 0.0;
+                if s.context_meter_opened_by_hover {
+                    // Base UI's closeDelay is zero, but pointer leave/enter can
+                    // arrive as separate input events while crossing the small
+                    // positioner gap. Defer one input cadence so the popup can
+                    // claim the pointer before the trigger closes it.
+                    s.context_meter_close_due_clock = tx.clock() + 0.05;
+                    tx.wake_after(std::time::Duration::from_millis(50));
+                }
             }
         })
         .on_layout_tx(|s: &mut ShellState, rect, tx| {
@@ -2127,6 +2188,74 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         );
     }
 
+    if let Some(action) = composer_compact_action(s) {
+        let disabled = action.disabled_reason.is_some() || action.submitting;
+        let label = if action.submitting {
+            "Starting compaction..."
+        } else {
+            "Compact now"
+        };
+        let compact_thread_id = action.thread_id.clone();
+        let compact_width = content_width.min(288.0);
+        lines = lines.child(
+            el().key("context-meter-compact-section")
+                .w(compact_width)
+                .child(
+                    col()
+                        .key("context-meter-compact-section-lines")
+                        .gap(6.0)
+                        .child(
+                            el().key("context-meter-compact-divider")
+                                .h(1.0)
+                                .w(compact_width)
+                                .fill(t.border),
+                        )
+                        .child(
+                            crate::motion::interactive_button(
+                                el().key("context-meter-compact-button")
+                                    .role("button")
+                                    .label(label)
+                                    .focusable(!disabled)
+                                    .press_on_return()
+                                    .focus_ring(2.0, 1.0, t.accent_orange)
+                                    .px(10.0)
+                                    .py(5.0)
+                                    .radius(8.0)
+                                    .border(1.0, t.input_border)
+                                    .child(
+                                        text(label)
+                                            .font(type_::UI_SM)
+                                            .color(t.foreground),
+                                    ),
+                                t.button_secondary_hover,
+                            )
+                            .opacity(if disabled { 0.64 } else { 1.0 })
+                            .disabled(disabled)
+                            .on_press(move |s: &mut ShellState| {
+                                if composer_compact_action(s)
+                                    .is_none_or(|action| action.disabled_reason.is_some() || action.submitting)
+                                {
+                                    return;
+                                }
+                                s.claude_compact_submitting_thread_id = compact_thread_id.clone();
+                                crate::commands::send(crate::commands::ShellCommand::CompactThread(
+                                    compact_thread_id.clone(),
+                                ));
+                            }),
+                        )
+                        .child(
+                            text(action.disabled_reason.unwrap_or(
+                                "Compaction processes this conversation and consumes usage. Later turns use its summary.",
+                            ))
+                                .font(type_::BODY)
+                                .color(t.muted_foreground)
+                                .w(compact_width)
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
+
     let panel = el().key("context-meter-tooltip")
         .w(width)
         .px(12.0)
@@ -2139,6 +2268,18 @@ pub fn context_meter_tooltip_overlay(s: &ShellState, t: &Synara, k: &rune_kit::K
         rune_kit::Placement::TopEnd,
         4.0,
     )
+    .on_hover_change(|s: &mut ShellState, inside: bool, _tx| {
+        s.context_meter_tooltip_hovered = inside;
+        if inside {
+            s.context_meter_close_due_clock = 0.0;
+        } else if s.context_meter_opened_by_hover && !s.context_meter_trigger_hovered {
+            s.context_meter_tooltip_open = false;
+            s.context_meter_opened_clock = 0.0;
+            s.context_meter_opened_by_hover = false;
+            s.context_meter_cache_refresh_due_clock = 0.0;
+            s.context_meter_close_due_clock = 0.0;
+        }
+    })
 }
 
 fn plus_button(t: &Synara) -> El {

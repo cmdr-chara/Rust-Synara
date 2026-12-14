@@ -641,6 +641,25 @@ pub(crate) struct MergedModelCatalog {
     pub(crate) dynamic_slugs_by_instance: std::collections::BTreeMap<(String, String), Vec<String>>,
     pub(crate) runtime_descriptors:
         std::collections::BTreeMap<(String, String, String), serde_json::Value>,
+    pub(crate) native_commands_by_instance: std::collections::BTreeMap<(String, String), Vec<String>>,
+}
+
+fn parse_native_command_names(result: &serde_json::Value) -> Vec<String> {
+    let mut native_commands = Vec::new();
+    if let Some(commands) = result.get("commands").and_then(serde_json::Value::as_array) {
+        for command in commands {
+            let name = command
+                .as_str()
+                .or_else(|| command.get("name").and_then(serde_json::Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('/');
+            if !name.is_empty() && !native_commands.iter().any(|known| known == name) {
+                native_commands.push(name.to_string());
+            }
+        }
+    }
+    native_commands
 }
 
 pub(crate) fn merge_model_catalog_results(
@@ -662,6 +681,8 @@ pub(crate) fn merge_model_catalog_results(
         (String, String, String),
         serde_json::Value,
     > = std::collections::BTreeMap::new();
+    let mut native_commands_by_instance: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
     let mut attempted_providers = std::collections::BTreeSet::new();
     let mut successful_providers = std::collections::BTreeSet::new();
     let attempted = results.len();
@@ -670,6 +691,11 @@ pub(crate) fn merge_model_catalog_results(
     for ((instance_id, provider), result) in results {
         attempted_providers.insert(provider.clone());
         let result_present = result.is_some();
+        let native_commands = result
+            .as_ref()
+            .map(parse_native_command_names)
+            .unwrap_or_default();
+        native_commands_by_instance.insert((instance_id.clone(), provider.clone()), native_commands);
         let rows = result
             .as_ref()
             .and_then(|result| {
@@ -829,6 +855,7 @@ pub(crate) fn merge_model_catalog_results(
         scoped_dynamic_id_counts,
         dynamic_slugs_by_instance,
         runtime_descriptors,
+        native_commands_by_instance,
     }
 }
 
@@ -1023,6 +1050,28 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
             })
             .collect::<Vec<_>>()
     });
+    let native_command_results = std::thread::scope(|scope| {
+        let handles = targets
+            .iter()
+            .filter(|(_, provider)| provider == "claudeAgent")
+            .map(|(instance_id, provider)| {
+                let instance_id = instance_id.clone();
+                let provider = provider.clone();
+                scope.spawn(move || {
+                    let result = client.call(
+                        "provider.listCommands",
+                        json!({"provider": provider, "instanceId": instance_id, "cwd": null}),
+                    );
+                    ((instance_id, provider), result)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| (("".into(), "".into()), None)))
+            .filter(|((instance_id, provider), _)| !instance_id.is_empty() && !provider.is_empty())
+            .collect::<Vec<_>>()
+    });
     let merged = merge_model_catalog_results(results);
     let mut options = merged.options;
     let mut instances = merged.instances;
@@ -1031,6 +1080,15 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
     let failed_attempts = merged.failed_attempts;
     let mut instance_order = merged.instance_order;
     let runtime_descriptors = merged.runtime_descriptors;
+    let mut native_commands = merged.native_commands_by_instance;
+    for ((instance_id, provider), result) in native_command_results {
+        // Upstream treats a failed command query as unavailable rather than
+        // permanently pending, so record an empty successful-shape list on errors.
+        native_commands.insert(
+            (instance_id, provider),
+            result.as_ref().map(parse_native_command_names).unwrap_or_default(),
+        );
+    }
     append_custom_model_options(
         &mut options,
         &mut instances,
@@ -1044,6 +1102,7 @@ pub(crate) fn fetch_model_catalog(client: &Client, handle: &AppHandle<ShellState
         // upstream never toasts about unavailable CLIs: the state is visible on
         // the providers settings rows only.
         s.providers_failed = failed;
+        s.model_native_commands = native_commands;
         if replace_catalog {
             s.models = options;
             s.model_instances = instances;
