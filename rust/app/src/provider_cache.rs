@@ -4098,14 +4098,10 @@ fn migrate_legacy_claude_status_cache(dir: &std::path::Path) {
     let _ = std::fs::remove_file(legacy);
 }
 
-/// `server.refreshProviders`: re-probe each configured provider instance and
-/// persist readiness under the upstream instance-id cache filename.
-fn refresh_providers() -> Result<Value, WsErr> {
-    static REFRESH_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _refresh_guard = REFRESH_LOCK
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+/// Re-probe each configured provider instance and persist readiness under the
+/// upstream instance-id cache filename. Callers must use `refresh_providers` so
+/// overlapping RPC and settings-driven refreshes share one probe pass.
+fn refresh_providers_now() -> Result<Value, WsErr> {
     let dir = std::path::PathBuf::from(state_dir()).join("provider-status");
     std::fs::create_dir_all(&dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
     migrate_legacy_claude_status_cache(&dir);
@@ -4233,6 +4229,125 @@ fn refresh_providers() -> Result<Value, WsErr> {
     }
     refresh_devin_statuses(&dir, Some(&settings))?;
     Ok(json!({"providers": provider_statuses()}))
+}
+
+struct SharedProviderRefresh {
+    running: bool,
+    follow_up: bool,
+}
+
+fn shared_provider_refresh_state() -> &'static (
+    std::sync::Mutex<SharedProviderRefresh>,
+    std::sync::Condvar,
+) {
+    static STATE: std::sync::OnceLock<(
+        std::sync::Mutex<SharedProviderRefresh>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        (
+            std::sync::Mutex::new(SharedProviderRefresh {
+                running: false,
+                follow_up: false,
+            }),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+fn lock_shared_provider_refresh(
+    mutex: &std::sync::Mutex<SharedProviderRefresh>,
+) -> std::sync::MutexGuard<'_, SharedProviderRefresh> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn refresh_providers_shared(mark_follow_up: bool) -> Result<Value, WsErr> {
+    let (mutex, ready) = shared_provider_refresh_state();
+    let mut state = lock_shared_provider_refresh(mutex);
+    if state.running {
+        if mark_follow_up {
+            state.follow_up = true;
+        }
+        while state.running {
+            state = ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        return Ok(json!({"providers": provider_statuses()}));
+    }
+    state.running = true;
+    state.follow_up = false;
+    drop(state);
+
+    let mut result = refresh_providers_now();
+    loop {
+        let mut state = lock_shared_provider_refresh(mutex);
+        if result.is_ok() && state.follow_up {
+            state.follow_up = false;
+            drop(state);
+            result = refresh_providers_now();
+            continue;
+        }
+        state.running = false;
+        ready.notify_all();
+        return result;
+    }
+}
+
+/// `server.refreshProviders`: join the shared provider-health probe pass.
+fn refresh_providers() -> Result<Value, WsErr> {
+    refresh_providers_shared(false)
+}
+
+fn settings_without_new_thread_defaults(settings: &Value) -> Value {
+    let mut comparable = settings.clone();
+    if let Some(object) = comparable.as_object_mut() {
+        object.remove("newThreadDefaults");
+    }
+    comparable
+}
+
+fn settings_changed_beyond_new_thread_defaults(previous: &Value, next: &Value) -> bool {
+    settings_without_new_thread_defaults(previous) != settings_without_new_thread_defaults(next)
+}
+
+/// Keep provider probes aligned with server-owned settings. Upstream shares
+/// one refresh fiber and ignores composer-only default churn; this watcher
+/// coalesces queued settings snapshots around the same serialized refresh.
+pub(crate) fn start_settings_refresh_watch() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            let mut rx = crate::server_settings::changes();
+            let mut last = settings_without_new_thread_defaults(&crate::server_settings::current());
+            loop {
+                let mut latest = match rx.blocking_recv() {
+                    Ok(settings) => settings,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        crate::server_settings::current()
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                loop {
+                    match rx.try_recv() {
+                        Ok(settings) => latest = settings,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            latest = crate::server_settings::current();
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
+                    }
+                }
+                if !settings_changed_beyond_new_thread_defaults(&last, &latest) {
+                    continue;
+                }
+                last = settings_without_new_thread_defaults(&latest);
+                if let Err(error) = refresh_providers_shared(true) {
+                    eprintln!("provider settings refresh failed: {}", error.0);
+                }
+            }
+        });
+    });
 }
 
 /// `server.updateProvider`: run the status snapshot's recorded update
@@ -4476,6 +4591,30 @@ mod tests {
         assert_eq!(fields[9], json!(hash_cache_component("secret")));
         assert_eq!(fields[10], json!(true));
         assert!(fields[13].is_string() || fields[13].is_null());
+    }
+
+    #[test]
+    fn provider_settings_watch_comparison_ignores_only_new_thread_defaults() {
+        let previous = json!({
+            "newThreadDefaults": {"provider": "codex", "model": "one"},
+            "providers": {"claudeAgent": {"binaryPath": ""}},
+        });
+        let defaults_only = json!({
+            "newThreadDefaults": {"provider": "claudeAgent", "model": "two"},
+            "providers": {"claudeAgent": {"binaryPath": ""}},
+        });
+        assert!(!settings_changed_beyond_new_thread_defaults(
+            &previous,
+            &defaults_only
+        ));
+        let provider_change = json!({
+            "newThreadDefaults": {"provider": "claudeAgent", "model": "two"},
+            "providers": {"claudeAgent": {"binaryPath": "claude-alt"}},
+        });
+        assert!(settings_changed_beyond_new_thread_defaults(
+            &previous,
+            &provider_change
+        ));
     }
 
     #[test]

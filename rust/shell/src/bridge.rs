@@ -1301,6 +1301,24 @@ pub fn start(handle: AppHandle<ShellState>) {
                     });
                 });
             }
+            {
+                // server.subscribeProviderStatuses streams upstream health
+                // projections as probes and settings-only overlays change.
+                let stream_client = client.clone();
+                let stream_handle = handle.clone();
+                std::thread::spawn(move || {
+                    stream_client.call_stream("server.subscribeProviderStatuses", json!({}), move |values| {
+                        for value in values.iter() {
+                            if value.get("providers").and_then(serde_json::Value::as_array).is_some() {
+                                let snapshot = value.clone();
+                                stream_handle.update(move |s, _tx| {
+                                    state::apply_provider_rows_snapshot(s, &snapshot);
+                                });
+                            }
+                        }
+                    });
+                });
+            }
             sync_server_provider_settings(&client, &handle);
             fetch_model_catalog(&client, &handle);
             if let Some(snap) = client.call("orchestration.getShellSnapshot", json!({})) {

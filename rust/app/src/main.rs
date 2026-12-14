@@ -372,6 +372,7 @@ async fn main() {
         hosts::restore_desired_connections();
         attachments_http::start_cleanup_worker();
         provider_cache::start_session_reaper();
+        provider_cache::start_settings_refresh_watch();
         automation_executor::start();
         let resumed = orchestration_engine::consume_quit_resume_record();
         if resumed > 0 {

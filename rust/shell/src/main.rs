@@ -3169,13 +3169,7 @@ mod state {
         current
     }
 
-    pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
-        let had_prior_threads = !s.threads.is_empty();
-        let prior_thread_alerts: std::collections::HashMap<String, (bool, String)> = s
-            .threads
-            .iter()
-            .map(|t| (t.id.clone(), (t.needs_you, t.turn_status.clone())))
-            .collect();
+    pub fn apply_provider_rows_snapshot(s: &mut ShellState, snap: &Value) {
         s.provider_rows = snap
             .get("providers")
             .and_then(Value::as_array)
@@ -3261,6 +3255,17 @@ mod state {
                 s.toasts.push(ToastRow { id: 900, title, body, provider_actions: true, ..Default::default() });
             }
         }
+    }
+
+    pub fn apply_snapshot(s: &mut ShellState, snap: &Value) {
+        let had_prior_threads = !s.threads.is_empty();
+        let prior_thread_alerts: std::collections::HashMap<String, (bool, String)> = s
+            .threads
+            .iter()
+            .map(|t| (t.id.clone(), (t.needs_you, t.turn_status.clone())))
+            .collect();
+        apply_provider_rows_snapshot(s, snap);
+
         s.projects = snap
             .get("projects")
             .and_then(Value::as_array)
