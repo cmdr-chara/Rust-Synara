@@ -1987,6 +1987,7 @@ mod state {
 
     pub struct ProviderRow {
         pub provider: String,
+        pub instance_id: String,
         pub display: String,
         pub installed: bool,
         pub installed_version: String,
@@ -3192,9 +3193,15 @@ mod state {
                                 .unwrap_or(&provider)
                                 .to_string(),
                             installed: r.get("installed").and_then(Value::as_bool).unwrap_or(false),
-                            installed_version: r
-                                .get("installedVersion")
+                            instance_id: r
+                                .get("instanceId")
                                 .and_then(Value::as_str)
+                                .unwrap_or(&provider)
+                                .to_string(),
+                            installed_version: r
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .or_else(|| r.get("installedVersion").and_then(Value::as_str))
                                 .unwrap_or("")
                                 .to_string(),
                             latest_version: r
@@ -3205,7 +3212,10 @@ mod state {
                             update_available: r
                                 .pointer("/versionAdvisory/updateAvailable")
                                 .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                                .unwrap_or_else(|| {
+                                    r.pointer("/versionAdvisory/status").and_then(Value::as_str)
+                                        == Some("behind_latest")
+                                }),
                             status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                             auth_status: r.get("authStatus").and_then(Value::as_str).unwrap_or("").to_string(),
                             message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -13672,7 +13682,10 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 let failed = s_providers_failed.iter().any(|p| p == prov);
                 let nmodels = s_models.iter().filter(|m| m.provider == prov).count();
                 let known = nmodels > 0 || failed || prov == "codex" || prov == "claudeAgent";
-                let prow = s_provider_rows.iter().find(|r| r.provider == prov || (prov == "claudeAgent" && r.provider == "claude"));
+                let prow = s_provider_rows
+                    .iter()
+                    .find(|r| r.provider == prov && r.instance_id == prov)
+                    .or_else(|| s_provider_rows.iter().find(|r| r.provider == prov || (prov == "claudeAgent" && r.provider == "claude")));
                 let has_update = prow.map(|r| r.update_available).unwrap_or(false);
                 let on = provider_enabled(s, prov);
                 let status = if !on {

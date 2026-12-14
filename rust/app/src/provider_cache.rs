@@ -113,9 +113,97 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
     }
 }
 
-/// All provider-status snapshots on disk, wire order (sorted by file name
-/// which is `<provider>.json` or `<instanceId>.json`).
-pub(crate) fn provider_statuses() -> Vec<Value> {
+const PROVIDER_STATUS_ORDER: &[&str] = &[
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "antigravity",
+    "grok",
+    "droid",
+    "devin",
+    "opencode",
+    "pi",
+    "omp",
+];
+const DISABLED_PROVIDER_STATUS_MESSAGE: &str = "Provider is disabled in Synara settings.";
+
+fn canonical_provider_status_driver(provider: &str) -> String {
+    // Rune's first status snapshots used the CLI name `claude`; upstream's
+    // driver kind is `claudeAgent`.
+    if provider == "claude" {
+        "claudeAgent".to_string()
+    } else {
+        provider.to_string()
+    }
+}
+
+fn normalize_provider_status(mut snap: Value) -> Value {
+    let provider = snap
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(canonical_provider_status_driver)
+        .unwrap_or_default();
+    if provider.is_empty() {
+        return snap;
+    }
+    let driver = snap
+        .get("driver")
+        .and_then(Value::as_str)
+        .map(canonical_provider_status_driver)
+        .filter(|driver| !driver.is_empty())
+        .unwrap_or_else(|| provider.clone());
+    let instance_id = snap
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|instance_id| !instance_id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| driver.clone());
+    snap["provider"] = json!(provider);
+    snap["driver"] = json!(driver);
+    snap["instanceId"] = json!(instance_id);
+    if snap.get("version").is_none_or(Value::is_null) {
+        if let Some(version) = snap
+            .get("installedVersion")
+            .and_then(Value::as_str)
+            .filter(|version| !version.is_empty())
+        {
+            snap["version"] = json!(version);
+        }
+    }
+    if snap
+        .get("status")
+        .and_then(Value::as_str)
+        .is_none_or(|status| status == "unknown")
+    {
+        snap["status"] = json!("warning");
+    }
+    if snap.get("authStatus").and_then(Value::as_str).is_none() {
+        snap["authStatus"] = json!("unknown");
+    }
+    if snap.get("checkedAt").and_then(Value::as_str).is_none() {
+        snap["checkedAt"] = json!(iso_now());
+    }
+    snap
+}
+
+fn provider_status_identity(status: &Value) -> (String, String) {
+    (
+        status
+            .get("driver")
+            .and_then(Value::as_str)
+            .or_else(|| status.get("provider").and_then(Value::as_str))
+            .map(canonical_provider_status_driver)
+            .unwrap_or_default(),
+        status
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+fn read_provider_statuses_from_disk() -> Vec<Value> {
     let dir = std::path::PathBuf::from(state_dir()).join("provider-status");
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -130,11 +218,156 @@ pub(crate) fn provider_statuses() -> Vec<Value> {
     for path in names {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                out.push(v);
+                let normalized = normalize_provider_status(v);
+                if !normalized
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    out.push(normalized);
+                }
             }
         }
     }
     out
+}
+
+fn project_status_for_instance(
+    status: &Value,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Value {
+    let mut projected = status.clone();
+    projected["provider"] = json!(instance.driver);
+    projected["driver"] = json!(instance.driver);
+    projected["instanceId"] = json!(instance.instance_id);
+    projected["displayName"] = json!(instance.display_name);
+    projected["enabled"] = json!(instance.enabled);
+    projected
+}
+
+fn disabled_provider_instance_status(
+    instance: &crate::provider_instances::ResolvedInstance,
+    checked_at: &str,
+) -> Value {
+    json!({
+        "provider": instance.driver,
+        "instanceId": instance.instance_id,
+        "driver": instance.driver,
+        "displayName": instance.display_name,
+        "enabled": false,
+        "status": "warning",
+        "available": false,
+        "authStatus": "unknown",
+        "checkedAt": checked_at,
+        "message": DISABLED_PROVIDER_STATUS_MESSAGE,
+    })
+}
+
+fn unchecked_provider_instance_status(
+    instance: &crate::provider_instances::ResolvedInstance,
+    checked_at: &str,
+) -> Value {
+    json!({
+        "provider": instance.driver,
+        "instanceId": instance.instance_id,
+        "driver": instance.driver,
+        "displayName": instance.display_name,
+        "enabled": instance.enabled,
+        "status": "warning",
+        "available": false,
+        "authStatus": "unknown",
+        "checkedAt": checked_at,
+        "message": "Provider instance has not been checked yet.",
+    })
+}
+
+/// Project cached readiness through the current provider-instance settings,
+/// upstream `projectProviderStatusesForSettings`. Stale cache files for removed
+/// instances are not wire-visible, while newly added instances surface as
+/// unchecked until their first probe.
+fn project_provider_statuses(statuses: Vec<Value>, settings: &Value) -> Vec<Value> {
+    let mut status_by_instance = std::collections::HashMap::new();
+    for status in statuses {
+        status_by_instance.insert(provider_status_identity(&status), status);
+    }
+    let instances = crate::provider_instances::derive_instances(settings);
+    let checked_at = iso_now();
+    let mut projected = Vec::new();
+    for provider in PROVIDER_STATUS_ORDER {
+        let provider_instances: Vec<_> = instances
+            .iter()
+            .filter(|instance| instance.driver == *provider)
+            .collect();
+        if provider_instances.is_empty() {
+            continue;
+        }
+        let default_status = status_by_instance.get(&((*provider).to_string(), (*provider).to_string()));
+        let default_checked_at = default_status
+            .and_then(|status| status.get("checkedAt"))
+            .and_then(Value::as_str)
+            .unwrap_or(&checked_at);
+        if provider_instances.iter().all(|instance| !instance.enabled) {
+            for instance in provider_instances.iter().copied() {
+                projected.push(disabled_provider_instance_status(instance, default_checked_at));
+            }
+            continue;
+        }
+        for instance in provider_instances.iter().copied() {
+            let exact_status = status_by_instance.get(&(instance.driver.clone(), instance.instance_id.clone()));
+            let status = exact_status.or(if instance.is_default {
+                default_status
+            } else {
+                None
+            });
+            if !instance.enabled {
+                let checked = status
+                    .and_then(|status| status.get("checkedAt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_checked_at);
+                projected.push(disabled_provider_instance_status(instance, checked));
+                continue;
+            }
+            if let Some(status) = status {
+                projected.push(project_status_for_instance(status, instance));
+                continue;
+            }
+            if !instance.is_default || provider_instances.len() > 1 {
+                projected.push(unchecked_provider_instance_status(instance, default_checked_at));
+            }
+        }
+    }
+    projected.sort_by(|left, right| {
+        let rank = |row: &Value| {
+            PROVIDER_STATUS_ORDER
+                .iter()
+                .position(|provider| {
+                    Some(*provider) == row.get("provider").and_then(Value::as_str)
+                })
+                .unwrap_or(usize::MAX)
+        };
+        rank(left).cmp(&rank(right)).then_with(|| {
+            left.get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .cmp(
+                    right
+                        .get("instanceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )
+        })
+    });
+    projected
+}
+
+/// Provider statuses in upstream wire order, projected through the current
+/// provider-instance settings rather than exposing raw cache files directly.
+pub(crate) fn provider_statuses() -> Vec<Value> {
+    project_provider_statuses(
+        read_provider_statuses_from_disk(),
+        &crate::server_settings::current(),
+    )
 }
 
 fn opencode_binary() -> String {
@@ -2188,8 +2421,8 @@ fn list_models(payload: &Value) -> Result<Value, WsErr> {
     let provider = payload
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+        .map(canonical_provider_status_driver)
+        .unwrap_or_default();
     if provider.is_empty() {
         return Err(err("provider is required"));
     }
@@ -3624,12 +3857,12 @@ fn refresh_devin_statuses(
     std::fs::create_dir_all(dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
     for provider in ["devin", "devinCloud"] {
         let binary = settings
-            .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/binaryPath")))
+            .and_then(|value| value.pointer(&format!("/providers/{provider}/binaryPath")))
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("devin");
         let enabled = settings
-            .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/enabled")))
+            .and_then(|value| value.pointer(&format!("/providers/{provider}/enabled")))
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let snapshot = devin_status_snapshot(provider, binary, enabled);
@@ -3658,15 +3891,18 @@ fn npm_package_for(provider: &str) -> Option<&'static str> {
 }
 
 /// upstream nativeUpdate: CLIs that self-update rather than via npm.
-fn native_update_command(provider: &str) -> Option<String> {
-    match provider {
-        "claude" | "claudeAgent" => Some("claude update".into()),
-        "antigravity" => Some("agy update".into()),
-        "droid" => Some("droid update".into()),
-        "pi" => Some("pi update".into()),
-        "opencode" => Some("opencode upgrade".into()),
-        _ => None,
-    }
+fn native_update_command(provider: &str, binary: &str) -> Option<String> {
+    let args = match provider {
+        "claude" | "claudeAgent" | "antigravity" | "droid" | "pi" => "update",
+        "opencode" => "upgrade",
+        _ => return None,
+    };
+    let executable = if binary.chars().any(char::is_whitespace) {
+        format!("\"{binary}\"")
+    } else {
+        binary.to_string()
+    };
+    Some(format!("{executable} {args}"))
 }
 
 fn shell_command(command: &str) -> std::process::Command {
@@ -3698,12 +3934,56 @@ fn shell_escape(s: &str) -> String {
     }
 }
 
-/// upstream CLI_VERSION_PATTERN: first x.y[.z][-pre] token in --version output.
-fn probe_cli_version(binary: &str) -> Option<String> {
-    let stderr_redirect = if cfg!(windows) { "2>nul" } else { "2>/dev/null" };
-    let out = shell_command(&format!("{} --version {}", shell_escape(binary), stderr_redirect))
+#[cfg(windows)]
+fn resolve_windows_binary_path(binary: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        return std::path::Path::new(binary)
+            .is_file()
+            .then(|| binary.to_string());
+    }
+    let out = std::process::Command::new("where")
+        .arg(binary)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x08000000)
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && std::path::Path::new(line).is_file())
+        .map(str::to_string)
+}
+
+/// upstream CLI_VERSION_PATTERN: first x.y[.z][-pre] token in --version output.
+fn probe_cli_version(binary: &str) -> Option<String> {
+    let out = {
+        #[cfg(windows)]
+        if let Some(resolved) = resolve_windows_binary_path(binary) {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new(resolved)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x08000000)
+                .output()
+                .ok()?
+        } else {
+            return None;
+        }
+        #[cfg(not(windows))]
+        {
+            shell_command(&format!("{} --version 2>/dev/null", shell_escape(binary)))
+                .output()
+                .ok()?
+        }
+    };
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
     let caps = re.captures(&text)?;
@@ -3755,7 +4035,7 @@ fn cli_provider_seeds() -> Vec<(&'static str, &'static str, &'static str)> {
     // (provider, displayName, default binary)
     vec![
         ("codex", "Codex", "codex"),
-        ("claude", "Claude", "claude"),
+        ("claudeAgent", "Claude", "claude"),
         ("antigravity", "Antigravity", "agy"),
         ("droid", "Droid", "droid"),
         ("opencode", "OpenCode", "opencode"),
@@ -3764,120 +4044,194 @@ fn cli_provider_seeds() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
+fn write_provider_status_file(path: &std::path::Path, snap: &Value) {
+    let Ok(text) = serde_json::to_string_pretty(snap) else {
+        return;
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("provider-status.json");
+    let temp = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    if std::fs::write(&temp, format!("{text}\n")).is_err() {
+        return;
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        // Windows does not replace an existing destination atomically with
+        // `rename`; keep the durable write correct by falling back to
+        // remove+rename when needed.
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(&temp, path);
+    }
+}
+
+fn read_exact_provider_status_cache(
+    path: &std::path::Path,
+    provider: &str,
+    instance_id: &str,
+) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let snap = normalize_provider_status(serde_json::from_str::<Value>(&text).ok()?);
+    let (driver, cached_instance) = provider_status_identity(&snap);
+    if driver == provider && cached_instance == instance_id {
+        Some(snap)
+    } else {
+        None
+    }
+}
+
+fn migrate_legacy_claude_status_cache(dir: &std::path::Path) {
+    let legacy = dir.join("claude.json");
+    if !legacy.exists() {
+        return;
+    }
+    let modern = dir.join("claudeAgent.json");
+    if !modern.exists() {
+        if let Ok(text) = std::fs::read_to_string(&legacy) {
+            if let Ok(raw) = serde_json::from_str::<Value>(&text) {
+                write_provider_status_file(&modern, &normalize_provider_status(raw));
+            }
+        }
+    }
+    // The legacy filename would otherwise duplicate the normalized modern row
+    // forever; the canonical upstream cache key is the instance id.
+    let _ = std::fs::remove_file(legacy);
+}
+
+/// `server.refreshProviders`: re-probe each configured provider instance and
+/// persist readiness under the upstream instance-id cache filename.
 fn refresh_providers() -> Result<Value, WsErr> {
+    static REFRESH_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _refresh_guard = REFRESH_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = std::path::PathBuf::from(state_dir()).join("provider-status");
     std::fs::create_dir_all(&dir).map_err(|e| err(format!("provider-status dir: {e}")))?;
-    // Seed snapshots for CLI providers that have none, so the probe below
-    // always covers the full upstream provider set.
-    for (provider, display, _bin) in cli_provider_seeds() {
-        let path = dir.join(format!("{provider}.json"));
-        if path.exists() {
-            continue;
-        }
-        let seed = json!({
-            "provider": provider,
-            "displayName": display,
-            "enabled": true,
-            "installed": false,
-            "available": false,
-            "status": "unknown",
-        });
-        if let Ok(t) = serde_json::to_string_pretty(&seed) {
-            let _ = std::fs::write(&path, t);
-        }
-    }
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Ok(json!({"providers": []}));
-    };
-    let settings =
-        std::fs::read_to_string(std::path::PathBuf::from(state_dir()).join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let mut paths: Vec<_> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-        .collect();
-    paths.sort();
-    for path in paths {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut snap) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let provider = snap
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        // Non-CLI providers (apiKey auth) are not probed for a binary.
-        if snap.get("authType").and_then(|v| v.as_str()) == Some("apiKey") {
-            continue;
-        }
-        let default_binary = cli_provider_seeds()
+    migrate_legacy_claude_status_cache(&dir);
+
+    let settings = crate::server_settings::current();
+    let instances = crate::provider_instances::derive_instances(&settings);
+    for (provider, display, default_binary) in cli_provider_seeds() {
+        for instance in instances
             .iter()
-            .find(|(p, _, _)| *p == provider)
-            .map(|(_, _, b)| b.to_string());
-        let binary = settings
-            .as_ref()
-            .and_then(|v| v.pointer(&format!("/settings/providers/{provider}/binaryPath")))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .or_else(|| {
-                snap.get("autoRuntimeModeBinaryPath")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .or(default_binary);
-        let Some(binary) = binary else {
-            continue;
-        };
-        let enabled = settings
-            .as_ref()
-            .and_then(|v| v.pointer(&format!("/settings/providers/{provider}/enabled")))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let installed = binary_on_path(&binary);
-        snap["installed"] = json!(installed);
-        snap["enabled"] = json!(enabled);
-        snap["checkedAt"] = json!(iso_now());
-        if installed {
-            snap["status"] = json!("ready");
-            snap["available"] = json!(enabled);
-            snap["message"] = Value::Null;
-            if let Some(ver) = probe_cli_version(&binary) {
-                snap["installedVersion"] = json!(ver);
-                let latest = npm_package_for(&provider).and_then(npm_latest_version);
-                if let Some(latest) = latest {
-                    let newer = is_newer_version(&ver, &latest);
-                    let update_command = native_update_command(&provider).or_else(|| {
-                        npm_package_for(&provider)
-                            .map(|pkg| format!("npm i -g {pkg}@latest"))
-                    });
-                    snap["versionAdvisory"] = json!({
-                        "latestVersion": latest,
-                        "updateAvailable": newer,
-                        "updateCommand": update_command,
-                    });
-                }
+            .filter(|instance| instance.driver == provider)
+        {
+            let path = dir.join(format!("{}.json", instance.instance_id));
+            let mut snap = read_exact_provider_status_cache(&path, provider, &instance.instance_id)
+                .unwrap_or_else(|| {
+                    json!({
+                        "provider": provider,
+                        "driver": provider,
+                        "instanceId": instance.instance_id,
+                        "displayName": instance.display_name,
+                        "enabled": instance.enabled,
+                        "installed": false,
+                        "available": false,
+                        "status": "warning",
+                        "authStatus": "unknown",
+                        "checkedAt": iso_now(),
+                    })
+                });
+            if let Some(object) = snap.as_object_mut() {
+                // Persistent status caches never carry live account identity.
+                object.remove("accountEmail");
+                object.remove("accountOrganization");
             }
-        } else {
-            snap["status"] = json!("error");
-            snap["available"] = json!(false);
-            snap["message"] = json!(format!(
-                "{} CLI (`{}`) is not installed or not on PATH.",
-                snap.get("displayName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&provider),
-                binary
-            ));
-        }
-        if let Ok(t) = serde_json::to_string_pretty(&snap) {
-            let _ = std::fs::write(&path, t);
+            snap["provider"] = json!(provider);
+            snap["driver"] = json!(provider);
+            snap["instanceId"] = json!(instance.instance_id);
+            snap["displayName"] = json!(instance.display_name);
+            snap["enabled"] = json!(instance.enabled);
+
+            if !instance.enabled {
+                // Projection overlays the disabled state; do not clobber the
+                // last real probe for this instance.
+                continue;
+            }
+
+            let binary = instance
+                .config
+                .get("binaryPath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|binary| !binary.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    snap.get("autoRuntimeModeBinaryPath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|binary| !binary.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| default_binary.to_string());
+            let installed = binary_on_path(&binary);
+            snap["installed"] = json!(installed);
+            snap["checkedAt"] = json!(iso_now());
+            if installed {
+                snap["status"] = json!("ready");
+                snap["available"] = json!(true);
+                if let Some(object) = snap.as_object_mut() {
+                    object.remove("message");
+                }
+                if let Some(version) = probe_cli_version(&binary) {
+                    snap["version"] = json!(version);
+                    snap["installedVersion"] = snap["version"].clone();
+                    let latest = npm_package_for(provider).and_then(npm_latest_version);
+                    let update_command = native_update_command(provider, &binary).or_else(|| {
+                        npm_package_for(provider).map(|pkg| format!("npm i -g {pkg}@latest"))
+                    });
+                    let registry_is_knowable = npm_package_for(provider).is_some();
+                    let (status, latest_value, latest_knowable) = if let Some(latest) = latest {
+                        let newer = is_newer_version(
+                            version.as_str(),
+                            latest.as_str(),
+                        );
+                        (
+                            if newer { "behind_latest" } else { "current" },
+                            Value::from(latest),
+                            true,
+                        )
+                    } else {
+                        ("unknown", Value::Null, registry_is_knowable)
+                    };
+                    let advisory_message = if status == "behind_latest" {
+                        Value::from("Install the update now or review provider settings.")
+                    } else {
+                        Value::Null
+                    };
+                    let can_update = update_command
+                        .as_deref()
+                        .is_some_and(|command| !command.trim().is_empty());
+                    snap["versionAdvisory"] = json!({
+                        "status": status,
+                        "currentVersion": version,
+                        "latestVersion": latest_value,
+                        "latestVersionKnowable": latest_knowable,
+                        "updateCommand": update_command,
+                        "canUpdate": can_update,
+                        "checkedAt": iso_now(),
+                        "message": advisory_message,
+                    });
+                } else {
+                    snap["version"] = Value::Null;
+                    snap["installedVersion"] = Value::Null;
+                }
+            } else {
+                snap["status"] = json!("error");
+                snap["available"] = json!(false);
+                snap["authStatus"] = json!("unknown");
+                snap["version"] = Value::Null;
+                snap["installedVersion"] = Value::Null;
+                snap["message"] = json!(format!(
+                    "{} CLI (`{}`) is not installed or not on PATH.",
+                    display, binary
+                ));
+            }
+            write_provider_status_file(&path, &snap);
         }
     }
-    refresh_devin_statuses(&dir, settings.as_ref())?;
+    refresh_devin_statuses(&dir, Some(&settings))?;
     Ok(json!({"providers": provider_statuses()}))
 }
 
@@ -3887,8 +4241,8 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
     let provider = payload
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+        .map(canonical_provider_status_driver)
+        .unwrap_or_default();
     if provider.is_empty() {
         return Err(WsErr("provider is required".into(), Some("VALIDATION")));
     }
@@ -3937,40 +4291,47 @@ fn update_provider(payload: &Value) -> Result<Value, WsErr> {
     // re-probe the binary and recompute rather than leaving the stale
     // pre-update installedVersion in place.
     if status == "succeeded" {
-        let settings = std::fs::read_to_string(
-            std::path::PathBuf::from(state_dir()).join("settings.json"),
-        )
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let settings = crate::server_settings::current();
+        let resolved_instance = crate::provider_instances::resolve_instance(
+            &settings,
+            Some(&instance),
+            Some(&provider),
+        );
         let default_binary = cli_provider_seeds()
             .iter()
             .find(|(p, _, _)| *p == provider)
             .map(|(_, _, b)| b.to_string());
-        let binary = settings
+        let binary = resolved_instance
             .as_ref()
-            .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/binaryPath")))
+            .and_then(|resolved| resolved.config.get("binaryPath"))
             .and_then(|value| value.as_str())
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string)
             .or(default_binary);
         if let Some(binary) = binary {
             if let Some(version) = probe_cli_version(&binary) {
-                snap["installedVersion"] = json!(version);
+                snap["version"] = json!(version);
+                snap["installedVersion"] = snap["version"].clone();
                 if let Some(latest) = snap
                     .pointer("/versionAdvisory/latestVersion")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                 {
-                    let installed = snap["installedVersion"].as_str().unwrap_or_default();
-                    snap["versionAdvisory"]["updateAvailable"] =
-                        json!(is_newer_version(installed, &latest));
+                    let installed = snap["version"].as_str().unwrap_or_default().to_string();
+                    snap["versionAdvisory"]["status"] = json!(if is_newer_version(&installed, &latest) {
+                        "behind_latest"
+                    } else {
+                        "current"
+                    });
+                    snap["versionAdvisory"]["currentVersion"] = json!(installed);
+                    if let Some(object) = snap["versionAdvisory"].as_object_mut() {
+                        object.remove("updateAvailable");
+                    }
                 }
             }
         }
     }
-    if let Ok(t) = serde_json::to_string_pretty(&snap) {
-        let _ = std::fs::write(&path, t);
-    }
+    write_provider_status_file(&path, &snap);
     Ok(json!({"providers": provider_statuses()}))
 }
 
@@ -4003,13 +4364,9 @@ pub(crate) fn binary_on_path(binary: &str) -> bool {
 /// Whether the CLI backing a provider is visible on this host, honoring the
 /// same per-provider binaryPath setting used by refreshProviders.
 pub(crate) fn provider_cli_installed(provider: &str, default_binary: &str) -> bool {
-    let settings =
-        std::fs::read_to_string(std::path::PathBuf::from(state_dir()).join("settings.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let binary = settings
-        .as_ref()
-        .and_then(|value| value.pointer(&format!("/settings/providers/{provider}/binaryPath")))
+    let settings = crate::server_settings::current();
+    let binary = Some(&settings)
+        .and_then(|value| value.pointer(&format!("/providers/{provider}/binaryPath")))
         .and_then(|value| value.as_str())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(default_binary);
@@ -4060,6 +4417,7 @@ mod tests {
         let claude = crate::provider_instances::ResolvedInstance {
             instance_id: "claude-work".to_string(),
             driver: "claudeAgent".to_string(),
+            display_name: "Claude Work".to_string(),
             enabled: true,
             is_default: false,
             config: json!({
@@ -4100,6 +4458,7 @@ mod tests {
         let opencode = crate::provider_instances::ResolvedInstance {
             instance_id: "opencode".to_string(),
             driver: "opencode".to_string(),
+            display_name: "OpenCode".to_string(),
             enabled: true,
             is_default: true,
             config: json!({
@@ -4117,6 +4476,112 @@ mod tests {
         assert_eq!(fields[9], json!(hash_cache_component("secret")));
         assert_eq!(fields[10], json!(true));
         assert!(fields[13].is_string() || fields[13].is_null());
+    }
+
+    #[test]
+    fn legacy_claude_status_normalizes_to_upstream_instance_identity() {
+        let legacy = json!({
+            "provider": "claude",
+            "displayName": "Claude",
+            "installed": true,
+            "available": true,
+            "status": "ready",
+            "installedVersion": "2.1.7"
+        });
+        let settings = json!({"providers": {}, "providerInstances": {}});
+        let rows = project_provider_statuses(vec![normalize_provider_status(legacy)], &settings);
+        let claude = rows
+            .iter()
+            .find(|row| row.get("provider").and_then(Value::as_str) == Some("claudeAgent"))
+            .expect("legacy Claude row projects as claudeAgent");
+        assert_eq!(claude["driver"], json!("claudeAgent"));
+        assert_eq!(claude["instanceId"], json!("claudeAgent"));
+        assert_eq!(claude["displayName"], json!("Claude"));
+        assert_eq!(claude["version"], json!("2.1.7"));
+    }
+
+    #[test]
+    fn provider_status_projection_adds_custom_instances_and_hides_removed_rows() {
+        let statuses = vec![
+            json!({
+                "provider": "claudeAgent",
+                "driver": "claudeAgent",
+                "instanceId": "claudeAgent",
+                "status": "ready",
+                "available": true,
+                "authStatus": "authenticated",
+                "version": "2.1.7",
+                "checkedAt": "2026-01-01T00:00:00Z"
+            }),
+            json!({
+                "provider": "claudeAgent",
+                "driver": "claudeAgent",
+                "instanceId": "removed-work",
+                "status": "ready",
+                "available": true,
+                "authStatus": "authenticated",
+                "checkedAt": "2026-01-01T00:00:00Z"
+            }),
+        ];
+        let settings = json!({
+            "providers": {},
+            "providerInstances": {
+                "claude-work": {
+                    "driver": "claudeAgent",
+                    "displayName": "Claude Work",
+                    "enabled": true,
+                    "config": {"binaryPath": "claude-alt"}
+                }
+            }
+        });
+        let rows = project_provider_statuses(statuses, &settings);
+        let claude_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.get("driver").and_then(Value::as_str) == Some("claudeAgent"))
+            .collect();
+        assert_eq!(claude_rows.len(), 2);
+        assert_eq!(claude_rows[0]["instanceId"], json!("claude-work"));
+        assert_eq!(claude_rows[0]["displayName"], json!("Claude Work"));
+        assert_eq!(claude_rows[0]["status"], json!("warning"));
+        assert_eq!(
+            claude_rows[0]["message"],
+            json!("Provider instance has not been checked yet.")
+        );
+        assert_eq!(claude_rows[1]["instanceId"], json!("claudeAgent"));
+        assert_eq!(claude_rows[1]["status"], json!("ready"));
+        assert!(
+            rows.iter().all(|row| row["instanceId"] != json!("removed-work")),
+            "cache rows for removed instances must not be wire-visible"
+        );
+    }
+
+    #[test]
+    fn provider_status_projection_overlays_disabled_instances() {
+        let statuses = vec![json!({
+            "provider": "claudeAgent",
+            "driver": "claudeAgent",
+            "instanceId": "claudeAgent",
+            "status": "ready",
+            "available": true,
+            "authStatus": "authenticated",
+            "checkedAt": "2026-01-01T00:00:00Z"
+        })];
+        let settings = json!({
+            "providers": {"claudeAgent": {"enabled": false}},
+            "providerInstances": {}
+        });
+        let rows = project_provider_statuses(statuses, &settings);
+        let claude = rows
+            .iter()
+            .find(|row| row.get("provider").and_then(Value::as_str) == Some("claudeAgent"))
+            .expect("disabled Claude row");
+        assert_eq!(claude["enabled"], json!(false));
+        assert_eq!(claude["status"], json!("warning"));
+        assert_eq!(claude["available"], json!(false));
+        assert_eq!(
+            claude["message"],
+            json!(DISABLED_PROVIDER_STATUS_MESSAGE)
+        );
     }
 
     #[test]

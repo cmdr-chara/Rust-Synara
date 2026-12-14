@@ -34,6 +34,7 @@ pub(crate) fn is_unresolved_automation_instance_id(id: &str) -> bool {
 pub(crate) struct ResolvedInstance {
     pub instance_id: String,
     pub driver: String,
+    pub display_name: String,
     pub enabled: bool,
     pub is_default: bool,
     pub config: Value,
@@ -42,6 +43,52 @@ pub(crate) struct ResolvedInstance {
     /// Whether the instance deliberately configures an environment boundary,
     /// including an empty environment or a profileDir-derived one.
     pub has_environment: bool,
+}
+
+fn display_name_for_instance(instance_id: &str, driver: &str, raw: &Value) -> String {
+    if let Some(explicit) = raw
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return explicit.to_string();
+    }
+    if instance_id == driver {
+        return match driver {
+            "claudeAgent" => "Claude".to_string(),
+            "opencode" => "OpenCode".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => other.to_string(),
+                }
+            }
+        };
+    }
+    let spaced = instance_id
+        .replace(['_', '-'], " ")
+        .chars()
+        .fold((String::new(), None::<char>), |(mut out, previous), ch| {
+            if previous.is_some_and(|prior| prior.is_lowercase()) && ch.is_uppercase() {
+                out.push(' ');
+            }
+            out.push(ch);
+            (out, Some(ch))
+        })
+        .0;
+    spaced
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn materialize_environment(raw: &Value) -> Vec<(String, String)> {
@@ -369,8 +416,10 @@ pub(crate) fn derive_instances(settings: &Value) -> Vec<ResolvedInstance> {
     for (instance_id, (driver, enabled, config, raw)) in merged {
         let has_environment = raw.get("environment").and_then(Value::as_array).is_some()
             || trim_config(&config, "profileDir").is_some();
+        let display_name = display_name_for_instance(&instance_id, &driver, &raw);
         out.push(ResolvedInstance {
             is_default: instance_id == driver,
+            display_name,
             environment: materialize_environment(&raw),
             has_environment,
             instance_id,
