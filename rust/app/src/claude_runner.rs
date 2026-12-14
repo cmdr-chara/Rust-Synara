@@ -739,6 +739,38 @@ fn canonical_environment_key(key: &str) -> String {
     }
 }
 
+fn valid_claude_environment_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    key.len() <= 128
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Parse the contract's ProcessEnvRecord shape. Invalid records are ignored
+/// rather than partially applied: a partial credential overlay can cross an
+/// account boundary while omitting the key that was meant to isolate it.
+fn parse_claude_environment(value: &Value) -> Option<Vec<(String, String)>> {
+    let object = value.as_object()?;
+    if object.len() > 128 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        if !valid_claude_environment_key(key) {
+            return None;
+        }
+        let value = value.as_str()?;
+        if value.len() > 8192 {
+            return None;
+        }
+        entries.push((key.clone(), value.to_string()));
+    }
+    Some(entries)
+}
+
 /// Canonicalize one environment overlay. Windows environment names are
 /// case-insensitive and upstream normalizes them to uppercase with a
 /// deterministic last-wins rule; Unix names remain case-sensitive.
@@ -785,7 +817,15 @@ fn environment_home_path(entries: &[(String, String)]) -> Option<String> {
 }
 
 fn environment_fingerprint(entries: &[(String, String)]) -> String {
+    environment_fingerprint_for_presence(entries, true)
+}
+
+fn environment_fingerprint_for_presence(
+    entries: &[(String, String)],
+    environment_present: bool,
+) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    environment_present.hash(&mut hasher);
     for (key, value) in entries {
         key.hash(&mut hasher);
         value.hash(&mut hasher);
@@ -809,14 +849,27 @@ struct ClaudeAccountPlan {
 /// in upstream order, so it is both the overlay and the source of an
 /// environment-selected home.
 fn claude_account_plan(instance_id: Option<&str>, explicit_home: Option<&str>) -> ClaudeAccountPlan {
+    claude_account_plan_with_environment(instance_id, explicit_home, None)
+}
+
+fn claude_account_plan_with_environment(
+    instance_id: Option<&str>,
+    explicit_home: Option<&str>,
+    explicit_environment: Option<Vec<(String, String)>>,
+) -> ClaudeAccountPlan {
     let settings = crate::server_settings::current();
     let Some(instance) =
         crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
     else {
         return ClaudeAccountPlan::default();
     };
+    // `environment` is a shallow provider-option key upstream: a per-turn
+    // override replaces the instance overlay instead of merging into it. Even
+    // an explicit empty map is an account boundary.
+    let has_selected_environment = explicit_environment.is_some() || instance.has_environment;
     let mut environment = normalize_environment_entries(
-        &crate::provider_instances::instance_start_environment(&instance),
+        &explicit_environment
+            .unwrap_or_else(|| crate::provider_instances::instance_start_environment(&instance)),
     );
     let configured_home = expanded_claude_home_path(explicit_home).or_else(|| {
         expanded_claude_home_path(
@@ -826,7 +879,7 @@ fn claude_account_plan(instance_id: Option<&str>, explicit_home: Option<&str>) -
     let environment_home = environment_home_path(&environment);
     let needs_isolated_home = configured_home.is_none()
         && environment_home.is_none()
-        && (instance.has_environment || !instance.is_default);
+        && (has_selected_environment || !instance.is_default);
     let isolated_home = needs_isolated_home.then(|| {
         crate::claude_environment::isolated_home_path(
             &crate::todo::state_dir(),
@@ -880,9 +933,10 @@ fn claude_account_plan(instance_id: Option<&str>, explicit_home: Option<&str>) -
         }
     }
 
-    let environment_fingerprint = environment_fingerprint(&environment);
+    let environment_fingerprint =
+        environment_fingerprint_for_presence(&environment, has_selected_environment);
     ClaudeAccountPlan {
-        account_boundary: home_path.is_some() || isolated_home.is_some() || instance.has_environment,
+        account_boundary: home_path.is_some() || isolated_home.is_some() || has_selected_environment,
         home_is_isolated: isolated_home.is_some()
             && home_path.as_deref() == isolated_home.as_deref(),
         environment,
@@ -906,6 +960,10 @@ pub struct ClaudeTurnOverrides {
     pub permission_mode: Option<String>,
     pub max_thinking_tokens: Option<u64>,
     pub enable_artifacts: Option<bool>,
+    /// Runtime-only provider environment override. This value is never read
+    /// back from durable events with secrets intact; orchestration supplies it
+    /// through transient memory or a redacted `{}` isolation marker.
+    pub environment: Option<Value>,
 }
 
 pub fn start_turn(thread_id: String, message_id: String, text: String, cwd: String) {
@@ -2573,6 +2631,13 @@ fn payload_claude_enable_artifacts(payload: Option<&Value>) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+fn payload_claude_environment(payload: Option<&Value>) -> Option<Value> {
+    payload
+        .and_then(|value| value.pointer("/providerOptions/claudeAgent/environment"))
+        .filter(|value| value.is_object())
+        .cloned()
+}
+
 fn run_turn(
     thread_id: &str,
     message_id: &str,
@@ -2644,6 +2709,23 @@ fn run_turn(
             .enable_artifacts
             .or_else(|| payload_claude_enable_artifacts(turn_start_payload.as_ref())),
     );
+    let transient_environment = if overrides.environment.is_some() {
+        None
+    } else {
+        crate::orchestration_engine::take_transient_claude_environment(thread_id, message_id)
+    };
+    let explicit_environment_value = overrides
+        .environment
+        .clone()
+        .or(transient_environment)
+        .or_else(|| payload_claude_environment(turn_start_payload.as_ref()));
+    let explicit_environment = explicit_environment_value
+        .as_ref()
+        .map(|value| {
+            parse_claude_environment(value)
+                .ok_or_else(|| err("invalid Claude provider environment override"))
+        })
+        .transpose()?;
     let model_selection = overrides
         .model_selection
         .clone()
@@ -2658,7 +2740,11 @@ fn run_turn(
     };
     let instance_id = model_selection.get("instanceId").and_then(Value::as_str);
     let binary_path = claude_binary_for_instance(instance_id, overrides.binary_path.as_deref());
-    let account_plan = claude_account_plan(instance_id, overrides.home_path.as_deref());
+    let account_plan = claude_account_plan_with_environment(
+        instance_id,
+        overrides.home_path.as_deref(),
+        explicit_environment,
+    );
     let spawn_settings = spawn_fixed_claude_settings(&selected_settings);
     let spawn_effort = selected_effort.as_deref().filter(|effort| *effort == "max");
     let launch_key = claude_launch_key(
@@ -3965,6 +4051,67 @@ mod subagent_tests {
         let first = super::environment_fingerprint(&[("A".to_string(), "1".to_string())]);
         let second = super::environment_fingerprint(&[("A".to_string(), "2".to_string())]);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn claude_environment_record_validation_matches_contract_shape() {
+        assert_eq!(
+            super::parse_claude_environment(&serde_json::json!({
+                "AWS_PROFILE": "work",
+                "_CLAUDE_TEST": "yes",
+            })),
+            Some(vec![
+                ("AWS_PROFILE".to_string(), "work".to_string()),
+                ("_CLAUDE_TEST".to_string(), "yes".to_string()),
+            ])
+        );
+        assert_eq!(
+            super::parse_claude_environment(&serde_json::json!({})),
+            Some(Vec::new())
+        );
+        for invalid in [
+            serde_json::json!({"1BAD": "x"}),
+            serde_json::json!({"GOOD": 1}),
+            serde_json::json!([]),
+        ] {
+            assert_eq!(super::parse_claude_environment(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn explicit_claude_environment_replaces_instance_overlay_and_isolates_home() {
+        let plan = super::claude_account_plan_with_environment(
+            Some("claudeAgent"),
+            None,
+            Some(vec![
+                ("Aws_Profile".to_string(), "turn-aws".to_string()),
+                ("VERTEX_REGION_CLAUDE_TEST".to_string(), "turn-vertex".to_string()),
+            ]),
+        );
+        assert!(plan.account_boundary);
+        assert!(plan.home_path.is_some(), "explicit environment needs an isolated home");
+        let aws_key = if cfg!(windows) { "AWS_PROFILE" } else { "Aws_Profile" };
+        assert_eq!(
+            super::environment_value(&plan.environment, aws_key),
+            Some("turn-aws")
+        );
+        assert_eq!(
+            super::environment_value(&plan.environment, "VERTEX_REGION_CLAUDE_TEST"),
+            Some("turn-vertex")
+        );
+
+        let empty = super::claude_account_plan_with_environment(
+            Some("claudeAgent"),
+            None,
+            Some(Vec::new()),
+        );
+        assert!(empty.account_boundary);
+        assert!(empty.home_path.is_some(), "explicit empty environment is still isolation");
+        let absent = super::claude_account_plan_with_environment(Some("claudeAgent"), None, None);
+        assert_ne!(
+            empty.environment_fingerprint, absent.environment_fingerprint,
+            "explicit empty isolation must not share the ambient-environment identity"
+        );
     }
 
     #[test]

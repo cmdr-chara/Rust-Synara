@@ -8,7 +8,9 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 use crate::todo::{WsErr, iso_from_ms, iso_now_ms, state_dir};
 
@@ -1417,6 +1419,54 @@ struct OutEvent {
     occurred_at: String,
     causation_event_id: Option<String>,
     metadata: Option<Value>,
+}
+
+static TRANSIENT_CLAUDE_ENVIRONMENTS: LazyLock<Mutex<HashMap<String, Value>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn transient_claude_environment_key(thread_id: &str, message_id: &str) -> String {
+    format!("{thread_id}\u{1f}{message_id}")
+}
+
+/// Runtime-only counterpart of upstream
+/// `restoreTransientOrchestrationEventProviderOptions`: the environment map
+/// can contain account tokens, so only this process memory may carry the
+/// unredacted value. Durable events keep the `{}` isolation marker instead.
+pub(crate) fn store_transient_claude_environment(
+    thread_id: &str,
+    message_id: &str,
+    environment: &Value,
+) {
+    if !environment.is_object() {
+        return;
+    }
+    if let Ok(mut map) = TRANSIENT_CLAUDE_ENVIRONMENTS.lock() {
+        map.insert(
+            transient_claude_environment_key(thread_id, message_id),
+            environment.clone(),
+        );
+    }
+}
+
+pub(crate) fn take_transient_claude_environment(
+    thread_id: &str,
+    message_id: &str,
+) -> Option<Value> {
+    TRANSIENT_CLAUDE_ENVIRONMENTS
+        .lock()
+        .ok()?
+        .remove(&transient_claude_environment_key(thread_id, message_id))
+}
+
+pub(crate) fn peek_transient_claude_environment(
+    thread_id: &str,
+    message_id: &str,
+) -> Option<Value> {
+    TRANSIENT_CLAUDE_ENVIRONMENTS
+        .lock()
+        .ok()?
+        .get(&transient_claude_environment_key(thread_id, message_id))
+        .cloned()
 }
 
 /// Upstream providerOptionsSecurity: provider launch credentials must never
@@ -3302,6 +3352,12 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         tp.insert("modelSelection".into(), v.clone());
     }
     if let Some(v) = command.get("providerOptions") {
+        if let Some(environment) = v
+            .pointer("/claudeAgent/environment")
+            .filter(|environment| environment.is_object())
+        {
+            store_transient_claude_environment(&thread_id, &message_id, environment);
+        }
         tp.insert("providerOptions".into(), sanitize_provider_options(v));
     }
     if let Some(v) = command.get("computerControlMode") {
@@ -7623,6 +7679,12 @@ fn clear_claude_cache_review(
     claude_cache_set(&command).map(|_| ())
 }
 
+fn discard_transient_claude_environment(thread_id: &str, review: &Value) {
+    if let Some(message_id) = review.get("messageId").and_then(Value::as_str) {
+        let _ = take_transient_claude_environment(thread_id, message_id);
+    }
+}
+
 fn fail_claude_cache_review(
     thread_id: &str,
     review: &Value,
@@ -7643,7 +7705,11 @@ fn fail_claude_cache_review(
         Some(&review_id),
         created_at,
     );
-    claude_cache_set(&command).map(|_| ())
+    let result = claude_cache_set(&command).map(|_| ());
+    if result.is_ok() {
+        discard_transient_claude_environment(thread_id, review);
+    }
+    result
 }
 
 
@@ -7678,7 +7744,21 @@ fn claude_cache_source_created_at(source: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::ClaudeTurnOverrides {
+fn claude_cache_transient_environment(source: Option<&Value>, consume: bool) -> Option<Value> {
+    let payload = source?;
+    let thread_id = payload.get("threadId").and_then(Value::as_str)?;
+    let message_id = payload.get("messageId").and_then(Value::as_str)?;
+    if consume {
+        take_transient_claude_environment(thread_id, message_id)
+    } else {
+        peek_transient_claude_environment(thread_id, message_id)
+    }
+}
+
+fn claude_cache_turn_overrides(
+    source: Option<&Value>,
+    consume_transient_environment: bool,
+) -> crate::claude_runner::ClaudeTurnOverrides {
     crate::claude_runner::ClaudeTurnOverrides {
         model_selection: source
             .and_then(|payload| payload.get("modelSelection"))
@@ -7715,6 +7795,13 @@ fn claude_cache_turn_overrides(source: Option<&Value>) -> crate::claude_runner::
         enable_artifacts: source
             .and_then(|payload| payload.pointer("/providerOptions/claudeAgent/enableArtifacts"))
             .and_then(Value::as_bool),
+        environment: claude_cache_transient_environment(source, consume_transient_environment)
+            .or_else(|| {
+                source
+                    .and_then(|payload| payload.pointer("/providerOptions/claudeAgent/environment"))
+                    .filter(|value| value.is_object())
+                    .cloned()
+            }),
     }
 }
 
@@ -7775,7 +7862,7 @@ fn start_held_claude_message(
         text,
         cwd,
         None,
-        claude_cache_turn_overrides(source),
+        claude_cache_turn_overrides(source, true),
     );
     Ok(())
 }
@@ -7870,7 +7957,7 @@ fn start_claude_cache_compaction(
         "/compact".to_string(),
         cwd,
         Some(turn_id.to_string()),
-        claude_cache_turn_overrides(source),
+        claude_cache_turn_overrides(source, false),
     );
     Ok(())
 }
@@ -8476,6 +8563,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
         match decision.as_str().unwrap_or("") {
             "cancel" => {
                 clear_claude_cache_review(&thread_id, &review_id, &created_at)?;
+                discard_transient_claude_environment(&thread_id, &original_review);
             }
             "continue" => {
                 let _ = retry_claude_cache_send(&thread_id, &original_review, &created_at);
@@ -8647,6 +8735,7 @@ pub fn recover_claude_cache_reviews() -> usize {
             });
         if decision == "cancel" {
             if clear_claude_cache_review(&thread_id, &review_id, &now).is_ok() {
+                discard_transient_claude_environment(&thread_id, &review);
                 handled += 1;
             }
             continue;
@@ -12420,7 +12509,7 @@ mod claude_cache_review_assessment_tests {
             "interactionMode": "plan",
             "providerOptions": {"claudeAgent": {"binaryPath": "claude-alt", "homePath": "~/claude-home", "permissionMode": "acceptEdits", "maxThinkingTokens": 4096, "enableArtifacts": true}}
         });
-        let overrides = claude_cache_turn_overrides(Some(&source));
+        let overrides = claude_cache_turn_overrides(Some(&source), false);
         assert_eq!(
             overrides
                 .model_selection
@@ -12450,7 +12539,7 @@ mod claude_cache_review_assessment_tests {
             "runtimeMode": "",
             "interactionMode": "  ",
             "providerOptions": {"claudeAgent": {"binaryPath": "  ", "homePath": "  ", "permissionMode": "  ", "maxThinkingTokens": -1, "enableArtifacts": "yes"}}
-        })));
+        })), false);
         assert!(empty.model_selection.is_none());
         assert!(empty.runtime_mode.is_none());
         assert!(empty.binary_path.is_none());
@@ -12459,6 +12548,39 @@ mod claude_cache_review_assessment_tests {
         assert!(empty.permission_mode.is_none());
         assert!(empty.max_thinking_tokens.is_none());
         assert!(empty.enable_artifacts.is_none());
+    }
+
+    #[test]
+    fn cache_transient_environment_peeks_for_compaction_and_consumes_for_held_turn() {
+        let key_suffix = uuid_v4();
+        let thread_id = format!("thread-{key_suffix}");
+        let message_id = format!("message-{key_suffix}");
+        let environment = json!({"AWS_PROFILE": "cache-turn"});
+        store_transient_claude_environment(&thread_id, &message_id, &environment);
+        let source = json!({
+            "threadId": thread_id,
+            "messageId": message_id,
+            "providerOptions": {"claudeAgent": {"environment": {}}}
+        });
+
+        let compaction = claude_cache_turn_overrides(Some(&source), false);
+        assert_eq!(compaction.environment, Some(environment.clone()));
+        assert_eq!(
+            peek_transient_claude_environment(&thread_id, &message_id),
+            Some(environment.clone()),
+            "compaction preparation must not consume the environment needed by the held turn"
+        );
+
+        let held = claude_cache_turn_overrides(Some(&source), true);
+        assert_eq!(held.environment, Some(environment));
+        assert_eq!(peek_transient_claude_environment(&thread_id, &message_id), None);
+
+        let recovered = claude_cache_turn_overrides(Some(&source), false);
+        assert_eq!(
+            recovered.environment,
+            Some(json!({})),
+            "after restart the redacted empty object remains an explicit isolation marker"
+        );
     }
 
     #[test]
