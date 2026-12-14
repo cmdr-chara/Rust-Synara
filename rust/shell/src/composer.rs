@@ -15,6 +15,32 @@ pub const CHAT_COLUMN_FULL: f32 = 100_000.0;
 
 pub(crate) const COMPOSER_FOOTER_MAX_TIER: usize = 4;
 pub(crate) const COMPOSER_FOOTER_TIER_PROMOTION_SLACK_PX: f32 = 32.0;
+pub(crate) const COMPOSER_FOOTER_COMPACT_BREAKPOINT_PX: f32 = 620.0;
+pub(crate) const COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX: f32 = 720.0;
+
+/// Upstream width breakpoint for the composer footer. Wide pending-input/plan
+/// actions use the larger breakpoint because they compete for the same row.
+pub(crate) fn should_use_compact_composer_footer(width: Option<f32>, has_wide_actions: bool) -> bool {
+    let breakpoint = if has_wide_actions {
+        COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX
+    } else {
+        COMPOSER_FOOTER_COMPACT_BREAKPOINT_PX
+    };
+    width.is_some_and(|width| width < breakpoint)
+}
+
+/// Pending user-input and plan follow-up actions are not yet separate Rune
+/// composer surfaces, so the current port never has the upstream wide-action set.
+pub(crate) fn composer_footer_has_wide_actions(_s: &ShellState) -> bool {
+    false
+}
+
+pub(crate) fn composer_footer_compact(s: &ShellState) -> bool {
+    should_use_compact_composer_footer(
+        s.composer_footer_form_width,
+        composer_footer_has_wide_actions(s),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ComposerFooterControlsPlan {
@@ -153,6 +179,30 @@ pub(crate) fn composer_footer_inputs_key(s: &ShellState) -> String {
 }
 
 
+fn composer_runtime_mode_label(s: &ShellState) -> &'static str {
+    if s.runtime_mode == "approval-required" {
+        "Approval required"
+    } else {
+        "Full access"
+    }
+}
+
+/// Intrinsic width of the home footer's leading cluster while it is still in
+/// the footer: the 28px plus button, 4px cluster gap, and the full runtime
+/// chip. Upstream measures that cluster's scrollWidth; the chip is otherwise
+/// fixed-size, so measuring its text gives the same input without depending on
+/// a previously unclipped layout.
+pub(crate) fn composer_home_leading_intrinsic_width(s: &ShellState) -> f32 {
+    let label_width = rune::text::measure(
+        composer_runtime_mode_label(s),
+        &[],
+        type_::LABEL,
+        None,
+    )
+    .0;
+    28.0 + 4.0 + 54.0 + label_width
+}
+
 fn composer_footer_transition_changes_layout(s: &ShellState, from_tier: usize, to_tier: usize) -> bool {
     let summary = composer_model_chip_summary(s);
     let has_meter = composer_footer_uses_status_row(s);
@@ -176,6 +226,7 @@ fn reset_composer_footer_tier_measurements(s: &mut ShellState) {
     s.composer_footer_content_right = None;
     s.composer_footer_model_control_right = None;
     s.composer_footer_context_meter_right = None;
+    s.composer_footer_leading_width = None;
     s.composer_footer_model_label_width = None;
     s.composer_footer_model_label_truncated = false;
 }
@@ -188,15 +239,19 @@ fn composer_footer_measurements_complete(s: &ShellState) -> bool {
     let meter_ready = !uses_status_row
         || !composer_footer_controls_plan(s).show_context_meter
         || s.composer_footer_context_meter_right.is_some();
+    let leading_ready = uses_status_row
+        || composer_footer_controls_plan(s).relocate_leading_controls
+        || s.composer_footer_leading_width.is_some();
     s.composer_footer_row_client_width.is_some()
         && s.composer_footer_row_right.is_some()
         && s.composer_footer_content_right.is_some()
         && s.composer_footer_model_label_width.is_some()
         && (!uses_status_row || s.composer_footer_model_control_right.is_some())
         && meter_ready
+        && leading_ready
 }
 
-fn composer_footer_sync(s: &mut ShellState) -> bool {
+pub(crate) fn composer_footer_sync(s: &mut ShellState) -> bool {
     let rendered_tier_before = s.composer_footer_tier;
     let inputs_key = composer_footer_inputs_key(s);
     if inputs_key != s.composer_footer_inputs_key {
@@ -210,6 +265,7 @@ fn composer_footer_sync(s: &mut ShellState) -> bool {
             s.composer_footer_content_right = None;
             s.composer_footer_model_control_right = None;
             s.composer_footer_context_meter_right = None;
+            s.composer_footer_leading_width = None;
             s.composer_footer_model_label_width = None;
             s.composer_footer_model_label_truncated = false;
             return rendered_tier_before != s.composer_footer_tier;
@@ -225,7 +281,14 @@ fn composer_footer_sync(s: &mut ShellState) -> bool {
     ) else {
         return false;
     };
+    let leading_clips = !composer_footer_uses_status_row(s)
+        && !composer_footer_controls_plan(s).relocate_leading_controls
+        && composer_footer_compact(s)
+        && s.composer_footer_leading_width.is_some_and(|width| {
+            composer_home_leading_intrinsic_width(s) > width + 1.0
+        });
     let is_overflowing = content_right > row_right + 1.0
+        || leading_clips
         || composer_footer_model_label_needs_space(
             s.composer_footer_tier,
             s.composer_footer_model_label_width,
@@ -307,6 +370,45 @@ fn clear_composer_footer_context_meter_right(s: &mut ShellState) {
     refresh_status_row_content_right(s);
 }
 
+fn clear_composer_footer_leading_width(s: &mut ShellState) {
+    if s.composer_footer_leading_width.take().is_some() {
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+fn note_composer_footer_leading_width(s: &mut ShellState, rect: [f32; 4]) {
+    let width = rect[2];
+    let changed = s
+        .composer_footer_leading_width
+        .map_or(true, |old| (old - width).abs() > 0.05);
+    if changed {
+        s.composer_footer_leading_width = Some(width);
+        s.composer_footer_sync_pending = true;
+    }
+}
+
+/// The upstream compact breakpoint observes the composer form, not the footer
+/// row. Keeping the raw width live-only is safe while the derived compactness
+/// is unchanged; when compactness flips the view must commit because the
+/// leading cluster gains or loses its clipped rendering.
+fn note_composer_footer_form_width(s: &mut ShellState, rect: [f32; 4], tx: &mut rune::Tx) {
+    let width = rect[2];
+    let before = composer_footer_compact(s);
+    let changed = s
+        .composer_footer_form_width
+        .map_or(true, |old| (old - width).abs() > 0.05);
+    if changed {
+        s.composer_footer_form_width = Some(width);
+    }
+    let after = composer_footer_compact(s);
+    if before != after {
+        s.composer_footer_leading_width = None;
+        s.composer_footer_sync_pending = true;
+    } else {
+        tx.live_only();
+    }
+}
+
 fn clear_composer_footer_model_label_width(s: &mut ShellState) {
     let changed = s.composer_footer_model_label_width.take().is_some()
         | std::mem::take(&mut s.composer_footer_model_label_truncated);
@@ -369,6 +471,15 @@ fn queue_composer_footer_layout_reads(s: &ShellState, tx: &mut rune::Tx) {
                 note_composer_footer_content_right(s, rect);
             } else {
                 clear_composer_footer_content_right(s);
+            }
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+        tx.read_layout("composer-footer-leading", |s: &mut ShellState, rect, tx| {
+            if let Some(rect) = rect {
+                note_composer_footer_leading_width(s, rect);
+            } else {
+                clear_composer_footer_leading_width(s);
             }
             wake_composer_footer_sync(s, tx);
             tx.live_only();
@@ -1167,7 +1278,8 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
         .gap(6.0)
         .items_center()
         .min_w(0.0)
-        .shrink();
+        .shrink()
+        .clip_rounded(0.0);
 
     if s.model_explicit {
         if let Some(ic) = active_prov_icon {
@@ -1615,6 +1727,9 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
         .child(
             col().key("composer-outer")
                 .w_full()
+                .on_layout_tx(|s: &mut ShellState, rect, tx| {
+                    note_composer_footer_form_width(s, rect, tx);
+                })
                 .fill(t.composer_outer_fill(s.ui_dark_theme()))
                 .border(1.0, t.border)
                 .radius(22.0)
@@ -1663,11 +1778,7 @@ fn home_runtime_mode_chip(s: &ShellState, t: &Synara, icon_only: bool) -> El {
     if !icon_only {
         chip = chip
             .child(
-                text(if s.runtime_mode == "approval-required" {
-                    "Approval required".to_string()
-                } else {
-                    "Full access".to_string()
-                })
+                text(composer_runtime_mode_label(s).to_string())
                 .font(type_::LABEL)
                 .color(runtime_color),
             )
@@ -1734,21 +1845,33 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     let footer_plan = composer_footer_controls_plan(s);
     let relocate_leading = footer_plan.relocate_leading_controls;
     let footer_padding = 12.0 * density_scale;
-    let mut footer = row().key("composer-footer")
+    let mut leading = row().key("composer-footer-leading")
+        .min_w(0.0)
+        .grow(1.0)
+        .gap(4.0)
+        .items_center()
+        .on_layout_tx(|s: &mut ShellState, rect, tx| {
+            note_composer_footer_leading_width(s, rect);
+            wake_composer_footer_sync(s, tx);
+            tx.live_only();
+        });
+    if composer_footer_compact(s) {
+        leading = leading.clip_rounded(0.0);
+    }
+    if !relocate_leading {
+        leading = leading
+            .child(home_plus_button(t, s.ui_dark_theme()))
+            .child(home_runtime_mode_chip(s, t, false));
+    }
+    let footer = row().key("composer-footer")
         .w_full()
         .min_w(0.0)
         .px(footer_padding)
         .pt(4.0 * density_scale)
         .pb(10.0 * density_scale)
-        .gap(10.0)
-        .items_center();
-    if !relocate_leading {
-        footer = footer
-            .child(home_plus_button(t, s.ui_dark_theme()))
-            .child(home_runtime_mode_chip(s, t, false));
-    }
-    footer = footer
-        .child(el().key("footer-spacer").grow(1.0))
+        .gap(6.0)
+        .items_center()
+        .child(leading)
         .child(
             row().key("footer-right").gap(8.0).items_center()
                 .min_w(0.0)
@@ -1772,9 +1895,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                     } else {
                         el().key("context-meter-empty").into()
                     },
-                ),
-        )
-        .child(send_button(s, t));
+                )
+                .child(send_button(s, t)),
+        );
 
     // upstream home composer: a slim project-chip card sits above the input
     // card — folder icon plus "Work in a project" or the picked project and path.
@@ -1896,6 +2019,9 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         .child(
             col().key("composer-outer")
                 .w_full()
+                .on_layout_tx(|s: &mut ShellState, rect, tx| {
+                    note_composer_footer_form_width(s, rect, tx);
+                })
                 .fill(outer_fill)
                 .border(1.0, outer_border)
                 .radius(24.2)

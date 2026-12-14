@@ -5846,6 +5846,43 @@ fn composer_footer_tier_resolver_demotes_and_promotes_with_hysteresis() {
 }
 
 #[test]
+fn composer_footer_compact_breakpoints_match_upstream() {
+    use crate::composer::should_use_compact_composer_footer;
+    assert!(!should_use_compact_composer_footer(None, false));
+    assert!(should_use_compact_composer_footer(Some(619.9), false));
+    assert!(!should_use_compact_composer_footer(Some(620.0), false));
+    assert!(should_use_compact_composer_footer(Some(719.9), true));
+    assert!(!should_use_compact_composer_footer(Some(720.0), true));
+    assert!(!should_use_compact_composer_footer(Some(700.0), false));
+}
+
+#[test]
+fn composer_footer_compact_leading_clip_demotes_without_content_overflow() {
+    let mut state = composer_footer_test_state();
+    state.selected_thread = None;
+    state.composer_footer_inputs_key = crate::composer::composer_footer_inputs_key(&state);
+    state.composer_footer_form_width = Some(619.0);
+    state.composer_footer_row_client_width = Some(500.0);
+    state.composer_footer_row_right = Some(500.0);
+    state.composer_footer_content_right = Some(100.0);
+    state.composer_footer_leading_width = Some(100.0);
+    state.composer_footer_model_label_width = Some(120.0);
+    state.composer_footer_model_label_truncated = false;
+
+    assert!(crate::composer::composer_footer_compact(&state));
+    assert!(
+        crate::composer::composer_home_leading_intrinsic_width(&state) > 101.0,
+        "fixture must model a clipped leading cluster"
+    );
+    assert!(crate::composer::composer_footer_sync(&mut state));
+    // Home has no context meter, so tier 1 is visually inert and is skipped
+    // immediately, matching upstream's re-render measurement loop.
+    assert_eq!(state.composer_footer_tier, 2);
+    assert_eq!(state.composer_footer_demotion_widths[0], Some(500.0));
+    assert_eq!(state.composer_footer_demotion_widths[1], Some(500.0));
+}
+
+#[test]
 fn composer_footer_measured_overflow_demotes_and_hides_controls() {
     let state = composer_footer_test_state();
     let mut rt = rune::Runtime::new(state, crate::view, (300.0, 800.0), rune::Env::new(true, 1.0));
