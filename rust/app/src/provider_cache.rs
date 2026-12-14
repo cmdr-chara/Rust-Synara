@@ -48,15 +48,25 @@ fn cached_discovery(key: &str, force_reload: bool) -> Option<Value> {
     Some(cached)
 }
 
-fn store_discovery(key: &str, value: &Value) {
+fn store_discovery_with_ttl(key: &str, value: &Value, ttl_ms: i64) {
     if value.get("error").is_some() {
         return;
     }
     if let Ok(mut cache) = discovery_cache().lock() {
-        cache.insert(
-            key.to_string(),
-            (now_ms_i64() + DISCOVERY_CACHE_TTL_MS, value.clone()),
-        );
+        cache.insert(key.to_string(), (now_ms_i64() + ttl_ms, value.clone()));
+    }
+}
+
+fn store_discovery(key: &str, value: &Value) {
+    store_discovery_with_ttl(key, value, DISCOVERY_CACHE_TTL_MS);
+}
+
+fn store_discovery_permanently(key: &str, value: &Value) {
+    if value.get("error").is_some() {
+        return;
+    }
+    if let Ok(mut cache) = discovery_cache().lock() {
+        cache.insert(key.to_string(), (i64::MAX, value.clone()));
     }
 }
 
@@ -1907,13 +1917,24 @@ fn claude_artifacts_enabled() -> bool {
         .unwrap_or(false)
 }
 
-fn claude_artifacts_state(enable_artifacts: bool, commands: &[Value]) -> &'static str {
+fn claude_artifacts_state_with_tools(
+    enable_artifacts: bool,
+    commands: &[Value],
+    init_tool_names: Option<&[String]>,
+) -> &'static str {
     if !enable_artifacts {
         return "disabled";
     }
-    // `/slides` registers only while Claude's Artifact tool is live. Cold
-    // discovery has no tool list, so the command is the availability probe,
-    // upstream `resolveClaudeArtifactsState`.
+    // Live sessions expose the actual tool list. `/slides` remains the cold
+    // discovery probe because a process that has not started a turn has no
+    // tool list yet, upstream `resolveClaudeArtifactsState`.
+    if let Some(tool_names) = init_tool_names {
+        return if tool_names.iter().any(|tool| tool == "Artifact") {
+            "available"
+        } else {
+            "unavailable"
+        };
+    }
     if commands
         .iter()
         .any(|command| command.get("name").and_then(Value::as_str) == Some("slides"))
@@ -1922,6 +1943,10 @@ fn claude_artifacts_state(enable_artifacts: bool, commands: &[Value]) -> &'stati
     } else {
         "unavailable"
     }
+}
+
+fn claude_artifacts_state(enable_artifacts: bool, commands: &[Value]) -> &'static str {
+    claude_artifacts_state_with_tools(enable_artifacts, commands, None)
 }
 
 fn claude_commands_with_artifact_rows(commands: &[Value], artifacts: &str) -> Vec<Value> {
@@ -1951,7 +1976,8 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
         .and_then(Value::as_str)
         .ok_or_else(|| err("provider is required"))?;
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    if !discovery_instance(payload, provider)?.enabled {
+    let resolved_instance = discovery_instance(payload, provider)?;
+    if !resolved_instance.enabled {
         return Ok(json!({"commands": [], "source": "disabled", "cached": false}));
     }
     if provider == "pi" {
@@ -1976,8 +2002,46 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
     if provider == "claudeAgent" {
         let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
         let enable_artifacts = claude_artifacts_enabled();
-        let catalog = crate::claude_runner::discover_catalog_with_artifacts(
+        let instance_id = Some(resolved_instance.instance_id.as_str());
+        let thread_id = payload.get("threadId").and_then(Value::as_str);
+        let force_reload = payload
+            .get("forceReload")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let discovery_key = crate::claude_runner::command_discovery_key_for_input(instance_id, cwd);
+        let cache_key = format!("commands:claudeAgent:{}:{}", enable_artifacts, discovery_key);
+        if let Some(live) = crate::claude_runner::discover_live_commands(
+            thread_id,
+            instance_id,
             cwd,
+            enable_artifacts,
+        ) {
+            let artifacts = claude_artifacts_state_with_tools(
+                live.artifacts_enabled,
+                &live.commands,
+                live.init_tool_names.as_deref(),
+            );
+            let result = json!({
+                "commands": claude_commands_with_artifact_rows(&live.commands, artifacts),
+                "artifacts": artifacts,
+                "source": "claudeAgent",
+                "cached": false,
+            });
+            // Cache under the flag this process was spawned with, not the
+            // current setting, upstream pre-toggle cache isolation.
+            let live_cache_key = format!(
+                "commands:claudeAgent:{}:{}",
+                live.artifacts_enabled, discovery_key
+            );
+            store_discovery_permanently(&live_cache_key, &result);
+            return Ok(result);
+        }
+        if let Some(cached) = cached_discovery(&cache_key, force_reload) {
+            return Ok(cached);
+        }
+        let catalog = crate::claude_runner::discover_catalog_for_instance_with_artifacts(
+            cwd,
+            instance_id,
             Some(enable_artifacts),
         )?;
         let discovered = catalog
@@ -1986,12 +2050,20 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
             .cloned()
             .unwrap_or_default();
         let artifacts = claude_artifacts_state(enable_artifacts, &discovered);
-        return Ok(json!({
+        let result = json!({
             "commands": claude_commands_with_artifact_rows(&discovered, artifacts),
             "artifacts": artifacts,
             "source": "sdk",
             "cached": false,
-        }));
+        });
+        if result
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|commands| !commands.is_empty())
+        {
+            store_discovery_permanently(&cache_key, &result);
+        }
+        return Ok(result);
     }
     if matches!(provider, "devin" | "omp" | "droid" | "antigravity") {
         let force_reload = payload
@@ -3564,6 +3636,22 @@ mod tests {
         assert_eq!(claude_artifacts_state(true, &compact), "unavailable");
         let with_slides = vec![json!({"name": "slides"})];
         assert_eq!(claude_artifacts_state(true, &with_slides), "available");
+        assert_eq!(
+            claude_artifacts_state_with_tools(
+                true,
+                &compact,
+                Some(&["Artifact".to_string()])
+            ),
+            "available"
+        );
+        assert_eq!(
+            claude_artifacts_state_with_tools(
+                true,
+                &with_slides,
+                Some(&["Bash".to_string()])
+            ),
+            "unavailable"
+        );
 
         let rows = claude_commands_with_artifact_rows(&compact, "disabled");
         assert_eq!(

@@ -19,6 +19,23 @@ use crate::acp_runner::{
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
 
+#[derive(Clone)]
+pub(crate) struct ClaudeLiveCommands {
+    pub commands: Vec<Value>,
+    pub init_tool_names: Option<Vec<String>>,
+    pub artifacts_enabled: bool,
+}
+
+struct ClaudeSessionDiscovery {
+    commands: Vec<Value>,
+    init_tool_names: Option<Vec<String>>,
+    artifacts_enabled: bool,
+    command_discovery_key: String,
+    account_discovery_key: String,
+}
+
+type SharedClaudeSessionDiscovery = Arc<Mutex<ClaudeSessionDiscovery>>;
+
 struct RunningTurn {
     stdin: Arc<Mutex<ChildStdin>>,
     cancelled: Arc<AtomicBool>,
@@ -27,6 +44,7 @@ struct RunningTurn {
     /// is moved to the background so the CLI reaches the model request that
     /// reads the steer instead of holding it for minutes.
     pending_steers: Arc<Mutex<std::collections::HashSet<String>>>,
+    discovery: SharedClaudeSessionDiscovery,
 }
 
 static RUNNING: LazyLock<Mutex<HashMap<String, RunningTurn>>> =
@@ -48,6 +66,7 @@ struct ParkedClaude {
     spawn_permission_mode: String,
     first_turn_spawn_mode_authoritative: bool,
     last_interaction_mode: Option<String>,
+    discovery: SharedClaudeSessionDiscovery,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -128,6 +147,173 @@ pub fn drop_all_resources() {
     for parked in parked {
         drop_parked(parked);
     }
+}
+
+fn claude_discovery_instance_key(instance_id: Option<&str>) -> &str {
+    instance_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("claudeAgent")
+}
+
+fn claude_discovery_key(
+    instance_id: Option<&str>,
+    binary_path: &str,
+    home_path: Option<&str>,
+    environment_fingerprint: &str,
+    cwd: Option<&str>,
+) -> String {
+    json!({
+        "instanceId": claude_discovery_instance_key(instance_id),
+        "binaryPath": binary_path,
+        "homePath": home_path.unwrap_or(""),
+        "environment": environment_fingerprint,
+        "cwd": cwd.unwrap_or(""),
+    })
+    .to_string()
+}
+
+fn discovery_matches(
+    discovery: &SharedClaudeSessionDiscovery,
+    key: &str,
+    artifacts_enabled: bool,
+    account_only: bool,
+) -> Option<ClaudeLiveCommands> {
+    let snapshot = discovery.lock().ok()?;
+    let key_matches = if account_only {
+        snapshot.account_discovery_key == key
+    } else {
+        snapshot.command_discovery_key == key
+    };
+    // A thread's own session is authoritative even when Settings changed after
+    // it was spawned; borrowed sessions must have the Artifact opt-in a fresh
+    // discovery process would get.
+    if key_matches && (account_only || snapshot.artifacts_enabled == artifacts_enabled) {
+        Some(ClaudeLiveCommands {
+            commands: snapshot.commands.clone(),
+            init_tool_names: snapshot.init_tool_names.clone(),
+            artifacts_enabled: snapshot.artifacts_enabled,
+        })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn command_discovery_key_for_input(instance_id: Option<&str>, cwd: &str) -> String {
+    let binary_path = claude_binary_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
+    claude_discovery_key(
+        instance_id,
+        &binary_path,
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
+        Some(cwd),
+    )
+}
+
+/// Read the command catalog owned by a live Claude session. A thread-scoped
+/// lookup may use only that thread's session (its cwd can legitimately differ);
+/// an unscoped lookup may borrow any session with the same launch account/cwd
+/// and Artifact opt-in, upstream `listCommands` session reuse.
+pub(crate) fn discover_live_commands(
+    thread_id: Option<&str>,
+    instance_id: Option<&str>,
+    cwd: &str,
+    enable_artifacts: bool,
+) -> Option<ClaudeLiveCommands> {
+    let binary_path = claude_binary_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
+    let command_key = claude_discovery_key(
+        instance_id,
+        &binary_path,
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
+        Some(cwd),
+    );
+    let account_key = claude_discovery_key(
+        instance_id,
+        &binary_path,
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
+        None,
+    );
+
+    if let Some(thread_id) = thread_id {
+        if let Ok(map) = RUNNING.lock() {
+            if let Some(running) = map.get(thread_id) {
+                if let Some(found) =
+                    discovery_matches(&running.discovery, &account_key, enable_artifacts, true)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        if let Ok(mut parked_map) = PARKED.lock() {
+            let mut dead = false;
+            let found = match parked_map.get_mut(thread_id) {
+                Some(parked) => match parked.child.try_wait() {
+                    Ok(None) => {
+                        discovery_matches(&parked.discovery, &account_key, enable_artifacts, true)
+                    }
+                    _ => {
+                        dead = true;
+                        None
+                    }
+                },
+                None => None,
+            };
+            if dead {
+                if let Some(parked) = parked_map.remove(thread_id) {
+                    drop_parked(parked);
+                }
+            }
+            return found;
+        }
+        return None;
+    }
+
+    let running = RUNNING
+        .lock()
+        .ok()
+        .map(|map| {
+            map.values()
+                .map(|running| running.discovery.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for discovery in running {
+        if let Some(found) =
+            discovery_matches(&discovery, &command_key, enable_artifacts, false)
+        {
+            return Some(found);
+        }
+    }
+
+    let mut dead_threads = Vec::new();
+    let mut found = None;
+    if let Ok(mut parked_map) = PARKED.lock() {
+        for (thread_id, parked) in parked_map.iter_mut() {
+            match parked.child.try_wait() {
+                Ok(None) => {
+                    if found.is_none() {
+                        found = discovery_matches(
+                            &parked.discovery,
+                            &command_key,
+                            enable_artifacts,
+                            false,
+                        );
+                    }
+                }
+                _ => dead_threads.push(thread_id.clone()),
+            }
+        }
+        for thread_id in dead_threads {
+            if let Some(parked) = parked_map.remove(&thread_id) {
+                drop_parked(parked);
+            }
+        }
+    }
+    found
 }
 
 pub fn has_running_turn(thread_id: &str) -> bool {
@@ -1759,8 +1945,8 @@ fn set_permission_mode(
 fn initialize_cli(
     stdin: &Arc<Mutex<ChildStdin>>,
     reader: &mut BufReader<ChildStdout>,
-) -> Result<(), WsErr> {
-    initialize_cli_response(stdin, reader).map(|_| ())
+) -> Result<Value, WsErr> {
+    initialize_cli_response(stdin, reader)
 }
 
 fn claude_reasoning_efforts(model: &Value) -> Vec<Value> {
@@ -1775,12 +1961,8 @@ fn claude_reasoning_efforts(model: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn claude_catalog_from_initialize(init: &Value) -> Value {
-    let commands = init
-        .get("commands")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+fn normalize_claude_commands(commands: &[Value]) -> Vec<Value> {
+    commands
         .iter()
         .filter_map(|command| {
             let name = command
@@ -1799,7 +1981,17 @@ fn claude_catalog_from_initialize(init: &Value) -> Value {
             }
             Some(object)
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn claude_catalog_from_initialize(init: &Value) -> Value {
+    let commands = normalize_claude_commands(
+        &init
+            .get("commands")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    );
     let models = init
         .get("models")
         .and_then(Value::as_array)
@@ -1874,6 +2066,49 @@ fn claude_catalog_from_initialize(init: &Value) -> Value {
     json!({"commands": commands, "models": models, "agents": agents})
 }
 
+fn new_session_discovery(
+    init: &Value,
+    instance_id: Option<&str>,
+    binary_path: &str,
+    account_plan: &ClaudeAccountPlan,
+    cwd: &str,
+    enable_artifacts: bool,
+) -> SharedClaudeSessionDiscovery {
+    let commands = normalize_claude_commands(
+        &init
+            .get("commands")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let init_tool_names = init.get("tools").and_then(Value::as_array).map(|tools| {
+        tools
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    Arc::new(Mutex::new(ClaudeSessionDiscovery {
+        commands,
+        init_tool_names,
+        artifacts_enabled: enable_artifacts,
+        command_discovery_key: claude_discovery_key(
+            instance_id,
+            binary_path,
+            account_plan.home_path.as_deref(),
+            &account_plan.environment_fingerprint,
+            Some(cwd),
+        ),
+        account_discovery_key: claude_discovery_key(
+            instance_id,
+            binary_path,
+            account_plan.home_path.as_deref(),
+            &account_plan.environment_fingerprint,
+            None,
+        ),
+    }))
+}
+
 /// Discover the official CLI's session catalog by initializing a temporary
 /// stream-json process. The process exits before any user prompt and only the
 /// official binary reads its configured credentials.
@@ -1885,13 +2120,21 @@ pub fn discover_catalog_with_artifacts(
     cwd: &str,
     enable_artifacts: Option<bool>,
 ) -> Result<Value, WsErr> {
+    discover_catalog_for_instance_with_artifacts(cwd, None, enable_artifacts)
+}
+
+pub fn discover_catalog_for_instance_with_artifacts(
+    cwd: &str,
+    instance_id: Option<&str>,
+    enable_artifacts: Option<bool>,
+) -> Result<Value, WsErr> {
     let cwd = if !cwd.trim().is_empty() && std::path::Path::new(cwd).is_dir() {
         cwd.to_string()
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
-    let binary_path = claude_binary();
-    let account_plan = claude_account_plan(None, None);
+    let binary_path = claude_binary_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
         &cwd,
         &binary_path,
@@ -2044,7 +2287,15 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let stdin = Arc::new(Mutex::new(stdin_raw));
     let mut reader = BufReader::new(stdout);
     match initialize_cli(&stdin, &mut reader) {
-        Ok(()) => {
+        Ok(init) => {
+            let discovery = new_session_discovery(
+                &init,
+                instance_id,
+                &binary_path,
+                &account_plan,
+                &cwd,
+                prewarm_enable_artifacts,
+            );
             let parked = ParkedClaude {
                 child,
                 stdin,
@@ -2058,6 +2309,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 spawn_permission_mode: spawn_permission_mode(prewarm_permission_mode),
                 first_turn_spawn_mode_authoritative: true,
                 last_interaction_mode: None,
+                discovery,
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -2340,6 +2592,7 @@ fn run_turn(
         process_spawn_permission_mode,
         first_turn_spawn_mode_authoritative,
         process_last_interaction_mode,
+        session_discovery,
     ) = if let Some(parked) = parked {
         (
             parked.child,
@@ -2352,6 +2605,7 @@ fn run_turn(
             parked.spawn_permission_mode,
             parked.first_turn_spawn_mode_authoritative,
             parked.last_interaction_mode,
+            parked.discovery,
         )
     } else {
         let (child, stdin_raw, stdout) = spawn_claude(
@@ -2370,7 +2624,15 @@ fn run_turn(
         )?;
         let stdin = Arc::new(Mutex::new(stdin_raw));
         let mut reader = BufReader::new(stdout);
-        initialize_cli(&stdin, &mut reader)?;
+        let init = initialize_cli(&stdin, &mut reader)?;
+        let discovery = new_session_discovery(
+            &init,
+            instance_id,
+            &binary_path,
+            &account_plan,
+            &cwd,
+            enable_artifacts,
+        );
         (
             child,
             stdin,
@@ -2382,6 +2644,7 @@ fn run_turn(
             spawn_permission_mode(configured_turn_permission_mode),
             true,
             None,
+            discovery,
         )
     };
 
@@ -2425,6 +2688,7 @@ fn run_turn(
                 stdin: stdin.clone(),
                 cancelled: cancelled.clone(),
                 pending_steers: pending_steers.clone(),
+                discovery: session_discovery.clone(),
             },
         );
     }
@@ -2559,6 +2823,17 @@ fn run_turn(
                             last_fast_mode_signature = Some(signature);
                             append_fast_mode_state_activity(thread_id, &turn_id, &payload);
                         }
+                        if let Some(tools) = v.get("tools").and_then(Value::as_array) {
+                            if let Ok(mut discovery) = session_discovery.lock() {
+                                discovery.init_tool_names = Some(
+                                    tools
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect(),
+                                );
+                            }
+                        }
                         if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
                             session_id = Some(sid.to_string());
                             let _ = set_session(
@@ -2569,6 +2844,12 @@ fn run_turn(
                                 None,
                                 Some(sid),
                             );
+                        }
+                    } else if subtype == "commands_changed" {
+                        if let Some(commands) = v.get("commands").and_then(Value::as_array) {
+                            if let Ok(mut discovery) = session_discovery.lock() {
+                                discovery.commands = normalize_claude_commands(commands);
+                            }
                         }
                     } else if subtype == "status" {
                         let compacting =
@@ -3217,6 +3498,7 @@ fn run_turn(
                 spawn_permission_mode: process_spawn_permission_mode.clone(),
                 first_turn_spawn_mode_authoritative: false,
                 last_interaction_mode: Some(effective_interaction_mode.clone()),
+                discovery: session_discovery.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -3457,6 +3739,77 @@ mod subagent_tests {
         assert!(super::claude_enable_artifacts_from_settings(&serde_json::json!({
             "providers": {"claudeAgent": {"enableArtifacts": true}}
         })));
+    }
+
+    #[test]
+    fn session_discovery_uses_initialize_commands_and_account_keys() {
+        let plan = super::ClaudeAccountPlan {
+            environment: Vec::new(),
+            home_path: Some("C:/homes/a".to_string()),
+            home_overrides: Vec::new(),
+            home_is_isolated: true,
+            account_boundary: true,
+            environment_fingerprint: "env-a".to_string(),
+        };
+        let init = serde_json::json!({
+            "commands": [
+                {"name": " compact ", "description": "Compact"},
+                {"name": "slides"},
+                {"name": ""}
+            ],
+            "tools": ["Artifact", "Bash"]
+        });
+        let discovery = super::new_session_discovery(
+            &init,
+            Some("claudeAgent"),
+            "claude",
+            &plan,
+            "C:/repo",
+            true,
+        );
+        {
+            let snapshot = discovery.lock().unwrap();
+            assert_eq!(
+                snapshot
+                    .commands
+                    .iter()
+                    .filter_map(|row| row.get("name").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>(),
+                vec!["compact", "slides"]
+            );
+            assert_eq!(
+                snapshot.init_tool_names,
+                Some(vec!["Artifact".to_string(), "Bash".to_string()])
+            );
+            assert_eq!(
+                snapshot.command_discovery_key,
+                super::claude_discovery_key(
+                    None,
+                    "claude",
+                    Some("C:/homes/a"),
+                    "env-a",
+                    Some("C:/repo"),
+                )
+            );
+        }
+        let account_key = super::claude_discovery_key(
+            Some("claudeAgent"),
+            "claude",
+            Some("C:/homes/a"),
+            "env-a",
+            None,
+        );
+        let command_key = super::claude_discovery_key(
+            Some("claudeAgent"),
+            "claude",
+            Some("C:/homes/a"),
+            "env-a",
+            Some("C:/repo"),
+        );
+        assert!(super::discovery_matches(&discovery, &account_key, true, true).is_some());
+        assert!(super::discovery_matches(&discovery, &account_key, false, true).is_some());
+        assert!(super::discovery_matches(&discovery, &command_key, true, false).is_some());
+        assert!(super::discovery_matches(&discovery, &command_key, false, false).is_none());
     }
 
     #[cfg(windows)]
