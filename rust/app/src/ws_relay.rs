@@ -917,6 +917,44 @@ async fn intercept_todo(
         });
         return Some(Some(ClientMessage::Text(reply.to_string().into())));
     }
+    let concurrent_claude_discovery = matches!(
+        tag,
+        "provider.listCommands" | "provider.listModels" | "provider.listAgents"
+    ) && payload.get("provider").and_then(|v| v.as_str()) == Some("claudeAgent");
+    if concurrent_claude_discovery {
+        // Effect-RPC evaluates independent requests concurrently upstream.
+        // Claude discovery can block on a child process for seconds, so run it
+        // off the socket read loop; same-key cold lookups then actually join
+        // claude_runner's in-flight discovery instead of arriving serialized.
+        let tx = native_tx.clone();
+        let rid = request_id.clone();
+        let tag_owned = tag.to_string();
+        tokio::spawn(async move {
+            let payload2 = payload.clone();
+            let tag2 = tag_owned.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                crate::provider_cache::handle(&tag2, &payload2)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => Err(crate::todo::WsErr(
+                    format!("provider discovery task failed: {error}"),
+                    Some("PROVIDER"),
+                )),
+            };
+            let exit = match outcome {
+                Ok(value) => serde_json::json!({"_tag": "Success", "value": value}),
+                Err(error) => serde_json::json!({
+                    "_tag": "Failure",
+                    "cause": [{"_tag": "Fail", "error": error_json(error)}],
+                }),
+            };
+            let reply = serde_json::json!({"_tag": "Exit", "requestId": rid, "exit": exit});
+            let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
+        });
+        return Some(None);
+    }
     if tag == "git.createDetachedWorktree" {
         // Same streaming shape as runStackedAction: phase progress chunks, the
         // terminal `completed` event carries the worktree result.

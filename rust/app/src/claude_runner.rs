@@ -2324,6 +2324,67 @@ fn new_session_discovery(
 /// Discover the official CLI's session catalog by initializing a temporary
 /// stream-json process. The process exits before any user prompt and only the
 /// official binary reads its configured credentials.
+type SharedDiscoverySlot = Arc<(Mutex<Option<Result<Value, String>>>, std::sync::Condvar)>;
+
+static CLAUDE_DISCOVERY_IN_FLIGHT: LazyLock<Mutex<HashMap<String, SharedDiscoverySlot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CLAUDE_DISCOVERY_SERIAL: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Run one temporary discovery process at a time while callers for the same
+/// process identity join the in-flight result, upstream pendingCommandDiscoveries
+/// plus commandDiscoveryTail. The shared result is in-memory only; durable or
+/// provider-cache reuse remains the caller's responsibility.
+fn shared_json_discovery_result(
+    key: &str,
+    discover: impl FnOnce() -> Result<Value, WsErr>,
+) -> Result<Value, WsErr> {
+    let (slot, leader) = {
+        let mut map = CLAUDE_DISCOVERY_IN_FLIGHT
+            .lock()
+            .map_err(|_| err("claude discovery map"))?;
+        if let Some(existing) = map.get(key) {
+            (existing.clone(), false)
+        } else {
+            let slot: SharedDiscoverySlot = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+            map.insert(key.to_string(), slot.clone());
+            (slot, true)
+        }
+    };
+
+    if !leader {
+        let (lock, condvar) = &*slot;
+        let mut completed = lock.lock().map_err(|_| err("claude discovery wait"))?;
+        loop {
+            if let Some(result) = completed.clone() {
+                return result.map_err(err);
+            }
+            completed = condvar
+                .wait(completed)
+                .map_err(|_| err("claude discovery wait"))?;
+        }
+    }
+
+    let result = {
+        let _serial = CLAUDE_DISCOVERY_SERIAL
+            .lock()
+            .map_err(|_| err("claude discovery serial"))?;
+        discover().map_err(|error| error.0)
+    };
+    {
+        let (lock, condvar) = &*slot;
+        if let Ok(mut completed) = lock.lock() {
+            *completed = Some(result.clone());
+        }
+        condvar.notify_all();
+    }
+    if let Ok(mut map) = CLAUDE_DISCOVERY_IN_FLIGHT.lock() {
+        if map.get(key).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+            map.remove(key);
+        }
+    }
+    result.map_err(err)
+}
+
 pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
     discover_catalog_with_artifacts(cwd, None)
 }
@@ -2347,8 +2408,28 @@ pub fn discover_catalog_for_instance_with_artifacts(
     };
     let binary_path = claude_binary_for_instance(instance_id, None);
     let account_plan = claude_account_plan(instance_id, None);
+    let discovery_key = claude_discovery_key(
+        instance_id,
+        &binary_path,
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
+        Some(&cwd),
+    );
+    let pending_key = json!([discovery_key, enable_artifacts]).to_string();
+    shared_json_discovery_result(&pending_key, || {
+        discover_catalog_process(&cwd, instance_id, enable_artifacts)
+    })
+}
+
+fn discover_catalog_process(
+    cwd: &str,
+    instance_id: Option<&str>,
+    enable_artifacts: Option<bool>,
+) -> Result<Value, WsErr> {
+    let binary_path = claude_binary_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
     let (mut child, stdin_raw, stdout) = spawn_claude(
-        &cwd,
+        cwd,
         &binary_path,
         &account_plan,
         configured_permission_mode("approval-required", None),
@@ -4484,6 +4565,44 @@ mod subagent_tests {
             super::context_window_configured_payload(&serde_json::json!({})),
             serde_json::json!({"cleared":true}),
         );
+    }
+
+    #[test]
+    fn cold_discovery_singleflight_shares_same_key_and_serializes_distinct_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let starts = std::sync::Arc::new(AtomicUsize::new(0));
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(Barrier::new(3));
+        let suffix = super::uuid_v4();
+        let run = |key: String| {
+            let starts = starts.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::shared_json_discovery_result(&key, || {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({"ok": true}))
+                })
+                .expect("discovery succeeds")
+            })
+        };
+        let same_a = run(format!("same-{suffix}"));
+        let same_b = run(format!("same-{suffix}"));
+        let distinct = run(format!("distinct-{suffix}"));
+        for thread in [same_a, same_b, distinct] {
+            thread.join().expect("discovery thread");
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 2, "same key joins; distinct key runs once");
+        assert_eq!(max_active.load(Ordering::SeqCst), 1, "temporary discovery processes serialize");
     }
 
     #[test]
