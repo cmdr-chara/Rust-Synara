@@ -1647,17 +1647,6 @@ fn opencode_discovery_result(payload: &Value) -> Result<Value, WsErr> {
 
 /// `provider.listModels`: the upstream-normalized catalog cache keyed by a
 /// JSON array whose first two elements are provider and instanceId.
-fn claude_discovery_result(payload: &Value, key: &str) -> Result<Value, WsErr> {
-    let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let catalog = crate::claude_runner::discover_catalog(cwd)?;
-    let values = catalog.get(key).cloned().unwrap_or(json!([]));
-    Ok(json!({
-        key: values,
-        "source": "sdk",
-        "cached": false,
-    }))
-}
-
 fn dynamic_discovery_result(provider: &str, payload: &Value) -> Option<Result<Value, WsErr>> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let force_reload = payload
@@ -1728,7 +1717,11 @@ fn dynamic_discovery_result_uncached(
         }
         "claudeAgent" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-            Some(crate::claude_runner::discover_catalog(cwd).map(|catalog| {
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            Some(crate::claude_runner::discover_model_catalog_for_instance(cwd, instance_id).map(|catalog| {
                 json!({
                     "models": catalog.get("models").cloned().unwrap_or(json!([])),
                     "source": "sdk",

@@ -2485,8 +2485,9 @@ fn acquire_claude_discovery_serial() -> Result<ClaudeDiscoverySerialPermit, WsEr
 /// process identity join the in-flight result, upstream pendingCommandDiscoveries
 /// plus commandDiscoveryTail. The shared result is in-memory only; durable or
 /// provider-cache reuse remains the caller's responsibility.
-fn shared_json_discovery_result(
+fn shared_json_discovery_result_with_policy(
     key: &str,
+    serialize_distinct: bool,
     discover: impl FnOnce() -> Result<Value, WsErr>,
 ) -> Result<Value, WsErr> {
     let (slot, leader) = {
@@ -2515,8 +2516,10 @@ fn shared_json_discovery_result(
         }
     }
 
-    let result = {
+    let result = if serialize_distinct {
         let _serial = acquire_claude_discovery_serial()?;
+        discover().map_err(|error| error.0)
+    } else {
         discover().map_err(|error| error.0)
     };
     {
@@ -2534,8 +2537,47 @@ fn shared_json_discovery_result(
     result.map_err(err)
 }
 
-pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
-    discover_catalog_with_artifacts(cwd, None)
+fn shared_json_discovery_result(
+    key: &str,
+    discover: impl FnOnce() -> Result<Value, WsErr>,
+) -> Result<Value, WsErr> {
+    shared_json_discovery_result_with_policy(key, true, discover)
+}
+
+fn shared_json_model_discovery_result(
+    key: &str,
+    discover: impl FnOnce() -> Result<Value, WsErr>,
+) -> Result<Value, WsErr> {
+    // Model lookup single-flight belongs to ProviderDiscoveryService upstream,
+    // not to the adapter's command discovery tail: distinct model lookups may
+    // run their temporary processes concurrently.
+    shared_json_discovery_result_with_policy(key, false, discover)
+}
+
+pub fn discover_model_catalog_for_instance(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    let cwd = if !cwd.trim().is_empty() && std::path::Path::new(cwd).is_dir() {
+        cwd.to_string()
+    } else {
+        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+    };
+    let binary_path = claude_binary_for_instance(instance_id, None);
+    let account_plan = claude_account_plan(instance_id, None);
+    let discovery_key = claude_discovery_key(
+        instance_id,
+        &binary_path,
+        account_plan.home_path.as_deref(),
+        &account_plan.environment_fingerprint,
+        Some(&cwd),
+    );
+    // Namespace the provider-service model lane from the adapter command lane;
+    // upstream never joins those two distinct discovery promises.
+    let pending_key = json!(["models", discovery_key]).to_string();
+    shared_json_model_discovery_result(&pending_key, || {
+        discover_catalog_process(&cwd, instance_id, None)
+    })
 }
 
 pub fn discover_catalog_with_artifacts(
@@ -4776,6 +4818,44 @@ mod subagent_tests {
         }
         assert_eq!(starts.load(Ordering::SeqCst), 2, "same key joins; distinct key runs once");
         assert_eq!(max_active.load(Ordering::SeqCst), 1, "temporary discovery processes serialize");
+    }
+
+    #[test]
+    fn model_discovery_singleflight_does_not_serialize_distinct_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let starts = std::sync::Arc::new(AtomicUsize::new(0));
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(Barrier::new(3));
+        let suffix = super::uuid_v4();
+        let run = |key: String| {
+            let starts = starts.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                super::shared_json_discovery_result_with_policy(&key, false, || {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({"ok": true}))
+                })
+                .expect("model discovery succeeds")
+            })
+        };
+        let same_a = run(format!("model-same-{suffix}"));
+        let same_b = run(format!("model-same-{suffix}"));
+        let distinct = run(format!("model-distinct-{suffix}"));
+        for thread in [same_a, same_b, distinct] {
+            thread.join().expect("model discovery thread");
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 2, "same model key joins; distinct key runs once");
+        assert_eq!(max_active.load(Ordering::SeqCst), 2, "distinct model discoveries are not serialized");
     }
 
     #[test]
