@@ -5461,6 +5461,60 @@ fn claude_compact_command_matches_upstream_durable_user_turn_shape() {
 }
 
 #[test]
+fn thread_detail_snapshot_refreshes_compact_action_state() {
+    let mut state = composer_footer_test_state();
+    state.threads[0].turn_status = "running".into();
+    state.threads[0].session_status = "waiting".into();
+    state.threads[0].has_pending_user_input = true;
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Wait for Claude to finish before compacting."),
+    );
+
+    crate::state::apply_thread_detail(
+        &mut state,
+        &json!({
+            "thread":{
+                "id":"thread-fast",
+                "messages":[],
+                "activities":[],
+                "latestTurn":{"state":"completed"},
+                "session":{"status":"ready","providerName":"claudeAgent"},
+                "hasPendingApprovals":false,
+                "hasPendingUserInput":true,
+                "claudeCacheReview":null
+            }
+        }),
+    );
+    assert_eq!(state.threads[0].turn_status, "completed");
+    assert_eq!(state.threads[0].session_status, "ready");
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        Some("Resolve the pending request before compacting."),
+    );
+
+    crate::state::apply_thread_detail(
+        &mut state,
+        &json!({
+            "thread":{
+                "id":"thread-fast",
+                "messages":[],
+                "activities":[],
+                "latestTurn":{"state":"completed"},
+                "session":{"status":"ready","providerName":"claudeAgent"},
+                "hasPendingApprovals":false,
+                "hasPendingUserInput":false,
+                "claudeCacheReview":null
+            }
+        }),
+    );
+    assert_eq!(
+        crate::composer::composer_compact_action(&state).and_then(|action| action.disabled_reason),
+        None,
+    );
+}
+
+#[test]
 fn context_meter_compact_button_renders_and_starts_submission() {
     let mut state = composer_footer_test_state();
     state.context_meter_tooltip_open = true;

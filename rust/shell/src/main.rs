@@ -2607,6 +2607,48 @@ mod state {
                 &s.fast_mode_notice_thread_id,
                 thread,
             );
+            // Detail snapshots are canonical thread projections too. Keep the
+            // composer-facing row state synchronized with the transcript refetch
+            // instead of waiting for the coarser shell-list subscription; upstream
+            // derives both surfaces from the same store update.
+            let detail_thread_id = s.fast_mode_notice_thread_id.clone();
+            if let Some(row) = s
+                .threads
+                .iter_mut()
+                .find(|row| row.id == detail_thread_id)
+            {
+                row.turn_status = thread
+                    .get("latestTurn")
+                    .and_then(|turn| turn.get("status").or_else(|| turn.get("state")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                row.session_status = thread
+                    .get("session")
+                    .and_then(|session| session.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(provider) = thread
+                    .get("session")
+                    .and_then(|session| session.get("providerName").or_else(|| session.get("provider_name")))
+                    .and_then(Value::as_str)
+                {
+                    row.provider = provider.to_string();
+                }
+                row.has_pending_approval = thread
+                    .get("hasPendingApprovals")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                row.has_pending_user_input = thread
+                    .get("hasPendingUserInput")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                row.has_claude_cache_review = thread
+                    .get("claudeCacheReview")
+                    .map(|value| !value.is_null())
+                    .unwrap_or(false);
+            }
         }
         s.fast_mode_notice = detail
             .get("thread")

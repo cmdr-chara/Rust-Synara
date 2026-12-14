@@ -1517,9 +1517,9 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                 }
                 if !still_selected.1 && iter >= 4 {
                     // turn settled (after the startup grace window); stop polling.
-                    // upstream regenerates the thread title once the first turn
-                    // completes; ask the backend, then refresh the shell snapshot
-                    // so the sidebar row and tab pick up the new title.
+                    // Refresh thread state before title regeneration: that provider
+                    // call can lag or hang, while upstream lifecycle state becomes
+                    // visible immediately. Refresh once more afterward for the title.
                     let tid_owned = payload
                         .get("threadId")
                         .and_then(Value::as_str)
@@ -1528,6 +1528,12 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                     let regen_client = client.clone();
                     let regen_handle = handle.clone();
                     std::thread::spawn(move || {
+                        if let Some(snap) = regen_client.call("orchestration.getShellSnapshot", json!({})) {
+                            let status_handle = regen_handle.clone();
+                            status_handle.update(move |s, _tx| {
+                                crate::state::apply_snapshot(s, &snap);
+                            });
+                        }
                         let _ = regen_client.call(
                             "orchestration.regenerateThreadTitle",
                             json!({"threadId": tid_owned}),

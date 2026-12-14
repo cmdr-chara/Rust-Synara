@@ -255,6 +255,34 @@ pub(crate) fn append_event(
         ],
     )
     .map_err(|e| err(format!("append {event_type}: {e}")))?;
+    // Provider runners write the projection row directly before journaling the
+    // event. A dedicated invalidation cursor keeps that ordering honest while
+    // still advancing the MAX(projection_state) sequence observed by
+    // subscribeShell; otherwise live session/turn transitions never reach the
+    // shell list until an unrelated client command rebuilds it. Only shell-
+    // visible projection changes invalidate: per-delta messages and activity
+    // rows are already served by subscribeThread and would make the shared
+    // shell snapshot rebuild continuously during streaming.
+    let invalidates_shell = match event_type {
+        "thread.session-set" | "thread.turn-interrupted" | "thread.pending-interactions-settled" => {
+            true
+        }
+        "thread.message-sent" => payload
+            .get("streaming")
+            .and_then(Value::as_bool)
+            .is_some_and(|streaming| !streaming),
+        _ => false,
+    };
+    if invalidates_shell {
+        let event_sequence = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_state \
+             (projector, last_applied_sequence, updated_at) \
+             VALUES ('shell.provider-events', ?1, ?2)",
+            params![event_sequence, occurred_at],
+        )
+        .map_err(|e| err(format!("shell snapshot invalidation: {e}")))?;
+    }
     crate::orchestration_reads::notify_domain_event();
     Ok(())
 }
@@ -6243,4 +6271,93 @@ mod tests {
         assert_eq!(row.3, "2026-01-01T00:00:00.000Z");
         assert_eq!(row.4.as_deref(), Some("2026-01-01T00:00:01.000Z"));
     }
+
+    #[test]
+    fn provider_events_invalidate_shell_only_for_shell_visible_projection_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+                event_id TEXT,
+                aggregate_kind TEXT,
+                stream_id TEXT,
+                stream_version INTEGER,
+                event_type TEXT,
+                occurred_at TEXT,
+                command_id TEXT,
+                causation_event_id TEXT,
+                correlation_id TEXT,
+                actor_kind TEXT,
+                payload_json TEXT,
+                metadata_json TEXT
+            );
+            CREATE TABLE projection_state (
+                projector TEXT PRIMARY KEY,
+                last_applied_sequence INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        append_event(
+            &conn,
+            "thread",
+            "thread.token-usage.updated",
+            "2026-01-01T00:00:00.000Z",
+            json!({"threadId":"thread"}),
+        )
+        .unwrap();
+        append_event(
+            &conn,
+            "thread",
+            "thread.message-sent",
+            "2026-01-01T00:00:01.000Z",
+            json!({"threadId":"thread","streaming":true}),
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "detail-only events must not rebuild the shell snapshot");
+
+        append_event(
+            &conn,
+            "thread",
+            "thread.message-sent",
+            "2026-01-01T00:00:02.000Z",
+            json!({"threadId":"thread","streaming":false}),
+        )
+        .unwrap();
+        let event_rowid: i64 = conn
+            .query_row("SELECT MAX(rowid) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        let invalidation: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'shell.provider-events'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(invalidation, event_rowid);
+
+        append_event(
+            &conn,
+            "thread",
+            "thread.session-set",
+            "2026-01-01T00:00:03.000Z",
+            json!({"threadId":"thread","session":{"status":"ready"}}),
+        )
+        .unwrap();
+        let event_rowid: i64 = conn
+            .query_row("SELECT MAX(rowid) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        let invalidation: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'shell.provider-events'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(invalidation, event_rowid);
+    }
+
 }
