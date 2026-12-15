@@ -335,6 +335,66 @@ fn can_use_reset_credit(usage: &Value) -> Option<bool> {
     if saw_window { Some(exhausted) } else { None }
 }
 
+
+const INHERITED_NATIVE_CAPABILITY_KEYS: &[&str] = &[
+    "BUN_OPTIONS",
+    "ELECTRON_RUN_AS_NODE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_REPL_SANDBOX_ALLOWED_UNIX_SOCKETS",
+];
+
+/// Upstream `buildProviderChildEnvironment({ provider: "codex" })`: Codex is
+/// an arbitrary-model profile, so provider credentials pass through, while
+/// Synara control-plane state and inherited runtime injection hooks do not.
+fn codex_probe_child_environment_from(
+    base_environment: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    base_environment
+        .into_iter()
+        .filter(|(key, _)| {
+            !key.starts_with("SYNARA_") && !INHERITED_NATIVE_CAPABILITY_KEYS.contains(&key.as_str())
+        })
+        .collect()
+}
+
+fn codex_probe_child_environment() -> Vec<(String, String)> {
+    codex_probe_child_environment_from(std::env::vars().collect())
+}
+
+fn codex_reset_binary() -> String {
+    for key in ["SYNARA_CODEX_CLI", "CODEX_BINARY_PATH"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                return value;
+            }
+        }
+    }
+    crate::server_settings::current()
+        .pointer("/providers/codex/binaryPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("codex")
+        .to_string()
+}
+
+fn synara_home_from_state_dir(state_dir: &std::path::Path) -> PathBuf {
+    if state_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("userdata"))
+    {
+        state_dir.parent().unwrap_or(state_dir).to_path_buf()
+    } else {
+        state_dir.to_path_buf()
+    }
+}
+
+fn codex_probe_cwd() -> PathBuf {
+    synara_home_from_state_dir(std::path::Path::new(&crate::todo::state_dir()))
+}
+
 struct ShortLivedRpc {
     stdin: std::process::ChildStdin,
     lines: std::sync::mpsc::Receiver<String>,
@@ -344,10 +404,18 @@ struct ShortLivedRpc {
 impl ShortLivedRpc {
     fn spawn() -> Result<(Self, std::process::Child), WsErr> {
         use std::io::BufRead;
-        use std::process::{Command, Stdio};
-        let binary = crate::codex_runner::codex_binary();
-        let mut child = crate::acp_runner::provider_process_command(&binary)
+        use std::process::Stdio;
+        let binary = codex_reset_binary();
+        let cwd = codex_probe_cwd();
+        let environment = codex_probe_child_environment();
+        let mut command = crate::acp_runner::provider_process_command_in_environment(
+            &binary,
+            &environment,
+            Some(cwd.as_path()),
+        );
+        let mut child = command
             .args(["app-server"])
+            .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -488,4 +556,39 @@ fn consume_codex_reset_credit(payload: &Value) -> Result<&'static str, WsErr> {
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_probe_environment_keeps_credentials_and_strips_control_plane() {
+        let filtered = codex_probe_child_environment_from(vec![
+            ("PATH".to_string(), "bin".to_string()),
+            ("OPENAI_API_KEY".to_string(), "provider-key".to_string()),
+            ("SYNARA_HOME".to_string(), "control-plane".to_string()),
+            ("SYNARA_CODEX_CLI".to_string(), "launcher-only".to_string()),
+            ("NODE_OPTIONS".to_string(), "--require injection".to_string()),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![
+                ("PATH".to_string(), "bin".to_string()),
+                ("OPENAI_API_KEY".to_string(), "provider-key".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_probe_cwd_is_synara_home_not_userdata() {
+        assert_eq!(
+            synara_home_from_state_dir(std::path::Path::new("/tmp/synara-home/userdata")),
+            PathBuf::from("/tmp/synara-home")
+        );
+        assert_eq!(
+            synara_home_from_state_dir(std::path::Path::new("/tmp/other-state")),
+            PathBuf::from("/tmp/other-state")
+        );
+    }
 }
