@@ -21,98 +21,226 @@ pub fn handles(tag: &str) -> bool {
     )
 }
 
+const CLAUDE_AUXILIARY_SYSTEM_PROMPT: &str = "You are a concise structured-output generator. Follow the user prompt and return only valid JSON matching the requested schema.";
+
+fn textgen_temp_dir() -> Result<std::path::PathBuf, WsErr> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let directory = std::env::temp_dir().join(format!(
+        "synara-claude-text-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).map_err(|cause| {
+        err(&format!(
+            "Failed to create the isolated Claude CLI workspace: {cause}"
+        ))
+    })?;
+    Ok(directory)
+}
+
+fn model_selection_string_option(model_selection: &Value, key: &str) -> Option<String> {
+    let options = model_selection.get("options")?;
+    if let Some(selections) = options.as_array() {
+        return selections
+            .iter()
+            .find(|selection| selection.get("id").and_then(Value::as_str) == Some(key))
+            .and_then(|selection| selection.get("value"))
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| value.as_f64().map(|number| number.to_string()))
+            });
+    }
+    options.get(key).and_then(|value| {
+        value
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| value.as_f64().map(|number| number.to_string()))
+    })
+}
+
+fn claude_textgen_api_model(model_selection: &Value) -> Option<String> {
+    let model = model_selection
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())?;
+    let auto_compact_window = model_selection_string_option(model_selection, "autoCompactWindow");
+    if matches!(auto_compact_window.as_deref(), Some("400k" | "1m")) && !model.ends_with(']') {
+        Some(format!("{model}[1m]"))
+    } else {
+        Some(model.to_string())
+    }
+}
+
+fn claude_textgen_effort(model_selection: Option<&Value>) -> Option<String> {
+    let effort = model_selection
+        .and_then(|selection| model_selection_string_option(selection, "effort"))?;
+    let effort = effort.trim();
+    if effort.is_empty() {
+        return None;
+    }
+    if effort == "ultrathink" {
+        None
+    } else if effort == "ultracode" {
+        Some("xhigh".to_string())
+    } else {
+        Some(effort.to_string())
+    }
+}
+
 /// Run one JSON-mode generation and return the structured output object.
+pub(crate) fn claude_json_generate_with_payload(
+    prompt: &str,
+    schema: &Value,
+    payload: &Value,
+) -> Result<Value, WsErr> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let model_selection = payload
+        .get("textGenerationModelSelection")
+        .filter(|selection| selection.is_object());
+    if let Some(selection) = model_selection {
+        if selection.get("provider").and_then(Value::as_str) != Some("claudeAgent") {
+            return Err(err("Invalid Claude model selection."));
+        }
+    }
+    let legacy_model = payload.get("textGenerationModel").and_then(Value::as_str);
+    let model = model_selection
+        .and_then(claude_textgen_api_model)
+        .or_else(|| {
+            legacy_model
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+        });
+    let instance_id = model_selection
+        .and_then(|selection| selection.get("instanceId"))
+        .and_then(Value::as_str)
+        .filter(|instance| !instance.trim().is_empty());
+    let claude_options = payload.pointer("/providerOptions/claudeAgent");
+    let explicit_binary = claude_options
+        .and_then(|options| options.get("binaryPath"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty());
+    let explicit_home = claude_options
+        .and_then(|options| options.get("homePath"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty());
+    let explicit_environment = match claude_options.and_then(|options| options.get("environment")) {
+        Some(value) => Some(crate::claude_runner::parse_claude_environment(value).ok_or_else(
+            || err("Invalid Claude provider environment."),
+        )?),
+        None => None,
+    };
+    let binary = crate::claude_runner::claude_binary_for_instance(instance_id, explicit_binary);
+
+    let isolated = textgen_temp_dir()?;
+    let result = (|| -> Result<Value, WsErr> {
+        let mut args = vec![
+            "-p".to_string(),
+            "--safe-mode".to_string(),
+            "--setting-sources".to_string(),
+            String::new(),
+            "--strict-mcp-config".to_string(),
+            "--no-session-persistence".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--json-schema".to_string(),
+            schema.to_string(),
+        ];
+        if let Some(model) = model.as_deref() {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+        if let Some(effort) = claude_textgen_effort(model_selection) {
+            args.push("--effort".to_string());
+            args.push(effort);
+        }
+        args.push("--system-prompt".to_string());
+        args.push(CLAUDE_AUXILIARY_SYSTEM_PROMPT.to_string());
+        // No tools: untrusted prompt content cannot trigger workspace reads/edits.
+        args.push("--tools".to_string());
+        args.push(String::new());
+
+        let mut command = crate::claude_runner::claude_auxiliary_process_command(
+            &binary,
+            instance_id,
+            explicit_home,
+            explicit_environment,
+            Some(isolated.as_path()),
+        );
+        command.env("CLAUDE_CODE_SAFE_MODE", "1");
+        command.env("PWD", &isolated);
+        let mut child = command
+            .args(&args)
+            .current_dir(&isolated)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| err(&format!("failed to spawn Claude CLI: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(prompt.as_bytes());
+        }
+
+        // 180s deadline like upstream; kill hard on timeout since auxiliary
+        // generation has no state worth preserving.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pid = child.id();
+        std::thread::spawn(move || {
+            let out = child.wait_with_output();
+            let _ = tx.send(out);
+        });
+        let output = match rx.recv_timeout(std::time::Duration::from_secs(180)) {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(err(&format!("failed to read Claude CLI output: {e}"))),
+            Err(_) => {
+                let _ = unsafe { libc_kill(pid) };
+                return Err(err("Claude CLI request timed out."));
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(err(&if detail.is_empty() {
+                format!(
+                    "Claude CLI command failed with code {}.",
+                    output.status.code().unwrap_or(-1)
+                )
+            } else {
+                format!("Claude CLI command failed: {detail}")
+            }));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let envelope: Value = serde_json::from_str(stdout.trim())
+            .map_err(|_| err("Claude CLI returned unexpected output format."))?;
+        envelope
+            .get("structured_output")
+            .filter(|value| value.is_object())
+            .cloned()
+            .ok_or_else(|| err("Claude returned invalid structured output."))
+    })();
+    let _ = std::fs::remove_dir_all(&isolated);
+    result
+}
+
+/// Compatibility boundary for internal callers that still pass only a model
+/// id. RPC operations carry the full modelSelection/providerOptions payload.
 pub(crate) fn claude_json_generate(
     prompt: &str,
     schema: &Value,
     model: Option<&str>,
 ) -> Result<Value, WsErr> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let isolated = std::env::temp_dir().join(format!("synara-textgen-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&isolated);
-
-    let mut args = vec![
-        "-p".to_string(),
-        "--safe-mode".to_string(),
-        "--setting-sources".to_string(),
-        String::new(),
-        "--strict-mcp-config".to_string(),
-        "--no-session-persistence".to_string(),
-        "--output-format".to_string(),
-        "json".to_string(),
-        "--json-schema".to_string(),
-        schema.to_string(),
-    ];
-    if let Some(model) = model {
-        args.push("--model".to_string());
-        args.push(model.to_string());
-    }
-    // No tools: untrusted prompt content cannot trigger workspace reads/edits.
-    args.push("--tools".to_string());
-    args.push(String::new());
-
-    let binary = std::env::var("SYNARA_CLAUDE_CLI")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("CLAUDE_BINARY_PATH")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_else(|| "claude".to_string());
-
-    let mut __cmd = crate::acp_runner::provider_process_command(&binary);
-    crate::provider_env::sanitize_claude_child(&mut __cmd);
-    let mut child = __cmd
-        .args(&args)
-        .current_dir(&isolated)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| err(&format!("failed to spawn Claude CLI: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
-    }
-
-    // 180s deadline like upstream; kill hard on timeout since auxiliary
-    // generation has no state worth preserving.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let pid = child.id();
-    std::thread::spawn(move || {
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
-    });
-    let output = match rx.recv_timeout(std::time::Duration::from_secs(180)) {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(err(&format!("failed to read Claude CLI output: {e}"))),
-        Err(_) => {
-            let _ = unsafe { libc_kill(pid) };
-            return Err(err("Claude CLI generation timed out"));
-        }
+    let payload = match model {
+        Some(model) => json!({"textGenerationModel": model}),
+        None => json!({}),
     };
-    if !output.status.success() {
-        return Err(err(&format!(
-            "Claude CLI generation failed with exit code {:?}",
-            output.status.code()
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let envelope: Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| err(&format!("Claude CLI returned non-JSON output: {e}")))?;
-    if let Some(structured) = envelope.get("structured_output").filter(|v| v.is_object()) {
-        return Ok(structured.clone());
-    }
-    // Raw-text fallback: parse the result text itself as JSON.
-    if let Some(text) = envelope.get("result").and_then(Value::as_str) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
-            return Ok(parsed);
-        }
-    }
-    Err(err("Claude CLI generation produced no structured output"))
+    claude_json_generate_with_payload(prompt, schema, &payload)
 }
 
 #[cfg(unix)]
@@ -467,15 +595,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 "required": ["recap"],
                 "additionalProperties": false,
             });
-            let model = payload
-                .get("textGenerationModel")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    payload
-                        .pointer("/textGenerationModelSelection/model")
-                        .and_then(Value::as_str)
-                });
-            let structured = claude_json_generate(&prompt, &schema, model)?;
+            let structured = claude_json_generate_with_payload(&prompt, &schema, payload)?;
             let raw = structured
                 .get("recap")
                 .and_then(Value::as_str)
@@ -494,15 +614,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             }
             let prompt = build_automation_intent_prompt(payload);
             let schema = automation_intent_schema();
-            let model = payload
-                .get("textGenerationModel")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    payload
-                        .pointer("/textGenerationModelSelection/model")
-                        .and_then(Value::as_str)
-                });
-            let structured = claude_json_generate(&prompt, &schema, model)?;
+            let structured = claude_json_generate_with_payload(&prompt, &schema, payload)?;
             let is_automation = structured
                 .get("isAutomation")
                 .and_then(Value::as_bool)
@@ -549,15 +661,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                 "properties": {"suggestion": {"type": ["string", "null"]}},
                 "required": ["suggestion"],
             });
-            let model = payload
-                .get("textGenerationModel")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    payload
-                        .pointer("/textGenerationModelSelection/model")
-                        .and_then(Value::as_str)
-                });
-            let structured = match claude_json_generate(&prompt, &schema, model) {
+            let structured = match claude_json_generate_with_payload(&prompt, &schema, payload) {
                 Ok(v) => v,
                 Err(_) => {
                     return Ok(
@@ -575,5 +679,68 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
             }
         }
         _ => Err(err("unhandled text generation tag")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn textgen_api_model_appends_extended_context_suffix() {
+        let selection = json!({
+            "provider": "claudeAgent",
+            "model": "claude-opus-4-8",
+            "options": {"autoCompactWindow": "1m"}
+        });
+        assert_eq!(
+            claude_textgen_api_model(&selection),
+            Some("claude-opus-4-8[1m]".to_string())
+        );
+        let already_suffixed = json!({
+            "provider": "claudeAgent",
+            "model": "claude-opus-4-8[1m]",
+            "options": {"autoCompactWindow": "400k"}
+        });
+        assert_eq!(
+            claude_textgen_api_model(&already_suffixed),
+            Some("claude-opus-4-8[1m]".to_string())
+        );
+    }
+
+    #[test]
+    fn textgen_options_accept_provider_selection_arrays() {
+        let selection = json!({
+            "provider": "claudeAgent",
+            "model": "claude-opus-4-8",
+            "options": [
+                {"id": "autoCompactWindow", "value": "1m"},
+                {"id": "effort", "value": "high"}
+            ]
+        });
+        assert_eq!(
+            claude_textgen_api_model(&selection),
+            Some("claude-opus-4-8[1m]".to_string())
+        );
+        assert_eq!(
+            claude_textgen_effort(Some(&selection)),
+            Some("high".to_string())
+        );
+    }
+
+    #[test]
+    fn textgen_effort_maps_ultracode_and_omits_ultrathink() {
+        let ultracode = json!({"options": {"effort": "ultracode"}});
+        let ultrathink = json!({"options": {"effort": "ultrathink"}});
+        let high = json!({"options": {"effort": "high"}});
+        assert_eq!(
+            claude_textgen_effort(Some(&ultracode)),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(claude_textgen_effort(Some(&ultrathink)), None);
+        assert_eq!(
+            claude_textgen_effort(Some(&high)),
+            Some("high".to_string())
+        );
     }
 }

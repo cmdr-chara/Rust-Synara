@@ -717,7 +717,7 @@ fn claude_binary_from_settings(
     "claude".to_string()
 }
 
-fn claude_binary_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> String {
+pub(crate) fn claude_binary_for_instance(instance_id: Option<&str>, explicit: Option<&str>) -> String {
     let settings = crate::server_settings::current();
     claude_binary_from_settings(&settings, instance_id, explicit, |key| {
         std::env::var(key).ok()
@@ -849,7 +849,7 @@ fn valid_claude_environment_key(key: &str) -> bool {
 /// Parse the contract's ProcessEnvRecord shape. Invalid records are ignored
 /// rather than partially applied: a partial credential overlay can cross an
 /// account boundary while omitting the key that was meant to isolate it.
-fn parse_claude_environment(value: &Value) -> Option<Vec<(String, String)>> {
+pub(crate) fn parse_claude_environment(value: &Value) -> Option<Vec<(String, String)>> {
     let object = value.as_object()?;
     if object.len() > 128 {
         return None;
@@ -2041,10 +2041,7 @@ fn claude_launch_key(
     )
 }
 
-fn claude_child_environment(
-    account_plan: &ClaudeAccountPlan,
-    enable_artifacts: Option<bool>,
-) -> Vec<(String, String)> {
+fn claude_child_environment_base(account_plan: &ClaudeAccountPlan) -> Vec<(String, String)> {
     let mut environment =
         normalize_environment_entries(&crate::provider_env::sanitized_claude_environment());
     if account_plan.account_boundary {
@@ -2064,12 +2061,52 @@ fn claude_child_environment(
             upsert_environment(&mut environment, key, value.clone());
         }
     }
+    environment
+}
+
+fn claude_child_environment(
+    account_plan: &ClaudeAccountPlan,
+    enable_artifacts: Option<bool>,
+) -> Vec<(String, String)> {
+    let mut environment = claude_child_environment_base(account_plan);
     let artifact_key = canonical_environment_key("CLAUDE_CODE_ARTIFACT");
     environment.retain(|(key, _)| *key != artifact_key);
     if enable_artifacts == Some(true) {
         environment.push((artifact_key, "1".to_string()));
     }
     environment
+}
+
+/// Environment for short-lived auxiliary Claude CLI calls. Unlike turn
+/// sessions these do not apply Synara's Artifact opt-in policy; upstream only
+/// builds the account/instance boundary and adds operation-specific keys at
+/// the callsite.
+pub(crate) fn claude_auxiliary_child_environment(
+    instance_id: Option<&str>,
+    explicit_home: Option<&str>,
+    explicit_environment: Option<Vec<(String, String)>>,
+) -> Vec<(String, String)> {
+    let account_plan = claude_account_plan_with_environment(
+        instance_id,
+        explicit_home,
+        explicit_environment,
+    );
+    claude_child_environment_base(&account_plan)
+}
+
+pub(crate) fn claude_auxiliary_process_command(
+    binary_path: &str,
+    instance_id: Option<&str>,
+    explicit_home: Option<&str>,
+    explicit_environment: Option<Vec<(String, String)>>,
+    cwd: Option<&std::path::Path>,
+) -> Command {
+    let environment = claude_auxiliary_child_environment(
+        instance_id,
+        explicit_home,
+        explicit_environment,
+    );
+    crate::acp_runner::provider_process_command_in_environment(binary_path, &environment, cwd)
 }
 
 fn claude_process_command(
