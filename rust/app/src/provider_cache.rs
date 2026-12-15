@@ -4324,31 +4324,47 @@ fn parse_claude_auth_status_output(result: &CliCommandResult) -> ParsedClaudeAut
     }
 }
 
-fn find_string_deep(value: &Value, direct_keys: &[&str], container_keys: &[&str]) -> Option<String> {
+fn find_string_deep_impl(
+    value: &Value,
+    direct_keys: &[&str],
+    container_keys: &[&str],
+    trim_values: bool,
+) -> Option<String> {
     if let Some(entries) = value.as_array() {
         return entries
             .iter()
-            .find_map(|entry| find_string_deep(entry, direct_keys, container_keys));
+            .find_map(|entry| find_string_deep_impl(entry, direct_keys, container_keys, trim_values));
     }
     let object = value.as_object()?;
     for key in direct_keys {
-        if let Some(found) = object
-            .get(*key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(found.to_string());
+        if let Some(found) = object.get(*key).and_then(Value::as_str) {
+            let found = if trim_values { found.trim() } else { found };
+            if !found.is_empty() {
+                return Some(found.to_string());
+            }
         }
     }
     for key in container_keys {
         if let Some(found) = object
             .get(*key)
-            .and_then(|nested| find_string_deep(nested, direct_keys, container_keys))
+            .and_then(|nested| find_string_deep_impl(nested, direct_keys, container_keys, trim_values))
         {
             return Some(found);
         }
     }
     None
+}
+
+fn find_string_deep(value: &Value, direct_keys: &[&str], container_keys: &[&str]) -> Option<String> {
+    find_string_deep_impl(value, direct_keys, container_keys, false)
+}
+
+fn find_trimmed_string_deep(
+    value: &Value,
+    direct_keys: &[&str],
+    container_keys: &[&str],
+) -> Option<String> {
+    find_string_deep_impl(value, direct_keys, container_keys, true)
 }
 
 fn extract_subscription_type_from_output(result: &CliCommandResult) -> Option<String> {
@@ -4378,7 +4394,7 @@ fn extract_claude_auth_method_from_output(result: &CliCommandResult) -> Option<S
 
 fn to_title_case_words(value: &str) -> String {
     value
-        .split(|ch| ch == ' ' || ch == '_' || ch == '-')
+        .split(|ch: char| ch.is_whitespace() || ch == '_' || ch == '-')
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -5560,6 +5576,723 @@ fn apply_omp_probe_result(
     apply_provider_version_advisory(snap, "omp", binary, version.as_deref(), settings);
 }
 
+fn codex_probe_home_override(instance: &crate::provider_instances::ResolvedInstance) -> Option<String> {
+    instance
+        .config
+        .get("homePath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(expand_probe_home_path)
+}
+
+fn codex_probe_command(
+    binary: &str,
+    args: &[&str],
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> std::process::Command {
+    let mut command = provider_probe_command(binary, args, instance, &[]);
+    if let Some(home) = codex_probe_home(instance) {
+        let _ = std::fs::create_dir_all(&home);
+        command.env("CODEX_HOME", &home).current_dir(home);
+    }
+    command
+}
+
+fn probe_codex_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> CliVersionProbeOutcome {
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    classify_version_command(
+        codex_probe_command(binary, &["--version"], instance),
+        std::time::Duration::from_secs(4),
+    )
+}
+
+fn probe_codex_auth_status(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Result<Option<CliCommandResult>, String> {
+    run_command_with_timeout(
+        codex_probe_command(binary, &["-c", "mcp_servers={}", "login", "status"], instance),
+        std::time::Duration::from_secs(4),
+    )
+}
+
+fn normalize_codex_version_token(token: &str) -> Option<String> {
+    let token = token.trim().trim_start_matches('v');
+    let (main, prerelease) = token.split_once('-').map_or((token, None), |(main, pre)| {
+        (main, Some(pre))
+    });
+    let mut segments = main
+        .split('.')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments.len() == 2 {
+        segments.push("0");
+    }
+    if segments.len() != 3
+        || !segments
+            .iter()
+            .all(|segment| segment.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(match prerelease {
+        Some(prerelease) if !prerelease.is_empty() => {
+            format!("{}-{prerelease}", segments.join("."))
+        }
+        _ => segments.join("."),
+    })
+}
+
+fn parse_codex_cli_version(output: &str) -> Option<String> {
+    let token = parse_generic_cli_version_output(output)?;
+    normalize_codex_version_token(&token)
+}
+
+fn parse_semver_for_compare(version: &str) -> Option<(u64, u64, u64, Vec<String>)> {
+    let normalized = normalize_codex_version_token(version)?;
+    let (main, prerelease) = normalized
+        .split_once('-')
+        .map_or((normalized.as_str(), None), |(main, pre)| (main, Some(pre)));
+    let mut parts = main.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        prerelease
+            .map(|pre| {
+                pre.split('.')
+                    .map(str::trim)
+                    .filter(|segment| !segment.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    ))
+}
+
+fn compare_prerelease_identifier(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_numeric = left.chars().all(|ch| ch.is_ascii_digit());
+    let right_numeric = right.chars().all(|ch| ch.is_ascii_digit());
+    if left_numeric && right_numeric {
+        return left
+            .parse::<u64>()
+            .unwrap_or(0)
+            .cmp(&right.parse::<u64>().unwrap_or(0));
+    }
+    if left_numeric {
+        return std::cmp::Ordering::Less;
+    }
+    if right_numeric {
+        return std::cmp::Ordering::Greater;
+    }
+    left.cmp(right)
+}
+
+fn compare_codex_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    let (Some(left), Some(right)) = (
+        parse_semver_for_compare(left),
+        parse_semver_for_compare(right),
+    ) else {
+        return left.cmp(right);
+    };
+    for index in 0..3 {
+        let a = [left.0, left.1, left.2][index];
+        let b = [right.0, right.1, right.2][index];
+        if a != b {
+            return a.cmp(&b);
+        }
+    }
+    if left.3.is_empty() && right.3.is_empty() {
+        return std::cmp::Ordering::Equal;
+    }
+    if left.3.is_empty() {
+        return std::cmp::Ordering::Greater;
+    }
+    if right.3.is_empty() {
+        return std::cmp::Ordering::Less;
+    }
+    for index in 0..left.3.len().max(right.3.len()) {
+        let (Some(a), Some(b)) = (left.3.get(index), right.3.get(index)) else {
+            return if left.3.get(index).is_none() {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        };
+        let ordering = compare_prerelease_identifier(a, b);
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn json_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_codex_auth_method(value: &Value) -> Option<String> {
+    find_trimmed_string_deep(
+        value,
+        &["authMethod", "auth_type", "authType"],
+        &["auth", "status", "session", "account"],
+    )
+}
+
+struct CodexAuthParse {
+    status: &'static str,
+    auth_status: &'static str,
+    voice_transcription_available: Option<bool>,
+    message: Option<String>,
+}
+
+fn codex_plain_login_kind(output: &str) -> Option<&'static str> {
+    let chatgpt = regex::Regex::new(r"(?m)^logged in using chatgpt\s*$").ok()?;
+    if chatgpt.is_match(output) {
+        return Some("chatgpt");
+    }
+    let api_key = regex::Regex::new(r"(?m)^logged in using an api key\b").ok()?;
+    api_key.is_match(output).then_some("apiKey")
+}
+
+fn parse_codex_auth_status(result: &CliCommandResult) -> CodexAuthParse {
+    let output = format!("{}\n{}", result.stdout, result.stderr);
+    let lower = output.to_lowercase();
+    if lower.contains("unknown command")
+        || lower.contains("unrecognized command")
+        || lower.contains("unexpected argument")
+    {
+        return CodexAuthParse {
+            status: "warning",
+            auth_status: "unknown",
+            voice_transcription_available: None,
+            message: Some(
+                "Codex CLI authentication status command is unavailable in this Codex version."
+                    .to_string(),
+            ),
+        };
+    }
+    if lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("authentication required")
+        || lower.contains("run `codex login`")
+        || lower.contains("run codex login")
+    {
+        return CodexAuthParse {
+            status: "error",
+            auth_status: "unauthenticated",
+            voice_transcription_available: None,
+            message: Some("Codex CLI is not authenticated. Run `codex login` and try again.".to_string()),
+        };
+    }
+
+    let trimmed = result.stdout.trim();
+    let parsed_json = if !trimmed.is_empty() && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        serde_json::from_str::<Value>(trimmed).ok()
+    } else {
+        None
+    };
+    if let Some(json) = parsed_json.as_ref() {
+        match extract_auth_boolean(json) {
+            Some(true) => {
+                let method = extract_codex_auth_method(json);
+                return CodexAuthParse {
+                    status: "ready",
+                    auth_status: "authenticated",
+                    voice_transcription_available: method
+                        .as_deref()
+                        .map(|method| method == "chatgpt" || method == "chatgptAuthTokens"),
+                    message: None,
+                };
+            }
+            Some(false) => {
+                return CodexAuthParse {
+                    status: "error",
+                    auth_status: "unauthenticated",
+                    voice_transcription_available: None,
+                    message: Some(
+                        "Codex CLI is not authenticated. Run `codex login` and try again.".to_string(),
+                    ),
+                };
+            }
+            None => {
+                return CodexAuthParse {
+                    status: "warning",
+                    auth_status: "unknown",
+                    voice_transcription_available: None,
+                    message: Some(
+                        "Could not verify Codex authentication status from JSON output (missing auth marker)."
+                            .to_string(),
+                    ),
+                };
+            }
+        }
+    }
+
+    if result.code == 0 {
+        let kind = codex_plain_login_kind(&lower);
+        return CodexAuthParse {
+            status: "ready",
+            auth_status: "authenticated",
+            voice_transcription_available: match kind {
+                Some("chatgpt") => Some(true),
+                Some("apiKey") => Some(false),
+                _ => None,
+            },
+            message: None,
+        };
+    }
+    let detail = detail_from_command_result(result);
+    CodexAuthParse {
+        status: "warning",
+        auth_status: "unknown",
+        voice_transcription_available: None,
+        message: Some(match detail {
+            Some(detail) => format!("Could not verify Codex authentication status. {detail}"),
+            None => "Could not verify Codex authentication status.".to_string(),
+        }),
+    }
+}
+
+fn walk_codex_account_type(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(entries) => entries.iter().find_map(walk_codex_account_type),
+        Value::Object(record) => {
+            if let Some(direct) = json_string(record.get("type")).or_else(|| json_string(record.get("accountType"))) {
+                return Some(direct);
+            }
+            for key in ["account", "session", "auth"] {
+                if let Some(value) = record.get(key).and_then(walk_codex_account_type) {
+                    return Some(value);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_codex_account_type(result: &CliCommandResult) -> Option<&'static str> {
+    let trimmed = result.stdout.trim();
+    let parsed = serde_json::from_str::<Value>(trimmed).ok();
+    if let Some(json) = parsed.as_ref() {
+        let mut reported = Vec::new();
+        if let Some(value) = walk_codex_account_type(json) {
+            reported.push(value);
+        }
+        if let Some(value) = extract_codex_auth_method(json) {
+            reported.push(value);
+        }
+        let normalized = reported
+            .iter()
+            .map(|value| {
+                value
+                    .to_lowercase()
+                    .chars()
+                    .filter(|ch: &char| !ch.is_whitespace() && *ch != '_' && *ch != '-')
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        if normalized.iter().any(|value| value == "apikey") {
+            return Some("apiKey");
+        }
+        if normalized
+            .iter()
+            .any(|value| value == "chatgpt" || value == "chatgptauthtokens")
+        {
+            return Some("chatgpt");
+        }
+        return None;
+    }
+    let output = format!("{}\n{}", result.stdout, result.stderr).to_lowercase();
+    let api_key = regex::Regex::new(r"(?m)^logged in using an api key\b").ok()?;
+    if api_key.is_match(&output) {
+        return Some("apiKey");
+    }
+    let chatgpt = regex::Regex::new(r"(?m)^logged in using chatgpt\s*$").ok()?;
+    chatgpt.is_match(&output).then_some("chatgpt")
+}
+
+fn codex_account_auth_label(account_type: Option<&str>, plan_type: Option<&str>) -> Option<String> {
+    if account_type == Some("apiKey") {
+        return Some("OpenAI API Key".to_string());
+    }
+    let plan_type = plan_type?;
+    Some(match plan_type {
+        "free" => "ChatGPT Free Subscription".to_string(),
+        "go" => "ChatGPT Go Subscription".to_string(),
+        "plus" => "ChatGPT Plus Subscription".to_string(),
+        "pro" => "ChatGPT Pro Subscription".to_string(),
+        "team" => "ChatGPT Team Subscription".to_string(),
+        "self_serve_business_usage_based" | "business" => {
+            "ChatGPT Business Subscription".to_string()
+        }
+        "enterprise_cbp_usage_based" | "enterprise" => {
+            "ChatGPT Enterprise Subscription".to_string()
+        }
+        "edu" => "ChatGPT Edu Subscription".to_string(),
+        "unknown" => "ChatGPT Subscription".to_string(),
+        other => to_title_case_words(other),
+    })
+}
+
+fn codex_environment_value(instance: &crate::provider_instances::ResolvedInstance, key: &str) -> Option<String> {
+    let mut value = std::env::var(key).ok();
+    for (name, override_value) in crate::provider_instances::instance_start_environment(instance) {
+        if name.eq_ignore_ascii_case(key) {
+            value = Some(override_value);
+        }
+    }
+    value.filter(|value| !value.trim().is_empty())
+}
+
+fn codex_probe_home(instance: &crate::provider_instances::ResolvedInstance) -> Option<std::path::PathBuf> {
+    if let Some(home) = codex_probe_home_override(instance) {
+        return Some(std::path::PathBuf::from(home));
+    }
+    if let Some(home) = codex_environment_value(instance, "CODEX_HOME") {
+        return Some(std::path::PathBuf::from(home));
+    }
+    codex_environment_value(instance, "HOME")
+        .or_else(|| codex_environment_value(instance, "USERPROFILE"))
+        .map(|home| std::path::PathBuf::from(home).join(".codex"))
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|home| std::path::PathBuf::from(home).join(".codex"))
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| std::path::PathBuf::from(home).join(".codex"))
+        })
+}
+
+fn read_codex_home_file(instance: &crate::provider_instances::ResolvedInstance, name: &str) -> Option<String> {
+    std::fs::read_to_string(codex_probe_home(instance)?.join(name)).ok()
+}
+
+fn parse_codex_quoted_assignment(line: &str, key: &str) -> Option<String> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let end = rest[quote.len_utf8()..].find(quote)?;
+    if end == 0 {
+        return None;
+    }
+    Some(rest[quote.len_utf8()..quote.len_utf8() + end].to_string())
+}
+
+fn parse_codex_config_model_provider(content: &str) -> Option<String> {
+    let mut in_top_level = true;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_top_level = false;
+            continue;
+        }
+        if in_top_level {
+            if let Some(provider) = parse_codex_quoted_assignment(trimmed, "model_provider") {
+                return Some(provider);
+            }
+        }
+    }
+    None
+}
+
+fn codex_file_credential_store(content: &str) -> bool {
+    let mut in_top_level = true;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_top_level = false;
+            continue;
+        }
+        if in_top_level {
+            if let Some(mode) = parse_codex_quoted_assignment(trimmed, "cli_auth_credentials_store") {
+                return mode == "file";
+            }
+        }
+    }
+    true
+}
+
+fn decode_jwt_claims(token: &str) -> Option<Value> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let mut padded = payload.to_string();
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE.decode(padded).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn codex_auth_record_is_api_key(record: &serde_json::Map<String, Value>) -> bool {
+    let mode = json_string(record.get("auth_mode")).or_else(|| json_string(record.get("authMode")));
+    let api_key = json_string(record.get("OPENAI_API_KEY"))
+        .or_else(|| json_string(record.get("openai_api_key")))
+        .or_else(|| json_string(record.get("apiKey")));
+    let has_tokens = record.get("tokens").is_some_and(Value::is_object);
+    matches!(mode.as_deref(), Some("apikey") | Some("api-key"))
+        || mode.as_deref().is_some_and(|mode| {
+            mode.eq_ignore_ascii_case("apikey") || mode.eq_ignore_ascii_case("api-key")
+        })
+        || (api_key.is_some() && !has_tokens)
+}
+
+fn read_codex_account_identity(instance: &crate::provider_instances::ResolvedInstance) -> (Option<String>, Option<String>) {
+    if let Some(config) = read_codex_home_file(instance, "config.toml") {
+        if !codex_file_credential_store(&config) {
+            return (None, None);
+        }
+    }
+    let Some(auth) = read_codex_home_file(instance, "auth.json") else {
+        return (None, None);
+    };
+    let Ok(auth) = serde_json::from_str::<Value>(&auth) else {
+        return (None, None);
+    };
+    let Some(record) = auth.as_object() else {
+        return (None, None);
+    };
+    if codex_auth_record_is_api_key(record) {
+        return (None, None);
+    }
+    let token = record
+        .get("tokens")
+        .and_then(Value::as_object)
+        .and_then(|tokens| {
+            json_string(tokens.get("id_token")).or_else(|| json_string(tokens.get("idToken")))
+        });
+    let Some(claims) = token.as_deref().and_then(decode_jwt_claims) else {
+        return (None, None);
+    };
+    let email = json_string(claims.get("email"));
+    let plan = claims
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object)
+        .and_then(|auth| json_string(auth.get("chatgpt_plan_type")));
+    (email, plan)
+}
+
+fn clear_codex_auth_projection(snap: &mut Value) {
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("authType");
+        object.remove("authLabel");
+        object.remove("voiceTranscriptionAvailable");
+        object.remove("accountEmail");
+        object.remove("accountOrganization");
+    }
+}
+
+fn apply_codex_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    snap["autoRuntimeModeBinaryPath"] = json!(binary);
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "Codex CLI (`codex`) is not installed or not on PATH.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            format!("Failed to execute Codex CLI health check: {error}."),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "Codex CLI is installed but failed to run. Timed out while running command.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some((
+                match detail {
+                    Some(detail) => format!("Codex CLI is installed but failed to run. {detail}"),
+                    None => "Codex CLI is installed but failed to run.".to_string(),
+                },
+                false,
+            ))
+        }
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((message, explicit_missing)) = failure {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            object.remove("supportsAutoRuntimeMode");
+            if explicit_missing {
+                object.insert("installed".to_string(), json!(false));
+            } else {
+                object.remove("installed");
+            }
+        }
+        clear_codex_auth_projection(snap);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+
+    let output = match probe {
+        CliVersionProbeOutcome::Success(result) => format!("{}\n{}", result.stdout, result.stderr),
+        _ => String::new(),
+    };
+    let Some(version) = parse_codex_cli_version(&output) else {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            object.remove("supportsAutoRuntimeMode");
+            object.remove("installed");
+        }
+        clear_codex_auth_projection(snap);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(
+            "Codex CLI version check succeeded but returned an unrecognized version. Synara requires a verifiable v0.105.0 or newer installation; upgrade or reinstall Codex and restart Synara."
+        );
+        return;
+    };
+    snap["installed"] = json!(true);
+    snap["version"] = json!(version);
+    snap["installedVersion"] = json!(version);
+    if compare_codex_versions(&version, "0.105.0") == std::cmp::Ordering::Less {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        clear_codex_auth_projection(snap);
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("supportsAutoRuntimeMode");
+            object.remove("installed");
+            object.remove("version");
+            object.remove("installedVersion");
+        }
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(format!(
+            "Codex CLI v{version} is too old for Synara. Upgrade to v0.105.0 or newer and restart Synara."
+        ));
+        return;
+    }
+    let supports_auto = compare_codex_versions(&version, "0.124.0") != std::cmp::Ordering::Less;
+    snap["supportsAutoRuntimeMode"] = json!(supports_auto);
+
+    let custom_provider = read_codex_home_file(instance, "config.toml")
+        .as_deref()
+        .and_then(parse_codex_config_model_provider)
+        .is_some_and(|provider| provider != "openai");
+    if custom_provider {
+        snap["status"] = json!("ready");
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!("unknown");
+        clear_codex_auth_projection(snap);
+        snap["message"] = json!("Using a custom Codex model provider; OpenAI login check skipped.");
+        apply_provider_version_advisory(snap, "codex", binary, Some(&version), settings);
+        return;
+    }
+
+    let auth_probe = probe_codex_auth_status(binary, instance);
+    let auth_result = match auth_probe {
+        Err(error) => {
+            snap["status"] = json!("warning");
+            snap["available"] = json!(true);
+            snap["authStatus"] = json!("unknown");
+            clear_codex_auth_projection(snap);
+            snap["message"] = json!(format!("Could not verify Codex authentication status: {error}."));
+            apply_provider_version_advisory(snap, "codex", binary, Some(&version), settings);
+            return;
+        }
+        Ok(None) => {
+            snap["status"] = json!("warning");
+            snap["available"] = json!(true);
+            snap["authStatus"] = json!("unknown");
+            clear_codex_auth_projection(snap);
+            snap["message"] = json!(
+                "Could not verify Codex authentication status. Timed out while running command."
+            );
+            apply_provider_version_advisory(snap, "codex", binary, Some(&version), settings);
+            return;
+        }
+        Ok(Some(result)) => result,
+    };
+    let parsed = parse_codex_auth_status(&auth_result);
+    let account_type = extract_codex_account_type(&auth_result);
+    let (identity_email, identity_plan) = if parsed.auth_status == "authenticated"
+        && auth_result.code == 0
+        && account_type == Some("chatgpt")
+    {
+        read_codex_account_identity(instance)
+    } else {
+        (None, None)
+    };
+    let plan_type = extract_subscription_type_from_output(&auth_result).or(identity_plan);
+    snap["status"] = json!(parsed.status);
+    snap["available"] = json!(true);
+    snap["authStatus"] = json!(parsed.auth_status);
+    if let Some(voice) = parsed.voice_transcription_available {
+        snap["voiceTranscriptionAvailable"] = json!(voice);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("voiceTranscriptionAvailable");
+    }
+    if parsed.auth_status == "authenticated" {
+        if account_type == Some("apiKey") {
+            snap["authType"] = json!("apiKey");
+        } else if let Some(plan_type) = plan_type.as_deref() {
+            snap["authType"] = json!(plan_type);
+        } else if let Some(object) = snap.as_object_mut() {
+            object.remove("authType");
+        }
+        if let Some(label) = codex_account_auth_label(account_type, plan_type.as_deref()) {
+            snap["authLabel"] = json!(label);
+        } else if let Some(object) = snap.as_object_mut() {
+            object.remove("authLabel");
+        }
+        if let Some(email) = identity_email {
+            snap["accountEmail"] = json!(email);
+        } else if let Some(object) = snap.as_object_mut() {
+            object.remove("accountEmail");
+        }
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("authType");
+        object.remove("authLabel");
+        object.remove("accountEmail");
+    }
+    if let Some(message) = parsed.message {
+        snap["message"] = json!(message);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("message");
+    }
+    apply_provider_version_advisory(snap, "codex", binary, Some(&version), settings);
+}
+
 fn parse_generic_cli_version_output(text: &str) -> Option<String> {
     let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
     let caps = re.captures(text)?;
@@ -5893,6 +6626,18 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 .filter(|binary| !binary.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| default_binary.to_string());
+            if provider == "codex" {
+                let probe = probe_codex_version(&binary, instance);
+                apply_codex_probe_result(&mut snap, &probe, &binary, instance, &settings);
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
             if provider == "droid" {
                 let probe = probe_droid_version(&binary, instance);
                 apply_droid_probe_result(&mut snap, &probe, &binary, instance, &settings);
@@ -7218,6 +7963,89 @@ v2.4.9"),
         assert_eq!(
             omp_timeout["message"],
             json!("OMP CLI health check timed out before Synara could verify the installed version.")
+        );
+    }
+
+    #[test]
+    fn codex_version_and_auth_parsers_match_upstream() {
+        assert_eq!(parse_codex_cli_version("codex-cli 0.124.0"), Some("0.124.0".to_string()));
+        assert_eq!(parse_codex_cli_version("codex-cli 0.124"), Some("0.124.0".to_string()));
+        assert_eq!(parse_codex_cli_version("codex development"), None);
+        assert_eq!(compare_codex_versions("0.124.0", "0.124.0"), std::cmp::Ordering::Equal);
+        assert_eq!(compare_codex_versions("0.124.0-alpha.1", "0.124.0"), std::cmp::Ordering::Less);
+        assert_eq!(compare_codex_versions("0.124.0-alpha.2", "0.124.0-alpha.10"), std::cmp::Ordering::Less);
+
+        let json_auth = CliCommandResult {
+            code: 0,
+            stdout: r#"{"authenticated":true,"authMethod":"chatgpt","account":{"planType":"plus"}}"#.to_string(),
+            stderr: String::new(),
+        };
+        let parsed = parse_codex_auth_status(&json_auth);
+        assert_eq!(parsed.status, "ready");
+        assert_eq!(parsed.auth_status, "authenticated");
+        assert_eq!(parsed.voice_transcription_available, Some(true));
+        assert_eq!(extract_codex_account_type(&json_auth), Some("chatgpt"));
+
+        let api_key = CliCommandResult {
+            code: 0,
+            stdout: String::new(),
+            stderr: "Logged in using an API key\n".to_string(),
+        };
+        let parsed = parse_codex_auth_status(&api_key);
+        assert_eq!(parsed.auth_status, "authenticated");
+        assert_eq!(parsed.voice_transcription_available, Some(false));
+        assert_eq!(extract_codex_account_type(&api_key), Some("apiKey"));
+
+        let signed_out = CliCommandResult {
+            code: 1,
+            stdout: String::new(),
+            stderr: "Not logged in\n".to_string(),
+        };
+        let parsed = parse_codex_auth_status(&signed_out);
+        assert_eq!(parsed.status, "error");
+        assert_eq!(parsed.auth_status, "unauthenticated");
+        assert_eq!(
+            parsed.message.as_deref(),
+            Some("Codex CLI is not authenticated. Run `codex login` and try again.")
+        );
+
+        let missing_marker = CliCommandResult {
+            code: 0,
+            stdout: r#"{"account":{}}"#.to_string(),
+            stderr: String::new(),
+        };
+        let parsed = parse_codex_auth_status(&missing_marker);
+        assert_eq!(parsed.status, "warning");
+        assert_eq!(
+            parsed.message.as_deref(),
+            Some("Could not verify Codex authentication status from JSON output (missing auth marker).")
+        );
+    }
+
+    #[test]
+    fn codex_config_and_auth_label_helpers_match_upstream() {
+        assert_eq!(
+            parse_codex_config_model_provider("model_provider = \"openai\"\n[model_providers.openai]\n"),
+            Some("openai".to_string())
+        );
+        assert_eq!(
+            parse_codex_config_model_provider("#x\nmodel_provider='portkey'\n"),
+            Some("portkey".to_string())
+        );
+        assert!(codex_file_credential_store(""));
+        assert!(codex_file_credential_store("cli_auth_credentials_store = \"file\""));
+        assert!(!codex_file_credential_store("cli_auth_credentials_store = \"keyring\""));
+        assert_eq!(
+            codex_account_auth_label(Some("apiKey"), None).as_deref(),
+            Some("OpenAI API Key")
+        );
+        assert_eq!(
+            codex_account_auth_label(Some("chatgpt"), Some("plus")).as_deref(),
+            Some("ChatGPT Plus Subscription")
+        );
+        assert_eq!(
+            codex_account_auth_label(Some("chatgpt"), Some("custom_plan")).as_deref(),
+            Some("Custom Plan")
         );
     }
 
