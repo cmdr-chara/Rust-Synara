@@ -122,200 +122,329 @@ fn has_head(cwd: &str) -> bool {
     ok(cwd, &["rev-parse", "--verify", "-q", "HEAD"])
 }
 
-/// Base for branch-scope diffs and `base:"branch"` reads: merge-base with the
-/// upstream, else the default branch, else the empty tree.
-fn branch_base(cwd: &str) -> String {
-    if let Some(up) = upstream_branch(cwd) {
-        if let Ok(mb) = stdout(cwd, &["merge-base", "HEAD", &up], "git") {
-            let mb = mb.trim();
-            if !mb.is_empty() {
-                return mb.to_string();
-            }
-        }
-    }
-    if let Some(def) = default_branch_ref(cwd) {
-        if let Ok(mb) = stdout(cwd, &["merge-base", "HEAD", &def], "git") {
-            let mb = mb.trim();
-            if !mb.is_empty() {
-                return mb.to_string();
-            }
-        }
-    }
-    EMPTY_TREE.to_string()
+#[derive(Default)]
+struct ParsedGitStatusPorcelain {
+    branch: Option<String>,
+    upstream_ref: Option<String>,
+    ahead_count: u64,
+    behind_count: u64,
+    has_working_tree_changes: bool,
+    has_tracked_deletion: bool,
+    has_untracked_directory: bool,
+    changed_files_without_numstat: std::collections::HashSet<String>,
+    untracked_files_without_numstat: std::collections::HashSet<String>,
 }
 
-/// Default branch ref for diff/base purposes: `origin/HEAD` target, else a
-/// local `main`/`master`.
-fn default_branch_ref(cwd: &str) -> Option<String> {
-    if let Ok(t) = stdout(
-        cwd,
-        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-        "git",
-    ) {
-        let t = t.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
-    for name in ["main", "master"] {
-        if ok(
-            cwd,
-            &["show-ref", "--verify", "-q", &format!("refs/heads/{name}")],
-        ) {
-            return Some(name.to_string());
-        }
-    }
-    None
+fn parse_branch_ab(value: &str) -> Option<(u64, u64)> {
+    let trimmed = value.strip_prefix('+')?;
+    let (ahead, behind) = trimmed.split_once(" -")?;
+    Some((ahead.parse().ok()?, behind.parse().ok()?))
 }
 
-fn diff_args(scope: &str, compare_ref: Option<&str>, cwd: &str) -> Vec<String> {
-    match scope {
-        "unstaged" => vec!["diff".to_string()],
-        "staged" => vec!["diff".to_string(), "--cached".to_string()],
-        "branch" => vec!["diff".to_string(), format!("{}...HEAD", branch_base(cwd))],
-        "ref" => {
-            let r = compare_ref.unwrap_or("HEAD");
-            vec!["diff".to_string(), r.to_string()]
+fn porcelain_path_after_fields(record: &str, field_count: usize) -> Option<String> {
+    let mut offset = 0usize;
+    for _ in 0..field_count {
+        offset = record[offset..].find(' ').map(|index| offset + index + 1)?;
+    }
+    let path = &record[offset..];
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+fn parse_git_status_porcelain(output: &str) -> ParsedGitStatusPorcelain {
+    let mut parsed = ParsedGitStatusPorcelain::default();
+    let records: Vec<&str> = output.split('\0').collect();
+    let mut index = 0usize;
+    while index < records.len() {
+        let record = records[index];
+        index += 1;
+        if record.is_empty() {
+            continue;
         }
-        // "workingTree" — staged + unstaged vs HEAD (or vs the empty tree when
-        // the repo has no commits yet).
-        _ => {
-            if has_head(cwd) {
-                vec!["diff".to_string(), "HEAD".to_string()]
-            } else {
-                vec!["diff".to_string(), EMPTY_TREE.to_string()]
+        if let Some(value) = record.strip_prefix("# branch.head ") {
+            let value = value.trim();
+            if !value.starts_with('(') && !value.is_empty() {
+                parsed.branch = Some(value.to_string());
             }
+            continue;
         }
-    }
-}
+        if let Some(value) = record.strip_prefix("# branch.upstream ") {
+            let value = value.trim();
+            if !value.is_empty() {
+                parsed.upstream_ref = Some(value.to_string());
+            }
+            continue;
+        }
+        if let Some(value) = record.strip_prefix("# branch.ab ") {
+            if let Some((ahead, behind)) = parse_branch_ab(value.trim()) {
+                parsed.ahead_count = ahead;
+                parsed.behind_count = behind;
+            }
+            continue;
+        }
+        if record.starts_with("# ") {
+            continue;
+        }
 
-fn numstat(
-    cwd: &str,
-    scope: &str,
-    compare_ref: Option<&str>,
-    file: Option<&str>,
-) -> Result<Vec<(String, u64, u64)>, WsErr> {
-    let mut args = diff_args(scope, compare_ref, cwd);
-    args.insert(1, "--numstat".to_string());
-    if let Some(f) = file {
-        args.push("--".to_string());
-        args.push(f.to_string());
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = stdout(cwd, &refs, "git diff failed")?;
-    let mut rows = Vec::new();
-    for line in out.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(a), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+        parsed.has_working_tree_changes = true;
+        let status_code = if record.starts_with("1 ") || record.starts_with("2 ") {
+            record.get(2..4).unwrap_or("")
+        } else {
+            ""
+        };
+        if status_code.contains('D') {
+            parsed.has_tracked_deletion = true;
+        }
+        let path = if record.starts_with("? ") || record.starts_with("! ") {
+            record.get(2..).filter(|path| !path.is_empty()).map(str::to_string)
+        } else if record.starts_with("1 ") {
+            porcelain_path_after_fields(record, 8)
+        } else if record.starts_with("2 ") {
+            porcelain_path_after_fields(record, 9)
+        } else if record.starts_with("u ") {
+            porcelain_path_after_fields(record, 10)
+        } else {
+            None
+        };
+        if record.starts_with("2 ") {
+            index += 1;
+        }
+        let Some(path) = path else {
             continue;
         };
-        // Binary files show `-` counts.
-        let a = a.parse::<u64>().unwrap_or(0);
-        let d = d.parse::<u64>().unwrap_or(0);
-        rows.push((path.trim().to_string(), a, d));
-    }
-    Ok(rows)
-}
-
-/// File names with any working-tree change, including untracked entries the
-/// numstat misses.
-fn changed_paths(cwd: &str) -> Vec<String> {
-    let out = stdout(
-        cwd,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
-        "git",
-    )
-    .unwrap_or_default();
-    let mut paths = Vec::new();
-    for line in out.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let p = line[3..].trim();
-        // `R old -> new` keeps the destination.
-        let p = p.rsplit(" -> ").next().unwrap_or(p);
-        if !p.is_empty() {
-            paths.push(p.trim_matches('"').to_string());
+        parsed.changed_files_without_numstat.insert(path.clone());
+        if record.starts_with("? ") {
+            if path.ends_with('/') {
+                parsed.has_untracked_directory = true;
+            }
+            parsed.untracked_files_without_numstat.insert(path);
         }
     }
-    paths
+    parsed
 }
 
-fn untracked_paths(cwd: &str) -> Vec<String> {
-    let out = stdout(
+fn normalize_configured_merge_branch(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+fn git_config_value(cwd: &str, key: &str) -> Option<String> {
+    let output = run(cwd, &["config", "--get", key]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn count_text_file_lines(contents: &[u8]) -> u64 {
+    if contents.is_empty() || contents.contains(&0) {
+        return 0;
+    }
+    let line_feeds = contents.iter().filter(|byte| **byte == 10).count() as u64;
+    if contents.last() == Some(&10) {
+        line_feeds
+    } else {
+        line_feeds + 1
+    }
+}
+
+fn empty_git_status() -> Value {
+    json!({
+        "branch": Value::Null,
+        "hasWorkingTreeChanges": false,
+        "workingTree": {"files": [], "insertions": 0, "deletions": 0},
+        "hasUpstream": false,
+        "upstreamBranch": Value::Null,
+        "configuredPrBaseBranch": Value::Null,
+        "aheadCount": 0,
+        "behindCount": 0,
+        "pr": Value::Null,
+    })
+}
+
+fn summarize_numstat_rows_z(outputs: &[Vec<u8>]) -> Vec<(String, u64, u64)> {
+    let mut by_path: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
+    for output in outputs {
+        for (path, insertions, deletions) in parse_numstat_entries_z(output) {
+            let entry = by_path.entry(path).or_insert((0, 0));
+            entry.0 += insertions;
+            entry.1 += deletions;
+        }
+    }
+    let mut rows: Vec<(String, u64, u64)> = by_path
+        .into_iter()
+        .map(|(path, (insertions, deletions))| (path, insertions, deletions))
+        .collect();
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    rows
+}
+
+struct TempStatusIndexGuard {
+    temp_index_dir: std::path::PathBuf,
+}
+
+impl Drop for TempStatusIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp_index_dir);
+    }
+}
+
+fn read_move_aware_working_tree_rows(cwd: &str) -> Option<Vec<(String, u64, u64)>> {
+    let index_path_raw = stdout(cwd, &["rev-parse", "--git-path", "index"], "git")
+        .ok()?
+        .trim()
+        .to_string();
+    if index_path_raw.is_empty() {
+        return None;
+    }
+    let temp_index_dir = std::env::temp_dir().join(format!(
+        "synara-git-status-index-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&temp_index_dir).ok()?;
+    let _guard = TempStatusIndexGuard { temp_index_dir };
+    let temp_index_path = _guard.temp_index_dir.join("index");
+    let raw_path = std::path::Path::new(&index_path_raw);
+    let source_index = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        std::path::Path::new(cwd).join(raw_path)
+    };
+    if let Err(error) = std::fs::copy(&source_index, &temp_index_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+    }
+    let index_value = temp_index_path.to_string_lossy().to_string();
+    let env = [("GIT_INDEX_FILE", index_value.as_str())];
+    let add = run_with_env(cwd, &["add", "-A", "--", ":/"], &env).ok()?;
+    if !add.status.success() {
+        return None;
+    }
+    let numstat = run_with_env(
         cwd,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
-        "git",
+        &["diff", "--cached", "--numstat", "-z", "--find-renames"],
+        &env,
     )
-    .unwrap_or_default();
-    out.lines()
-        .filter(|l| l.starts_with("??"))
-        .map(|l| l[3..].trim().trim_matches('"').to_string())
-        .collect()
+    .ok()?;
+    Some(summarize_numstat_rows_z(&[numstat.stdout]))
 }
 
 fn git_status(cwd: &str) -> Result<Value, WsErr> {
-    require_repo(cwd)?;
-    let branch = current_branch(cwd);
-    let upstream = upstream_branch(cwd);
-    let (ahead, behind) = if upstream.is_some() {
-        let out = stdout(
-            cwd,
-            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-            "git rev-list failed",
-        )
-        .unwrap_or_default();
-        let mut it = out.split_whitespace();
+    let inside = run(cwd, &["rev-parse", "--is-inside-work-tree"])?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Ok(empty_git_status());
+    }
+    let status = run(
+        cwd,
+        &["status", "--porcelain=2", "--branch", "-z"],
+    )?;
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        return Err(err(if stderr.is_empty() {
+            "git status failed".to_string()
+        } else {
+            stderr
+        }));
+    }
+    let parsed = parse_git_status_porcelain(&String::from_utf8_lossy(&status.stdout));
+    let branch = parsed.branch.clone();
+    let upstream_ref = parsed.upstream_ref.clone();
+    let upstream_branch = match (branch.as_deref(), upstream_ref.as_deref()) {
+        (Some(branch), Some(_)) => git_config_value(cwd, &format!("branch.{branch}.merge"))
+            .as_deref()
+            .and_then(normalize_configured_merge_branch),
+        _ => None,
+    };
+    let configured_pr_base = branch
+        .as_deref()
+        .and_then(|branch| git_config_value(cwd, &format!("branch.{branch}.gh-merge-base")));
+    let (ahead, behind) = if upstream_ref.is_some() {
+        (parsed.ahead_count, parsed.behind_count)
+    } else if let Some(branch) = branch.as_deref() {
         (
-            it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
-            it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+            crate::git_pr::compute_ahead_count_against_base(cwd, branch).max(0) as u64,
+            0,
         )
     } else {
         (0, 0)
     };
 
-    let rows = numstat(cwd, "workingTree", None, None)?;
-    let mut files: Vec<Value> = rows
-        .into_iter()
-        .map(|(path, insertions, deletions)| json!({"path": path, "insertions": insertions, "deletions": deletions}))
-        .collect();
-    let mut additions: u64 = files
-        .iter()
-        .map(|f| f["insertions"].as_u64().unwrap_or(0))
-        .sum();
-    let deletions: u64 = files
-        .iter()
-        .map(|f| f["deletions"].as_u64().unwrap_or(0))
-        .sum();
-    // Untracked files contribute their line count as insertions.
-    for path in untracked_paths(cwd) {
-        let full = std::path::Path::new(cwd).join(&path);
-        let n = std::fs::read(&full)
-            .map(|b| {
-                let s = String::from_utf8_lossy(&b);
-                if s.is_empty() {
-                    0
-                } else {
-                    s.lines().count() as u64
-                }
-            })
-            .unwrap_or(0);
-        additions += n;
-        files.push(json!({"path": path, "insertions": n, "deletions": 0}));
+    let mut files = Vec::new();
+    let mut insertions = 0u64;
+    let mut deletions = 0u64;
+    let needs_move_aware_check = parsed.has_working_tree_changes
+        && !parsed.untracked_files_without_numstat.is_empty()
+        && (parsed.has_tracked_deletion || parsed.has_untracked_directory);
+    let move_aware_rows = if needs_move_aware_check {
+        read_move_aware_working_tree_rows(cwd)
+    } else {
+        None
+    };
+    if let Some(rows) = move_aware_rows {
+        for (path, file_insertions, file_deletions) in rows {
+            insertions += file_insertions;
+            deletions += file_deletions;
+            files.push((path, file_insertions, file_deletions));
+        }
+    } else if parsed.has_working_tree_changes {
+        let unstaged = tracked_numstat(cwd, &["diff", "--numstat", "-z"], &[])?;
+        let staged = tracked_numstat(cwd, &["diff", "--cached", "--numstat", "-z"], &[])?;
+        let rows = summarize_numstat_rows_z(&[staged, unstaged]);
+        let mut numstat_file_paths = std::collections::HashSet::new();
+        for (path, file_insertions, file_deletions) in &rows {
+            numstat_file_paths.insert(path.clone());
+            files.push((path.clone(), *file_insertions, *file_deletions));
+            insertions += *file_insertions;
+            deletions += *file_deletions;
+        }
+        let mut added_without_numstat = Vec::new();
+        for path in &parsed.changed_files_without_numstat {
+            if numstat_file_paths.contains(path) {
+                continue;
+            }
+            let file_insertions = if parsed.untracked_files_without_numstat.contains(path) {
+                std::fs::read(std::path::Path::new(cwd).join(path))
+                    .map(|contents| count_text_file_lines(&contents))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            added_without_numstat.push((path.clone(), file_insertions, 0));
+        }
+        for (path, file_insertions, file_deletions) in &added_without_numstat {
+            files.push((path.clone(), *file_insertions, *file_deletions));
+            insertions += *file_insertions;
+            deletions += *file_deletions;
+        }
+        files.sort_by(|left, right| left.0.cmp(&right.0));
     }
-    let dirty = !files.is_empty() || !changed_paths(cwd).is_empty();
 
+    let file_values: Vec<Value> = files
+        .into_iter()
+        .map(|(path, file_insertions, file_deletions)| {
+            json!({"path": path, "insertions": file_insertions, "deletions": file_deletions})
+        })
+        .collect();
     Ok(json!({
         "branch": branch,
-        "hasWorkingTreeChanges": dirty,
+        "hasWorkingTreeChanges": parsed.has_working_tree_changes,
         "workingTree": {
-            "files": files,
-            "insertions": additions,
+            "files": file_values,
+            "insertions": insertions,
             "deletions": deletions,
         },
-        "hasUpstream": upstream.is_some(),
-        "upstreamBranch": upstream,
-        "configuredPrBaseBranch": Value::Null,
+        "hasUpstream": upstream_ref.is_some(),
+        "upstreamBranch": upstream_branch,
+        "configuredPrBaseBranch": configured_pr_base,
         "aheadCount": ahead,
         "behindCount": behind,
         // `gh`-backed resolution stays upstream until ported.
@@ -2273,6 +2402,47 @@ mod commit_history_tests {
         let (additions, deletions, file_count) =
             summarize_numstat_outputs_z(&[raw.clone(), duplicate]);
         assert_eq!((additions, deletions, file_count), (8, 4, 3));
+    }
+
+    #[test]
+    fn porcelain_v2_status_parser_matches_upstream_records() {
+        let output = concat!(
+            "# branch.oid 966113ea823ee1bbf0b95f9a83e75d20b293ff5c\0",
+            "# branch.head feature\0",
+            "# branch.upstream origin/feature\0",
+            "# branch.ab +3 -2\0",
+            "1 .M N... 100644 100644 100644 78981922613b2afb6025042ff6bd878ac1994e85 78981922613b2afb6025042ff6bd878ac1994e85 modified file.txt\0",
+            "2 R. N... 100644 100644 100644 78981922613b2afb6025042ff6bd878ac1994e85 78981922613b2afb6025042ff6bd878ac1994e85 R100 renamed file.txt\0",
+            "old file.txt\0",
+            "? untracked-dir/\0",
+        );
+        let parsed = parse_git_status_porcelain(output);
+        assert_eq!(parsed.branch.as_deref(), Some("feature"));
+        assert_eq!(parsed.upstream_ref.as_deref(), Some("origin/feature"));
+        assert_eq!(parsed.ahead_count, 3);
+        assert_eq!(parsed.behind_count, 2);
+        assert!(parsed.has_working_tree_changes);
+        assert!(!parsed.has_tracked_deletion);
+        assert!(parsed.has_untracked_directory);
+        assert!(parsed
+            .changed_files_without_numstat
+            .contains("modified file.txt"));
+        assert!(parsed
+            .changed_files_without_numstat
+            .contains("renamed file.txt"));
+        assert!(!parsed
+            .changed_files_without_numstat
+            .contains("old file.txt"));
+        assert!(parsed
+            .untracked_files_without_numstat
+            .contains("untracked-dir/"));
+
+        let deleted = parse_git_status_porcelain("1 D. N... 100644 000000 000000 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 deleted.txt\0");
+        assert!(deleted.has_tracked_deletion);
+        assert_eq!(parse_branch_ab("+5 -7"), Some((5, 7)));
+        assert_eq!(count_text_file_lines(b"one\ntwo\n"), 2);
+        assert_eq!(count_text_file_lines(b"one\ntwo"), 2);
+        assert_eq!(count_text_file_lines(b"one\0two\n"), 0);
     }
 
     #[test]

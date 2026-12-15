@@ -3217,7 +3217,7 @@ pub(crate) fn resolve_base_branch_for_no_upstream(cwd: &str, branch: &str) -> Op
     None
 }
 
-fn compute_ahead_count_against_base(cwd: &str, branch: &str) -> i64 {
+pub(crate) fn compute_ahead_count_against_base(cwd: &str, branch: &str) -> i64 {
     let Some(base_branch) = resolve_base_branch_for_no_upstream(cwd, branch) else {
         return 0;
     };
