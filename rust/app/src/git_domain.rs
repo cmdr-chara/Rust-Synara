@@ -1225,7 +1225,84 @@ fn unix_to_iso(secs: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.000Z")
+}
+
+fn parse_git_blame_porcelain(output: &str) -> Option<Value> {
+    let parse_header = |line: &str| -> Option<String> {
+        static BLAME_HEADER_PATTERN: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"^([0-9a-f]{40,64}) \d+ \d+(?: \d+)?$").unwrap()
+            });
+        BLAME_HEADER_PATTERN
+            .captures(line)
+            .and_then(|captures| captures.get(1))
+            .map(|capture| capture.as_str().to_string())
+    };
+    let strip_angle_brackets = |value: &str| -> String {
+        let trimmed = value.trim();
+        if trimmed.starts_with('<') && trimmed.ends_with('>') {
+            trimmed[1..trimmed.len().saturating_sub(1)].trim().to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let format_time = |value: &str| -> String {
+        let Ok(seconds) = value.trim().parse::<i64>() else {
+            return String::new();
+        };
+        if seconds.saturating_abs() > 8_640_000_000_000 {
+            return String::new();
+        }
+        unix_to_iso(seconds)
+    };
+
+    let mut sha: Option<String> = None;
+    let mut author = String::new();
+    let mut author_email = String::new();
+    let mut author_time = String::new();
+    let mut summary = String::new();
+    for line in output.split('\n') {
+        if line.starts_with('\t') {
+            break;
+        }
+        if sha.is_none() {
+            sha = parse_header(line);
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("author-mail ") {
+            author_email = strip_angle_brackets(value);
+        } else if let Some(value) = line.strip_prefix("author-time ") {
+            author_time = format_time(value);
+        } else if let Some(value) = line.strip_prefix("author ") {
+            author = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("summary ") {
+            summary = value.trim().to_string();
+        }
+    }
+    let sha = sha?;
+    let uncommitted = sha.bytes().all(|byte| byte == b'0');
+    Some(json!({
+        "sha": sha,
+        "shortSha": if uncommitted { String::new() } else { sha.chars().take(7).collect() },
+        "author": author,
+        "authorEmail": author_email,
+        "authorTime": author_time,
+        "summary": if uncommitted { String::new() } else { summary },
+        "uncommitted": uncommitted,
+    }))
+}
+
+fn uncommitted_blame_result() -> Value {
+    json!({
+        "sha": "0".repeat(40),
+        "shortSha": "",
+        "author": "",
+        "authorEmail": "",
+        "authorTime": "",
+        "summary": "",
+        "uncommitted": true,
+    })
 }
 
 fn blame_line(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
@@ -1236,56 +1313,40 @@ fn blame_line(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
         .and_then(Value::as_u64)
         .filter(|l| *l >= 1)
         .ok_or_else(|| err("`line` must be a positive integer"))?;
-    let rev = if payload.get("base").and_then(Value::as_str) == Some("branch") {
-        Some(branch_base(cwd))
+    let requested_rev = payload
+        .get("rev")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let resolved_rev = if payload.get("base").and_then(Value::as_str) == Some("branch") {
+        Some(resolve_branch_merge_base(cwd)?)
+    } else if requested_rev.is_empty() {
+        None
     } else {
-        payload.get("rev").and_then(Value::as_str).map(String::from)
+        Some(resolve_commit_object_id(cwd, requested_rev)?)
     };
-    if let Some(r) = &rev {
-        if !rev_ok(r) {
-            return Err(err("invalid `rev`"));
-        }
-    }
     let range = format!("{line},{line}");
-    let mut args: Vec<&str> = vec!["blame", "-L", &range, "--porcelain"];
-    if let Some(r) = &rev {
-        args.push(r);
+    let mut args: Vec<&str> = vec!["blame", "--porcelain", "-L", &range];
+    if let Some(rev) = &resolved_rev {
+        args.push(rev);
     }
     args.push("--");
     args.push(&file);
-    let out = stdout(cwd, &args, "git blame failed")?;
-    let mut sha = String::new();
-    let mut author = String::new();
-    let mut email = String::new();
-    let mut time = String::new();
-    let mut summary = String::new();
-    for l in out.lines() {
-        if sha.is_empty() {
-            sha = l.split_whitespace().next().unwrap_or("").to_string();
-            continue;
+    let output = run(cwd, &args)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let lower = stderr.to_lowercase();
+        if resolved_rev.is_none() && (lower.contains("no such path") || lower.contains("no such ref")) {
+            return Ok(uncommitted_blame_result());
         }
-        if let Some(v) = l.strip_prefix("author ") {
-            author = v.to_string();
-        } else if let Some(v) = l.strip_prefix("author-mail ") {
-            email = v.trim_start_matches('<').trim_end_matches('>').to_string();
-        } else if let Some(v) = l.strip_prefix("author-time ") {
-            if let Ok(secs) = v.parse::<i64>() {
-                time = unix_to_iso(secs);
-            }
-        } else if let Some(v) = l.strip_prefix("summary ") {
-            summary = v.to_string();
-        }
+        return Err(err(if stderr.is_empty() {
+            "git blame failed".to_string()
+        } else {
+            stderr
+        }));
     }
-    let uncommitted = sha.chars().all(|c| c == '0') && !sha.is_empty();
-    Ok(json!({
-        "sha": sha,
-        "shortSha": sha.chars().take(7).collect::<String>(),
-        "author": author,
-        "authorEmail": email,
-        "authorTime": time,
-        "summary": summary,
-        "uncommitted": uncommitted,
-    }))
+    parse_git_blame_porcelain(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| err("git blame returned no attribution for this line."))
 }
 
 fn read_file_at_rev(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
@@ -2212,6 +2273,39 @@ mod commit_history_tests {
         let (additions, deletions, file_count) =
             summarize_numstat_outputs_z(&[raw.clone(), duplicate]);
         assert_eq!((additions, deletions, file_count), (8, 4, 3));
+    }
+
+    #[test]
+    fn blame_porcelain_parser_matches_upstream_contract() {
+        let sha = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
+        let output = format!(
+            "{sha} 12 12 1\nauthor Ada Lovelace\nauthor-mail <ada@example.com>\nauthor-time 1700000000\nsummary Teach the engine to count\nfilename src/engine.rs\n\tauthor Fake Author\n"
+        );
+        let parsed = parse_git_blame_porcelain(&output).expect("committed blame");
+        assert_eq!(parsed["sha"], sha);
+        assert_eq!(parsed["shortSha"], "1a2b3c4");
+        assert_eq!(parsed["author"], "Ada Lovelace");
+        assert_eq!(parsed["authorEmail"], "ada@example.com");
+        assert_eq!(parsed["authorTime"], "2023-11-14T22:13:20.000Z");
+        assert_eq!(parsed["summary"], "Teach the engine to count");
+        assert_eq!(parsed["uncommitted"], false);
+
+        let zero = "0".repeat(40);
+        let output = format!(
+            "{zero} 4 4 1\nauthor Not Committed Yet\nauthor-mail <not.committed.yet>\nauthor-time 1700000100\nsummary Version of file from file\n\tpending\n"
+        );
+        let parsed = parse_git_blame_porcelain(&output).expect("uncommitted blame");
+        assert_eq!(parsed["shortSha"], "");
+        assert_eq!(parsed["summary"], "");
+        assert_eq!(parsed["author"], "Not Committed Yet");
+        assert_eq!(parsed["uncommitted"], true);
+
+        let sha256 = "a".repeat(64);
+        let output = format!("{sha256} 2 2 1\nauthor Ada\nauthor-time not-a-number\n\tvalue\n");
+        let parsed = parse_git_blame_porcelain(&output).expect("sha256 blame");
+        assert_eq!(parsed["sha"], sha256);
+        assert_eq!(parsed["authorTime"], "");
+        assert!(parse_git_blame_porcelain("fatal: no such path\n").is_none());
     }
 
     #[test]
