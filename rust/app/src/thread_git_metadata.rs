@@ -144,7 +144,10 @@ fn lookup_pr_for_branch(cwd: &Path, branch: &str) -> Result<Value, ()> {
         "--limit".to_string(),
         "1".to_string(),
     ];
-    let out = crate::github_inbox::gh_run(&args, &cwd.to_string_lossy()).map_err(|_| ())?;
+    let out = crate::github_inbox::with_github_read(|| {
+        crate::github_inbox::gh_run(&args, &cwd.to_string_lossy())
+    })
+    .map_err(|_| ())?;
     if out.code != 0 {
         return Err(());
     }

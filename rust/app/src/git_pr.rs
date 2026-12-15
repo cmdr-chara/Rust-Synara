@@ -290,7 +290,14 @@ fn gh_pr_view(cwd: &str, reference: &str, fields: &str) -> Result<Value, WsErr> 
 
 fn resolve_pull_request(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     let reference = normalize_pr_reference(str_arg(payload, "reference")?);
-    let raw = gh_pr_view(cwd, &reference, PR_SUMMARY_FIELDS)?;
+    let args: Vec<String> = vec![
+        "pr".into(),
+        "view".into(),
+        reference,
+        "--json".into(),
+        PR_SUMMARY_FIELDS.into(),
+    ];
+    let raw = crate::github_inbox::with_github_read(|| gh_json(&args, cwd)).map_err(gh_err)?;
     let (pr, _info) = normalize_pr_summary(&raw);
     Ok(json!({ "pullRequest": pr }))
 }
@@ -414,6 +421,13 @@ fn review_comments(
 }
 
 fn pull_request_snapshot(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
+    crate::github_inbox::with_github_read(|| {
+        pull_request_snapshot_inner(cwd, payload).map_err(|error| error.0)
+    })
+    .map_err(err)
+}
+
+fn pull_request_snapshot_inner(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     let reference = normalize_pr_reference(str_arg(payload, "reference")?);
     let raw = gh_pr_view(cwd, &reference, PR_SNAPSHOT_FIELDS)?;
     let (pr, _info) = normalize_pr_summary(&raw);

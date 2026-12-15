@@ -249,10 +249,15 @@ pub(crate) fn is_github_rate_limit_message(message: &str) -> bool {
         || (lower.contains("http 403") && lower.contains("rate limit"))
 }
 
-fn note_github_read_failure(error: &str) {
-    let detail = error
+pub(crate) fn github_cli_error_detail(error: &str) -> &str {
+    error
         .strip_prefix("GitHub CLI failed in execute: ")
-        .unwrap_or(error);
+        .or_else(|| error.strip_prefix("GitHub CLI failed in withRead: "))
+        .unwrap_or(error)
+}
+
+fn note_github_read_failure(error: &str) {
+    let detail = github_cli_error_detail(error);
     if detail != GITHUB_RATE_LIMIT_MESSAGE && !is_github_rate_limit_message(detail) {
         return;
     }
@@ -286,7 +291,9 @@ pub(crate) fn with_github_read<T>(
         .map_err(|_| "GitHub read gate lock failed".to_string())?;
     loop {
         if github_read_paused(&state) {
-            return Err(GITHUB_RATE_LIMIT_MESSAGE.to_string());
+            return Err(format!(
+                "GitHub CLI failed in withRead: {GITHUB_RATE_LIMIT_MESSAGE}"
+            ));
         }
         if state.in_use < GITHUB_READ_SLOTS {
             state.in_use += 1;
@@ -991,15 +998,17 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             }
             continue;
         }
-        let resp = graphql(&inbox_query(sort), &inbox_vars(repo, state), cwd);
-        let inv_resp = graphql(
-            &involvement_query(),
-            &[
-                "-f".into(),
-                format!("mineQuery=repo:{repo} is:{state} involves:@me sort:{sort}-desc"),
-            ],
-            cwd,
-        );
+        let resp = with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repo, state), cwd));
+        let inv_resp = with_github_read(|| {
+            graphql(
+                &involvement_query(),
+                &[
+                    "-f".into(),
+                    format!("mineQuery=repo:{repo} is:{state} involves:@me sort:{sort}-desc"),
+                ],
+                cwd,
+            )
+        });
         let resp = match (resp, inv_resp) {
             (Ok(mut r), Ok(i)) => {
                 if let Some(d) = r.get_mut("data").and_then(Value::as_object_mut) {
@@ -1204,18 +1213,20 @@ fn issue_detail(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     let (owner, name) = repo.split_once('/').unwrap_or(("", ""));
-    let response = graphql(
-        issue_detail_query(),
-        &[
-            "-F".into(),
-            format!("owner={owner}"),
-            "-F".into(),
-            format!("name={name}"),
-            "-F".into(),
-            format!("number={number}"),
-        ],
-        &project.workspace_root,
-    )
+    let response = with_github_read(|| {
+        graphql(
+            issue_detail_query(),
+            &[
+                "-F".into(),
+                format!("owner={owner}"),
+                "-F".into(),
+                format!("name={name}"),
+                "-F".into(),
+                format!("number={number}"),
+            ],
+            &project.workspace_root,
+        )
+    })
     .map_err(detail_error)?;
     let issue = response
         .pointer("/data/repository/issue")

@@ -428,10 +428,7 @@ fn gh_failed(out: &GhOutput, fallback: &str) -> WsErr {
 }
 
 fn gh_spawn(e: String) -> WsErr {
-    let detail = e
-        .strip_prefix("GitHub CLI failed in execute: ")
-        .unwrap_or(&e)
-        .to_string();
+    let detail = crate::github_inbox::github_cli_error_detail(&e).to_string();
     if detail == "GitHub CLI (`gh`) is required but not available on PATH." {
         return unavailable("gh-not-installed", detail);
     }
@@ -450,8 +447,20 @@ fn gh(args: &[String], cwd: &str) -> Result<GhOutput, WsErr> {
     gh_run(args, cwd).map_err(gh_spawn)
 }
 
+/// Read-only gh calls share the server-wide admission queue and rate-limit
+/// pause. Mutations deliberately keep using `gh` so user actions bypass it.
+fn gh_read(args: &[String], cwd: &str) -> Result<GhOutput, WsErr> {
+    crate::github_inbox::with_github_read(|| gh_run(args, cwd)).map_err(gh_spawn)
+}
+
 fn gh_json_v(args: &[String], cwd: &str, fallback: &str) -> Result<Value, WsErr> {
     let out = gh(args, cwd)?;
+    serde_json::from_str(&out.stdout)
+        .map_err(|e| err(format!("{fallback}: gh returned invalid JSON ({e})")))
+}
+
+fn gh_read_json_v(args: &[String], cwd: &str, fallback: &str) -> Result<Value, WsErr> {
+    let out = gh_read(args, cwd)?;
     serde_json::from_str(&out.stdout)
         .map_err(|e| err(format!("{fallback}: gh returned invalid JSON ({e})")))
 }
@@ -466,7 +475,7 @@ fn graphql(query: &str, vars: &[String], cwd: &str, fallback: &str) -> Result<Va
         format!("query={query}"),
     ];
     args.extend(vars.iter().cloned());
-    gh_json_v(&args, cwd, fallback)
+    gh_read_json_v(&args, cwd, fallback)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -807,7 +816,7 @@ fn read_stack(
 }
 
 fn read_merge_caps(repo: &str, cwd: &str) -> Result<Value, WsErr> {
-    let v = gh_json_v(
+    let v = gh_read_json_v(
         &[
             "repo".into(),
             "view".into(),
@@ -844,7 +853,7 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
     let repo = validate_project_repository(&project, &repo_raw)?;
     let cwd = project.workspace_root.clone();
     let pr_view = |fields: &str| {
-        gh_json_v(
+        gh_read_json_v(
             &[
                 "pr".into(),
                 "view".into(),
@@ -988,7 +997,7 @@ fn local_diff(cwd: &str, base_sha: &str, head_sha: &str) -> Result<String, WsErr
 }
 
 fn local_pr_diff(repo: &str, number: i64, cwd: &str) -> Result<String, WsErr> {
-    let refs = gh(
+    let refs = gh_read(
         &[
             "api".into(),
             "--hostname".into(),
@@ -1071,7 +1080,10 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
         "--color".into(),
         "never".into(),
     ];
-    let out = crate::github_inbox::gh_run_allow_nonzero(&args, &cwd).map_err(gh_spawn)?;
+    let out = crate::github_inbox::with_github_read(|| {
+        crate::github_inbox::gh_run_allow_nonzero(&args, &cwd)
+    })
+    .map_err(gh_spawn)?;
     let patch = if out.code == 0 {
         out.stdout
     } else {
@@ -1536,7 +1548,7 @@ fn set_auto_fix(payload: &Value) -> Result<Value, WsErr> {
         thread.3.as_deref(),
     )
     .ok_or_else(|| err("This thread has no workspace to fix the pull request in."))?;
-    let summary = gh_json_v(
+    let summary = gh_read_json_v(
         &[
             "pr".into(),
             "view".into(),
@@ -1686,7 +1698,7 @@ fn auto_fix_poll_row(row: &AutoFixRow) -> Result<(), WsErr> {
     // PR observation through gh.
     let cwd = auto_fix_cwd(&conn, &row.thread_id);
     let observation = cwd.as_deref().and_then(|dir| {
-        gh_json_v(
+        gh_read_json_v(
             &[
                 "pr".into(),
                 "view".into(),
@@ -2226,7 +2238,7 @@ fn run_review(cwd: String, sel: String, number: i64, key: String) {
         "--color".into(),
         "never".into(),
     ];
-    let patch = match gh_run(&args, &cwd) {
+    let patch = match crate::github_inbox::with_github_read(|| gh_run(&args, &cwd)) {
         Ok(out) if out.code == 0 => out.stdout,
         _ => {
             review_fail(&key, "Could not load the pull request diff for review.");

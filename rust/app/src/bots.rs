@@ -1800,10 +1800,14 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
     }
     let (cwd,number,url,project_id) = merge_pr_reference(thread_id)?;
     let fields = "number,title,url,baseRefName,headRefName,state,mergedAt,isDraft,mergeable,mergeStateStatus,additions,deletions,changedFiles,headRefOid,statusCheckRollup";
-    let detail = crate::github_inbox::gh_json(&[
-        "pr".into(),"view".into(),number.clone(),"--json".into(),fields.into()
-    ], &cwd).map_err(|e| err(format!("Could not read the pull request: {e}")))?;
-    let diff = crate::github_inbox::gh_run(&["pr".into(),"diff".into(),number.clone()], &cwd).ok();
+    let detail = crate::github_inbox::with_github_read(|| {
+        crate::github_inbox::gh_json(&[
+            "pr".into(),"view".into(),number.clone(),"--json".into(),fields.into()
+        ], &cwd)
+    }).map_err(|e| err(format!("Could not read the pull request: {e}")))?;
+    let diff = crate::github_inbox::with_github_read(|| {
+        crate::github_inbox::gh_run(&["pr".into(),"diff".into(),number.clone()], &cwd)
+    }).ok();
     let patch_complete = diff.as_ref().is_some_and(|out| out.code == 0);
     let patch = diff.as_ref().filter(|out| out.code == 0).map(|out| out.stdout.clone()).unwrap_or_default();
     let checks: Vec<Value> = detail.get("statusCheckRollup").and_then(Value::as_array).map(|arr| arr.iter().filter_map(normalize_merge_check).collect()).unwrap_or_default();
