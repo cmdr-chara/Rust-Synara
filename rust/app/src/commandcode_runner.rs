@@ -83,16 +83,22 @@ fn configured_binary() -> String {
             }
         }
     }
-    let settings = crate::server_settings::current();
-    if let Some(path) = settings
-        .pointer("/providers/commandcode/binaryPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    {
-        return path.to_string();
-    }
     if cfg!(windows) { "cmdc" } else { "cmd" }.to_string()
+}
+
+fn commandcode_binary_for_instance(instance_id: Option<&str>) -> String {
+    crate::acp_runner::provider_instance_binary_path("commandcode", instance_id)
+        .unwrap_or_else(configured_binary)
+}
+
+fn commandcode_process_command(
+    binary: &str,
+    instance_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Command {
+    let environment =
+        crate::provider_instances::instance_child_environment("commandcode", instance_id);
+    crate::acp_runner::provider_process_command_in_environment(binary, &environment, cwd)
 }
 
 fn reasoning_efforts(values: &[String]) -> Vec<Value> {
@@ -254,12 +260,12 @@ fn parse_model_list_with_efforts(
 }
 
 pub fn discover_models(cwd: &str, instance_id: Option<&str>) -> Result<Vec<Value>, WsErr> {
-    let mut command = crate::acp_runner::provider_process_command(&configured_binary());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment_for(
-        &mut command,
-        "commandcode",
+    let binary = commandcode_binary_for_instance(instance_id);
+    let working_cwd = if cwd.is_empty() { "/" } else { cwd };
+    let mut command = commandcode_process_command(
+        &binary,
         instance_id,
+        Some(std::path::Path::new(working_cwd)),
     );
     let output = command
         .arg("--list-models")
@@ -276,7 +282,7 @@ pub fn discover_models(cwd: &str, instance_id: Option<&str>) -> Result<Vec<Value
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let embedded = embedded_efforts(&configured_binary());
+    let embedded = embedded_efforts(&binary);
     let models = parse_model_list_with_efforts(&String::from_utf8_lossy(&output.stdout), &embedded);
     if models.is_empty() {
         return Err(err("Command Code model discovery returned no models"));
@@ -503,7 +509,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let binary = configured_binary();
+    let instance_id = model_selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let binary = commandcode_binary_for_instance(instance_id.as_deref());
     let embedded_effort_catalog = embedded_efforts(&binary);
     let requested_effort = model_selection
         .pointer("/options/reasoningEffort")
@@ -513,10 +523,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         selected_model.as_deref(),
         requested_effort,
     );
-    let instance_id = model_selection
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let cancelled = Arc::new(AtomicBool::new(false));
 
     let mut final_usage: Option<Value> = None;
@@ -623,12 +629,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             original: mcp_original,
         };
 
-        let mut command = crate::acp_runner::provider_process_command(&binary);
-        crate::provider_env::sanitize_provider_child(&mut command);
-        crate::provider_instances::apply_instance_environment_for(
-            &mut command,
-            "commandcode",
+        let mut command = commandcode_process_command(
+            &binary,
             instance_id.as_deref(),
+            Some(std::path::Path::new(&cwd)),
         );
             let mut child = command
             .args(&args)

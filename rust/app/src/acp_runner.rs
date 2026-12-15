@@ -1825,6 +1825,7 @@ fn default_binary_for_instance_driver(driver: &str) -> Option<&'static str> {
         "opencode" => Some("opencode"),
         "pi" => Some("pi"),
         "codex" => Some("codex"),
+        "commandcode" => Some(if cfg!(windows) { "cmdc" } else { "cmd" }),
         "antigravity" => Some("agy"),
         _ => None,
     }
