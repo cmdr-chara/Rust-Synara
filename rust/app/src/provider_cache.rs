@@ -517,17 +517,6 @@ pub(crate) fn provider_statuses() -> Vec<Value> {
     ))
 }
 
-fn opencode_binary() -> String {
-    for key in ["SYNARA_OPENCODE_CLI", "OPENCODE_BINARY_PATH"] {
-        if let Ok(path) = std::env::var(key) {
-            if !path.trim().is_empty() {
-                return path;
-            }
-        }
-    }
-    "opencode".to_string()
-}
-
 fn fallback_model_name(slug: &str) -> String {
     slug.rsplit('/').next().unwrap_or(slug).to_string()
 }
@@ -616,9 +605,15 @@ fn parse_opencode_models_output(output: &str) -> Vec<Value> {
     models
 }
 
-fn discover_opencode_models() -> Result<Vec<Value>, WsErr> {
-    let binary = opencode_binary();
-    let mut output = crate::acp_runner::provider_process_command(&binary)
+fn discover_opencode_models(instance_id: Option<&str>) -> Result<Vec<Value>, WsErr> {
+    let binary = crate::opencode_runner::opencode_binary_for_instance(instance_id);
+    let mut command = crate::acp_runner::provider_process_command(&binary);
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "opencode",
+        instance_id,
+    )?;
+    let mut output = command
         .args(["models", "--verbose"])
         .output()
         .map_err(|e| err(format!("failed to execute opencode models: {e}")))?;
@@ -630,7 +625,13 @@ fn discover_opencode_models() -> Result<Vec<Value>, WsErr> {
         )
         .to_lowercase();
         if combined.contains("unknown") && combined.contains("verbose") {
-            output = crate::acp_runner::provider_process_command(&binary)
+            let mut fallback_command = crate::acp_runner::provider_process_command(&binary);
+            crate::acp_runner::apply_provider_instance_process_environment(
+                &mut fallback_command,
+                "opencode",
+                instance_id,
+            )?;
+            output = fallback_command
                 .args(["models"])
                 .output()
                 .map_err(|e| err(format!("failed to execute opencode models: {e}")))?;
@@ -1150,7 +1151,9 @@ pub(crate) fn canonical_devin_pairing_model(model: &str, selection: &Value) -> O
     if !model.contains("-sidekick-") && !explicit.contains("-sidekick-") {
         return None;
     }
-    let models = devin_discovery_result();
+    let models = devin_discovery_result_for_instance(
+        selection.get("instanceId").and_then(Value::as_str),
+    );
     let families = models.get("models").and_then(Value::as_array)?;
     for family in families {
         let variants = family.get("modelVariants").and_then(Value::as_array)?;
@@ -1382,13 +1385,24 @@ fn devin_static_models() -> Vec<Value> {
     ]
 }
 
-pub(crate) fn devin_discovery_result() -> Value {
+pub(crate) fn devin_discovery_result_for_instance(instance_id: Option<&str>) -> Value {
     let fallback =
         json!({"models": devin_static_models(), "source": "devin.static", "cached": false});
-    let Some(binary) = crate::acp_runner::resolve_provider_cli("devin") else {
+    let Some(binary) = crate::acp_runner::resolve_provider_cli_for_instance("devin", instance_id)
+    else {
         return fallback;
     };
-    let output = match crate::acp_runner::provider_process_command(&binary)
+    let mut command = crate::acp_runner::provider_process_command(&binary);
+    if let Err(error) = crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "devin",
+        instance_id,
+    ) {
+        let mut result = fallback;
+        result["error"] = json!(error.0);
+        return result;
+    }
+    let output = match command
         .args(["models", "list", "--format", "json"])
         .output()
     {
@@ -1556,13 +1570,20 @@ fn parse_cursor_models_output(output: &str) -> Vec<Value> {
     models
 }
 
-fn cursor_discovery_result() -> Result<Value, WsErr> {
-    let binary = crate::acp_runner::resolve_provider_cli("cursor")
+fn cursor_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
+    let binary = crate::acp_runner::resolve_provider_cli_for_instance("cursor", instance_id)
         .ok_or_else(|| err("Cursor does not support CLI discovery"))?;
-    let output = crate::acp_runner::provider_process_command(&binary)
+    let mut command =
+        crate::acp_runner::provider_process_command_for_provider("cursor", &binary);
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "cursor",
+        instance_id,
+    )?;
+    command.env("NO_BROWSER", "true");
+    command.env("BROWSER", "www-browser");
+    let output = command
         .arg("models")
-        .env("NO_BROWSER", "true")
-        .env("BROWSER", "www-browser")
         .output()
         .map_err(|e| err(format!("failed to execute cursor-agent models: {e}")))?;
     if !output.status.success() {
@@ -1697,13 +1718,19 @@ fn parse_antigravity_models_output(output: &str) -> Vec<Value> {
     models
 }
 
-fn antigravity_discovery_result() -> Result<Value, WsErr> {
-    let binary = crate::acp_runner::resolve_provider_cli("antigravity")
+fn antigravity_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
+    let binary = crate::acp_runner::resolve_provider_cli_for_instance("antigravity", instance_id)
         .ok_or_else(|| err("Antigravity does not support CLI discovery"))?;
-    let output = crate::acp_runner::provider_process_command(&binary)
+    let mut command = crate::acp_runner::provider_process_command(&binary);
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "antigravity",
+        instance_id,
+    )?;
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    command.env("NO_BROWSER", "true");
+    let output = command
         .arg("models")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .env("NO_BROWSER", "true")
         .output()
         .map_err(|e| err(format!("failed to execute agy models: {e}")))?;
     if !output.status.success() {
@@ -1872,10 +1899,16 @@ fn parse_grok_models_output(output: &str) -> Vec<(String, bool)> {
     models
 }
 
-fn grok_discovery_result() -> Result<Value, WsErr> {
-    let binary = crate::acp_runner::resolve_provider_cli("grok")
+fn grok_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
+    let binary = crate::acp_runner::resolve_provider_cli_for_instance("grok", instance_id)
         .ok_or_else(|| err("Grok does not support CLI discovery"))?;
-    let output = crate::acp_runner::provider_process_command(&binary)
+    let mut command = crate::acp_runner::provider_process_command(&binary);
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "grok",
+        instance_id,
+    )?;
+    let output = command
         .arg("models")
         .output()
         .map_err(|e| err(format!("failed to execute grok models: {e}")))?;
@@ -1910,10 +1943,16 @@ fn grok_discovery_result() -> Result<Value, WsErr> {
     Ok(json!({"models": models, "source": "grok-cli", "cached": false, "degraded": false}))
 }
 
-fn omp_discovery_result() -> Result<Value, WsErr> {
-    let binary = crate::acp_runner::resolve_provider_cli("omp")
+fn omp_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
+    let binary = crate::acp_runner::resolve_provider_cli_for_instance("omp", instance_id)
         .ok_or_else(|| err("OMP does not support CLI discovery"))?;
-    let output = crate::acp_runner::provider_process_command(&binary)
+    let mut command = crate::acp_runner::provider_process_command(&binary);
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "omp",
+        instance_id,
+    )?;
+    let output = command
         .args(["models", "--json"])
         .output()
         .map_err(|e| err(format!("failed to execute omp models --json: {e}")))?;
@@ -1999,7 +2038,7 @@ fn merge_opencode_models(server_models: Vec<Value>, cli_models: Vec<Value>) -> V
 fn opencode_discovery_result(payload: &Value) -> Result<Value, WsErr> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let instance_id = payload.get("instanceId").and_then(Value::as_str);
-    let cli_result = discover_opencode_models();
+    let cli_result = discover_opencode_models(instance_id);
     let server_result =
         crate::opencode_runner::discover_server_models_for_instance(cwd, instance_id);
     match (server_result, cli_result) {
@@ -2502,14 +2541,20 @@ fn dynamic_discovery_result_uncached(
         "pi" => Some(pi_discovery_result(payload)),
         "commandcode" => Some(commandcode_discovery_result(payload)),
         "codex" => Some(codex_discovery_result(payload)),
-        "devin" => Some(Ok(devin_discovery_result())),
+        "devin" => Some(Ok(devin_discovery_result_for_instance(
+            payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
+        ))),
         "devinCloud" => Some(Ok(json!({
             "models": [{"slug":"account-default","name":"Account default"}],
             "source": "devin-cloud.static",
             "cached": false
         }))),
-        "omp" => Some(omp_discovery_result()),
-        "grok" => Some(grok_discovery_result()),
+        "omp" => Some(omp_discovery_result(
+            payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
+        )),
+        "grok" => Some(grok_discovery_result(
+            payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
+        )),
         "antigravity" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
             let instance_id = payload
@@ -2518,7 +2563,7 @@ fn dynamic_discovery_result_uncached(
                 .filter(|value| !value.is_empty());
             Some(match crate::acp_runner::discover_antigravity_models(cwd, instance_id) {
                 Ok(result) => Ok(result),
-                Err(_) => antigravity_discovery_result(),
+                Err(_) => antigravity_discovery_result(instance_id),
             })
         }
         "copilot" => {
@@ -2543,7 +2588,7 @@ fn dynamic_discovery_result_uncached(
                 .filter(|value| !value.is_empty());
             Some(match crate::acp_runner::discover_cursor_models(cwd, instance_id) {
                 Ok(result) => Ok(result),
-                Err(_) => cursor_discovery_result(),
+                Err(_) => cursor_discovery_result(instance_id),
             })
         }
         "droid" => {

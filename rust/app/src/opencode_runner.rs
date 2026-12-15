@@ -183,6 +183,20 @@ fn opencode_binary() -> String {
     "opencode".to_string()
 }
 
+pub(crate) fn opencode_binary_for_instance(instance_id: Option<&str>) -> String {
+    crate::acp_runner::provider_instance_binary_path("opencode", instance_id)
+        .unwrap_or_else(opencode_binary)
+}
+
+fn opencode_launch_key(cwd: &str, instance_id: Option<&str>) -> String {
+    format!(
+        "{}|{}|{}",
+        cwd,
+        instance_id.unwrap_or(""),
+        opencode_binary_for_instance(instance_id)
+    )
+}
+
 pub fn supports_provider(provider: &str) -> bool {
     provider == "opencode"
 }
@@ -1628,7 +1642,8 @@ pub fn read_external_history(
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
+    let mut command =
+        crate::acp_runner::provider_process_command(&opencode_binary_for_instance(instance_id));
     crate::acp_runner::apply_provider_instance_process_environment(
         &mut command,
         "opencode",
@@ -1752,7 +1767,8 @@ fn spawn_opencode_discovery_server(
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
+    let mut command =
+        crate::acp_runner::provider_process_command(&opencode_binary_for_instance(instance_id));
     crate::acp_runner::apply_provider_instance_process_environment(
         &mut command,
         "opencode",
@@ -1939,11 +1955,14 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
+    let opencode_instance_id = model_selection.get("instanceId").and_then(Value::as_str);
+    let mut command = crate::acp_runner::provider_process_command(
+        &opencode_binary_for_instance(opencode_instance_id),
+    );
     crate::acp_runner::apply_provider_instance_process_environment(
         &mut command,
         "opencode",
-        model_selection.get("instanceId").and_then(Value::as_str),
+        opencode_instance_id,
     )?;
     command
         .args([
@@ -2108,7 +2127,10 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                         port,
                         password,
                         session_id,
-                        launch_key: cwd,
+                        launch_key: opencode_launch_key(
+                            &cwd,
+                            model_selection.get("instanceId").and_then(Value::as_str),
+                        ),
                     },
                 );
                 true
@@ -2229,13 +2251,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let launch_key = format!(
-        "{}|{}",
-        cwd,
-        model_selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+    let launch_key = opencode_launch_key(
+        &cwd,
+        model_selection.get("instanceId").and_then(Value::as_str),
     );
     let cancelled = Arc::new(AtomicBool::new(false));
     let (child_shared, port, password, reused_session_id) =
@@ -2253,11 +2271,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 .map(|a| a.port())
                 .unwrap_or(4096);
             let password = random_token();
-            let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
+            let opencode_instance_id =
+                model_selection.get("instanceId").and_then(Value::as_str);
+            let mut command = crate::acp_runner::provider_process_command(
+                &opencode_binary_for_instance(opencode_instance_id),
+            );
             if let Err(error) = crate::acp_runner::apply_provider_instance_process_environment(
                 &mut command,
                 "opencode",
-                model_selection.get("instanceId").and_then(Value::as_str),
+                opencode_instance_id,
             ) {
                 let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
                 let _ = set_session(&conn, thread_id, "error", Some(""), Some(&error.0), None);

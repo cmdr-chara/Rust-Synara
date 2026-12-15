@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -110,6 +110,26 @@ fn pi_binary() -> String {
     "pi".to_string()
 }
 
+fn pi_binary_for_instance(instance_id: Option<&str>) -> String {
+    crate::acp_runner::provider_instance_binary_path("pi", instance_id).unwrap_or_else(pi_binary)
+}
+
+fn pi_launch_key(
+    cwd: &str,
+    runtime_mode: &str,
+    model: Option<&str>,
+    instance_id: Option<&str>,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        cwd,
+        runtime_mode,
+        model.unwrap_or(""),
+        instance_id.unwrap_or(""),
+        pi_binary_for_instance(instance_id)
+    )
+}
+
 fn write_line(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), WsErr> {
     let mut stdin = stdin.lock().map_err(|_| err("pi stdin lock"))?;
     stdin
@@ -195,7 +215,7 @@ fn spawn_pi(
         args.push("--model".to_string());
         args.push(model.to_string());
     }
-    let mut __cmd = Command::new(pi_binary());
+    let mut __cmd = crate::acp_runner::provider_process_command(&pi_binary_for_instance(instance_id));
     crate::acp_runner::apply_provider_instance_process_environment(
         &mut __cmd,
         "pi",
@@ -217,7 +237,7 @@ fn spawn_pi(
 /// Run one discovery command against a temporary Pi RPC process. The process
 /// uses `--no-session`, so discovery cannot mutate the user's session store.
 fn rpc_query(cwd: &str, command: &str, instance_id: Option<&str>) -> Result<Value, WsErr> {
-    let mut cmd = Command::new(pi_binary());
+    let mut cmd = crate::acp_runner::provider_process_command(&pi_binary_for_instance(instance_id));
     crate::acp_runner::apply_provider_instance_process_environment(
         &mut cmd,
         "pi",
@@ -434,15 +454,11 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     } else {
         std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
     };
-    let launch_key = format!(
-        "{}|{}|{}|{}",
-        cwd,
-        runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        model_selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+    let launch_key = pi_launch_key(
+        &cwd,
+        &runtime_mode,
+        selected_model.as_deref(),
+        model_selection.get("instanceId").and_then(Value::as_str),
     );
     let (child, stdin, stdout) = spawn_pi(
         &cwd,
@@ -562,15 +578,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .map(|variant| format!("{model}:{variant}"))
             .unwrap_or(model)
     });
-    let launch_key = format!(
-        "{}|{}|{}|{}",
-        cwd,
-        turn_runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        model_selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+    let launch_key = pi_launch_key(
+        &cwd,
+        &turn_runtime_mode,
+        selected_model.as_deref(),
+        model_selection.get("instanceId").and_then(Value::as_str),
     );
     let cancelled = Arc::new(AtomicBool::new(false));
 

@@ -1403,6 +1403,54 @@ fn resolve_provider_binary(
     default_binary.to_string()
 }
 
+fn default_binary_for_instance_driver(driver: &str) -> Option<&'static str> {
+    match driver {
+        "devin" | "devinCloud" => Some("devin"),
+        "omp" => Some("omp"),
+        "cursor" => Some("cursor-agent"),
+        "grok" => Some("grok"),
+        "droid" => Some("droid"),
+        "opencode" => Some("opencode"),
+        "pi" => Some("pi"),
+        "antigravity" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// Effective binary override for one provider instance. Legacy provider-level
+/// settings are already present in the derived default instance config;
+/// non-default instances stay isolated from them upstream. Writing the stock
+/// binary name into Settings is descriptive, not a custom executable boundary.
+pub(crate) fn provider_instance_binary_path(
+    driver: &str,
+    instance_id: Option<&str>,
+) -> Option<String> {
+    let settings = crate::server_settings::current();
+    let instance =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some(driver))?;
+    instance
+        .config
+        .get("binaryPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| default_binary_for_instance_driver(driver) != Some(*value))
+        .map(str::to_string)
+}
+
+fn apply_provider_instance_binary_path(
+    launch: &mut AcpLaunchProfile,
+    driver: &str,
+    instance_id: Option<&str>,
+) {
+    if driver == "acp" {
+        return;
+    }
+    if let Some(binary) = provider_instance_binary_path(driver, instance_id) {
+        launch.binary = binary;
+    }
+}
+
 fn devin_traits_requested(model_selection: &Value) -> bool {
     model_selection
         .pointer("/options/reasoningEffort")
@@ -1426,7 +1474,9 @@ fn resolve_devin_runtime_variant(model: &str, model_selection: &Value) -> Option
     if !devin_traits_requested(model_selection) {
         return None;
     }
-    let discovery = crate::provider_cache::devin_discovery_result();
+    let discovery = crate::provider_cache::devin_discovery_result_for_instance(
+        model_selection.get("instanceId").and_then(Value::as_str),
+    );
     let normalized_model = model.to_ascii_lowercase();
     let family = discovery
         .get("models")
@@ -1640,8 +1690,9 @@ fn acp_launch_key(
         .and_then(Value::as_str)
         .unwrap_or("native")
         .to_string();
+    let binary_key = provider_instance_binary_path(provider, instance_id).unwrap_or_default();
     format!(
-        "{provider}|{launch_instance_id}|{launch_model_key}|{runtime_mode}|{auto_engine}|{cwd}"
+        "{provider}|{launch_instance_id}|{launch_model_key}|{runtime_mode}|{auto_engine}|{binary_key}|{cwd}"
     )
 }
 
@@ -1952,6 +2003,17 @@ pub fn resolve_provider_cli(provider: &str) -> Option<String> {
     acp_launch_profile_ex(provider, "full-access", None, None, &[]).map(|profile| profile.binary)
 }
 
+/// Resolve the executable for one provider instance. The resolved instance
+/// config is authoritative; otherwise this falls back to the same executable
+/// resolution as an unconfigured launch.
+pub(crate) fn resolve_provider_cli_for_instance(
+    provider: &str,
+    instance_id: Option<&str>,
+) -> Option<String> {
+    provider_instance_binary_path(provider, instance_id)
+        .or_else(|| resolve_provider_cli(provider))
+}
+
 fn flatten_acp_config_options(options: &Value) -> Vec<Value> {
     let mut flattened = Vec::new();
     let Some(entries) = options.as_array() else {
@@ -2045,6 +2107,7 @@ fn discover_acp_config_models_for_instance(
     if provider == "acp" {
         apply_generic_acp_instance_launch(&mut launch, instance_id)?;
     }
+    apply_provider_instance_binary_path(&mut launch, provider, instance_id);
     apply_devin_instance_launch(&mut launch, provider, instance_id, None)?;
     ensure_devin_cloud_cli_ready(provider, &launch)?;
     let mut launch_wrapped = {
@@ -2185,8 +2248,9 @@ fn discover_acp_config_models_for_instance(
 }
 
 fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
-    let launch = acp_launch_profile("devinCloud", "full-access", None)
+    let mut launch = acp_launch_profile("devinCloud", "full-access", None)
         .ok_or_else(|| err("Devin Cloud does not support ACP stdio"))?;
+    apply_provider_instance_binary_path(&mut launch, "devinCloud", None);
     ensure_devin_cloud_cli_ready("devinCloud", &launch)?;
     let mut command = provider_process_command(&launch.binary);
 
@@ -2561,7 +2625,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
             })
         })
         .collect();
-    let launch = acp_launch_profile_ex(
+    let mut launch = acp_launch_profile_ex(
         provider,
         &turn_runtime_mode,
         selected_model.as_deref(),
@@ -2573,6 +2637,8 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
             "Provider \"{provider}\" does not support ACP stdio"
         ))
     })?;
+    let prewarm_instance_id = model_value.get("instanceId").and_then(Value::as_str);
+    apply_provider_instance_binary_path(&mut launch, provider, prewarm_instance_id);
     let launch_key = acp_launch_key(
         provider,
         model_value.get("instanceId").and_then(Value::as_str),
@@ -3171,8 +3237,9 @@ pub(crate) fn discover_cursor_models(
     cwd: &str,
     instance_id: Option<&str>,
 ) -> Result<Value, WsErr> {
-    let launch = acp_launch_profile_ex("cursor", "full-access", None, None, &[])
+    let mut launch = acp_launch_profile_ex("cursor", "full-access", None, None, &[])
         .ok_or_else(|| err("Cursor does not support ACP discovery"))?;
+    apply_provider_instance_binary_path(&mut launch, "cursor", instance_id);
     let mut launch_wrapped = {
         let mut b = launch.binary.clone();
         let mut a = launch.args.clone();
@@ -3305,8 +3372,9 @@ pub(crate) fn discover_acp_commands(
     cwd: &str,
     instance_id: Option<&str>,
 ) -> Result<Vec<Value>, WsErr> {
-    let launch = acp_launch_profile_ex(provider, "full-access", None, None, &[])
+    let mut launch = acp_launch_profile_ex(provider, "full-access", None, None, &[])
         .ok_or_else(|| err(format!("{provider} does not support ACP command discovery")))?;
+    apply_provider_instance_binary_path(&mut launch, provider, instance_id);
     let mut launch_wrapped = {
         let mut b = launch.binary.clone();
         let mut a = launch.args.clone();
@@ -4935,6 +5003,11 @@ fn run_turn(
             model_value.get("instanceId").and_then(Value::as_str),
         )?;
     }
+    apply_provider_instance_binary_path(
+        &mut launch,
+        provider,
+        model_value.get("instanceId").and_then(Value::as_str),
+    );
     apply_devin_instance_launch(
         &mut launch,
         provider,
