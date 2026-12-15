@@ -4932,6 +4932,27 @@ fn probe_claude_version(
     )
 }
 
+fn provider_probe_command(
+    binary: &str,
+    args: &[&str],
+    instance: &crate::provider_instances::ResolvedInstance,
+    extra_environment: &[(&str, &str)],
+) -> std::process::Command {
+    let mut command = crate::acp_runner::provider_process_command(binary);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in crate::provider_instances::instance_start_environment(instance) {
+        command.env(key, value);
+    }
+    for (key, value) in extra_environment {
+        command.env(key, value);
+    }
+    command
+}
+
 fn probe_droid_version(
     binary: &str,
     instance: &crate::provider_instances::ResolvedInstance,
@@ -4939,16 +4960,10 @@ fn probe_droid_version(
     if let Some(outcome) = precheck_path_version_probe(binary) {
         return outcome;
     }
-    let mut command = crate::acp_runner::provider_process_command(binary);
-    command
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    for (key, value) in crate::provider_instances::instance_start_environment(instance) {
-        command.env(key, value);
-    }
-    classify_version_command(command, std::time::Duration::from_secs(4))
+    classify_version_command(
+        provider_probe_command(binary, &["--version"], instance, &[]),
+        std::time::Duration::from_secs(4),
+    )
 }
 
 fn droid_probe_has_api_key(instance: &crate::provider_instances::ResolvedInstance) -> bool {
@@ -5047,6 +5062,167 @@ fn apply_droid_probe_result(
         );
     }
     apply_provider_version_advisory(snap, "droid", binary, version.as_deref(), settings);
+}
+
+fn probe_antigravity_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> CliVersionProbeOutcome {
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    classify_version_command(
+        provider_probe_command(
+            binary,
+            &["--version"],
+            instance,
+            &[
+                ("NO_BROWSER", "true"),
+                ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+            ],
+        ),
+        std::time::Duration::from_secs(4),
+    )
+}
+
+fn probe_antigravity_models(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<CliCommandResult> {
+    run_command_with_timeout(
+        provider_probe_command(
+            binary,
+            &["models"],
+            instance,
+            &[
+                ("NO_BROWSER", "true"),
+                ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+            ],
+        ),
+        std::time::Duration::from_secs(20),
+    )
+    .ok()
+    .flatten()
+}
+
+fn antigravity_signed_out(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("please sign in")
+        || lower.contains("not signed in")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication required")
+}
+
+fn apply_antigravity_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "error",
+            false,
+            "Antigravity CLI (`agy`) is not installed or is not on PATH.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            "error",
+            false,
+            format!("Antigravity CLI health check failed: {error}"),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "warning",
+            true,
+            "Antigravity CLI version check timed out.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => Some((
+            "error",
+            false,
+            detail_from_command_result(result)
+                .unwrap_or_else(|| "Antigravity CLI version check failed.".to_string()),
+            false,
+        )),
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((status, available, message, explicit_missing)) = failure {
+        snap["status"] = json!(status);
+        snap["available"] = json!(available);
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            if explicit_missing {
+                object.insert("installed".to_string(), json!(false));
+            } else {
+                object.remove("installed");
+            }
+        }
+        clear_provider_probe_metadata(snap);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+
+    let version = match probe {
+        CliVersionProbeOutcome::Success(result) => {
+            parse_generic_cli_version_output(&format!("{}\n{}", result.stdout, result.stderr))
+        }
+        _ => None,
+    };
+    snap["installed"] = json!(true);
+    if let Some(version) = version.as_deref() {
+        snap["version"] = json!(version);
+        snap["installedVersion"] = json!(version);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+    if version.as_deref().is_some_and(|version| {
+        compare_semverish(version, "1.5.0") == std::cmp::Ordering::Less
+    }) {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        clear_provider_probe_metadata(snap);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(format!(
+            "Antigravity CLI {} is too old for Synara. Upgrade to 1.5.0 or newer.",
+            version.as_deref().unwrap_or_default()
+        ));
+        return;
+    }
+
+    let models = probe_antigravity_models(binary, instance);
+    let authenticated = models.as_ref().is_some_and(|result| {
+        result.code == 0 && !result.stdout.trim().is_empty()
+    });
+    if authenticated {
+        snap["status"] = json!("ready");
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!("authenticated");
+        snap["message"] = json!(
+            "Antigravity CLI is installed, authenticated, and returned available models."
+        );
+    } else {
+        let output = models.as_ref().map_or_else(String::new, |result| {
+            format!("{}\n{}", result.stdout, result.stderr)
+        });
+        let signed_out = antigravity_signed_out(&output);
+        snap["status"] = json!("warning");
+        snap["available"] = json!(!signed_out);
+        snap["authStatus"] = json!(if signed_out { "unauthenticated" } else { "unknown" });
+        snap["message"] = json!(if signed_out {
+            "Antigravity CLI is installed but not signed in. Sign in to use it."
+        } else {
+            "Antigravity CLI is installed, but Synara could not verify login by listing models."
+        });
+    }
+    apply_provider_version_advisory(snap, "antigravity", binary, version.as_deref(), settings);
 }
 
 fn parse_generic_cli_version_output(text: &str) -> Option<String> {
@@ -5385,6 +5561,18 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
             if provider == "droid" {
                 let probe = probe_droid_version(&binary, instance);
                 apply_droid_probe_result(&mut snap, &probe, &binary, instance, &settings);
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
+            if provider == "antigravity" {
+                let probe = probe_antigravity_version(&binary, instance);
+                apply_antigravity_probe_result(&mut snap, &probe, &binary, instance, &settings);
                 set_provider_account_identity(
                     provider,
                     &instance.instance_id,
@@ -6450,6 +6638,39 @@ v2.4.9"),
         assert_eq!(unparseable["status"], json!("ready"));
         assert!(unparseable.get("version").is_none());
         assert!(unparseable.get("installedVersion").is_none());
+    }
+
+    #[test]
+    fn antigravity_probe_timeout_and_signed_out_mapping_match_upstream() {
+        assert!(antigravity_signed_out("Please sign in to Antigravity"));
+        assert!(antigravity_signed_out("Error: unauthorized"));
+        assert!(!antigravity_signed_out("gemini-3-pro-high"));
+
+        let instance = crate::provider_instances::ResolvedInstance {
+            instance_id: "agy-test".to_string(),
+            driver: "antigravity".to_string(),
+            display_name: "Antigravity".to_string(),
+            enabled: true,
+            is_default: false,
+            config: json!({}),
+            environment: vec![],
+            has_environment: false,
+        };
+        let mut timeout = json!({});
+        apply_antigravity_probe_result(
+            &mut timeout,
+            &CliVersionProbeOutcome::Timeout,
+            "agy",
+            &instance,
+            &json!({"enableProviderUpdateChecks": false}),
+        );
+        assert_eq!(timeout["status"], json!("warning"));
+        assert_eq!(timeout["available"], json!(true));
+        assert_eq!(timeout["authStatus"], json!("unknown"));
+        assert_eq!(
+            timeout["message"],
+            json!("Antigravity CLI version check timed out.")
+        );
     }
 
     #[test]
