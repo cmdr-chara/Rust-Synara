@@ -2143,7 +2143,8 @@ fn detect_pr_template(cwd: &str, treeish: &str) -> Option<String> {
 }
 
 fn git_ref_exists(cwd: &str, reference: &str) -> bool {
-    run(cwd, &["rev-parse", "--verify", "--quiet", "--end-of-options", reference])
+    let commitish = format!("{reference}^{{commit}}");
+    run(cwd, &["rev-parse", "--verify", "--quiet", "--end-of-options", &commitish])
         .map(|output| output.status.success())
         .unwrap_or(false)
 }
@@ -2160,6 +2161,497 @@ fn extract_branch_from_ref(reference: &str) -> String {
         .split_once('/')
         .map(|(_, branch)| branch.trim().to_string())
         .unwrap_or_else(|| normalized.to_string())
+}
+
+fn read_config_nullable(cwd: &str, key: &str) -> Option<String> {
+    let output = run(cwd, &["config", "--get", key]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn is_valid_github_repository_name_with_owner(repository: &str) -> bool {
+    let normalized = repository.trim();
+    let Some(separator) = normalized.find('/') else {
+        return false;
+    };
+    if separator == 0 || normalized.rfind('/') != Some(separator) {
+        return false;
+    }
+    let owner = &normalized[..separator];
+    let name = &normalized[separator + 1..];
+    if name.is_empty() || name.chars().count() > 100 || name == "." || name == ".." {
+        return false;
+    }
+    let owner_valid = regex::Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+        .map(|pattern| pattern.is_match(owner))
+        .unwrap_or(false);
+    let name_valid = regex::Regex::new(r"^[A-Za-z0-9._-]+$")
+        .map(|pattern| pattern.is_match(name))
+        .unwrap_or(false);
+    owner_valid && name_valid
+}
+
+fn parse_github_repository_name_with_owner_from_remote_url(url: Option<&str>) -> Option<String> {
+    let trimmed = url?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pattern = regex::Regex::new(
+        r"(?i)^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/|git://github\.com/)([^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    )
+    .ok()?;
+    let repository = pattern
+        .captures(trimmed)
+        .and_then(|captures| captures.get(1))
+        .map(|capture| capture.as_str().trim().to_string())?;
+    is_valid_github_repository_name_with_owner(&repository).then_some(repository)
+}
+
+fn parse_repository_owner_login(name_with_owner: Option<&str>) -> Option<String> {
+    let trimmed = name_with_owner?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let owner = trimmed.split('/').next()?.trim();
+    (!owner.is_empty()).then(|| owner.to_string())
+}
+
+fn normalize_optional_string(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn normalize_repository_name(value: Option<&str>) -> Option<String> {
+    normalize_optional_string(value).map(|value| value.to_lowercase())
+}
+
+fn normalize_owner_login(value: Option<&str>) -> Option<String> {
+    normalize_optional_string(value).map(|value| value.to_lowercase())
+}
+
+fn parse_repository_name_from_pull_request_url(url: &str) -> Option<String> {
+    let pattern = regex::Regex::new(
+        r"(?i)^https://github\.com/([^/\s]+)/([^/\s]+)/pull/\d+(?:[/?#].*)?$",
+    )
+    .ok()?;
+    let captures = pattern.captures(url.trim())?;
+    let owner = captures.get(1)?.as_str().trim();
+    let repository = captures.get(2)?.as_str().trim();
+    let name_with_owner = format!("{owner}/{repository}");
+    if !is_valid_github_repository_name_with_owner(&name_with_owner) {
+        return None;
+    }
+    Some(repository.to_string())
+}
+
+#[derive(Clone, Debug)]
+struct RemoteRepositoryContext {
+    repository_name_with_owner: Option<String>,
+    owner_login: Option<String>,
+}
+
+fn resolve_remote_repository_context(cwd: &str, remote_name: Option<&str>) -> RemoteRepositoryContext {
+    let Some(remote_name) = remote_name else {
+        return RemoteRepositoryContext {
+            repository_name_with_owner: None,
+            owner_login: None,
+        };
+    };
+    let key = format!("remote.{remote_name}.url");
+    let remote_url = read_config_nullable(cwd, &key);
+    let repository_name_with_owner =
+        parse_github_repository_name_with_owner_from_remote_url(remote_url.as_deref());
+    let owner_login = parse_repository_owner_login(repository_name_with_owner.as_deref());
+    RemoteRepositoryContext {
+        repository_name_with_owner,
+        owner_login,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BranchHeadContext {
+    local_branch: String,
+    head_branch: String,
+    head_selectors: Vec<String>,
+    preferred_head_selector: String,
+    remote_name: Option<String>,
+    head_repository_name_with_owner: Option<String>,
+    head_repository_owner_login: Option<String>,
+    is_cross_repository: bool,
+}
+
+fn append_unique(values: &mut Vec<String>, next: Option<String>) {
+    if let Some(next) = next {
+        let trimmed = next.trim();
+        if !trimmed.is_empty() && !values.iter().any(|value| value == trimmed) {
+            values.push(trimmed.to_string());
+        }
+    }
+}
+
+fn resolve_branch_head_context(
+    cwd: &str,
+    local_branch: &str,
+    upstream_ref: Option<&str>,
+) -> BranchHeadContext {
+    let remote_name = read_config_nullable(cwd, &format!("branch.{local_branch}.remote"));
+    let head_branch_from_upstream = upstream_ref.map(extract_branch_from_ref).unwrap_or_default();
+    let head_branch = if head_branch_from_upstream.is_empty() {
+        local_branch.to_string()
+    } else {
+        head_branch_from_upstream
+    };
+    let remote_repository = resolve_remote_repository_context(cwd, remote_name.as_deref());
+    let origin_repository = resolve_remote_repository_context(cwd, Some("origin"));
+    let is_cross_repository = match (
+        remote_repository.repository_name_with_owner.as_ref(),
+        origin_repository.repository_name_with_owner.as_ref(),
+    ) {
+        (Some(remote), Some(origin)) => !remote.eq_ignore_ascii_case(origin),
+        _ => {
+            remote_name.as_deref().is_some_and(|name| name != "origin")
+                && remote_repository.repository_name_with_owner.is_some()
+        }
+    };
+    let owner_head_selector = remote_repository
+        .owner_login
+        .as_ref()
+        .filter(|_| !head_branch.is_empty())
+        .map(|owner| format!("{owner}:{head_branch}"));
+    let remote_alias_head_selector = remote_name
+        .as_ref()
+        .filter(|_| !head_branch.is_empty())
+        .map(|remote| format!("{remote}:{head_branch}"));
+    let should_probe_remote_owned_selectors = remote_name.is_some();
+
+    let mut head_selectors = Vec::new();
+    if is_cross_repository && should_probe_remote_owned_selectors {
+        append_unique(&mut head_selectors, owner_head_selector.clone());
+        append_unique(
+            &mut head_selectors,
+            remote_alias_head_selector
+                .clone()
+                .filter(|selector| Some(selector) != owner_head_selector.as_ref()),
+        );
+        append_unique(&mut head_selectors, Some(head_branch.clone()));
+    }
+    append_unique(&mut head_selectors, Some(local_branch.to_string()));
+    if !is_cross_repository {
+        append_unique(
+            &mut head_selectors,
+            (head_branch != local_branch).then(|| head_branch.clone()),
+        );
+    }
+    if !is_cross_repository && should_probe_remote_owned_selectors {
+        append_unique(&mut head_selectors, owner_head_selector.clone());
+        append_unique(
+            &mut head_selectors,
+            remote_alias_head_selector
+                .clone()
+                .filter(|selector| Some(selector) != owner_head_selector.as_ref()),
+        );
+    }
+
+    let preferred_head_selector = if is_cross_repository {
+        owner_head_selector.unwrap_or_else(|| head_branch.clone())
+    } else {
+        head_branch.clone()
+    };
+    BranchHeadContext {
+        local_branch: local_branch.to_string(),
+        head_branch,
+        head_selectors,
+        preferred_head_selector,
+        remote_name,
+        head_repository_name_with_owner: remote_repository.repository_name_with_owner,
+        head_repository_owner_login: remote_repository.owner_login,
+        is_cross_repository,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PullRequestCandidate {
+    number: i64,
+    title: String,
+    url: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    state: String,
+    is_cross_repository: Option<bool>,
+    head_repository_name_with_owner: Option<String>,
+    head_repository_owner_login: Option<String>,
+}
+
+fn nonempty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+impl PullRequestCandidate {
+    fn from_value(value: &Value) -> Option<Self> {
+        let number = value.get("number").and_then(Value::as_i64).filter(|n| *n > 0)?;
+        let title = nonempty_string(value.get("title"))?;
+        let url = nonempty_string(value.get("url"))?;
+        let base_ref_name = nonempty_string(value.get("baseRefName"))?;
+        let head_ref_name = nonempty_string(value.get("headRefName"))?;
+        let merged_at = value
+            .get("mergedAt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_state = value.get("state").and_then(Value::as_str).unwrap_or("");
+        let state = if !merged_at.is_empty() || raw_state == "MERGED" {
+            "merged"
+        } else if raw_state == "CLOSED" {
+            "closed"
+        } else {
+            "open"
+        }
+        .to_string();
+        let head_repository_name_with_owner = value
+            .get("headRepository")
+            .and_then(|repository| repository.get("nameWithOwner"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let mut head_repository_owner_login = value
+            .get("headRepositoryOwner")
+            .and_then(|owner| owner.get("login"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        if head_repository_owner_login.is_none() {
+            head_repository_owner_login =
+                parse_repository_owner_login(head_repository_name_with_owner.as_deref());
+        }
+        Some(Self {
+            number,
+            title,
+            url,
+            base_ref_name,
+            head_ref_name,
+            state,
+            is_cross_repository: value.get("isCrossRepository").and_then(Value::as_bool),
+            head_repository_name_with_owner,
+            head_repository_owner_login,
+        })
+    }
+
+    fn head_repository_name(&self) -> Option<String> {
+        if let Some(explicit) = normalize_optional_string(self.head_repository_name_with_owner.as_deref()) {
+            return Some(explicit);
+        }
+        if self.is_cross_repository != Some(true) {
+            return None;
+        }
+        let owner = normalize_optional_string(self.head_repository_owner_login.as_deref())?;
+        let repository = parse_repository_name_from_pull_request_url(&self.url)?;
+        Some(format!("{owner}/{repository}"))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct InferredHeadRemoteInfo {
+    is_cross_repository: Option<bool>,
+    head_repository_name_with_owner: Option<String>,
+    head_repository_owner_login: Option<String>,
+}
+
+fn infer_head_remote_info_from_selector(
+    head_selector: &str,
+    head_context: &BranchHeadContext,
+) -> InferredHeadRemoteInfo {
+    if let Some(separator) = head_selector.find(':') {
+        if separator > 0 && separator < head_selector.len() - 1 {
+            let prefix = &head_selector[..separator];
+            if Some(prefix) == head_context.remote_name.as_deref() {
+                return InferredHeadRemoteInfo {
+                    is_cross_repository: Some(head_context.is_cross_repository),
+                    head_repository_name_with_owner: head_context
+                        .head_repository_name_with_owner
+                        .clone(),
+                    head_repository_owner_login: head_context.head_repository_owner_login.clone(),
+                };
+            }
+            return InferredHeadRemoteInfo {
+                is_cross_repository: Some(true),
+                head_repository_name_with_owner: None,
+                head_repository_owner_login: Some(prefix.to_string()),
+            };
+        }
+    }
+    if head_context.is_cross_repository && head_selector == head_context.head_branch {
+        return InferredHeadRemoteInfo {
+            is_cross_repository: Some(true),
+            head_repository_name_with_owner: head_context.head_repository_name_with_owner.clone(),
+            head_repository_owner_login: head_context.head_repository_owner_login.clone(),
+        };
+    }
+    InferredHeadRemoteInfo::default()
+}
+
+fn with_inferred_head_remote_info(
+    mut candidate: PullRequestCandidate,
+    inferred: &InferredHeadRemoteInfo,
+) -> PullRequestCandidate {
+    let reported = candidate.is_cross_repository.is_some()
+        || candidate.head_repository_name_with_owner.is_some()
+        || candidate.head_repository_owner_login.is_some();
+    if reported {
+        return candidate;
+    }
+    candidate.is_cross_repository = inferred.is_cross_repository;
+    candidate.head_repository_name_with_owner = inferred.head_repository_name_with_owner.clone();
+    candidate.head_repository_owner_login = inferred.head_repository_owner_login.clone();
+    candidate
+}
+
+fn matches_branch_head_context(
+    candidate: &PullRequestCandidate,
+    head_context: &BranchHeadContext,
+) -> bool {
+    if candidate.head_ref_name != head_context.head_branch {
+        return false;
+    }
+    let expected_repository = normalize_repository_name(
+        head_context.head_repository_name_with_owner.as_deref(),
+    );
+    let expected_owner = normalize_owner_login(head_context.head_repository_owner_login.as_deref())
+        .or_else(|| parse_repository_owner_login(expected_repository.as_deref()).map(|v| v.to_lowercase()));
+    let candidate_repository = normalize_repository_name(candidate.head_repository_name().as_deref());
+    let candidate_owner = normalize_owner_login(candidate.head_repository_owner_login.as_deref())
+        .or_else(|| parse_repository_owner_login(candidate_repository.as_deref()).map(|v| v.to_lowercase()));
+
+    if head_context.is_cross_repository {
+        if candidate.is_cross_repository == Some(false) {
+            return false;
+        }
+        if (expected_repository.is_some() || expected_owner.is_some())
+            && candidate_repository.is_none()
+            && candidate_owner.is_none()
+        {
+            return false;
+        }
+        if let (Some(expected), Some(actual)) = (&expected_repository, &candidate_repository) {
+            if expected != actual {
+                return false;
+            }
+        }
+        if let (Some(expected), Some(actual)) = (&expected_owner, &candidate_owner) {
+            if expected != actual {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if candidate.is_cross_repository == Some(true) {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (&expected_repository, &candidate_repository) {
+        if expected != actual {
+            return false;
+        }
+    }
+    if let (Some(expected), Some(actual)) = (&expected_owner, &candidate_owner) {
+        if expected != actual {
+            return false;
+        }
+    }
+    true
+}
+
+const PULL_REQUEST_SUMMARY_JSON_FIELDS: &str = "number,title,url,baseRefName,headRefName,state,mergedAt,isDraft,mergeable,additions,deletions,changedFiles,isCrossRepository,headRepository,headRepositoryOwner,updatedAt";
+
+fn find_open_pr(cwd: &str, head_context: &BranchHeadContext) -> Result<Option<PullRequestCandidate>, WsErr> {
+    for head_selector in &head_context.head_selectors {
+        let listed = gh_json(
+            &[
+                "pr".to_string(),
+                "list".to_string(),
+                "--head".to_string(),
+                head_selector.clone(),
+                "--state".to_string(),
+                "open".to_string(),
+                "--limit".to_string(),
+                "10".to_string(),
+                "--json".to_string(),
+                PULL_REQUEST_SUMMARY_JSON_FIELDS.to_string(),
+            ],
+            cwd,
+        )
+        .map_err(gh_err)?;
+        let inferred = infer_head_remote_info_from_selector(head_selector, head_context);
+        for entry in listed.as_array().cloned().unwrap_or_default() {
+            let Some(candidate) = PullRequestCandidate::from_value(&entry)
+                .map(|candidate| with_inferred_head_remote_info(candidate, &inferred))
+            else {
+                continue;
+            };
+            if matches_branch_head_context(&candidate, head_context) {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn get_pull_request(cwd: &str, reference: &str) -> Result<Option<PullRequestCandidate>, WsErr> {
+    let value = gh_json(
+        &[
+            "pr".to_string(),
+            "view".to_string(),
+            reference.to_string(),
+            "--json".to_string(),
+            PULL_REQUEST_SUMMARY_JSON_FIELDS.to_string(),
+        ],
+        cwd,
+    )
+    .map_err(gh_err)?;
+    Ok(PullRequestCandidate::from_value(&value))
+}
+
+fn extract_pull_request_url_from_error(message: &str) -> Option<String> {
+    let pattern = regex::Regex::new(r"(?i)https://github\.com/[^\s)]+\/pull/\d+").ok()?;
+    pattern.find(message).map(|found| found.as_str().to_string())
+}
+
+fn is_pull_request_already_exists_error(message: &str) -> bool {
+    let lowercase = message.to_lowercase();
+    lowercase.contains("pull request")
+        && lowercase.contains("branch")
+        && lowercase.contains("already exists")
+}
+
+fn resolve_already_existing_pull_request(
+    cwd: &str,
+    message: &str,
+    head_context: &BranchHeadContext,
+) -> Result<Option<PullRequestCandidate>, WsErr> {
+    if let Some(url) = extract_pull_request_url_from_error(message) {
+        if let Ok(Some(candidate)) = get_pull_request(cwd, &url) {
+            if candidate.state == "open" && matches_branch_head_context(&candidate, head_context) {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    find_open_pr(cwd, head_context)
+}
+
+fn combine_process_messages(stdout: &str, stderr: &str) -> String {
+    [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn github_default_branch(cwd: &str) -> Option<String> {
@@ -2182,18 +2674,25 @@ fn github_default_branch(cwd: &str) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_string())
 }
 
-fn resolve_pr_base_branch(cwd: &str, head_branch: &str) -> String {
-    let configured_key = format!("branch.{head_branch}.gh-merge-base");
+fn resolve_pr_base_branch(
+    cwd: &str,
+    local_branch: &str,
+    upstream_ref: Option<&str>,
+    is_cross_repository: bool,
+) -> String {
+    let configured_key = format!("branch.{local_branch}.gh-merge-base");
     if let Ok(configured) = stdout(cwd, &["config", "--get", &configured_key], "git config") {
         let configured = configured.trim();
         if !configured.is_empty() {
             return configured.to_string();
         }
     }
-    if let Some(upstream) = crate::git_domain::upstream_branch(cwd) {
-        let upstream_branch = extract_branch_from_ref(&upstream);
-        if !upstream_branch.is_empty() && upstream_branch != head_branch {
-            return upstream_branch;
+    if !is_cross_repository {
+        if let Some(upstream) = upstream_ref {
+            let upstream_branch = extract_branch_from_ref(upstream);
+            if !upstream_branch.is_empty() && upstream_branch != local_branch {
+                return upstream_branch;
+            }
         }
     }
     github_default_branch(cwd).unwrap_or_else(|| "main".to_string())
@@ -2203,12 +2702,17 @@ fn generate_pr_content(
     cwd: &str,
     base_branch: &str,
     head_branch: &str,
+    template_remote_name: Option<&str>,
     payload: &Value,
 ) -> Result<(String, String), WsErr> {
     let (commit_summary, diff_summary, diff_patch) = read_range_context(cwd, base_branch)?;
-    let remote_base = format!("refs/remotes/origin/{base_branch}");
-    let template_treeish = if git_ref_exists(cwd, &remote_base) {
-        remote_base
+    let remote_base = template_remote_name
+        .map(|remote| format!("refs/remotes/{remote}/{base_branch}"));
+    let template_treeish = if remote_base
+        .as_deref()
+        .is_some_and(|reference| git_ref_exists(cwd, reference))
+    {
+        remote_base.unwrap()
     } else {
         base_branch.to_string()
     };
@@ -2585,49 +3089,38 @@ pub(crate) fn run_stacked_action_streaming(
     let mut pr_head = Value::Null;
     let mut pr_title = Value::Null;
     if wants_pr {
-        let head = crate::git_domain::current_branch(cwd).ok_or_else(|| err("not on a branch"))?;
-        pr_head = json!(head.clone());
-        if crate::git_domain::upstream_branch(cwd).is_none() {
+        let local_head =
+            crate::git_domain::current_branch(cwd).ok_or_else(|| err("not on a branch"))?;
+        let upstream_ref = crate::git_domain::upstream_branch(cwd);
+        if upstream_ref.is_none() {
             return Err(err(
                 "Current branch has not been pushed. Push before creating a PR.",
             ));
         }
-        // Existing open PR for this head?
-        let existing = gh_json(
-            &[
-                "pr".into(),
-                "list".into(),
-                "--head".into(),
-                head.clone(),
-                "--state".into(),
-                "open".into(),
-                "--json".into(),
-                "url,number,title,baseRefName,headRefName".into(),
-            ],
-            cwd,
-        )
-        .ok();
-        let open = existing
-            .and_then(|v| v.as_array().cloned())
-            .and_then(|a| a.into_iter().next());
-        if let Some(pr) = open {
+        let head_context =
+            resolve_branch_head_context(cwd, &local_head, upstream_ref.as_deref());
+        if let Some(pr) = find_open_pr(cwd, &head_context)? {
             pr_status = "opened_existing";
-            pr_url = pr.get("url").cloned().unwrap_or(Value::Null);
-            pr_number = pr.get("number").cloned().unwrap_or(Value::Null);
-            pr_title = pr.get("title").cloned().unwrap_or(Value::Null);
-            pr_base = pr.get("baseRefName").cloned().unwrap_or(Value::Null);
-            pr_head = pr
-                .get("headRefName")
-                .cloned()
-                .unwrap_or_else(|| json!(head.clone()));
+            pr_url = json!(pr.url);
+            pr_number = json!(pr.number);
+            pr_title = json!(pr.title);
+            pr_base = json!(pr.base_ref_name);
+            pr_head = json!(pr.head_ref_name);
         } else {
-            let base = resolve_pr_base_branch(cwd, &head);
-            if base == head {
+            let base = resolve_pr_base_branch(
+                cwd,
+                &local_head,
+                upstream_ref.as_deref(),
+                head_context.is_cross_repository,
+            );
+            if !head_context.is_cross_repository && base == head_context.head_branch {
                 return Err(err(format!(
-                    "Cannot create a pull request from '{head}' into itself. Create or switch to a feature branch and retry."
+                    "Cannot create a pull request from '{}' into itself. Create or switch to a feature branch and retry.",
+                    head_context.head_branch
                 )));
             }
             pr_base = json!(base.clone());
+            pr_head = json!(head_context.head_branch.clone());
             let explicit_title = payload
                 .get("prTitle")
                 .and_then(|v| v.as_str())
@@ -2636,8 +3129,19 @@ pub(crate) fn run_stacked_action_streaming(
                 .get("prBody")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let template_remote_name = if head_context.is_cross_repository {
+                read_config_nullable(cwd, "remote.origin.url").map(|_| "origin".to_string())
+            } else {
+                head_context.remote_name.clone()
+            };
             let generated = if explicit_title.is_none() || explicit_body.is_none() {
-                Some(generate_pr_content(cwd, &base, &head, payload)?)
+                Some(generate_pr_content(
+                    cwd,
+                    &base,
+                    &head_context.head_branch,
+                    template_remote_name.as_deref(),
+                    payload,
+                )?)
             } else {
                 None
             };
@@ -2661,9 +3165,9 @@ pub(crate) fn run_stacked_action_streaming(
                 "pr".to_string(),
                 "create".to_string(),
                 "--base".to_string(),
-                base,
+                base.clone(),
                 "--head".to_string(),
-                head.clone(),
+                head_context.preferred_head_selector.clone(),
                 "--title".to_string(),
                 title.clone(),
                 "--body-file".to_string(),
@@ -2680,24 +3184,42 @@ pub(crate) fn run_stacked_action_streaming(
             let _ = std::fs::remove_file(&body_file);
             let out = create_result.map_err(gh_err)?;
             if out.code != 0 {
-                return Err(err(out.stderr.trim().to_string()));
+                let message = combine_process_messages(&out.stdout, &out.stderr);
+                if is_pull_request_already_exists_error(&message) {
+                    if let Some(existing) =
+                        resolve_already_existing_pull_request(cwd, &message, &head_context)?
+                    {
+                        pr_status = "opened_existing";
+                        pr_url = json!(existing.url);
+                        pr_number = json!(existing.number);
+                        pr_title = json!(existing.title);
+                        pr_base = json!(existing.base_ref_name);
+                        pr_head = json!(existing.head_ref_name);
+                    } else {
+                        return Err(err(if message.is_empty() {
+                            format!("gh pr create failed with exit code {}", out.code)
+                        } else {
+                            summarize_error(&message)
+                        }));
+                    }
+                } else {
+                    return Err(err(if message.is_empty() {
+                        format!("gh pr create failed with exit code {}", out.code)
+                    } else {
+                        summarize_error(&message)
+                    }));
+                }
+            } else if let Some(created) = find_open_pr(cwd, &head_context)? {
+                pr_status = "created";
+                pr_url = json!(created.url);
+                pr_number = json!(created.number);
+                pr_title = json!(created.title);
+                pr_base = json!(created.base_ref_name);
+                pr_head = json!(created.head_ref_name);
+            } else {
+                pr_status = "created";
+                pr_title = json!(title);
             }
-            let url = out.stdout.trim().to_string();
-            pr_url = json!(url);
-            pr_status = "created";
-            pr_number = url
-                .rsplit('/')
-                .next()
-                .and_then(|n| n.parse::<i64>().ok())
-                .map(|n| json!(n))
-                .unwrap_or(Value::Null);
-            pr_title = json!(title);
-        }
-        if pr_title.is_null() {
-            pr_title = stdout(cwd, &["log", "-1", "--pretty=%s"], "log")
-                .ok()
-                .map(|s| json!(s.trim().to_string()))
-                .unwrap_or(Value::Null);
         }
     }
 
@@ -3582,6 +4104,162 @@ mod pr_content_generation_tests {
         assert!(stat.contains("app.txt"));
         assert!(patch.contains("+two"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_remote_repository_parsing_matches_upstream_contract() {
+        assert_eq!(
+            parse_github_repository_name_with_owner_from_remote_url(Some(
+                "git@github.com:Owner/repo.git"
+            ))
+            .as_deref(),
+            Some("Owner/repo")
+        );
+        assert_eq!(
+            parse_github_repository_name_with_owner_from_remote_url(Some(
+                "https://github.com/Owner/re.po/"
+            ))
+            .as_deref(),
+            Some("Owner/re.po")
+        );
+        assert_eq!(
+            parse_github_repository_name_with_owner_from_remote_url(Some(
+                "https://example.com/Owner/repo.git"
+            )),
+            None
+        );
+        assert_eq!(
+            parse_github_repository_name_with_owner_from_remote_url(Some(
+                "https://github.com/Owner//repo.git"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn branch_head_context_matches_upstream_selector_order() {
+        let dir = init_template_repo("head-context");
+        std::fs::write(dir.join("app.txt"), "one\n").unwrap();
+        commit_all(&dir);
+        let configure = |key: &str, value: &str| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["config", key, value])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        };
+        configure("remote.origin.url", "https://github.com/Owner/repo.git");
+        configure("branch.local-feature.remote", "origin");
+        let cwd = dir.to_str().unwrap();
+        let context = resolve_branch_head_context(cwd, "local-feature", Some("origin/remote-feature"));
+        assert!(!context.is_cross_repository);
+        assert_eq!(context.head_branch, "remote-feature");
+        assert_eq!(context.preferred_head_selector, "remote-feature");
+        assert_eq!(
+            context.head_selectors,
+            vec![
+                "local-feature",
+                "remote-feature",
+                "Owner:remote-feature",
+                "origin:remote-feature",
+            ]
+        );
+
+        configure("remote.upstream.url", "git@github.com:ForkOwner/repo.git");
+        configure("branch.local-feature.remote", "upstream");
+        let cross = resolve_branch_head_context(cwd, "local-feature", Some("upstream/remote-feature"));
+        assert!(cross.is_cross_repository);
+        assert_eq!(cross.preferred_head_selector, "ForkOwner:remote-feature");
+        assert_eq!(
+            cross.head_selectors,
+            vec![
+                "ForkOwner:remote-feature",
+                "upstream:remote-feature",
+                "remote-feature",
+                "local-feature",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pull_request_candidate_matching_uses_inferred_remote_identity() {
+        let context = BranchHeadContext {
+            local_branch: "local-feature".to_string(),
+            head_branch: "remote-feature".to_string(),
+            head_selectors: vec![],
+            preferred_head_selector: "remote-feature".to_string(),
+            remote_name: Some("origin".to_string()),
+            head_repository_name_with_owner: Some("Owner/repo".to_string()),
+            head_repository_owner_login: Some("Owner".to_string()),
+            is_cross_repository: false,
+        };
+        let candidate = PullRequestCandidate {
+            number: 42,
+            title: "Title".to_string(),
+            url: "https://github.com/Owner/repo/pull/42".to_string(),
+            base_ref_name: "main".to_string(),
+            head_ref_name: "remote-feature".to_string(),
+            state: "open".to_string(),
+            is_cross_repository: Some(false),
+            head_repository_name_with_owner: Some("owner/repo".to_string()),
+            head_repository_owner_login: None,
+        };
+        assert!(matches_branch_head_context(&candidate, &context));
+        let mut wrong = candidate.clone();
+        wrong.head_repository_name_with_owner = Some("Owner/other".to_string());
+        assert!(!matches_branch_head_context(&wrong, &context));
+        let mut cross = candidate.clone();
+        cross.is_cross_repository = Some(true);
+        assert!(!matches_branch_head_context(&cross, &context));
+    }
+
+    #[test]
+    fn selector_inference_supplies_missing_cross_repository_identity() {
+        let context = BranchHeadContext {
+            local_branch: "local-feature".to_string(),
+            head_branch: "remote-feature".to_string(),
+            head_selectors: vec![],
+            preferred_head_selector: "ForkOwner:remote-feature".to_string(),
+            remote_name: Some("upstream".to_string()),
+            head_repository_name_with_owner: Some("ForkOwner/repo".to_string()),
+            head_repository_owner_login: Some("ForkOwner".to_string()),
+            is_cross_repository: true,
+        };
+        let candidate = PullRequestCandidate {
+            number: 42,
+            title: "Title".to_string(),
+            url: "https://github.com/ForkOwner/repo/pull/42".to_string(),
+            base_ref_name: "main".to_string(),
+            head_ref_name: "remote-feature".to_string(),
+            state: "open".to_string(),
+            is_cross_repository: None,
+            head_repository_name_with_owner: None,
+            head_repository_owner_login: None,
+        };
+        let owner_inferred = infer_head_remote_info_from_selector("ForkOwner:remote-feature", &context);
+        let owner_candidate = with_inferred_head_remote_info(candidate.clone(), &owner_inferred);
+        assert_eq!(owner_candidate.is_cross_repository, Some(true));
+        assert_eq!(owner_candidate.head_repository_owner_login.as_deref(), Some("ForkOwner"));
+        assert!(matches_branch_head_context(&owner_candidate, &context));
+
+        let alias_inferred = infer_head_remote_info_from_selector("upstream:remote-feature", &context);
+        let alias_candidate = with_inferred_head_remote_info(candidate, &alias_inferred);
+        assert_eq!(alias_candidate.head_repository_name_with_owner.as_deref(), Some("ForkOwner/repo"));
+        assert!(matches_branch_head_context(&alias_candidate, &context));
+    }
+
+    #[test]
+    fn duplicate_error_url_extraction_and_detection_match_upstream() {
+        let message = "gh: a pull request for branch feature already exists: https://github.com/Owner/repo/pull/42";
+        assert!(is_pull_request_already_exists_error(message));
+        assert_eq!(
+            extract_pull_request_url_from_error(message).as_deref(),
+            Some("https://github.com/Owner/repo/pull/42")
+        );
+        assert!(!is_pull_request_already_exists_error("validation failed"));
     }
 }
 
