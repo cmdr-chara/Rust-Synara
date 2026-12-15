@@ -451,10 +451,8 @@ fn primary_remote_name(cwd: &str) -> Result<String, WsErr> {
     if ok(cwd, &["remote", "get-url", "origin"]) {
         return Ok("origin".to_string());
     }
-    let remotes = stdout(cwd, &["remote"], "git remote")?;
-    let first = remotes.lines().map(str::trim).find(|l| !l.is_empty());
-    match first {
-        Some(r) => Ok(r.to_string()),
+    match list_remote_names(cwd).into_iter().next() {
+        Some(remote) => Ok(remote),
         None => Err(err("No git remote is configured for this repository.")),
     }
 }
@@ -2758,6 +2756,348 @@ fn generate_pr_content(
     Ok((title, body))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitActionStatus {
+    branch: Option<String>,
+    upstream_ref: Option<String>,
+    ahead_count: i64,
+    behind_count: i64,
+    has_working_tree_changes: bool,
+}
+
+impl GitActionStatus {
+    fn has_upstream(&self) -> bool {
+        self.upstream_ref.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CurrentUpstream {
+    upstream_ref: String,
+    remote_name: String,
+    upstream_branch: String,
+}
+
+fn git_success(cwd: &str, args: &[&str]) -> bool {
+    run(cwd, args).map(|output| output.status.success()).unwrap_or(false)
+}
+
+fn git_stdout_lossy(cwd: &str, args: &[&str]) -> Option<String> {
+    let output = run(cwd, args).ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn git_mutation(cwd: &str, args: &[&str], fallback: &str) -> Result<(), WsErr> {
+    let output = run(cwd, args)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(err(if message.is_empty() { fallback.to_string() } else { summarize_error(&message) }))
+}
+
+fn parse_remote_names(output: &str) -> Vec<String> {
+    let mut names = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    names.sort_by(|left, right| right.len().cmp(&left.len()));
+    names.reverse();
+    names
+}
+
+fn prioritize_remote_names(remote_names: &[String]) -> Vec<String> {
+    if !remote_names.iter().any(|name| name == "origin") {
+        return remote_names.to_vec();
+    }
+    let mut prioritized = vec!["origin".to_string()];
+    prioritized.extend(
+        remote_names
+            .iter()
+            .filter(|name| name.as_str() != "origin")
+            .cloned(),
+    );
+    prioritized
+}
+
+fn list_remote_names(cwd: &str) -> Vec<String> {
+    run(cwd, &["remote"])
+        .map(|output| parse_remote_names(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+fn branch_exists(cwd: &str, branch: &str) -> bool {
+    git_success(
+        cwd,
+        &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+    )
+}
+
+fn remote_branch_exists(cwd: &str, remote_name: &str, branch: &str) -> bool {
+    git_success(
+        cwd,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/{remote_name}/{branch}"),
+        ],
+    )
+}
+
+fn resolve_default_branch_name(cwd: &str, remote_name: &str) -> Option<String> {
+    let reference = format!("refs/remotes/{remote_name}/HEAD");
+    let output = git_stdout_lossy(cwd, &["symbolic-ref", &reference])?;
+    output
+        .trim()
+        .strip_prefix(&format!("refs/remotes/{remote_name}/"))
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_base_branch_for_no_upstream(cwd: &str, branch: &str) -> Option<String> {
+    let configured = read_config_nullable(cwd, &format!("branch.{branch}.gh-merge-base"));
+    let primary_remote = primary_remote_name(cwd).ok();
+    let default_branch = primary_remote
+        .as_deref()
+        .and_then(|remote| resolve_default_branch_name(cwd, remote));
+    let mut candidates = Vec::new();
+    if let Some(configured) = configured.filter(|value| !value.trim().is_empty()) {
+        candidates.push(configured);
+    }
+    if let Some(default_branch) = default_branch {
+        candidates.push(default_branch);
+    }
+    candidates.push("main".to_string());
+    candidates.push("master".to_string());
+
+    for candidate in candidates {
+        let remote_prefix = primary_remote
+            .as_deref()
+            .filter(|remote| *remote != "origin")
+            .map(|remote| format!("{remote}/"));
+        let normalized = if let Some(stripped) = candidate.strip_prefix("origin/") {
+            stripped.to_string()
+        } else if let Some(prefix) = remote_prefix.as_deref().and_then(|prefix| candidate.strip_prefix(prefix)) {
+            prefix.to_string()
+        } else {
+            candidate.clone()
+        };
+        if normalized.is_empty() || normalized == branch {
+            continue;
+        }
+        if branch_exists(cwd, &normalized) {
+            return Some(normalized);
+        }
+        if let Some(remote) = primary_remote.as_deref() {
+            if remote_branch_exists(cwd, remote, &normalized) {
+                return Some(format!("{remote}/{normalized}"));
+            }
+        }
+    }
+    None
+}
+
+fn compute_ahead_count_against_base(cwd: &str, branch: &str) -> i64 {
+    let Some(base_branch) = resolve_base_branch_for_no_upstream(cwd, branch) else {
+        return 0;
+    };
+    git_stdout_lossy(cwd, &["rev-list", "--count", &format!("{base_branch}..HEAD")])
+        .and_then(|output| output.trim().parse::<i64>().ok())
+        .map(|count| count.max(0))
+        .unwrap_or(0)
+}
+
+fn resolve_current_upstream(cwd: &str) -> Option<CurrentUpstream> {
+    let output = git_stdout_lossy(
+        cwd,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+    )?;
+    let upstream_ref = output.trim();
+    if upstream_ref.is_empty() || upstream_ref == "@{upstream}" {
+        return None;
+    }
+    let (remote_name, upstream_branch) = upstream_ref.split_once('/')?;
+    if remote_name.is_empty() || upstream_branch.is_empty() {
+        return None;
+    }
+    Some(CurrentUpstream {
+        upstream_ref: upstream_ref.to_string(),
+        remote_name: remote_name.to_string(),
+        upstream_branch: upstream_branch.to_string(),
+    })
+}
+
+fn read_action_status(cwd: &str) -> Result<GitActionStatus, WsErr> {
+    let has_working_tree_changes = !stdout(cwd, &["status", "--porcelain"], "git status")?
+        .trim()
+        .is_empty();
+    let branch = crate::git_domain::current_branch(cwd);
+    let upstream = resolve_current_upstream(cwd);
+    let upstream_ref = upstream.as_ref().map(|value| value.upstream_ref.clone());
+    let (mut ahead_count, mut behind_count) = (0, 0);
+    if upstream_ref.is_some() {
+        if let Some(output) = git_stdout_lossy(
+            cwd,
+            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+        ) {
+            let mut parts = output.split_whitespace();
+            ahead_count = parts.next().and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+            behind_count = parts.next().and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+        }
+    } else if let Some(branch) = branch.as_deref() {
+        ahead_count = compute_ahead_count_against_base(cwd, branch);
+    }
+    Ok(GitActionStatus {
+        branch,
+        upstream_ref,
+        ahead_count,
+        behind_count,
+        has_working_tree_changes,
+    })
+}
+
+fn resolve_push_remote_name(cwd: &str, branch: &str) -> Option<String> {
+    if let Some(remote) = read_config_nullable(cwd, &format!("branch.{branch}.pushRemote")) {
+        if !remote.trim().is_empty() {
+            return Some(remote);
+        }
+    }
+    if let Some(remote) = read_config_nullable(cwd, "remote.pushDefault") {
+        if !remote.trim().is_empty() {
+            return Some(remote);
+        }
+    }
+    primary_remote_name(cwd).ok()
+}
+
+fn push_current_branch(cwd: &str, fallback_branch: Option<&str>) -> Result<Value, WsErr> {
+    let details = read_action_status(cwd)?;
+    let branch = details
+        .branch
+        .clone()
+        .or_else(|| fallback_branch.map(str::to_string));
+    let Some(branch) = branch.filter(|value| !value.trim().is_empty()) else {
+        return Err(err("Cannot push from detached HEAD."));
+    };
+
+    let has_no_local_delta = details.ahead_count == 0 && details.behind_count == 0;
+    if has_no_local_delta {
+        if details.has_upstream() {
+            let mut result = serde_json::Map::new();
+            result.insert("status".into(), json!("skipped_up_to_date"));
+            result.insert("branch".into(), json!(branch));
+            if let Some(upstream) = details.upstream_ref.as_deref() {
+                result.insert("upstreamBranch".into(), json!(upstream));
+            }
+            return Ok(Value::Object(result));
+        }
+        if resolve_base_branch_for_no_upstream(cwd, &branch).is_some() {
+            let publish_remote = resolve_push_remote_name(cwd, &branch);
+            let Some(publish_remote) = publish_remote else {
+                return Ok(json!({"status":"skipped_up_to_date","branch":branch}));
+            };
+            if remote_branch_exists(cwd, &publish_remote, &branch) {
+                return Ok(json!({"status":"skipped_up_to_date","branch":branch}));
+            }
+        }
+    }
+
+    if !details.has_upstream() {
+        let Some(publish_remote) = resolve_push_remote_name(cwd, &branch) else {
+            return Err(err("Cannot push because no git remote is configured for this repository."));
+        };
+        git_mutation(
+            cwd,
+            &["push", "-u", &publish_remote, &branch],
+            "git push failed",
+        )?;
+        return Ok(json!({
+            "status":"pushed",
+            "branch":branch,
+            "upstreamBranch":format!("{publish_remote}/{branch}"),
+            "setUpstream":true,
+        }));
+    }
+
+    if let Some(upstream) = resolve_current_upstream(cwd) {
+        let destination = format!("HEAD:{}", upstream.upstream_branch);
+        git_mutation(
+            cwd,
+            &["push", &upstream.remote_name, &destination],
+            "git push failed",
+        )?;
+        return Ok(json!({
+            "status":"pushed",
+            "branch":branch,
+            "upstreamBranch":upstream.upstream_ref,
+            "setUpstream":false,
+        }));
+    }
+
+    git_mutation(cwd, &["push"], "git push failed")?;
+    let mut result = serde_json::Map::new();
+    result.insert("status".into(), json!("pushed"));
+    result.insert("branch".into(), json!(branch));
+    if let Some(upstream) = details.upstream_ref.as_deref() {
+        result.insert("upstreamBranch".into(), json!(upstream));
+    }
+    result.insert("setUpstream".into(), json!(false));
+    Ok(Value::Object(result))
+}
+
+fn resolve_committed_head_restore_ref(
+    cwd: &str,
+    branch: Option<&str>,
+    upstream_ref: Option<&str>,
+) -> Result<Option<String>, WsErr> {
+    let Some(branch) = branch.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(upstream_ref) = upstream_ref.filter(|value| !value.trim().is_empty()) {
+        return Ok(Some(upstream_ref.to_string()));
+    }
+
+    let remote_names = prioritize_remote_names(&list_remote_names(cwd));
+    if remote_names.len() > 1 {
+        return Err(err(format!(
+            "Cannot move committed work to a feature branch because '{branch}' has no upstream and this repository has multiple remotes. Push the branch first or configure its upstream before retrying."
+        )));
+    }
+    for remote_name in remote_names {
+        let remote_ref = format!("{remote_name}/{branch}");
+        if !git_success(
+            cwd,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/{remote_ref}"),
+            ],
+        ) {
+            continue;
+        }
+        git_mutation(
+            cwd,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                &remote_name,
+                &format!("+refs/heads/{branch}:refs/remotes/{remote_ref}"),
+            ],
+            "git fetch failed",
+        )?;
+        return Ok(Some(remote_ref));
+    }
+    Err(err(format!(
+        "Cannot move committed work to a feature branch because '{branch}' has no upstream or matching remote branch to restore."
+    )))
+}
+
 // ---------------------------------------------------------------------------------------------
 // git.runStackedAction — linear commit/push/create_pr pipeline.
 // Progress-event streaming is not emitted natively (recovery/resume bookkeeping
@@ -2799,29 +3139,6 @@ pub(crate) fn run_stacked_action_streaming(
         extra.insert("kind".into(), json!(kind));
         progress(base(extra));
     };
-    {
-        let mut phases: Vec<&str> = Vec::new();
-        if payload
-            .get("featureBranch")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            phases.push("branch");
-        }
-        let a = payload.get("action").and_then(Value::as_str).unwrap_or("");
-        if matches!(a, "commit" | "commit_push" | "commit_push_pr") {
-            phases.push("commit");
-        }
-        if matches!(a, "push" | "commit_push" | "commit_push_pr") {
-            phases.push("push");
-        }
-        if matches!(a, "create_pr" | "commit_push_pr") {
-            phases.push("pr");
-        }
-        let mut m = serde_json::Map::new();
-        m.insert("phases".into(), json!(phases));
-        emit("action_started", m);
-    }
     #[allow(dead_code)]
     let _phase_started =
         |emit: &mut dyn FnMut(&str, serde_json::Map<String, Value>), phase: &str, label: &str| {
@@ -2832,31 +3149,66 @@ pub(crate) fn run_stacked_action_streaming(
         };
     let action = str_arg(payload, "action")?.to_string();
     let wants_commit = matches!(action.as_str(), "commit" | "commit_push" | "commit_push_pr");
-    let wants_push = matches!(action.as_str(), "push" | "commit_push" | "commit_push_pr");
     let wants_pr = matches!(action.as_str(), "create_pr" | "commit_push_pr");
-    if !(wants_commit || wants_push || wants_pr) {
+    if !(wants_commit || wants_pr || matches!(action.as_str(), "push")) {
         return Err(err(format!("unknown stacked action {action}")));
     }
     require_repo(cwd)?;
-
-    // Dirty-tree safety guard for push/pr-only actions.
-    let dirty = !stdout(cwd, &["status", "--porcelain"], "git status")?
-        .trim()
-        .is_empty();
-    let allow_dirty = payload
-        .get("allowDirtyWorkingTree")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if dirty && !allow_dirty && !wants_commit {
-        return Err(err(
-            "working tree has uncommitted changes; commit or stash them first",
-        ));
-    }
 
     let feature_branch = payload
         .get("featureBranch")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let initial_status = read_action_status(cwd)?;
+    let wants_push = matches!(action.as_str(), "push" | "commit_push" | "commit_push_pr")
+        || (action == "create_pr"
+            && (feature_branch || !initial_status.has_upstream() || initial_status.ahead_count > 0));
+
+    {
+        let mut phases: Vec<&str> = Vec::new();
+        if feature_branch {
+            phases.push("branch");
+        }
+        if wants_commit {
+            phases.push("commit");
+        }
+        if wants_push {
+            phases.push("push");
+        }
+        if wants_pr {
+            phases.push("pr");
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("phases".into(), json!(phases));
+        emit("action_started", m);
+    }
+
+    let allow_dirty = payload
+        .get("allowDirtyWorkingTree")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if action == "push" && initial_status.has_working_tree_changes && !allow_dirty {
+        return Err(err("Commit or stash local changes before pushing."));
+    }
+    if action == "create_pr" && initial_status.has_working_tree_changes && !allow_dirty {
+        return Err(err("Commit local changes before creating a PR."));
+    }
+    if !feature_branch && wants_push && initial_status.branch.is_none() {
+        return Err(err("Cannot push from detached HEAD."));
+    }
+    if !feature_branch && wants_pr && initial_status.branch.is_none() {
+        return Err(err("Cannot create a pull request from detached HEAD."));
+    }
+    let committed_head_restore_ref = if feature_branch && !wants_commit {
+        resolve_committed_head_restore_ref(
+            cwd,
+            initial_status.branch.as_deref(),
+            initial_status.upstream_ref.as_deref(),
+        )?
+    } else {
+        None
+    };
+
     let file_paths: Vec<String> = payload
         .get("filePaths")
         .and_then(|v| v.as_array())
@@ -2899,7 +3251,7 @@ pub(crate) fn run_stacked_action_streaming(
     let mut branch_status = "skipped_not_requested";
     let mut branch_name = Value::Null;
     if feature_branch {
-        let initial_branch = crate::git_domain::current_branch(cwd);
+        let initial_branch = initial_status.branch.clone();
         let suggestion = commit_context.as_ref().map(|(staged_summary, staged_patch)| {
             resolve_commit_suggestion(
                 cwd,
@@ -2948,6 +3300,16 @@ pub(crate) fn run_stacked_action_streaming(
                 Err(err(String::from_utf8_lossy(&o.stderr).trim().to_string()))
             }
         })?;
+        if let (Some(original_branch), Some(restore_ref)) = (
+            initial_branch.as_deref(),
+            committed_head_restore_ref.as_deref(),
+        ) {
+            git_mutation(
+                cwd,
+                &["branch", "--force", original_branch, restore_ref],
+                "git branch failed",
+            )?;
+        }
         branch_status = "created";
         branch_name = json!(name);
     }
@@ -3026,53 +3388,28 @@ pub(crate) fn run_stacked_action_streaming(
         m.insert("label".into(), json!("Pushing..."));
         emit("phase_started", m);
     }
-    let mut push_status = if wants_push {
-        "pushed"
-    } else {
-        "skipped_not_requested"
-    };
+    let mut push_status = "skipped_not_requested";
     let mut push_branch = Value::Null;
     let mut push_upstream = Value::Null;
     let mut set_upstream = false;
     if wants_push {
-        let branch =
-            crate::git_domain::current_branch(cwd).ok_or_else(|| err("not on a branch"))?;
-        push_branch = json!(branch);
-        let upstream = crate::git_domain::upstream_branch(cwd);
-        let unpushed = upstream.as_ref().map(|u| {
-            stdout(
-                cwd,
-                &["rev-list", &format!("{u}..HEAD"), "--count"],
-                "rev-list",
-            )
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0)
-        });
-        if matches!(unpushed, Some(0)) {
-            push_status = "skipped_up_to_date";
-            push_upstream = upstream.map(|u| json!(u)).unwrap_or(Value::Null);
-        } else {
-            let args: Vec<String> = if upstream.is_some() {
-                vec!["push".into()]
-            } else {
-                set_upstream = true;
-                vec!["push".into(), "-u".into(), "origin".into(), "HEAD".into()]
-            };
-            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            run(cwd, &arg_refs).and_then(|o| {
-                if o.status.success() {
-                    Ok(())
-                } else {
-                    Err(err(String::from_utf8_lossy(&o.stderr).trim().to_string()))
-                }
-            })?;
-            if set_upstream {
-                push_upstream = json!(format!("origin/{branch}"));
-            } else {
-                push_upstream = upstream.map(|u| json!(u)).unwrap_or(Value::Null);
-            }
-        }
+        let fallback_branch = branch_name
+            .as_str()
+            .or(initial_status.branch.as_deref());
+        let pushed = push_current_branch(cwd, fallback_branch)?;
+        push_status = match pushed.get("status").and_then(Value::as_str) {
+            Some("skipped_up_to_date") => "skipped_up_to_date",
+            _ => "pushed",
+        };
+        push_branch = pushed.get("branch").cloned().unwrap_or(Value::Null);
+        push_upstream = pushed
+            .get("upstreamBranch")
+            .cloned()
+            .unwrap_or(Value::Null);
+        set_upstream = pushed
+            .get("setUpstream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     }
 
     // -- pr step -----------------------------------------------------------------
@@ -4029,6 +4366,53 @@ mod pr_content_generation_tests {
             .output()
             .unwrap();
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn push_remote_and_restore_helpers_match_upstream_contract() {
+        assert_eq!(parse_remote_names("zz
+origin
+a
+"), vec!["a", "zz", "origin"]);
+        assert_eq!(
+            prioritize_remote_names(&["a".to_string(), "zz".to_string(), "origin".to_string()]),
+            vec!["origin", "a", "zz"]
+        );
+        assert_eq!(prioritize_remote_names(&["a".to_string()]), vec!["a"]);
+
+        let dir = init_template_repo("push-remote");
+        std::fs::write(dir.join("app.txt"), "seed
+").unwrap();
+        commit_all(&dir);
+        let cwd = dir.to_str().unwrap();
+        let gitconfig = |args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+        };
+        gitconfig(&["config", "branch.feature.pushRemote", "fork"]);
+        gitconfig(&["config", "remote.pushDefault", "upstream"]);
+        assert_eq!(resolve_push_remote_name(cwd, "feature").as_deref(), Some("fork"));
+        gitconfig(&["config", "--unset", "branch.feature.pushRemote"]);
+        assert_eq!(resolve_push_remote_name(cwd, "feature").as_deref(), Some("upstream"));
+        gitconfig(&["config", "--unset", "remote.pushDefault"]);
+        assert_eq!(resolve_push_remote_name(cwd, "feature"), None);
+
+        assert_eq!(resolve_base_branch_for_no_upstream(cwd, "feature").as_deref(), Some("main"));
+        gitconfig(&["checkout", "-b", "feature"]);
+        std::fs::write(dir.join("feature.txt"), "ahead
+").unwrap();
+        commit_all(&dir);
+        assert_eq!(compute_ahead_count_against_base(cwd, "feature"), 1);
+
+        gitconfig(&["remote", "add", "origin", "https://example.invalid/origin.git"]);
+        gitconfig(&["remote", "add", "fork", "https://example.invalid/fork.git"]);
+        let error = resolve_committed_head_restore_ref(cwd, Some("feature"), None).unwrap_err();
+        assert!(error.0.contains("has no upstream and this repository has multiple remotes"));
+        assert_eq!(
+            resolve_committed_head_restore_ref(cwd, Some("feature"), Some("origin/feature")).unwrap(),
+            Some("origin/feature".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
