@@ -684,7 +684,6 @@ fn review_thread_comments(
     name: &str,
     number: i64,
     cwd: &str,
-    fallback_created_at: &str,
 ) -> Result<(Vec<Value>, bool), WsErr> {
     let mut out = Vec::new();
     let mut after: Option<String> = None;
@@ -747,7 +746,9 @@ fn review_thread_comments(
                 return Err(invalid_review_threads_json());
             }
             let login = opt_str(get(get(root, "author"), "login"));
-            let created_at = trimmed_str(get(root, "createdAt")).unwrap_or(fallback_created_at);
+            let created_at = trimmed_str(get(root, "createdAt"))
+                .map(str::to_string)
+                .unwrap_or_default();
             page_comments.push(json!({
                 "id": str_at(root, "id"),
                 "kind": "review-comment",
@@ -1287,8 +1288,7 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
     PULL_REQUEST_DETAIL_CACHE.get(&key, || detail_uncached(&project, &repo, number))
 }
 
-fn detail_uncached(project: &Project, repo: &str, number: i64) -> Result<Value, WsErr> {
-    let cwd = project.workspace_root.clone();
+fn read_pr_detail(repo: &str, number: i64, cwd: &str) -> Result<Value, WsErr> {
     let pr_view = |fields: &str| {
         gh_read_json_v(
             &[
@@ -1296,38 +1296,62 @@ fn detail_uncached(project: &Project, repo: &str, number: i64) -> Result<Value, 
                 "view".into(),
                 number.to_string(),
                 "--repo".into(),
-                selector(&repo),
+                selector(repo),
                 "--json".into(),
                 fields.into(),
             ],
-            &cwd,
+            cwd,
             "Failed to load pull request",
         )
     };
     // `reviewRequests` pulls Team nodes which need `read:org`; tokens without it
     // make the whole `gh pr view` fail. Retry with the org-scoped field dropped.
-    let d = pr_view(DETAIL_FIELDS)
-        .or_else(|_| pr_view(&DETAIL_FIELDS.replace(",reviewRequests", "")))?;
+    pr_view(DETAIL_FIELDS).or_else(|_| pr_view(&DETAIL_FIELDS.replace(",reviewRequests", "")))
+}
+
+fn detail_uncached(project: &Project, repo: &str, number: i64) -> Result<Value, WsErr> {
+    let cwd = project.workspace_root.clone();
     let (owner, name) = repo.split_once('/').unwrap();
-    let caps = read_merge_caps(&repo, &cwd)?;
-    let review_result = crate::github_inbox::with_github_read(|| {
-        review_thread_comments(owner, name, number, &cwd, str_at(&d, "updatedAt"))
-            .map_err(|error| error.0)
-    })
-    .map_err(err);
-    let (thread_comments, review_truncated, review_incomplete) = match review_result {
+    let (detail_result, caps_result, review_result, stack_result) = std::thread::scope(|scope| {
+        let detail_handle = scope.spawn(|| read_pr_detail(repo, number, &cwd));
+        let caps_handle = scope.spawn(|| read_merge_caps(repo, &cwd));
+        let review_handle = scope.spawn(|| {
+            crate::github_inbox::with_github_read(|| {
+                review_thread_comments(owner, name, number, &cwd).map_err(|error| error.0)
+            })
+            .map_err(err)
+        });
+        let stack_handle = scope.spawn(|| read_stack(owner, name, number, &cwd, true));
+        (
+            detail_handle.join().unwrap(),
+            caps_handle.join().unwrap(),
+            review_handle.join().unwrap(),
+            stack_handle.join().unwrap(),
+        )
+    });
+    let d = detail_result?;
+    let caps = caps_result?;
+    let (mut thread_comments, review_truncated, review_incomplete) = match review_result {
         Ok((comments, truncated)) => (comments, truncated, false),
         Err(_) => (Vec::new(), false, true),
+    };
+    let fallback_created_at = str_at(&d, "updatedAt");
+    for comment in &mut thread_comments {
+        if str_at(comment, "createdAt").is_empty() {
+            if let Some(object) = comment.as_object_mut() {
+                object.insert("createdAt".into(), json!(fallback_created_at));
+            }
+        }
+    }
+    let (stack, stack_incomplete) = match stack_result {
+        Ok(Some(stack)) => (stack, false),
+        Ok(None) => (Value::Null, false),
+        Err(_) => (Value::Null, true),
     };
     let mut comments = thread_comments;
     comments.extend(issue_comments(&d));
     comments.extend(review_comments(&d));
     comments.sort_by(|a, b| str_at(a, "createdAt").cmp(str_at(b, "createdAt")));
-    let (stack, stack_incomplete) = match read_stack(owner, name, number, &cwd, true) {
-        Ok(Some(stack)) => (stack, false),
-        Ok(None) => (Value::Null, false),
-        Err(_) => (Value::Null, true),
-    };
     let mergeable_raw = get(&d, "mergeable").as_str().map(str::to_string);
     Ok(json!({
         "projectId": project.id,
