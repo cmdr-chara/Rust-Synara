@@ -1082,14 +1082,14 @@ impl CachedValue {
     }
 }
 
-struct KeyedSingleFlightCache {
+pub(crate) struct KeyedSingleFlightCache {
     state: std::sync::Mutex<KeyedCacheState>,
     ttl: std::time::Duration,
     capacity: usize,
 }
 
 impl KeyedSingleFlightCache {
-    fn new(ttl: std::time::Duration, capacity: usize) -> Self {
+    pub(crate) fn new(ttl: std::time::Duration, capacity: usize) -> Self {
         Self {
             state: std::sync::Mutex::new(KeyedCacheState {
                 entries: HashMap::new(),
@@ -1103,13 +1103,13 @@ impl KeyedSingleFlightCache {
         }
     }
 
-    fn invalidate(&self, key: &str) {
+    pub(crate) fn invalidate(&self, key: &str) {
         let mut state = self.state.lock().unwrap();
         state.delete_cached(key);
         state.generations.remove(key);
     }
 
-    fn invalidate_where(&self, predicate: impl Fn(&str) -> bool) {
+    pub(crate) fn invalidate_where(&self, predicate: impl Fn(&str) -> bool) {
         let mut state = self.state.lock().unwrap();
         let keys: Vec<String> = state
             .entries
@@ -1124,7 +1124,12 @@ impl KeyedSingleFlightCache {
         }
     }
 
-    fn get(
+    pub(crate) fn peek(&self, key: &str) -> Option<Value> {
+        let mut state = self.state.lock().unwrap();
+        state.read_cached(key)
+    }
+
+    pub(crate) fn get(
         &self,
         key: &str,
         load: impl FnOnce() -> Result<Value, WsErr>,
@@ -1259,6 +1264,7 @@ struct FinalizeMutationCachesOnDrop {
 impl Drop for FinalizeMutationCachesOnDrop {
     fn drop(&mut self) {
         invalidate_pull_request_detail_cache(&self.repository, self.number, self.whole_repository);
+        crate::github_inbox::invalidate_inbox_repository(&self.repository);
         if self.invalidate_status_lookups {
             crate::git_pr::invalidate_status_pull_request_lookups();
         }

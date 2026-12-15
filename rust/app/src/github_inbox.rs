@@ -12,6 +12,17 @@ use crate::todo::WsErr;
 
 const PAGE_SIZE: usize = 50;
 const GITHUB_HOST: &str = "github.com";
+const GITHUB_INBOX_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+const GITHUB_INBOX_SNAPSHOT_CAPACITY: usize = 512;
+const GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS: u64 = 10_000;
+
+static INBOX_SNAPSHOT_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            GITHUB_INBOX_SNAPSHOT_TTL,
+            GITHUB_INBOX_SNAPSHOT_CAPACITY,
+        )
+    });
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("GITHUB_INBOX"))
@@ -986,6 +997,74 @@ fn gitlab_issue_node(node: &Value, repo: &str) -> Value {
     })
 }
 
+fn inbox_snapshot_key(repository: &str, state: &str, sort: &str) -> String {
+    format!("{}\0{}\0{}", repository.trim().to_lowercase(), state, sort)
+}
+
+pub(crate) fn invalidate_inbox_repository(repository: &str) {
+    for state in ["open", "closed"] {
+        for sort in ["created", "updated"] {
+            INBOX_SNAPSHOT_CACHE.invalidate(&inbox_snapshot_key(repository, state, sort));
+        }
+    }
+}
+fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> Result<Value, WsErr> {
+    let resp = with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repository, state), cwd));
+    let inv_resp = with_github_read(|| {
+        graphql(
+            &involvement_query(),
+            &[
+                "-f".into(),
+                format!("mineQuery=repo:{repository} is:{state} involves:@me sort:{sort}-desc"),
+            ],
+            cwd,
+        )
+    });
+    match (resp, inv_resp) {
+        (Ok(mut response), Ok(involvement)) => {
+            if let Some(data) = response.get_mut("data").and_then(Value::as_object_mut) {
+                data.insert(
+                    "mine".into(),
+                    involvement.pointer("/data/mine").cloned().unwrap_or(Value::Null),
+                );
+                data.insert(
+                    "mineRateLimit".into(),
+                    involvement.pointer("/data/rateLimit").cloned().unwrap_or(Value::Null),
+                );
+            }
+            Ok(json!({"fetchedAtMs": unix_time_ms(), "response": response}))
+        }
+        (Err(error), _) | (_, Err(error)) => Err(err(error)),
+    }
+}
+
+fn load_inbox_snapshot(
+    repository: &str,
+    state: &str,
+    sort: &str,
+    cwd: &str,
+    force_refresh: bool,
+) -> Result<Value, WsErr> {
+    let key = inbox_snapshot_key(repository, state, sort);
+    let now = unix_time_ms();
+    let within_force_cooldown = INBOX_SNAPSHOT_CACHE
+        .peek(&key)
+        .and_then(|entry| entry.get("fetchedAtMs").and_then(Value::as_u64))
+        .is_some_and(|fetched_at| now.saturating_sub(fetched_at) < GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS);
+    let force_refresh = force_refresh && !within_force_cooldown;
+    if force_refresh {
+        INBOX_SNAPSHOT_CACHE.invalidate(&key);
+    }
+    INBOX_SNAPSHOT_CACHE.get(&key, || read_inbox_snapshot(repository, state, sort, cwd))
+}
+
 fn list_error(
     project: &Project,
     repository: Value,
@@ -1021,6 +1100,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     } else {
         "updated"
     };
+    let force_refresh = get(payload, "forceRefresh").as_bool().unwrap_or(false);
 
     let projects = live_projects();
     let pin_set = pins();
@@ -1096,33 +1176,11 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             }
             continue;
         }
-        let resp = with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repo, state), cwd));
-        let inv_resp = with_github_read(|| {
-            graphql(
-                &involvement_query(),
-                &[
-                    "-f".into(),
-                    format!("mineQuery=repo:{repo} is:{state} involves:@me sort:{sort}-desc"),
-                ],
-                cwd,
-            )
-        });
-        let resp = match (resp, inv_resp) {
-            (Ok(mut r), Ok(i)) => {
-                if let Some(d) = r.get_mut("data").and_then(Value::as_object_mut) {
-                    d.insert(
-                        "mine".into(),
-                        i.pointer("/data/mine").cloned().unwrap_or(Value::Null),
-                    );
-                    d.insert(
-                        "mineRateLimit".into(),
-                        i.pointer("/data/rateLimit").cloned().unwrap_or(Value::Null),
-                    );
-                }
-                r
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                let (reason, retry_at) = if rate_limited(&e) {
+        let snapshot = match load_inbox_snapshot(repo, state, sort, cwd, force_refresh) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let message = error.0;
+                let (reason, retry_at) = if rate_limited(&message) {
                     ("rate-limited", Value::Null)
                 } else {
                     ("unavailable", Value::Null)
@@ -1131,7 +1189,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                     errors.push(list_error(
                         p,
                         json!(repo),
-                        e.clone(),
+                        message.clone(),
                         reason,
                         retry_at.clone(),
                     ));
@@ -1142,6 +1200,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 continue;
             }
         };
+        let resp = snapshot.get("response").cloned().unwrap_or(Value::Null);
 
         let data = get(&resp, "data");
         if viewer.is_none() {
@@ -1397,7 +1456,7 @@ fn issue_comment(payload: &Value) -> Result<Value, WsErr> {
             "GitLab issues are read-only in Synara; open the issue in GitLab to comment.",
         ));
     }
-    let out = gh_stdin(
+    let result = gh_stdin(
         &[
             "issue".into(),
             "comment".into(),
@@ -1409,8 +1468,9 @@ fn issue_comment(payload: &Value) -> Result<Value, WsErr> {
         ],
         body,
         &project.workspace_root,
-    )
-    .map_err(err)?;
+    );
+    invalidate_inbox_repository(&repo);
+    let out = result.map_err(err)?;
     if out.code != 0 {
         return Err(err(summarize_error(&out.stderr)));
     }
