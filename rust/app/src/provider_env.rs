@@ -199,6 +199,38 @@ fn env_flag_enabled(value: Option<String>) -> bool {
         .unwrap_or(false)
 }
 
+fn provider_credential_key_matches(key: &str) -> bool {
+    PROVIDER_CREDENTIAL_KEYS.iter().any(|candidate| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(candidate)
+        } else {
+            key == *candidate
+        }
+    })
+}
+
+/// Sanitized parent environment as key/value pairs. This is the env-aware
+/// counterpart of `sanitize_provider_child` for launch sites that must resolve
+/// a bare executable against the exact child environment before spawning.
+pub(crate) fn sanitized_provider_environment() -> Vec<(String, String)> {
+    let mut environment: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| !provider_credential_key_matches(key))
+        .collect();
+    if let Ok(pass) = std::env::var("SYNARA_PROVIDER_ENV_PASS") {
+        for key in pass.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            if let Ok(value) = std::env::var(key) {
+                if cfg!(windows) {
+                    environment.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+                } else {
+                    environment.retain(|(existing, _)| existing != key);
+                }
+                environment.push((key.to_string(), value));
+            }
+        }
+    }
+    environment
+}
+
 /// Strip ambient provider credentials from a child command. Rust `Command`
 /// inherits the parent environment by default, so removal is explicit.
 pub(crate) fn sanitize_provider_child(command: &mut Command) {

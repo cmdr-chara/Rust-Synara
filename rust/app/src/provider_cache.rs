@@ -5537,22 +5537,9 @@ pub(crate) fn provider_process_environment(
     )
 }
 
-fn apply_provider_probe_environment(
-    command: &mut std::process::Command,
-    instance: &crate::provider_instances::ResolvedInstance,
-) {
-    let environment = build_provider_probe_environment(&instance.driver, instance)
-        .unwrap_or_else(|_| Vec::new());
-    command.env_clear();
-    for (key, value) in environment {
-        command.env(key, value);
-    }
-}
-
-fn provider_probe_command_with_command(
+fn provider_probe_command_from_environment(
     mut command: std::process::Command,
     args: &[&str],
-    instance: &crate::provider_instances::ResolvedInstance,
     extra_environment: &[(&str, &str)],
 ) -> std::process::Command {
     command
@@ -5560,7 +5547,6 @@ fn provider_probe_command_with_command(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    apply_provider_probe_environment(&mut command, instance);
     for (key, value) in extra_environment {
         command.env(key, value);
     }
@@ -5573,10 +5559,11 @@ fn provider_probe_command(
     instance: &crate::provider_instances::ResolvedInstance,
     extra_environment: &[(&str, &str)],
 ) -> std::process::Command {
-    provider_probe_command_with_command(
-        crate::acp_runner::provider_process_command(binary),
+    let environment = build_provider_probe_environment(&instance.driver, instance)
+        .unwrap_or_else(|_| Vec::new());
+    provider_probe_command_from_environment(
+        crate::acp_runner::provider_process_command_in_environment(binary, &environment, None),
         args,
-        instance,
         extra_environment,
     )
 }
@@ -5736,10 +5723,15 @@ fn cursor_probe_command(
     args: &[&str],
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> std::process::Command {
-    provider_probe_command_with_command(
-        crate::acp_runner::provider_cursor_process_command(binary),
+    let environment = build_provider_probe_environment(&instance.driver, instance)
+        .unwrap_or_else(|_| Vec::new());
+    provider_probe_command_from_environment(
+        crate::acp_runner::provider_cursor_process_command_in_environment(
+            binary,
+            &environment,
+            None,
+        ),
         args,
-        instance,
         &[
             ("NO_BROWSER", "true"),
             ("BROWSER", "www-browser"),

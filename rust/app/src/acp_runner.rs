@@ -959,6 +959,9 @@ fn executable_file_with_windows_extensions(
         };
         let ext = format!(".{}", ext.to_ascii_uppercase());
         windows_extensions.iter().any(|candidate| candidate == &ext)
+            || [".COM", ".EXE", ".BAT", ".CMD"]
+                .iter()
+                .any(|candidate| candidate == &ext)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1034,6 +1037,198 @@ fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(binary))
             .find(|candidate| is_executable_file(candidate))
     })
+}
+
+
+pub(crate) type ProviderEnvironment = Vec<(String, String)>;
+
+pub(crate) fn provider_environment_value<'a>(
+    environment: &'a [(String, String)],
+    key: &str,
+) -> Option<&'a str> {
+    environment
+        .iter()
+        .rev()
+        .find(|(candidate, _)| {
+            if cfg!(windows) {
+                candidate.eq_ignore_ascii_case(key)
+            } else {
+                candidate == key
+            }
+        })
+        .map(|(_, value)| value.as_str())
+}
+
+fn provider_path_environment_value<'a>(environment: &'a [(String, String)]) -> Option<&'a str> {
+    for key in ["PATH", "Path", "path"] {
+        if let Some((_, value)) = environment.iter().find(|(candidate, _)| candidate == key) {
+            return Some(value.as_str());
+        }
+    }
+    None
+}
+
+fn trim_path_entry(entry: &str) -> &str {
+    entry.trim().trim_matches('"')
+}
+
+fn provider_path_entries(environment: &[(String, String)]) -> Vec<PathBuf> {
+    let Some(value) = provider_path_environment_value(environment) else {
+        return if cfg!(windows) {
+            Vec::new()
+        } else {
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]
+        };
+    };
+    if value.is_empty() {
+        return Vec::new();
+    }
+    value
+        .split(if cfg!(windows) { ';' } else { ':' })
+        .map(trim_path_entry)
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn dedupe_strings(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        if !out.iter().any(|existing| existing == &value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn windows_executable_names_in_environment(binary: &str, environment: &[(String, String)]) -> Vec<String> {
+    let extensions = parse_windows_path_extensions(
+        provider_environment_value(environment, "PATHEXT").unwrap_or_default(),
+    );
+    let direct = [".COM", ".EXE", ".BAT", ".CMD"];
+    let extension = std::path::Path::new(binary)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{}", extension.to_ascii_uppercase()))
+        .unwrap_or_default();
+    if !extension.is_empty()
+        && (extensions.iter().any(|candidate| candidate == &extension)
+            || direct.iter().any(|candidate| candidate == &extension))
+    {
+        let stem = &binary[..binary.len() - extension.len()];
+        return dedupe_strings(vec![
+            binary.to_string(),
+            format!("{stem}{extension}"),
+            format!("{stem}{}", extension.to_ascii_lowercase()),
+        ]);
+    }
+    let mut names = Vec::new();
+    for extension in extensions {
+        names.push(format!("{binary}{extension}"));
+        names.push(format!("{binary}{}", extension.to_ascii_lowercase()));
+    }
+    dedupe_strings(names)
+}
+
+fn executable_names_in_environment(binary: &str, environment: &[(String, String)]) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows_executable_names_in_environment(binary, environment)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = environment;
+        vec![binary.to_string()]
+    }
+}
+
+fn executable_file_in_environment(
+    path: &std::path::Path,
+    environment: &[(String, String)],
+) -> bool {
+    #[cfg(windows)]
+    {
+        let extensions = parse_windows_path_extensions(
+            provider_environment_value(environment, "PATHEXT").unwrap_or_default(),
+        );
+        return executable_file_with_windows_extensions(path, &extensions);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = environment;
+        executable_file_with_windows_extensions(path, &[])
+    }
+}
+
+fn lookup_stat_path(path: &std::path::Path, cwd: Option<&std::path::Path>) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(cwd) = cwd {
+        cwd.join(path)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
+#[cfg(windows)]
+fn normalized_lookup_directory(path: &std::path::Path, base_cwd: &std::path::Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_cwd.join(path)
+    };
+    let mut text = absolute.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text
+}
+
+/// Resolve a provider executable against the exact child environment instead
+/// of the backend process PATH. The returned path keeps relative qualified
+/// commands relative so the spawned child resolves them in its launch cwd.
+pub(crate) fn resolve_executable_in_environment(
+    binary: &str,
+    environment: &[(String, String)],
+    cwd: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let names = executable_names_in_environment(binary, environment);
+    let qualified = binary.contains('/') || binary.contains(char::from(92));
+    if qualified {
+        for name in names {
+            let launch_path = PathBuf::from(&name);
+            let stat_path = lookup_stat_path(&launch_path, cwd);
+            if executable_file_in_environment(&stat_path, environment) {
+                return Some(launch_path);
+            }
+        }
+        return None;
+    }
+
+    #[cfg(windows)]
+    let lookup_cwd = cwd
+        .map(|path| path.to_path_buf())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(windows)]
+    let excluded_cwd = normalized_lookup_directory(&lookup_cwd, &lookup_cwd);
+    for directory in provider_path_entries(environment) {
+        #[cfg(windows)]
+        if normalized_lookup_directory(&directory, &lookup_cwd) == excluded_cwd {
+            continue;
+        }
+        for name in &names {
+            let candidate = directory.join(name);
+            let stat_path = lookup_stat_path(&candidate, cwd);
+            if executable_file_in_environment(&stat_path, environment) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) struct CursorAgentInvocation {
@@ -1260,21 +1455,40 @@ pub(crate) fn provider_process_command(binary: &str) -> Command {
     provider_process_command_with_prefix(binary, &[])
 }
 
-fn provider_process_command_with_prefix(binary: &str, argument_prefix: &[String]) -> Command {
+fn apply_command_environment(command: &mut Command, environment: &[(String, String)]) {
+    command.env_clear();
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+}
+
+fn provider_process_command_with_prefix_lookup(
+    binary: &str,
+    argument_prefix: &[String],
+    environment: Option<&[(String, String)]>,
+    cwd: Option<&std::path::Path>,
+) -> Command {
+    let resolved = match environment {
+        Some(env) => resolve_executable_in_environment(binary, env, cwd),
+        None => resolve_executable_on_path(binary),
+    }
+    .map(|path| path.to_string_lossy().into_owned())
+    .unwrap_or_else(|| binary.to_string());
+    let binary = resolved.as_str();
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let resolved = resolve_executable_on_path(binary)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| binary.to_string());
-        let binary = resolved.as_str();
         let ext = std::path::Path::new(binary)
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
         let mut command = if ext == "cmd" || ext == "bat" {
-            let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+            let shell = environment
+                .and_then(|env| provider_environment_value(env, "ComSpec"))
+                .map(str::to_string)
+                .or_else(|| std::env::var("ComSpec").ok())
+                .unwrap_or_else(|| "cmd.exe".into());
             let mut command = Command::new(shell);
             command.args(["/d", "/s", "/c", "call"]).arg(binary);
             command
@@ -1287,14 +1501,41 @@ fn provider_process_command_with_prefix(binary: &str, argument_prefix: &[String]
         };
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         command.args(argument_prefix);
+        if let Some(environment) = environment {
+            apply_command_environment(&mut command, environment);
+        }
         command
     }
     #[cfg(not(windows))]
     {
         let mut command = Command::new(binary);
         command.args(argument_prefix);
+        if let Some(environment) = environment {
+            apply_command_environment(&mut command, environment);
+        }
         command
     }
+}
+
+fn provider_process_command_with_prefix(binary: &str, argument_prefix: &[String]) -> Command {
+    provider_process_command_with_prefix_lookup(binary, argument_prefix, None, None)
+}
+
+pub(crate) fn provider_process_command_with_prefix_in_environment(
+    binary: &str,
+    argument_prefix: &[String],
+    environment: &[(String, String)],
+    cwd: Option<&std::path::Path>,
+) -> Command {
+    provider_process_command_with_prefix_lookup(binary, argument_prefix, Some(environment), cwd)
+}
+
+pub(crate) fn provider_process_command_in_environment(
+    binary: &str,
+    environment: &[(String, String)],
+    cwd: Option<&std::path::Path>,
+) -> Command {
+    provider_process_command_with_prefix_in_environment(binary, &[], environment, cwd)
 }
 
 pub(crate) fn provider_cursor_process_command(binary: &str) -> Command {
@@ -1302,11 +1543,64 @@ pub(crate) fn provider_cursor_process_command(binary: &str) -> Command {
     provider_process_command_with_prefix(&invocation.binary, &invocation.argument_prefix)
 }
 
+pub(crate) fn provider_cursor_process_command_in_environment(
+    binary: &str,
+    environment: &[(String, String)],
+    cwd: Option<&std::path::Path>,
+) -> Command {
+    let invocation = resolve_cursor_agent_invocation(Some(binary));
+    provider_process_command_with_prefix_in_environment(
+        &invocation.binary,
+        &invocation.argument_prefix,
+        environment,
+        cwd,
+    )
+}
+
 pub(crate) fn provider_process_command_for_provider(provider: &str, binary: &str) -> Command {
     if provider == "cursor" {
         provider_cursor_process_command(binary)
     } else {
         provider_process_command(binary)
+    }
+}
+
+pub(crate) fn provider_process_environment_for_instance(
+    driver: &str,
+    instance_id: Option<&str>,
+) -> Result<ProviderEnvironment, WsErr> {
+    let settings = crate::server_settings::current();
+    if let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some(driver))
+    {
+        return crate::provider_cache::provider_process_environment(&instance).map_err(|cause| {
+            err(format!(
+                "Failed to prepare the private provider account home. {cause}"
+            ))
+        });
+    }
+    Ok(crate::provider_env::sanitized_provider_environment())
+}
+
+pub(crate) fn provider_process_command_for_provider_instance(
+    provider: &str,
+    binary: &str,
+    instance_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Result<Command, WsErr> {
+    let environment = provider_process_environment_for_instance(provider, instance_id)?;
+    if provider == "cursor" {
+        Ok(provider_cursor_process_command_in_environment(
+            binary,
+            &environment,
+            cwd,
+        ))
+    } else {
+        Ok(provider_process_command_in_environment(
+            binary,
+            &environment,
+            cwd,
+        ))
     }
 }
 
@@ -1320,24 +1614,8 @@ pub(crate) fn apply_provider_instance_process_environment(
     driver: &str,
     instance_id: Option<&str>,
 ) -> Result<(), WsErr> {
-    let settings = crate::server_settings::current();
-    let Some(instance) =
-        crate::provider_instances::resolve_instance(&settings, instance_id, Some(driver))
-    else {
-        crate::provider_env::sanitize_provider_child(command);
-        crate::provider_instances::apply_instance_environment_for(command, driver, instance_id);
-        return Ok(());
-    };
-    let environment = crate::provider_cache::provider_process_environment(&instance)
-        .map_err(|cause| {
-            err(format!(
-                "Failed to prepare the private provider account home. {cause}"
-            ))
-        })?;
-    command.env_clear();
-    for (key, value) in environment {
-        command.env(key, value);
-    }
+    let environment = provider_process_environment_for_instance(driver, instance_id)?;
+    apply_command_environment(command, &environment);
     Ok(())
 }
 
@@ -2163,14 +2441,18 @@ fn discover_acp_config_models_for_instance(
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
+    let mut command = provider_process_command_for_provider_instance(
+        provider,
+        &launch_wrapped.0,
+        instance_id,
+        Some(std::path::Path::new(cwd)),
+    )?;
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_provider_instance_process_environment(&mut command, provider, instance_id)?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -2299,14 +2581,18 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
         .ok_or_else(|| err("Devin Cloud does not support ACP stdio"))?;
     apply_provider_instance_binary_path(&mut launch, "devinCloud", None);
     ensure_devin_cloud_cli_ready("devinCloud", &launch)?;
-    let mut command = provider_process_command(&launch.binary);
+    let mut command = provider_process_command_for_provider_instance(
+        "devinCloud",
+        &launch.binary,
+        None,
+        None,
+    )?;
 
     command
         .args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_provider_instance_process_environment(&mut command, "devinCloud", None)?;
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for Devin Cloud ACP: {e}",
@@ -2703,18 +2989,18 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
+    let mut command = provider_process_command_for_provider_instance(
+        provider,
+        &launch_wrapped.0,
+        model_value.get("instanceId").and_then(Value::as_str),
+        Some(std::path::Path::new(&cwd)),
+    )?;
     command
         .args(&launch_wrapped.1)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_provider_instance_process_environment(
-        &mut command,
-        provider,
-        model_value.get("instanceId").and_then(Value::as_str),
-    )?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -3297,14 +3583,18 @@ pub(crate) fn discover_cursor_models(
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command_for_provider("cursor", &launch_wrapped.0);
+    let mut command = provider_process_command_for_provider_instance(
+        "cursor",
+        &launch_wrapped.0,
+        instance_id,
+        Some(std::path::Path::new(cwd)),
+    )?;
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_provider_instance_process_environment(&mut command, "cursor", instance_id)?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -3432,14 +3722,18 @@ pub(crate) fn discover_acp_commands(
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
+    let mut command = provider_process_command_for_provider_instance(
+        provider,
+        &launch_wrapped.0,
+        instance_id,
+        Some(std::path::Path::new(cwd)),
+    )?;
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_provider_instance_process_environment(&mut command, provider, instance_id)?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -5155,18 +5449,18 @@ fn run_turn(
                 let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
                 (b, a)
             };
-            let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
+            let mut command = provider_process_command_for_provider_instance(
+                provider,
+                &launch_wrapped.0,
+                model_value.get("instanceId").and_then(Value::as_str),
+                Some(std::path::Path::new(&cwd)),
+            )?;
             command
                 .args(&launch_wrapped.1)
                 .current_dir(&cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
-            apply_provider_instance_process_environment(
-                &mut command,
-                provider,
-                model_value.get("instanceId").and_then(Value::as_str),
-            )?;
             for (key, value) in &launch.env {
                 command.env(key, value);
             }
@@ -6093,6 +6387,36 @@ mod tests {
         let mut cleared = acp_usage_snapshot(&cleared_update).unwrap();
         apply_acp_cost_patch(&mut cleared, &cleared_update, Some(&second));
         assert!(cleared.get("costAmount").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn environment_resolution_uses_child_path_without_parent_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-env-resolution-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let child_bin = root.join("child-bin");
+        std::fs::create_dir_all(&child_bin).unwrap();
+        let cli = child_bin.join("droid.cmd");
+        std::fs::write(&cli, "@echo off\r\n").unwrap();
+
+        let environment = vec![
+            ("PATH".to_string(), child_bin.to_string_lossy().into_owned()),
+            ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
+        ];
+        let resolved = resolve_executable_in_environment("droid", &environment, None).unwrap();
+        assert!(resolved.to_string_lossy().eq_ignore_ascii_case(&cli.to_string_lossy()));
+        assert!(resolve_executable_in_environment("droid.cmd", &environment, None).is_some());
+        assert!(resolve_executable_in_environment("cmd", &environment, None).is_none());
+        let extensionless = child_bin.join("extensionless");
+        std::fs::write(&extensionless, "x").unwrap();
+        assert!(resolve_executable_in_environment("extensionless", &environment, None).is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
