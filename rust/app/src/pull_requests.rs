@@ -954,39 +954,85 @@ fn read_stack(
 
 const MERGE_CAPABILITIES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const MERGE_CAPABILITIES_CACHE_CAPACITY: usize = 64;
+const PULL_REQUEST_DETAIL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const PULL_REQUEST_DETAIL_CACHE_CAPACITY: usize = 64;
 
-type SharedMergeCapabilitiesResult = Result<Value, (String, Option<&'static str>)>;
+type SharedCacheResult = Result<Value, (String, Option<&'static str>)>;
 
-struct MergeCapabilitiesInFlight {
-    completed: std::sync::Mutex<Option<SharedMergeCapabilitiesResult>>,
+struct CachedValue {
+    value: Value,
+    expires: std::time::Instant,
+    generation: u64,
+}
+
+struct CacheInFlight {
+    generation: u64,
+    cache_key: String,
+    completed: std::sync::Mutex<Option<SharedCacheResult>>,
     condvar: std::sync::Condvar,
 }
 
-#[derive(Default)]
-struct MergeCapabilitiesCacheState {
-    entries: HashMap<String, (std::time::Instant, Value)>,
+struct KeyedCacheState {
+    entries: HashMap<String, CachedValue>,
     order: VecDeque<String>,
-    in_flight: HashMap<String, std::sync::Arc<MergeCapabilitiesInFlight>>,
+    generations: HashMap<String, u64>,
+    next_generation: u64,
+    in_flight: HashMap<String, std::sync::Arc<CacheInFlight>>,
 }
 
-impl MergeCapabilitiesCacheState {
+impl KeyedCacheState {
+    fn generation_for(&mut self, key: &str) -> u64 {
+        if let Some(generation) = self.generations.get(key) {
+            return *generation;
+        }
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.generations.insert(key.to_string(), generation);
+        generation
+    }
+
     fn remove_order_entry(&mut self, key: &str) {
         if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
             self.order.remove(position);
         }
     }
 
-    fn prune_for_insert(&mut self, now: std::time::Instant) {
+    fn release_generation_if_unused(&mut self, key: &str, generation: u64) {
+        if self.generations.get(key) != Some(&generation) {
+            return;
+        }
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|cached| cached.generation == generation)
+        {
+            return;
+        }
+        if self.in_flight.values().any(|flight| {
+            flight.generation == generation && flight.cache_key == key
+        }) {
+            return;
+        }
+        self.generations.remove(key);
+    }
+
+    fn delete_cached(&mut self, key: &str) {
+        if let Some(cached) = self.entries.remove(key) {
+            self.remove_order_entry(key);
+            self.release_generation_if_unused(key, cached.generation);
+        }
+    }
+
+    fn prune_for_insert(&mut self, now: std::time::Instant, capacity: usize) {
         let expired: Vec<String> = self
             .entries
             .iter()
-            .filter_map(|(key, (expires, _))| (*expires <= now).then(|| key.clone()))
+            .filter_map(|(key, cached)| (cached.expires <= now).then(|| key.clone()))
             .collect();
         for key in expired {
-            self.entries.remove(&key);
-            self.remove_order_entry(&key);
+            self.delete_cached(&key);
         }
-        while self.entries.len() >= MERGE_CAPABILITIES_CACHE_CAPACITY {
+        while self.entries.len() >= capacity {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -996,29 +1042,155 @@ impl MergeCapabilitiesCacheState {
 
     fn read_cached(&mut self, key: &str) -> Option<Value> {
         let now = std::time::Instant::now();
-        let (expires, value) = self.entries.get(key)?.clone();
-        if expires <= now {
-            self.entries.remove(key);
-            self.remove_order_entry(key);
+        let cached = self.entries.get(key)?.clone_value();
+        if cached.expires <= now {
+            self.delete_cached(key);
+            return None;
+        }
+        if self.generations.get(key) != Some(&cached.generation) {
             return None;
         }
         self.remove_order_entry(key);
         self.order.push_back(key.to_string());
-        Some(value)
+        Some(cached.value)
     }
 
-    fn insert(&mut self, key: &str, value: Value) {
+    fn insert(&mut self, key: &str, generation: u64, value: Value, ttl: std::time::Duration, capacity: usize) {
         let now = std::time::Instant::now();
-        self.prune_for_insert(now);
+        self.prune_for_insert(now, capacity);
         self.remove_order_entry(key);
-        self.entries.insert(key.to_string(), (now + MERGE_CAPABILITIES_CACHE_TTL, value));
+        self.entries.insert(
+            key.to_string(),
+            CachedValue {
+                value,
+                expires: now + ttl,
+                generation,
+            },
+        );
         self.order.push_back(key.to_string());
     }
 }
 
-static MERGE_CAPABILITIES_STATE: std::sync::LazyLock<
-    std::sync::Mutex<MergeCapabilitiesCacheState>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(MergeCapabilitiesCacheState::default()));
+impl CachedValue {
+    fn clone_value(&self) -> CachedValue {
+        CachedValue {
+            value: self.value.clone(),
+            expires: self.expires,
+            generation: self.generation,
+        }
+    }
+}
+
+struct KeyedSingleFlightCache {
+    state: std::sync::Mutex<KeyedCacheState>,
+    ttl: std::time::Duration,
+    capacity: usize,
+}
+
+impl KeyedSingleFlightCache {
+    fn new(ttl: std::time::Duration, capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(KeyedCacheState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                generations: HashMap::new(),
+                next_generation: 0,
+                in_flight: HashMap::new(),
+            }),
+            ttl,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn invalidate(&self, key: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.delete_cached(key);
+        state.generations.remove(key);
+    }
+
+    fn invalidate_where(&self, predicate: impl Fn(&str) -> bool) {
+        let mut state = self.state.lock().unwrap();
+        let keys: Vec<String> = state
+            .entries
+            .keys()
+            .chain(state.generations.keys())
+            .filter(|key| predicate(key))
+            .cloned()
+            .collect();
+        for key in keys {
+            state.delete_cached(&key);
+            state.generations.remove(&key);
+        }
+    }
+
+    fn get(
+        &self,
+        key: &str,
+        load: impl FnOnce() -> Result<Value, WsErr>,
+    ) -> Result<Value, WsErr> {
+        let (leader, flight, in_flight_key) = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(value) = state.read_cached(key) {
+                return Ok(value);
+            }
+            let generation = state.generation_for(key);
+            let in_flight_key = format!("{generation}\0{key}");
+            if let Some(existing) = state.in_flight.get(&in_flight_key) {
+                (false, existing.clone(), in_flight_key)
+            } else {
+                let flight = std::sync::Arc::new(CacheInFlight {
+                    generation,
+                    cache_key: key.to_string(),
+                    completed: std::sync::Mutex::new(None),
+                    condvar: std::sync::Condvar::new(),
+                });
+                state
+                    .in_flight
+                    .insert(in_flight_key.clone(), flight.clone());
+                (true, flight, in_flight_key)
+            }
+        };
+        if !leader {
+            let mut completed = flight.completed.lock().unwrap();
+            while completed.is_none() {
+                completed = flight.condvar.wait(completed).unwrap();
+            }
+            return match completed.clone().unwrap() {
+                Ok(value) => Ok(value),
+                Err((message, code)) => Err(WsErr(message, code)),
+            };
+        }
+        let result = load();
+        let shared: SharedCacheResult = match &result {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => Err((error.0.clone(), error.1)),
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.generations.get(key) == Some(&flight.generation) {
+                if let Ok(value) = &shared {
+                    state.insert(key, flight.generation, value.clone(), self.ttl, self.capacity);
+                } else {
+                    state.release_generation_if_unused(key, flight.generation);
+                }
+            }
+            state.in_flight.remove(&in_flight_key);
+            state.release_generation_if_unused(key, flight.generation);
+        }
+        *flight.completed.lock().unwrap() = Some(shared);
+        flight.condvar.notify_all();
+        result
+    }
+}
+
+static MERGE_CAPABILITIES_CACHE: std::sync::LazyLock<KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        KeyedSingleFlightCache::new(MERGE_CAPABILITIES_CACHE_TTL, MERGE_CAPABILITIES_CACHE_CAPACITY)
+    });
+static PULL_REQUEST_DETAIL_CACHE: std::sync::LazyLock<KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        KeyedSingleFlightCache::new(PULL_REQUEST_DETAIL_CACHE_TTL, PULL_REQUEST_DETAIL_CACHE_CAPACITY)
+    });
 
 fn normalize_merge_capabilities(v: &Value) -> Value {
     json!({
@@ -1059,48 +1231,37 @@ fn load_merge_capabilities_for_mutation(repo: &str, cwd: &str) -> Result<Value, 
 }
 
 fn read_merge_caps(repo: &str, cwd: &str) -> Result<Value, WsErr> {
-    let key = repo.to_lowercase();
-    let (leader, flight) = {
-        let mut state = MERGE_CAPABILITIES_STATE.lock().unwrap();
-        if let Some(value) = state.read_cached(&key) {
-            return Ok(value);
-        }
-        if let Some(existing) = state.in_flight.get(&key) {
-            (false, existing.clone())
-        } else {
-            let flight = std::sync::Arc::new(MergeCapabilitiesInFlight {
-                completed: std::sync::Mutex::new(None),
-                condvar: std::sync::Condvar::new(),
-            });
-            state.in_flight.insert(key.clone(), flight.clone());
-            (true, flight)
-        }
+    MERGE_CAPABILITIES_CACHE.get(&repo.to_lowercase(), || load_merge_capabilities(repo, cwd))
+}
+
+fn pull_request_detail_cache_key(repository: &str, number: i64, project_id: &str) -> String {
+    format!("{}\0{}\0{}", repository.trim().to_lowercase(), number, project_id)
+}
+
+fn invalidate_pull_request_detail_cache(repository: &str, number: i64, whole_repository: bool) {
+    let repository_key = repository.trim().to_lowercase();
+    let prefix = if whole_repository {
+        format!("{repository_key}\0")
+    } else {
+        format!("{repository_key}\0{number}\0")
     };
-    if !leader {
-        let mut completed = flight.completed.lock().unwrap();
-        while completed.is_none() {
-            completed = flight.condvar.wait(completed).unwrap();
+    PULL_REQUEST_DETAIL_CACHE.invalidate_where(|key| key.starts_with(&prefix));
+}
+
+struct FinalizeMutationCachesOnDrop {
+    repository: String,
+    number: i64,
+    whole_repository: bool,
+    invalidate_status_lookups: bool,
+}
+
+impl Drop for FinalizeMutationCachesOnDrop {
+    fn drop(&mut self) {
+        invalidate_pull_request_detail_cache(&self.repository, self.number, self.whole_repository);
+        if self.invalidate_status_lookups {
+            crate::git_pr::invalidate_status_pull_request_lookups();
         }
-        return match completed.clone().unwrap() {
-            Ok(value) => Ok(value),
-            Err((message, code)) => Err(WsErr(message, code)),
-        };
     }
-    let result = load_merge_capabilities(repo, cwd);
-    let shared: SharedMergeCapabilitiesResult = match &result {
-        Ok(value) => Ok(value.clone()),
-        Err(error) => Err((error.0.clone(), error.1)),
-    };
-    {
-        let mut state = MERGE_CAPABILITIES_STATE.lock().unwrap();
-        if let Ok(value) = &shared {
-            state.insert(&key, value.clone());
-        }
-        state.in_flight.remove(&key);
-    }
-    *flight.completed.lock().unwrap() = Some(shared);
-    flight.condvar.notify_all();
-    result
 }
 
 fn detail(payload: &Value) -> Result<Value, WsErr> {
@@ -1119,6 +1280,14 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
         );
     }
     let repo = validate_project_repository(&project, &repo_raw)?;
+    let key = pull_request_detail_cache_key(&repo, number, &project.id);
+    if get(payload, "forceRefresh").as_bool() == Some(true) {
+        PULL_REQUEST_DETAIL_CACHE.invalidate(&key);
+    }
+    PULL_REQUEST_DETAIL_CACHE.get(&key, || detail_uncached(&project, &repo, number))
+}
+
+fn detail_uncached(project: &Project, repo: &str, number: i64) -> Result<Value, WsErr> {
     let cwd = project.workspace_root.clone();
     let pr_view = |fields: &str| {
         gh_read_json_v(
@@ -1631,13 +1800,6 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
     }
     let repo = validate_project_repository(&project, &repo_raw)?;
     let cwd = project.workspace_root.clone();
-    struct InvalidateStatusPullRequestLookupsOnDrop;
-    impl Drop for InvalidateStatusPullRequestLookupsOnDrop {
-        fn drop(&mut self) {
-            crate::git_pr::invalidate_status_pull_request_lookups();
-        }
-    }
-    let _invalidate_status_pull_request_lookups = InvalidateStatusPullRequestLookupsOnDrop;
     let mut merge_outcome: Option<String> = None;
     match action_kind.as_str() {
         "merge" => {
@@ -1656,6 +1818,12 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
             }
             let (owner, name) = repo.split_once('/').unwrap();
             read_stack(owner, name, number, &cwd, false)?;
+            let _finalize_mutation_caches = FinalizeMutationCachesOnDrop {
+                repository: repo.clone(),
+                number,
+                whole_repository: true,
+                invalidate_status_lookups: true,
+            };
             merge_outcome = Some(merge_async(&repo, number, &method, &cwd)?);
         }
         "ready" | "draft" | "close" | "reopen" => {
@@ -1668,6 +1836,12 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
             let mut argv: Vec<String> = args.into_iter().map(str::to_string).collect();
             argv.push(number.to_string());
             argv.extend(["--repo".into(), selector(&repo)]);
+            let _finalize_mutation_caches = FinalizeMutationCachesOnDrop {
+                repository: repo.clone(),
+                number,
+                whole_repository: false,
+                invalidate_status_lookups: true,
+            };
             gh(&argv, &cwd)?;
             if action_kind == "reopen" {
                 if let Some(thread_id) = opt_str(get(payload, "threadId")) {
@@ -1718,6 +1892,12 @@ fn comment(payload: &Value) -> Result<Value, WsErr> {
     if body.chars().count() > 65536 {
         return Err(err("body exceeds GitHub's 65536 character limit"));
     }
+    let _finalize_mutation_caches = FinalizeMutationCachesOnDrop {
+        repository: repo.clone(),
+        number,
+        whole_repository: false,
+        invalidate_status_lookups: false,
+    };
     let args = [
         "pr".into(),
         "comment".into(),
@@ -1732,6 +1912,7 @@ fn comment(payload: &Value) -> Result<Value, WsErr> {
         "projectId": project.id,
         "repository": repo,
         "number": number,
+        "mergeOutcome": Value::Null,
     }))
 }
 
