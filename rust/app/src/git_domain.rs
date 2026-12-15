@@ -963,7 +963,7 @@ fn read_working_tree_diff(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     }
     match scope {
         "unstaged" | "staged" => {}
-        "branch" => args.push(branch_base(cwd)),
+        "branch" => args.push(resolve_branch_merge_base(cwd)?),
         "ref" => args.push(compare_ref.unwrap_or("HEAD").to_string()),
         _ => args.push(if head_exists {
             "HEAD".to_string()
