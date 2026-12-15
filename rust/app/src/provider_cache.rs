@@ -4426,6 +4426,239 @@ fn parse_claude_account_identity_from_output(result: &CliCommandResult) -> (Opti
     )
 }
 
+fn is_structured_claude_auth_false_negative_candidate(
+    result: &CliCommandResult,
+    parsed: &ParsedClaudeAuthStatus,
+) -> bool {
+    let lower = claude_auth_output_lower(result);
+    parsed.auth_status == "unauthenticated"
+        && result.code == 0
+        && read_claude_auth_json_marker(result).1 == Some(false)
+        && !lower.contains("not logged in")
+        && !lower.contains("login required")
+        && !lower.contains("authentication required")
+        && !lower.contains("run `claude login`")
+        && !lower.contains("run claude login")
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ClaudeCredentialsSummary {
+    usable: bool,
+    subscription_type: Option<String>,
+}
+
+fn command_environment_value(command: &std::process::Command, key: &str) -> Option<String> {
+    let entries = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.map(|value| value.to_string_lossy().into_owned()),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (name, value) in entries.iter().rev() {
+        let matches = if cfg!(windows) {
+            name.eq_ignore_ascii_case(key)
+        } else {
+            name == key
+        };
+        if matches {
+            return value.clone();
+        }
+    }
+    std::env::var(key).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn read_claude_cli_credentials_content(content: &str, now_ms: i64) -> ClaudeCredentialsSummary {
+    let Ok(root) = serde_json::from_str::<Value>(content) else {
+        return ClaudeCredentialsSummary::default();
+    };
+    let Some(oauth) = root.get("claudeAiOauth").and_then(Value::as_object) else {
+        return ClaudeCredentialsSummary::default();
+    };
+    let non_empty = |key: &str| {
+        oauth
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let access_token = non_empty("accessToken");
+    let refresh_token = non_empty("refreshToken");
+    if access_token.is_none() && refresh_token.is_none() {
+        return ClaudeCredentialsSummary::default();
+    }
+    let expires_at = oauth.get("expiresAt").and_then(Value::as_f64).map(|v| v as i64);
+    let usable = expires_at.is_none_or(|expires_at| expires_at > now_ms || refresh_token.is_some());
+    ClaudeCredentialsSummary {
+        usable,
+        subscription_type: non_empty("subscriptionType"),
+    }
+}
+
+fn read_claude_cli_credentials_summary(
+    command: &std::process::Command,
+) -> ClaudeCredentialsSummary {
+    let home = command_environment_value(command, "HOME")
+        .or_else(|| command_environment_value(command, "USERPROFILE"))
+        .unwrap_or_else(crate::claude_runner::user_home_dir);
+    let mut paths = Vec::new();
+    if let Some(config_dir) = command_environment_value(command, "CLAUDE_CONFIG_DIR") {
+        paths.push(
+            std::path::Path::new(&config_dir)
+                .join(".credentials.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    paths.push(
+        std::path::Path::new(&home)
+            .join(".claude")
+            .join(".credentials.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    paths.dedup();
+    for path in paths {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let summary = read_claude_cli_credentials_content(&content, now_ms_i64());
+        if summary.usable {
+            return summary;
+        }
+    }
+    ClaudeCredentialsSummary::default()
+}
+
+fn claude_subscription_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (i64, Option<String>)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (i64, Option<String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn claude_subscription_environment_key(environment: &[(String, String)]) -> Value {
+    if environment.is_empty() {
+        return Value::Null;
+    }
+    let mut pairs = environment.to_vec();
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut object = serde_json::Map::new();
+    for (name, value) in pairs {
+        object.insert(name, json!(hash_cache_component(&value)));
+    }
+    Value::Object(object)
+}
+
+fn claude_subscription_probe_key(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> String {
+    json!({
+        "instanceId": instance.instance_id.trim(),
+        "binaryPath": binary.trim(),
+        "homeDir": crate::claude_runner::user_home_dir(),
+        "homePath": instance
+            .config
+            .get("homePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
+        "isolationRootDir": state_dir(),
+        "environment": claude_subscription_environment_key(
+            &crate::provider_instances::instance_start_environment(instance),
+        ),
+    })
+    .to_string()
+}
+
+fn probe_claude_subscription_process(
+    binary: &str,
+    instance_id: &str,
+) -> Option<String> {
+    let mut command = crate::claude_runner::claude_subscription_probe_command(binary, Some(instance_id));
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let subscription = (|| {
+            use std::io::{BufRead, Write};
+            let frame = json!({
+                "request_id": "synara-subscription-probe",
+                "type": "control_request",
+                "request": {"subtype": "initialize"},
+            });
+            writeln!(stdin, "{frame}").ok()?;
+            stdin.flush().ok()?;
+            let mut reader = std::io::BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                let count = reader.read_line(&mut line).ok()?;
+                if count == 0 {
+                    return None;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if value.get("type").and_then(Value::as_str) != Some("control_response")
+                    || value.pointer("/response/request_id").and_then(Value::as_str)
+                        != Some("synara-subscription-probe")
+                {
+                    continue;
+                }
+                if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+                    return None;
+                }
+                return value
+                    .pointer("/response/response/account/subscriptionType")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+            }
+        })();
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = tx.send(subscription);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+        Ok(value) => value,
+        Err(_) => {
+            terminate_process_id(pid);
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            None
+        }
+    }
+}
+
+fn resolve_claude_subscription_type(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<String> {
+    let key = claude_subscription_probe_key(binary, instance);
+    let now = now_ms_i64();
+    if let Ok(cache) = claude_subscription_cache().lock() {
+        if let Some((expires_at, value)) = cache.get(&key) {
+            if *expires_at > now {
+                return value.clone();
+            }
+        }
+    }
+    let value = probe_claude_subscription_process(binary, &instance.instance_id);
+    if let Ok(mut cache) = claude_subscription_cache().lock() {
+        cache.insert(key, (now + 5 * 60_000, value.clone()));
+    }
+    value
+}
+
 struct ClaudeAuthProbeResult {
     parsed: ParsedClaudeAuthStatus,
     auth_type: Option<String>,
@@ -4439,12 +4672,25 @@ fn claude_auth_status_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-fn probe_claude_auth_status(binary: &str, instance_id: &str) -> ClaudeAuthProbeResult {
+fn run_claude_auth_status_probe(
+    binary: &str,
+    instance_id: &str,
+) -> Result<Option<CliCommandResult>, String> {
+    // `auth status` can redeem a rotating OAuth refresh token. Keep every
+    // invocation serialized, but release the lock before the false-negative
+    // retry delay so another probe is not blocked while this one sleeps.
     let _guard = claude_auth_status_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let command = crate::claude_runner::claude_auth_status_command(binary, Some(instance_id));
-    let output = match run_command_with_timeout(command, std::time::Duration::from_secs(20)) {
+    run_command_with_timeout(command, std::time::Duration::from_secs(20))
+}
+
+fn probe_claude_auth_status(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> ClaudeAuthProbeResult {
+    let output = match run_claude_auth_status_probe(binary, &instance.instance_id) {
         Ok(Some(output)) => output,
         Ok(None) => {
             return ClaudeAuthProbeResult {
@@ -4478,28 +4724,75 @@ fn probe_claude_auth_status(binary: &str, instance_id: &str) -> ClaudeAuthProbeR
             };
         }
     };
-    let parsed = parse_claude_auth_status_output(&output);
-    let subscription_type = extract_subscription_type_from_output(&output);
-    let auth_method = extract_claude_auth_method_from_output(&output);
+
+    let mut output = output;
+    let mut parsed = parse_claude_auth_status_output(&output);
+    let credential_command =
+        crate::claude_runner::claude_auth_status_command(binary, Some(&instance.instance_id));
+    let credential_summary = read_claude_cli_credentials_summary(&credential_command);
+    if !credential_summary.usable
+        && is_structured_claude_auth_false_negative_candidate(&output, &parsed)
+    {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Ok(Some(retry_output)) = run_claude_auth_status_probe(binary, &instance.instance_id) {
+            output = retry_output;
+            parsed = parse_claude_auth_status_output(&output);
+        }
+    }
+
+    let structured_false_negative =
+        is_structured_claude_auth_false_negative_candidate(&output, &parsed);
+    let credential_probe_subscription_type = if credential_summary.usable && structured_false_negative {
+        resolve_claude_subscription_type(binary, instance)
+    } else {
+        None
+    };
+    let rescued = credential_probe_subscription_type.is_some();
+    let effective_parsed = if rescued {
+        ParsedClaudeAuthStatus {
+            status: "ready",
+            auth_status: "authenticated",
+            message: None,
+        }
+    } else {
+        parsed
+    };
+
+    let mut subscription_type = extract_subscription_type_from_output(&output)
+        .or(credential_probe_subscription_type)
+        .or(if rescued {
+            credential_summary.subscription_type.clone()
+        } else {
+            None
+        });
+    let auth_method = extract_claude_auth_method_from_output(&output).or(if rescued {
+        Some("claude.ai".to_string())
+    } else {
+        None
+    });
+    if subscription_type.is_none() && effective_parsed.auth_status == "authenticated" {
+        subscription_type = resolve_claude_subscription_type(binary, instance);
+    }
     let (auth_type, auth_label) = claude_auth_metadata(
         subscription_type.as_deref(),
         auth_method.as_deref(),
     )
     .map(|(auth_type, auth_label)| (Some(auth_type), Some(auth_label)))
     .unwrap_or((None, None));
-    let (account_email, account_organization) = if parsed.auth_status == "authenticated" {
+    let (account_email, account_organization) = if effective_parsed.auth_status == "authenticated" {
         parse_claude_account_identity_from_output(&output)
     } else {
         (None, None)
     };
     ClaudeAuthProbeResult {
-        parsed,
+        parsed: effective_parsed,
         auth_type,
         auth_label,
         account_email,
         account_organization,
     }
 }
+
 
 fn compare_semverish(left: &str, right: &str) -> std::cmp::Ordering {
     fn parts(value: &str) -> Vec<u64> {
@@ -4758,7 +5051,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                         snap["supportsAutoRuntimeMode"] = json!(claude_auto_runtime_mode_supported(
                             version.as_str()
                         ));
-                        let auth = probe_claude_auth_status(&binary, &instance.instance_id);
+                        let auth = probe_claude_auth_status(&binary, instance);
                         snap["status"] = json!(auth.parsed.status);
                         snap["authStatus"] = json!(auth.parsed.auth_status);
                         if let Some(message) = auth.parsed.message {
@@ -5232,6 +5525,55 @@ mod tests {
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
         }
+    }
+
+    #[test]
+    fn claude_auth_false_negative_and_credentials_match_upstream_rules() {
+        let parsed = ParsedClaudeAuthStatus {
+            status: "error",
+            auth_status: "unauthenticated",
+            message: Some("Claude is not authenticated. Run `claude auth login` and try again.".to_string()),
+        };
+        assert!(is_structured_claude_auth_false_negative_candidate(
+            &command_result(0, r#"{"loggedIn":false}"#, ""),
+            &parsed
+        ));
+        assert!(!is_structured_claude_auth_false_negative_candidate(
+            &command_result(1, r#"{"loggedIn":false}"#, ""),
+            &parsed
+        ));
+        assert!(!is_structured_claude_auth_false_negative_candidate(
+            &command_result(0, r#"{"loggedIn":false}"#, "login required"),
+            &parsed
+        ));
+
+        let now = 2_000;
+        let usable_refresh = read_claude_cli_credentials_content(
+            r#"{"claudeAiOauth":{"accessToken":"expired","refreshToken":"refresh","expiresAt":1,"subscriptionType":"pro"}}"#,
+            now,
+        );
+        assert_eq!(
+            usable_refresh,
+            ClaudeCredentialsSummary {
+                usable: true,
+                subscription_type: Some("pro".to_string()),
+            }
+        );
+        assert!(read_claude_cli_credentials_content(
+            r#"{"claudeAiOauth":{"accessToken":"live","expiresAt":3000}}"#,
+            now,
+        )
+        .usable);
+        assert!(!read_claude_cli_credentials_content(
+            r#"{"claudeAiOauth":{"accessToken":"expired","expiresAt":1}}"#,
+            now,
+        )
+        .usable);
+        assert!(!read_claude_cli_credentials_content(
+            r#"{"claudeAiOauth":{"expiresAt":3000}}"#,
+            now,
+        )
+        .usable);
     }
 
     #[test]

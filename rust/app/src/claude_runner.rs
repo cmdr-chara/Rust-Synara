@@ -728,7 +728,7 @@ pub(crate) fn claude_binary() -> String {
     claude_binary_for_instance(None, None)
 }
 
-fn user_home_dir() -> String {
+pub(crate) fn user_home_dir() -> String {
     std::env::var("HOME")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -2079,6 +2079,34 @@ pub(crate) fn claude_auth_status_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    apply_claude_account_environment(&mut command, &account_plan);
+    command
+}
+
+/// Build the lightweight stream-json session used only to read the Claude
+/// initialization result. Provider health writes one initialize control
+/// request, consumes the response, and kills the process before any user
+/// prompt reaches the provider.
+pub(crate) fn claude_subscription_probe_command(
+    binary_path: &str,
+    instance_id: Option<&str>,
+) -> Command {
+    let account_plan = claude_account_plan(instance_id, None);
+    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    command
+        .args([
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--setting-sources",
+            "user,project,local",
+            "--no-session-persistence",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     apply_claude_account_environment(&mut command, &account_plan);
     command
 }
