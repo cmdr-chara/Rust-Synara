@@ -1793,6 +1793,34 @@ fn merge_pr_reference(thread_id: &str) -> Result<(String,String,String,String), 
     Ok((cwd,number,url.to_string(),project_id.clone()))
 }
 
+fn repository_from_pull_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://github.com/") else {
+        return String::new();
+    };
+    let Some((repository, _)) = rest.split_once("/pull/") else {
+        return String::new();
+    };
+    let parts: Vec<&str> = repository.split('/').collect();
+    if parts.len() == 2 && parts.iter().all(|part| !part.is_empty()) {
+        repository.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn invalidate_detail_cache_from_proof(proof: &Value, whole_repository: bool) {
+    let repository = proof.get("_repository").and_then(Value::as_str).unwrap_or("");
+    let number = proof
+        .get("_number")
+        .and_then(Value::as_str)
+        .and_then(|number| number.parse::<i64>().ok())
+        .unwrap_or(0);
+    if !repository.is_empty() && number > 0 {
+        crate::pull_requests::invalidate_pull_request_detail_cache(repository, number, whole_repository);
+    }
+}
+
 fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
     let conn = conn()?;
     if !settings(&conn).get("mergeProofEnabled").and_then(Value::as_bool).unwrap_or(false) {
@@ -1832,7 +1860,7 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
         "threadId":thread_id,"prNumber":detail.get("number"),"prUrl":url,"headSha":head_sha,"baseBranch":detail.get("baseRefName"),
         "state":state,"checks":checks_state,"failingChecks":failing,"behind":behind,"conflicts":conflicts,
         "redFlags":find_merge_red_flags(&patch,&scope_paths),"additions":detail.get("additions"),"deletions":detail.get("deletions"),"changedFiles":detail.get("changedFiles"),
-        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id
+        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id,"_repository":repository_from_pull_url(&url)
     });
     Ok(proof)
 }
@@ -1840,7 +1868,7 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
 fn public_merge_proof(proof: &Value) -> Value {
     let mut out = proof.clone();
     if let Some(obj) = out.as_object_mut() {
-        obj.remove("_cwd"); obj.remove("_number"); obj.remove("_mergeState"); obj.remove("_projectId");
+        obj.remove("_cwd"); obj.remove("_number"); obj.remove("_mergeState"); obj.remove("_projectId"); obj.remove("_repository");
     }
     out
 }
@@ -1865,6 +1893,7 @@ fn merge_rpc(payload: &Value) -> Result<Value, WsErr> {
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("squash");
     let flag = match method { "merge"=>"--merge", "rebase"=>"--rebase", _=>"--squash" };
     let result = crate::github_inbox::gh_run_allow_nonzero(&["pr".into(),"merge".into(),number.into(),flag.into()], cwd);
+    invalidate_detail_cache_from_proof(&proof, true);
     crate::git_pr::invalidate_status_pull_request_lookups();
     let result = result.map_err(|e| err(format!("GitHub refused the merge: {e}")))?;
     if result.code != 0 {
@@ -1941,6 +1970,7 @@ fn update_branch_rpc(payload: &Value) -> Result<Value, WsErr> {
     let cwd = before.get("_cwd").and_then(Value::as_str).unwrap_or("");
     let number = before.get("_number").and_then(Value::as_str).unwrap_or("");
     let result = crate::github_inbox::gh_run_allow_nonzero(&["pr".into(),"update-branch".into(),number.into()], cwd);
+    invalidate_detail_cache_from_proof(&before, false);
     crate::git_pr::invalidate_status_pull_request_lookups();
     let result = result.map_err(|e| err(format!("GitHub could not update the branch: {e}")))?;
     if result.code != 0 {

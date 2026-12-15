@@ -1239,7 +1239,7 @@ fn pull_request_detail_cache_key(repository: &str, number: i64, project_id: &str
     format!("{}\0{}\0{}", repository.trim().to_lowercase(), number, project_id)
 }
 
-fn invalidate_pull_request_detail_cache(repository: &str, number: i64, whole_repository: bool) {
+pub(crate) fn invalidate_pull_request_detail_cache(repository: &str, number: i64, whole_repository: bool) {
     let repository_key = repository.trim().to_lowercase();
     let prefix = if whole_repository {
         format!("{repository_key}\0")
