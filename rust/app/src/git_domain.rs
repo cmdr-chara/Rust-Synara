@@ -695,8 +695,9 @@ fn git_status(cwd: &str) -> Result<Value, WsErr> {
         "configuredPrBaseBranch": configured_pr_base,
         "aheadCount": ahead,
         "behindCount": behind,
-        // `gh`-backed resolution stays upstream until ported.
-        "pr": Value::Null,
+        "pr": branch.as_deref().and_then(|branch| {
+            crate::git_pr::status_pull_request_for_branch(cwd, branch, upstream_ref.as_deref())
+        }),
     }))
 }
 

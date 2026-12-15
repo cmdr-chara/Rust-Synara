@@ -2251,6 +2251,218 @@ struct RemoteRepositoryContext {
     owner_login: Option<String>,
 }
 
+
+const STATUS_PULL_REQUEST_LOOKUP_CACHE_TTL_MS: u64 = 20_000;
+const STATUS_PULL_REQUEST_LOOKUP_CACHE_CAPACITY: usize = 256;
+const STATUS_PULL_REQUEST_LOOKUP_LIMIT: usize = 20;
+
+#[derive(Default)]
+struct StatusPullRequestListCache {
+    entries: std::collections::HashMap<String, (std::time::Instant, Vec<Value>)>,
+    order: std::collections::VecDeque<String>,
+}
+
+static STATUS_PR_LIST_CACHE: std::sync::LazyLock<std::sync::Mutex<StatusPullRequestListCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(StatusPullRequestListCache::default()));
+static STATUS_PR_LIST_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<(
+                std::sync::Mutex<Option<Result<Vec<Value>, String>>>,
+                std::sync::Condvar,
+            )>,
+        >,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn status_pr_list_key(cwd: &str, head_selector: &str, limit: usize) -> String {
+    format!("{cwd}\0{head_selector}\0{limit}")
+}
+
+fn read_cached_status_pr_list(key: &str) -> Option<Vec<Value>> {
+    let mut cache = STATUS_PR_LIST_CACHE.lock().ok()?;
+    let now = std::time::Instant::now();
+    let (expires, values) = cache.entries.get(key)?.clone();
+    if expires <= now {
+        cache.entries.remove(key);
+        if let Some(position) = cache.order.iter().position(|candidate| candidate == key) {
+            cache.order.remove(position);
+        }
+        return None;
+    }
+    if let Some(position) = cache.order.iter().position(|candidate| candidate == key) {
+        cache.order.remove(position);
+    }
+    cache.order.push_back(key.to_string());
+    Some(values)
+}
+
+fn insert_cached_status_pr_list(key: &str, values: Vec<Value>) {
+    let Ok(mut cache) = STATUS_PR_LIST_CACHE.lock() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let expired: Vec<String> = cache
+        .entries
+        .iter()
+        .filter_map(|(candidate, (expires, _))| (*expires <= now).then(|| candidate.clone()))
+        .collect();
+    for candidate in expired {
+        cache.entries.remove(&candidate);
+        if let Some(position) = cache.order.iter().position(|entry| entry == &candidate) {
+            cache.order.remove(position);
+        }
+    }
+    if let Some(position) = cache.order.iter().position(|candidate| candidate == key) {
+        cache.order.remove(position);
+    }
+    while cache.entries.len() >= STATUS_PULL_REQUEST_LOOKUP_CACHE_CAPACITY {
+        let Some(oldest) = cache.order.pop_front() else {
+            break;
+        };
+        cache.entries.remove(&oldest);
+    }
+    cache.entries.insert(
+        key.to_string(),
+        (
+            now + std::time::Duration::from_millis(STATUS_PULL_REQUEST_LOOKUP_CACHE_TTL_MS),
+            values,
+        ),
+    );
+    cache.order.push_back(key.to_string());
+}
+
+fn invalidate_status_pull_request_lookups() {
+    if let Ok(mut cache) = STATUS_PR_LIST_CACHE.lock() {
+        cache.entries.clear();
+        cache.order.clear();
+    }
+}
+
+fn list_status_pull_requests(cwd: &str, head_selector: &str) -> Result<Vec<Value>, String> {
+    let key = status_pr_list_key(cwd, head_selector, STATUS_PULL_REQUEST_LOOKUP_LIMIT);
+    if let Some(values) = read_cached_status_pr_list(&key) {
+        return Ok(values);
+    }
+
+    type InFlightStatusPrList = std::sync::Arc<(
+        std::sync::Mutex<Option<Result<Vec<Value>, String>>>,
+        std::sync::Condvar,
+    )>;
+    let (in_flight, owner): (InFlightStatusPrList, bool) = {
+        let Ok(mut flights) = STATUS_PR_LIST_IN_FLIGHT.lock() else {
+            return Err("pull request lookup cache lock failed".to_string());
+        };
+        if let Some(existing) = flights.get(&key) {
+            (existing.clone(), false)
+        } else {
+            let created = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            flights.insert(key.clone(), created.clone());
+            (created, true)
+        }
+    };
+
+    if !owner {
+        let (mutex, condvar) = &*in_flight;
+        let mut completed = mutex
+            .lock()
+            .map_err(|_| "pull request lookup cache lock failed".to_string())?;
+        while completed.is_none() {
+            completed = condvar
+                .wait(completed)
+                .map_err(|_| "pull request lookup cache lock failed".to_string())?;
+        }
+        return completed.clone().expect("completed pull request lookup");
+    }
+
+    let args = vec![
+        "pr".to_string(),
+        "list".to_string(),
+        "--head".to_string(),
+        head_selector.to_string(),
+        "--state".to_string(),
+        "all".to_string(),
+        "--limit".to_string(),
+        STATUS_PULL_REQUEST_LOOKUP_LIMIT.to_string(),
+        "--json".to_string(),
+        PULL_REQUEST_SUMMARY_JSON_FIELDS.to_string(),
+    ];
+    let result = gh_json(&args, cwd).and_then(|value| {
+        value
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "GitHub CLI returned invalid PR list JSON.".to_string())
+    });
+    if let Ok(values) = &result {
+        insert_cached_status_pr_list(&key, values.clone());
+    }
+    {
+        let (mutex, condvar) = &*in_flight;
+        if let Ok(mut completed) = mutex.lock() {
+            *completed = Some(result.clone());
+            condvar.notify_all();
+        }
+    }
+    if let Ok(mut flights) = STATUS_PR_LIST_IN_FLIGHT.lock() {
+        if flights
+            .get(&key)
+            .is_some_and(|existing| std::sync::Arc::ptr_eq(existing, &in_flight))
+        {
+            flights.remove(&key);
+        }
+    }
+    result
+}
+
+fn pull_request_updated_at_millis(value: &Value) -> i64 {
+    value
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .and_then(|updated| chrono::DateTime::parse_from_rfc3339(updated).ok())
+        .map(|updated| updated.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// Latest upstream-style pull request for a branch, or `None` when lookup fails.
+pub(crate) fn status_pull_request_for_branch(
+    cwd: &str,
+    branch: &str,
+    upstream_ref: Option<&str>,
+) -> Option<Value> {
+    let head_context = resolve_branch_head_context(cwd, branch, upstream_ref);
+    let mut parsed_by_number: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
+    for head_selector in &head_context.head_selectors {
+        let entries = list_status_pull_requests(cwd, head_selector).ok()?;
+        let inferred = infer_head_remote_info_from_selector(head_selector, &head_context);
+        for entry in entries {
+            let Some(candidate) = PullRequestCandidate::from_value(&entry)
+                .map(|candidate| with_inferred_head_remote_info(candidate, &inferred))
+            else {
+                continue;
+            };
+            if matches_branch_head_context(&candidate, &head_context) {
+                parsed_by_number.insert(candidate.number, entry);
+            }
+        }
+    }
+    let mut parsed: Vec<Value> = parsed_by_number.into_values().collect();
+    parsed.sort_by(|left, right| {
+        pull_request_updated_at_millis(right).cmp(&pull_request_updated_at_millis(left))
+    });
+    let normalized: Vec<Value> = parsed
+        .iter()
+        .map(|raw| normalize_pr_summary(raw).0)
+        .collect();
+    if let Some(open) = normalized
+        .iter()
+        .find(|value| value.get("state").and_then(Value::as_str) == Some("open"))
+    {
+        return Some(open.clone());
+    }
+    normalized.into_iter().next()
+}
+
 fn resolve_remote_repository_context(cwd: &str, remote_name: Option<&str>) -> RemoteRepositoryContext {
     let Some(remote_name) = remote_name else {
         return RemoteRepositoryContext {
@@ -3834,6 +4046,7 @@ pub(crate) fn run_stacked_action_streaming(
                 args.push("--draft".to_string());
             }
             let create_result = gh_run(&args, cwd);
+            invalidate_status_pull_request_lookups();
             let _ = std::fs::remove_file(&body_file);
             let out = create_result.map_err(gh_err)?;
             if out.code != 0 {
