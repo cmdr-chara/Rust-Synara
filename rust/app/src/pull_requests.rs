@@ -1830,6 +1830,12 @@ pub(crate) fn action(payload: &Value) -> Result<Value, WsErr> {
             let method = opt_str(get(payload, "mergeMethod"))
                 .unwrap_or("merge")
                 .to_string();
+            let _finalize_mutation_caches = FinalizeMutationCachesOnDrop {
+                repository: repo.clone(),
+                number,
+                whole_repository: true,
+                invalidate_status_lookups: true,
+            };
             let caps = load_merge_capabilities_for_mutation(&repo, &cwd)?;
             let allowed = match method.as_str() {
                 "merge" | "squash" | "rebase" => get(&caps, &method).as_bool().unwrap_or(false),
@@ -1842,12 +1848,6 @@ pub(crate) fn action(payload: &Value) -> Result<Value, WsErr> {
             }
             let (owner, name) = repo.split_once('/').unwrap();
             read_stack(owner, name, number, &cwd, false)?;
-            let _finalize_mutation_caches = FinalizeMutationCachesOnDrop {
-                repository: repo.clone(),
-                number,
-                whole_repository: true,
-                invalidate_status_lookups: true,
-            };
             merge_outcome = Some(merge_async(&repo, number, &method, &cwd)?);
         }
         "ready" | "draft" | "close" | "reopen" => {
