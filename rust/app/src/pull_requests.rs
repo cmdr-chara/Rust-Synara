@@ -1899,6 +1899,28 @@ pub(crate) fn action(payload: &Value) -> Result<Value, WsErr> {
     }))
 }
 
+pub(crate) fn update_branch(project_id: &str, repo_raw: &str, number: i64) -> Result<(), WsErr> {
+    let project = find_project(project_id)?;
+    let repo = validate_project_repository(&project, repo_raw)?;
+    let _finalize_mutation_caches = FinalizeMutationCachesOnDrop {
+        repository: repo.clone(),
+        number,
+        whole_repository: false,
+        invalidate_status_lookups: true,
+    };
+    gh(
+        &[
+            "pr".into(),
+            "update-branch".into(),
+            number.to_string(),
+            "--repo".into(),
+            selector(&repo),
+        ],
+        &project.workspace_root,
+    )?;
+    Ok(())
+}
+
 fn comment(payload: &Value) -> Result<Value, WsErr> {
     let project = find_project(&str_field(payload, "projectId")?)?;
     let repo_raw = str_field(payload, "repository")?;

@@ -1756,20 +1756,17 @@ fn find_merge_red_flags(patch: &str, scope_paths: &[String]) -> Value {
     json!(flags)
 }
 
-fn merge_pr_reference(thread_id: &str) -> Result<(String,String,String,String), WsErr> {
+fn merge_pr_reference(thread_id: &str) -> Result<(String,String,String), WsErr> {
     let conn = conn()?;
-    let (project_id, worktree, associated, pr_raw): (String,Option<String>,Option<String>,Option<String>) = conn.query_row(
-        "SELECT project_id,worktree_path,associated_worktree_path,last_known_pr_json FROM projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
-        [thread_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+    let (project_id, pr_raw): (String,Option<String>) = conn.query_row(
+        "SELECT project_id,last_known_pr_json FROM projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
+        [thread_id], |r| Ok((r.get(0)?,r.get(1)?))
     ).map_err(|_| err("Task was not found."))?;
     let pr = pr_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
     let url = pr.pointer("/pullRequest/url").and_then(Value::as_str).or_else(|| pr.pointer("/url").and_then(Value::as_str)).unwrap_or("");
     let number = pr.pointer("/pullRequest/number").and_then(Value::as_i64).or_else(|| pr.pointer("/number").and_then(Value::as_i64)).unwrap_or(0).to_string();
     if url.is_empty() || number == "0" { return Err(err("This task has no pull request yet.")); }
-    let cwd = associated.filter(|v|!v.is_empty()).or(worktree.filter(|v|!v.is_empty())).unwrap_or_else(|| {
-        conn.query_row("SELECT workspace_root FROM projection_projects WHERE project_id=?1",[project_id.clone()],|r|r.get::<_,String>(0)).unwrap_or_else(|_| ".".into())
-    });
-    Ok((cwd,number,url.to_string(),project_id.clone()))
+    Ok((number,url.to_string(),project_id.clone()))
 }
 
 fn repository_from_pull_url(url: &str) -> String {
@@ -1780,24 +1777,12 @@ fn repository_from_pull_url(url: &str) -> String {
         .unwrap_or_default()
 }
 
-fn invalidate_detail_cache_from_proof(proof: &Value, whole_repository: bool) {
-    let repository = proof.get("_repository").and_then(Value::as_str).unwrap_or("");
-    let number = proof
-        .get("_number")
-        .and_then(Value::as_str)
-        .and_then(|number| number.parse::<i64>().ok())
-        .unwrap_or(0);
-    if !repository.is_empty() && number > 0 {
-        crate::pull_requests::invalidate_pull_request_detail_cache(repository, number, whole_repository);
-    }
-}
-
 fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
     let conn = conn()?;
     if !settings(&conn).get("mergeProofEnabled").and_then(Value::as_bool).unwrap_or(false) {
         return Err(err("Turn on the merge proof in Settings → SynBot first."));
     }
-    let (cwd,number,url,project_id) = merge_pr_reference(thread_id)?;
+    let (number,url,project_id) = merge_pr_reference(thread_id)?;
     let repository = repository_from_pull_url(&url);
     let number_i64 = number.parse::<i64>().unwrap_or(0);
     if repository.is_empty() || number_i64 <= 0 {
@@ -1861,7 +1846,7 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
         "threadId":thread_id,"prNumber":detail.get("number"),"prUrl":detail.get("url"),"headSha":head_sha,"baseBranch":detail.get("baseBranch"),
         "state":state,"checks":checks_state,"failingChecks":failing,"behind":behind,"conflicts":conflicts,
         "redFlags":find_merge_red_flags(&patch,&scope_paths),"additions":detail.get("additions"),"deletions":detail.get("deletions"),"changedFiles":detail.get("changedFiles"),
-        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id,"_repository":repository,
+        "ready":ready,"checkedAt":now(),"_number":number,"_projectId":project_id,"_repository":repository,
         "_mergeCapabilities":detail.get("mergeCapabilities").cloned().unwrap_or(Value::Null)
     });
     Ok(proof)
@@ -1870,7 +1855,7 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
 fn public_merge_proof(proof: &Value) -> Value {
     let mut out = proof.clone();
     if let Some(obj) = out.as_object_mut() {
-        obj.remove("_cwd"); obj.remove("_number"); obj.remove("_mergeState"); obj.remove("_projectId"); obj.remove("_repository"); obj.remove("_mergeCapabilities");
+        obj.remove("_number"); obj.remove("_projectId"); obj.remove("_repository"); obj.remove("_mergeCapabilities");
     }
     out
 }
@@ -1998,15 +1983,17 @@ fn apply_local_rpc(payload: &Value) -> Result<Value, WsErr> {
 fn update_branch_rpc(payload: &Value) -> Result<Value, WsErr> {
     let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
     let before = compute_merge_proof(thread_id)?;
-    let cwd = before.get("_cwd").and_then(Value::as_str).unwrap_or("");
-    let number = before.get("_number").and_then(Value::as_str).unwrap_or("");
-    let result = crate::github_inbox::gh_run_allow_nonzero(&["pr".into(),"update-branch".into(),number.into()], cwd);
-    invalidate_detail_cache_from_proof(&before, false);
-    crate::git_pr::invalidate_status_pull_request_lookups();
-    let result = result.map_err(|e| err(format!("GitHub could not update the branch: {e}")))?;
-    if result.code != 0 {
-        return Err(err(format!("GitHub could not update the branch: {}",crate::github_inbox::summarize_error(&result.stderr))));
-    }
+    let number = before
+        .get("_number")
+        .and_then(Value::as_str)
+        .and_then(|number| number.parse::<i64>().ok())
+        .unwrap_or(0);
+    crate::pull_requests::update_branch(
+        before.get("_projectId").and_then(Value::as_str).unwrap_or(""),
+        before.get("_repository").and_then(Value::as_str).unwrap_or(""),
+        number,
+    )
+    .map_err(|_| err("GitHub could not update the branch."))?;
     compute_merge_proof(thread_id).map(|proof| public_merge_proof(&proof))
 }
 
