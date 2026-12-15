@@ -16,7 +16,7 @@ pub(crate) fn err(message: impl Into<String>) -> WsErr {
 
 /// Patch payloads are capped so a huge diff cannot pin the socket; the client
 /// renders `truncated` instead of the tail.
-const DIFF_MAX_BYTES: usize = 512_000;
+const DIFF_MAX_BYTES: usize = 1_000_000;
 const READ_FILE_MAX_BYTES: usize = 1_000_000;
 /// `git diff <empty-tree>` base for repos with no commits / no merge base.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -1278,63 +1278,40 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                 .get("scope")
                 .and_then(Value::as_str)
                 .unwrap_or("workingTree");
-            let mut args = diff_args(scope, None, cwd);
-            args.insert(1, "-U3".to_string());
-            let patch_full = stdout(
-                cwd,
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                "git",
-            )
-            .unwrap_or_default();
-            let patch: String = patch_full.chars().take(50_000).collect();
-            if patch.trim().is_empty() {
-                return Ok(Some(
-                    json!({"summary": "## Summary\n- No changes in scope.\n\n## Files Changed\n- Not available."}),
+            if scope == "ref" {
+                return Err(err(
+                    "A branch or commit is required to compare the working tree against.",
                 ));
             }
-            let prompt = [
-                "You write GitHub-style engineering summaries for git diffs.",
-                "Return a JSON object with key: summary.",
-                "Respond with only the JSON object, no prose and no code fences.",
-                "Rules:",
-                "- summary must be markdown",
-                "- include headings '## Summary' and '## Files Changed'",
-                "- under each heading, use concise bullet points",
-                "- describe only changes directly supported by the diff",
-                "- mention risks or follow-ups only when clearly implied by the patch",
-                "- do not invent tests, tickets, or product context",
-                "",
-                "Diff patch:",
-                &patch,
-            ]
-            .join("\n");
+            let diff_input = json!({"scope": scope});
+            let diff = read_working_tree_diff(cwd, &diff_input)?;
+            let patch = diff.get("patch").and_then(Value::as_str).unwrap_or("");
+            if patch.is_empty() {
+                return Err(err("Cannot summarize an empty diff."));
+            }
+            if diff.get("truncated").and_then(Value::as_bool) == Some(true) {
+                return Err(err(
+                    "Cannot summarize a truncated diff. Narrow the changes and try again.",
+                ));
+            }
+            let prompt = crate::textgen::build_diff_summary_prompt(patch);
             let schema = json!({
                 "type": "object",
                 "properties": {"summary": {"type": "string"}},
                 "required": ["summary"],
                 "additionalProperties": false,
             });
-            let model = payload
-                .get("textGenerationModel")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    payload
-                        .pointer("/textGenerationModelSelection/model")
-                        .and_then(Value::as_str)
-                });
-            let structured = crate::textgen::claude_json_generate(&prompt, &schema, model)?;
+            let generation_payload = crate::git_pr::configured_git_textgen_payload(payload);
+            let structured = crate::textgen::claude_json_generate_with_payload(
+                &prompt,
+                &schema,
+                &generation_payload,
+            )?;
             let raw = structured
                 .get("summary")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let summary = if raw.is_empty() {
-                "## Summary\n- Update the current diff.\n\n## Files Changed\n- Not available."
-                    .to_string()
-            } else {
-                raw.to_string()
-            };
-            Ok(Some(json!({"summary": summary})))
+                .ok_or_else(|| err("Diff summary generation returned invalid structured output."))?;
+            Ok(Some(json!({"summary": crate::textgen::sanitize_diff_summary(raw)})))
         }
         "git.readWorkingTreeDiff" => read_working_tree_diff(&cwd_of(payload)?, payload).map(Some),
         "git.blameLine" => blame_line(&cwd_of(payload)?, payload).map(Some),

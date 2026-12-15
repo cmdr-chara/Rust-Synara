@@ -1693,7 +1693,7 @@ fn prepare_commit_context(
     Ok(Some((staged_summary, staged_patch)))
 }
 
-fn configured_git_textgen_payload(payload: &Value) -> Value {
+pub(crate) fn configured_git_textgen_payload(payload: &Value) -> Value {
     if payload
         .get("textGenerationModelSelection")
         .is_some_and(Value::is_object)
@@ -1724,7 +1724,7 @@ fn configured_git_textgen_payload(payload: &Value) -> Value {
         return with_call_options(configured.unwrap_or(Value::Null));
     }
     // Transitional fallback until the provider router and non-Claude textgen
-    // backends exist: commit generation degrades to the historical Claude path.
+    // backends exist: Git text generation degrades to the historical Claude path.
     with_call_options(crate::orchestration_engine::default_model_selection_for_provider(
         "claudeAgent",
     ))

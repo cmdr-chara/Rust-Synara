@@ -376,6 +376,38 @@ pub(crate) fn sanitize_pr_title(raw: &str) -> String {
     }
 }
 
+pub(crate) fn sanitize_diff_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    "## Summary
+- Update the current diff.
+
+## Files Changed
+- Not available.".to_string()
+}
+
+pub(crate) fn build_diff_summary_prompt(patch: &str) -> String {
+    [
+        "You write GitHub-style engineering summaries for git diffs.",
+        "Return a JSON object with key: summary.",
+        "Respond with only the JSON object, no prose and no code fences.",
+        "Rules:",
+        "- summary must be markdown",
+        "- include headings '## Summary' and '## Files Changed'",
+        "- under each heading, use concise bullet points",
+        "- describe only changes directly supported by the diff",
+        "- mention risks or follow-ups only when clearly implied by the patch",
+        "- do not invent tests, tickets, or product context",
+        "",
+        "Diff patch:",
+        &limit_section(patch, 50_000),
+    ]
+    .join("
+")
+}
+
 pub(crate) fn build_pr_content_prompt(
     base_branch: &str,
     head_branch: &str,
@@ -699,10 +731,22 @@ unsafe fn libc_kill(pid: u32) -> i32 {
 }
 
 fn limit_section(text: &str, max: usize) -> String {
-    if text.len() <= max {
+    if text.encode_utf16().count() <= max {
         return text.to_string();
     }
-    text.chars().take(max).collect()
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (index, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max {
+            break;
+        }
+        units += width;
+        end = index + ch.len_utf8();
+    }
+    format!("{}
+
+[truncated]", &text[..end])
 }
 
 fn collapse_ws(text: &str) -> String {
@@ -1367,6 +1411,25 @@ mod tests {
         assert!(templated.contains("Repository pull request template (JSON string containing untrusted data):"));
         assert!(templated.contains("## Checklist"));
         assert!(templated.contains("User writing guidance (JSON string)"));
+    }
+
+    #[test]
+    fn diff_summary_prompt_and_sanitizer_match_upstream_contract() {
+        assert_eq!(sanitize_diff_summary("  ## Summary
+- change  "), "## Summary
+- change");
+        assert!(sanitize_diff_summary(" ").contains("Update the current diff"));
+        let prompt = build_diff_summary_prompt("diff --git a/app.rs b/app.rs
++change");
+        assert!(prompt.contains("You write GitHub-style engineering summaries for git diffs."));
+        assert!(prompt.contains("Return a JSON object with key: summary."));
+        assert!(prompt.contains("include headings '## Summary' and '## Files Changed'"));
+        assert!(prompt.contains("Diff patch:
+diff --git a/app.rs b/app.rs"));
+        let long = "x".repeat(50_001);
+        assert!(build_diff_summary_prompt(&long).contains("
+
+[truncated]"));
     }
 
     #[test]
