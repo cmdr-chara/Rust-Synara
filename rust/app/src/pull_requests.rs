@@ -908,10 +908,67 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
 // diff
 // ---------------------------------------------------------------------------------------------
 
-fn is_shallow(cwd: &str) -> bool {
-    git(cwd, &["rev-parse", "--is-shallow-repository"])
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
-        .unwrap_or(false)
+fn run_git_capture(
+    cwd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_buffer_bytes: usize,
+    output_mode: crate::process_command::CliOutputMode,
+) -> Result<crate::process_command::CliCommandCapture, WsErr> {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::process_command::run_command_capture_with_timeout(
+        command,
+        timeout,
+        None,
+        crate::process_command::CliCommandOptions {
+            max_buffer_bytes,
+            output_mode,
+        },
+    )
+    .map_err(|error| err(error.message().to_string()))?;
+    let stderr = output.stderr.trim();
+    let detail = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(" {stderr}")
+    };
+    if output.timed_out {
+        return Err(err(format!("git {} timed out.{}", args.join(" "), detail)));
+    }
+    if output.code != 0 {
+        return Err(err(format!(
+            "git {} failed (code={}, signal=null).{}",
+            args.join(" "),
+            output.code,
+            detail
+        )));
+    }
+    Ok(output)
+}
+
+fn run_git_default(
+    cwd: &str,
+    args: &[&str],
+) -> Result<crate::process_command::CliCommandCapture, WsErr> {
+    run_git_capture(
+        cwd,
+        args,
+        std::time::Duration::from_secs(30),
+        8 * 1024 * 1024,
+        crate::process_command::CliOutputMode::Error,
+    )
+}
+
+fn is_shallow(cwd: &str) -> Result<bool, WsErr> {
+    run_git_default(cwd, &["rev-parse", "--is-shallow-repository"])
+        .map(|output| output.stdout.trim() == "true")
 }
 
 fn missing_object(stderr: &str) -> bool {
@@ -934,8 +991,8 @@ fn no_merge_base(stderr: &str) -> bool {
 /// `resolvePullRequestFetchSource`: first configured fetch remote that parses to the
 /// repository, else the canonical https URL. Matches `(fetch)` lines only.
 fn remote_for_repo(cwd: &str, repo: &str) -> String {
-    if let Ok(out) = git(cwd, &["remote", "-v"]) {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+    if let Ok(out) = run_git_default(cwd, &["remote", "-v"]) {
+        for line in out.stdout.lines() {
             let mut parts = line.split_whitespace();
             let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
                 continue;
@@ -951,28 +1008,25 @@ fn remote_for_repo(cwd: &str, repo: &str) -> String {
     format!("https://github.com/{repo}.git")
 }
 
-fn local_diff(cwd: &str, base_sha: &str, head_sha: &str) -> Result<String, WsErr> {
-    let out = git(
+fn local_diff(cwd: &str, base_sha: &str, head_sha: &str) -> Result<(String, bool), WsErr> {
+    let range = format!("{base_sha}...{head_sha}");
+    let out = run_git_capture(
         cwd,
         &[
             "diff",
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            &format!("{base_sha}...{head_sha}"),
+            &range,
         ],
-    )
-    .map_err(|e| err(e.0))?;
-    if !out.status.success() {
-        return Err(err(format!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        std::time::Duration::from_secs(30),
+        MAX_DIFF_BYTES,
+        crate::process_command::CliOutputMode::Truncate,
+    )?;
+    Ok((out.stdout, out.stdout_truncated))
 }
 
-fn local_pr_diff(repo: &str, number: i64, cwd: &str) -> Result<String, WsErr> {
+fn local_pr_diff(repo: &str, number: i64, cwd: &str) -> Result<(String, bool), WsErr> {
     let refs = gh_read(
         &[
             "api".into(),
@@ -997,42 +1051,45 @@ fn local_pr_diff(repo: &str, number: i64, cwd: &str) -> Result<String, WsErr> {
         _ => {}
     }
     // Missing objects: fetch the PR head + base ref, then retry.
-    let shallow = is_shallow(cwd);
-    let mut fetch: Vec<String> = vec!["fetch".into(), "--quiet".into()];
-    if shallow {
-        fetch.push("--deepen=64".into());
-    }
-    fetch.push("--".into());
-    fetch.push(remote.clone());
-    fetch.push(format!("refs/pull/{number}/head"));
-    fetch.push(base_ref.to_string());
-    let args: Vec<&str> = fetch.iter().map(String::as_str).collect();
-    let out = git(cwd, &args).map_err(|e| err(e.0))?;
-    if !out.status.success() {
-        return Err(err(format!(
-            "git fetch failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+    let shallow = is_shallow(cwd)?;
+    let fetch_refs = |deepen: Option<u64>| {
+        let mut fetch: Vec<String> = vec!["fetch".into(), "--quiet".into()];
+        if let Some(deepen) = deepen {
+            fetch.push(format!("--deepen={deepen}"));
+        }
+        fetch.push("--".into());
+        fetch.push(remote.clone());
+        fetch.push(format!("refs/pull/{number}/head"));
+        fetch.push(base_ref.to_string());
+        let args: Vec<&str> = fetch.iter().map(String::as_str).collect();
+        run_git_capture(
+            cwd,
+            &args,
+            std::time::Duration::from_secs(120),
+            8 * 1024 * 1024,
+            crate::process_command::CliOutputMode::Error,
+        )
+        .map(|_| ())
+    };
+    fetch_refs(shallow.then_some(64))?;
     match local_diff(cwd, base_sha, head_sha) {
         Ok(d) => Ok(d),
         Err(e) if shallow && no_merge_base(&e.0) => {
-            for deepen in ["256", "1024"] {
-                let args = [
-                    "fetch",
-                    "--quiet",
-                    &format!("--deepen={deepen}"),
-                    "--",
-                    &remote,
-                    &format!("refs/pull/{number}/head"),
-                    base_ref,
-                ];
-                let _ = git(cwd, &args);
-                if let Ok(d) = local_diff(cwd, base_sha, head_sha) {
-                    return Ok(d);
+            let mut last_error = e.0;
+            for deepen in [256_u64, 1_024_u64] {
+                fetch_refs(Some(deepen))?;
+                match local_diff(cwd, base_sha, head_sha) {
+                    Ok(d) => return Ok(d),
+                    Err(e) => {
+                        let merge_base_missing = no_merge_base(&e.0);
+                        last_error = e.0;
+                        if !merge_base_missing {
+                            return Err(err(last_error));
+                        }
+                    }
                 }
             }
-            Err(e)
+            Err(err(last_error))
         }
         Err(e) => Err(e),
     }
@@ -1074,7 +1131,7 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
     } else {
         let low = out.stderr.to_lowercase();
         if low.contains("exceeded the maximum number of files") || low.contains("too_large") {
-            (local_pr_diff(&repo, number, &cwd)?, false)
+            local_pr_diff(&repo, number, &cwd)?
         } else {
             return Err(gh_failed(&out, "Failed to load pull request diff"));
         }
