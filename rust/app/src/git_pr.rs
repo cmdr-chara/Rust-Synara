@@ -798,6 +798,7 @@ fn find_local_head_branch(
 }
 
 fn prepare_pull_request_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
+    let _mutation_permit = crate::git_domain::acquire_repository_mutation(cwd)?;
     let reference = normalize_pr_reference(str_arg(payload, "reference")?);
     let mode = str_arg(payload, "mode")?;
     let root_worktree = canonicalize(cwd);
@@ -3712,6 +3713,7 @@ pub(crate) fn run_stacked_action_streaming(
     payload: &Value,
     progress: &mut dyn FnMut(Value),
 ) -> Result<Value, WsErr> {
+    let _mutation_permit = crate::git_domain::acquire_repository_mutation(cwd)?;
     let action_id = payload
         .get("actionId")
         .and_then(Value::as_str)
@@ -4458,6 +4460,7 @@ fn recreate_worktree(
 }
 
 pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
+    let _mutation_permit = crate::git_domain::acquire_repository_mutation(cwd)?;
     require_repo(cwd)?;
     let target_mode = str_arg(payload, "targetMode")?;
     let current_branch = handoff_opt_str(payload, "currentBranch");

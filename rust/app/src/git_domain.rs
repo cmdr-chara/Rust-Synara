@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 use std::process::Command;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::todo::WsErr;
 
@@ -80,6 +81,134 @@ pub(crate) fn run(cwd: &str, args: &[&str]) -> Result<std::process::Output, WsEr
         .args(args)
         .output()
         .map_err(|e| err(format!("failed to spawn git: {e}")))
+}
+
+const MAX_QUEUED_REPOSITORY_MUTATIONS: usize = 64;
+
+#[derive(Default)]
+struct RepositoryMutationState {
+    active: bool,
+    count: usize,
+    next_ticket: u64,
+    serving_ticket: u64,
+}
+
+struct RepositoryMutationQueue {
+    state: Mutex<RepositoryMutationState>,
+    condvar: Condvar,
+}
+
+fn mutation_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static REPOSITORY_MUTATION_QUEUES: OnceLock<
+    Mutex<std::collections::HashMap<String, std::sync::Arc<RepositoryMutationQueue>>>,
+> = OnceLock::new();
+
+fn repository_mutation_queues(
+) -> &'static Mutex<std::collections::HashMap<String, std::sync::Arc<RepositoryMutationQueue>>> {
+    REPOSITORY_MUTATION_QUEUES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn canonicalize_path_string(path: &std::path::Path) -> Option<String> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|path| path.to_string_lossy().to_string())
+}
+
+fn resolve_repository_mutation_key(cwd: &str) -> String {
+    let common_dir = run(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!raw.is_empty()).then_some(raw)
+    });
+    if let Some(common_dir) = common_dir {
+        let raw_path = std::path::PathBuf::from(&common_dir);
+        let candidate = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            std::path::Path::new(cwd).join(raw_path)
+        };
+        if let Some(real) = canonicalize_path_string(&candidate) {
+            return real;
+        }
+    }
+    canonicalize_path_string(std::path::Path::new(cwd)).unwrap_or_else(|| cwd.to_string())
+}
+
+pub(crate) struct RepositoryMutationPermit {
+    key: String,
+    queue: std::sync::Arc<RepositoryMutationQueue>,
+}
+
+impl Drop for RepositoryMutationPermit {
+    fn drop(&mut self) {
+        let mut queues = mutation_lock(repository_mutation_queues());
+        let mut state = mutation_lock(&self.queue.state);
+        state.active = false;
+        state.serving_ticket += 1;
+        state.count = state.count.saturating_sub(1);
+        if state.count == 0 {
+            queues.remove(&self.key);
+        }
+        drop(state);
+        drop(queues);
+        self.queue.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn repository_mutation_count_for_test(key: &str) -> Option<usize> {
+    let queues = mutation_lock(repository_mutation_queues());
+    let queue = queues.get(key)?.clone();
+    let state = mutation_lock(&queue.state);
+    Some(state.count)
+}
+
+/// Serializes repository mutations by the realpath of the shared git common
+/// directory, so linked worktrees contend for the same upstream mutation slot.
+pub(crate) fn acquire_repository_mutation(cwd: &str) -> Result<RepositoryMutationPermit, WsErr> {
+    let key = resolve_repository_mutation_key(cwd);
+    let (queue, ticket) = {
+        let mut queues = mutation_lock(repository_mutation_queues());
+        let queue = queues
+            .entry(key.clone())
+            .or_insert_with(|| {
+                std::sync::Arc::new(RepositoryMutationQueue {
+                    state: Mutex::new(RepositoryMutationState::default()),
+                    condvar: Condvar::new(),
+                })
+            })
+            .clone();
+        let mut state = mutation_lock(&queue.state);
+        if state.count >= MAX_QUEUED_REPOSITORY_MUTATIONS {
+            return Err(err(format!(
+                "Git command failed in GitCore.withMutation: repository mutation queue ({cwd}) - Repository mutation queue is full."
+            )));
+        }
+        state.count += 1;
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        drop(state);
+        (queue, ticket)
+    };
+
+    let mut state = mutation_lock(&queue.state);
+    while state.active || state.serving_ticket != ticket {
+        state = queue
+            .condvar
+            .wait(state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    state.active = true;
+    drop(state);
+    Ok(RepositoryMutationPermit { key, queue })
 }
 
 pub(crate) fn stdout(cwd: &str, args: &[&str], what: &str) -> Result<String, WsErr> {
@@ -2776,5 +2905,128 @@ mod commit_history_tests {
         let (commit, message) = parse_commit_detail_log(&output).unwrap();
         assert_eq!(commit["subject"], "Subject");
         assert_eq!(message, "Subject\n\nBody");
+    }
+}
+
+#[cfg(test)]
+mod repository_mutation_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "synara-mutation-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn wait_for_count(key: &str, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if repository_mutation_count_for_test(key) == Some(expected) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "mutation count for {key} did not reach {expected}: {:?}",
+            repository_mutation_count_for_test(key)
+        );
+    }
+
+    #[test]
+    fn mutation_key_uses_shared_common_dir_for_linked_worktrees() {
+        let root = temp_dir("common-root");
+        let worktree = root.with_file_name(format!(
+            "{}-wt",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&root, &["init", "-b", "main"]);
+        git(&root, &["config", "user.name", "Mutation Test"]);
+        git(&root, &["config", "user.email", "mutation@example.test"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&root, &["add", "base.txt"]);
+        git(&root, &["commit", "-m", "initial"]);
+        git(&root, &["worktree", "add", "-b", "linked", worktree.to_str().unwrap()]);
+
+        assert_eq!(
+            resolve_repository_mutation_key(root.to_str().unwrap()),
+            resolve_repository_mutation_key(worktree.to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&worktree);
+    }
+
+    #[test]
+    fn mutation_permits_are_exclusive_and_reused_after_drop() {
+        let cwd = temp_dir("exclusive");
+        let cwd_string = cwd.to_string_lossy().to_string();
+        let key = resolve_repository_mutation_key(&cwd_string);
+        let first = acquire_repository_mutation(&cwd_string).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let thread_cwd = cwd_string.clone();
+        let waiter = std::thread::spawn(move || {
+            let permit = acquire_repository_mutation(&thread_cwd).unwrap();
+            tx.send(()).unwrap();
+            drop(permit);
+        });
+        wait_for_count(&key, 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err(), "second mutation acquired while first was held");
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
+        assert_eq!(repository_mutation_count_for_test(&key), None);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn mutation_queue_rejects_the_sixty_fifth_waiter() {
+        let cwd = temp_dir("capacity");
+        let cwd_string = cwd.to_string_lossy().to_string();
+        let key = resolve_repository_mutation_key(&cwd_string);
+        let first = acquire_repository_mutation(&cwd_string).unwrap();
+        let mut waiters = Vec::new();
+        for _ in 0..(MAX_QUEUED_REPOSITORY_MUTATIONS - 1) {
+            let thread_cwd = cwd_string.clone();
+            waiters.push(std::thread::spawn(move || {
+                acquire_repository_mutation(&thread_cwd).map(|permit| drop(permit))
+            }));
+        }
+        wait_for_count(&key, MAX_QUEUED_REPOSITORY_MUTATIONS);
+        let error = match acquire_repository_mutation(&cwd_string) {
+            Ok(permit) => {
+                drop(permit);
+                panic!("mutation queue accepted the sixty-fifth waiter")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error.0.contains("Repository mutation queue is full."),
+            "unexpected error: {}",
+            error.0
+        );
+        drop(first);
+        for waiter in waiters {
+            waiter.join().unwrap().unwrap();
+        }
+        assert_eq!(repository_mutation_count_for_test(&key), None);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }
