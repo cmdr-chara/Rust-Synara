@@ -1693,7 +1693,7 @@ fn prepare_commit_context(
     Ok(Some((staged_summary, staged_patch)))
 }
 
-fn configured_commit_textgen_payload(payload: &Value) -> Value {
+fn configured_git_textgen_payload(payload: &Value) -> Value {
     if payload
         .get("textGenerationModelSelection")
         .is_some_and(Value::is_object)
@@ -1868,7 +1868,7 @@ fn resolve_commit_suggestion(
             "required": ["subject", "body"],
         })
     };
-    let generation_payload = configured_commit_textgen_payload(payload);
+    let generation_payload = configured_git_textgen_payload(payload);
     match crate::textgen::claude_json_generate_with_payload(&prompt, &schema, &generation_payload) {
         Ok(generated)
             if generated.get("subject").is_some_and(Value::is_string)
@@ -1962,6 +1962,296 @@ fn local_branch_names(cwd: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn read_range_context(cwd: &str, base_branch: &str) -> Result<(String, String, String), WsErr> {
+    let range = format!("{base_branch}..HEAD");
+    let commit_summary = stdout(cwd, &["log", "--oneline", &range], "git log")?;
+    let diff_summary = stdout(cwd, &["diff", "--stat", &range], "git diff")?;
+    let diff_patch = stdout(
+        cwd,
+        &[
+            "diff",
+            "--patch",
+            "--minimal",
+            "--no-ext-diff",
+            "--no-textconv",
+            &range,
+        ],
+        "git diff",
+    )?;
+    Ok((commit_summary, diff_summary, diff_patch))
+}
+
+#[derive(Clone)]
+struct GitTreeEntry {
+    mode: String,
+    entry_type: String,
+    object_id: String,
+    name: String,
+}
+
+fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
+    output
+        .split(|byte| *byte == 0)
+        .filter_map(|record| {
+            if record.is_empty() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(record);
+            let (meta, name) = text.split_once('\t')?;
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next()?.to_string();
+            let entry_type = parts.next()?.to_string();
+            let object_id = parts.next()?.to_string();
+            let oid_valid = object_id.len() >= 40
+                && object_id.len() <= 64
+                && object_id.chars().all(|c| c.is_ascii_hexdigit());
+            if !oid_valid || (entry_type != "blob" && entry_type != "tree") {
+                return None;
+            }
+            Some(GitTreeEntry {
+                mode,
+                entry_type,
+                object_id,
+                name: name.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn list_git_tree_entries(cwd: &str, treeish: &str) -> Vec<GitTreeEntry> {
+    run(cwd, &["ls-tree", "-z", treeish])
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_git_tree_entries(&output.stdout))
+        .unwrap_or_default()
+}
+
+fn list_child_tree_entries(cwd: &str, entries: &[GitTreeEntry], directory: &str) -> Vec<GitTreeEntry> {
+    if let Some(tree) = entries.iter().find(|entry| {
+        entry.entry_type == "tree" && entry.mode == "040000" && entry.name == directory
+    }) {
+        list_git_tree_entries(cwd, &tree.object_id)
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_regular_blob(entry: &GitTreeEntry) -> bool {
+    entry.entry_type == "blob" && (entry.mode == "100644" || entry.mode == "100755")
+}
+
+fn bound_pr_template_contents(output: &[u8]) -> Option<String> {
+    const TEMPLATE_MAX_BYTES: usize = 8_000;
+    if output.contains(&0) {
+        return None;
+    }
+    if output.len() <= TEMPLATE_MAX_BYTES {
+        let trimmed = String::from_utf8_lossy(output).trim().to_string();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
+    let mut end = TEMPLATE_MAX_BYTES;
+    while end > 0 && !std::str::from_utf8(&output[..end]).is_ok() {
+        end -= 1;
+    }
+    let truncated = String::from_utf8_lossy(&output[..end]).trim_end().to_string();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(format!("{truncated}\n\n[truncated]"))
+    }
+}
+
+fn read_pr_template_blob(cwd: &str, entry: &GitTreeEntry) -> Option<String> {
+    let output = run(cwd, &["cat-file", "blob", &entry.object_id]).ok()?;
+    output
+        .status
+        .success()
+        .then(|| bound_pr_template_contents(&output.stdout))
+        .flatten()
+}
+
+enum PrTemplateSelection {
+    None,
+    Ambiguous,
+    Template(String),
+}
+
+fn select_pr_template(cwd: &str, candidates: Vec<&GitTreeEntry>) -> PrTemplateSelection {
+    const TEMPLATE_CANDIDATE_MAX: usize = 16;
+    if candidates.len() > TEMPLATE_CANDIDATE_MAX {
+        return PrTemplateSelection::Ambiguous;
+    }
+    let mut selected = None::<String>;
+    for entry in candidates {
+        let Some(template) = read_pr_template_blob(cwd, entry) else {
+            continue;
+        };
+        if selected.is_some() {
+            return PrTemplateSelection::Ambiguous;
+        }
+        selected = Some(template);
+    }
+    match selected {
+        Some(template) => PrTemplateSelection::Template(template),
+        None => PrTemplateSelection::None,
+    }
+}
+
+fn detect_pr_template(cwd: &str, treeish: &str) -> Option<String> {
+    let root_entries = list_git_tree_entries(cwd, treeish);
+    if root_entries.is_empty() {
+        return None;
+    }
+    let github_entries = list_child_tree_entries(cwd, &root_entries, ".github");
+    let docs_entries = list_child_tree_entries(cwd, &root_entries, "docs");
+    let single_template = |entry: &&GitTreeEntry| {
+        let normalized = entry.name.to_lowercase();
+        normalized == "pull_request_template.md" || normalized == "pull_request_template.txt"
+    };
+    for entries in [&github_entries, &root_entries, &docs_entries] {
+        let candidates = entries
+            .iter()
+            .filter(|entry| is_regular_blob(entry))
+            .filter(single_template)
+            .collect::<Vec<_>>();
+        match select_pr_template(cwd, candidates) {
+            PrTemplateSelection::Template(template) => return Some(template),
+            PrTemplateSelection::Ambiguous => return None,
+            PrTemplateSelection::None => {}
+        }
+    }
+
+    let mut directory_candidates: Vec<GitTreeEntry> = Vec::new();
+    for entries in [&github_entries, &root_entries, &docs_entries] {
+        let directory_entries = list_child_tree_entries(cwd, entries, "PULL_REQUEST_TEMPLATE");
+        directory_candidates.extend(
+            directory_entries
+                .into_iter()
+                .filter(|entry| is_regular_blob(entry))
+                .filter(|entry| {
+                    let normalized = entry.name.to_lowercase();
+                    normalized.ends_with(".md") || normalized.ends_with(".txt")
+                }),
+        );
+    }
+    match select_pr_template(cwd, directory_candidates.iter().collect()) {
+        PrTemplateSelection::Template(template) => Some(template),
+        PrTemplateSelection::Ambiguous | PrTemplateSelection::None => None,
+    }
+}
+
+fn git_ref_exists(cwd: &str, reference: &str) -> bool {
+    run(cwd, &["rev-parse", "--verify", "--quiet", "--end-of-options", reference])
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn extract_branch_from_ref(reference: &str) -> String {
+    let normalized = reference.trim();
+    if let Some(without_prefix) = normalized.strip_prefix("refs/remotes/") {
+        return without_prefix
+            .split_once('/')
+            .map(|(_, branch)| branch.trim().to_string())
+            .unwrap_or_else(|| without_prefix.trim().to_string());
+    }
+    normalized
+        .split_once('/')
+        .map(|(_, branch)| branch.trim().to_string())
+        .unwrap_or_else(|| normalized.to_string())
+}
+
+fn github_default_branch(cwd: &str) -> Option<String> {
+    let output = gh_run(
+        &[
+            "repo".to_string(),
+            "view".to_string(),
+            "--json".to_string(),
+            "defaultBranchRef".to_string(),
+            "--jq".to_string(),
+            ".defaultBranchRef.name".to_string(),
+        ],
+        cwd,
+    )
+    .ok()?;
+    if output.code != 0 {
+        return None;
+    }
+    let branch = output.stdout.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
+}
+
+fn resolve_pr_base_branch(cwd: &str, head_branch: &str) -> String {
+    let configured_key = format!("branch.{head_branch}.gh-merge-base");
+    if let Ok(configured) = stdout(cwd, &["config", "--get", &configured_key], "git config") {
+        let configured = configured.trim();
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+    }
+    if let Some(upstream) = crate::git_domain::upstream_branch(cwd) {
+        let upstream_branch = extract_branch_from_ref(&upstream);
+        if !upstream_branch.is_empty() && upstream_branch != head_branch {
+            return upstream_branch;
+        }
+    }
+    github_default_branch(cwd).unwrap_or_else(|| "main".to_string())
+}
+
+fn generate_pr_content(
+    cwd: &str,
+    base_branch: &str,
+    head_branch: &str,
+    payload: &Value,
+) -> Result<(String, String), WsErr> {
+    let (commit_summary, diff_summary, diff_patch) = read_range_context(cwd, base_branch)?;
+    let remote_base = format!("refs/remotes/origin/{base_branch}");
+    let template_treeish = if git_ref_exists(cwd, &remote_base) {
+        remote_base
+    } else {
+        base_branch.to_string()
+    };
+    let template = detect_pr_template(cwd, &template_treeish);
+    let prompt = crate::textgen::build_pr_content_prompt(
+        base_branch,
+        head_branch,
+        &commit_summary,
+        &diff_summary,
+        &diff_patch,
+        template.as_deref(),
+        Some(&repository_writing_preferences(cwd)),
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+        },
+        "required": ["title", "body"],
+    });
+    let generation_payload = configured_git_textgen_payload(payload);
+    let generated = crate::textgen::claude_json_generate_with_payload(&prompt, &schema, &generation_payload)
+        .map_err(|error| err(format!("PR content generation: {}", error.0)))?;
+    if !generated.get("title").is_some_and(Value::is_string)
+        || !generated.get("body").is_some_and(Value::is_string)
+    {
+        return Err(err(
+            "PR content generation returned invalid structured output.",
+        ));
+    }
+    let title = generated
+        .get("title")
+        .and_then(Value::as_str)
+        .map(crate::textgen::sanitize_pr_title)
+        .unwrap_or_else(|| "Update project changes".to_string());
+    let body = generated
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok((title, body))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2297,15 +2587,11 @@ pub(crate) fn run_stacked_action_streaming(
     if wants_pr {
         let head = crate::git_domain::current_branch(cwd).ok_or_else(|| err("not on a branch"))?;
         pr_head = json!(head.clone());
-        let base = stdout(
-            cwd,
-            &["symbolic-ref", "refs/remotes/origin/HEAD", "--short"],
-            "origin HEAD",
-        )
-        .ok()
-        .map(|s| s.trim().trim_start_matches("origin/").to_string())
-        .unwrap_or_else(|| "main".to_string());
-        pr_base = json!(base.clone());
+        if crate::git_domain::upstream_branch(cwd).is_none() {
+            return Err(err(
+                "Current branch has not been pushed. Push before creating a PR.",
+            ));
+        }
         // Existing open PR for this head?
         let existing = gh_json(
             &[
@@ -2316,7 +2602,7 @@ pub(crate) fn run_stacked_action_streaming(
                 "--state".into(),
                 "open".into(),
                 "--json".into(),
-                "url,number".into(),
+                "url,number,title,baseRefName,headRefName".into(),
             ],
             cwd,
         )
@@ -2328,33 +2614,60 @@ pub(crate) fn run_stacked_action_streaming(
             pr_status = "opened_existing";
             pr_url = pr.get("url").cloned().unwrap_or(Value::Null);
             pr_number = pr.get("number").cloned().unwrap_or(Value::Null);
+            pr_title = pr.get("title").cloned().unwrap_or(Value::Null);
+            pr_base = pr.get("baseRefName").cloned().unwrap_or(Value::Null);
+            pr_head = pr
+                .get("headRefName")
+                .cloned()
+                .unwrap_or_else(|| json!(head.clone()));
         } else {
-            let title = payload
+            let base = resolve_pr_base_branch(cwd, &head);
+            if base == head {
+                return Err(err(format!(
+                    "Cannot create a pull request from '{head}' into itself. Create or switch to a feature branch and retry."
+                )));
+            }
+            pr_base = json!(base.clone());
+            let explicit_title = payload
                 .get("prTitle")
                 .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    commit_subject.as_str().map(str::to_string).or_else(|| {
-                        stdout(cwd, &["log", "-1", "--pretty=%s"], "log")
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                    })
-                })
-                .ok_or_else(|| err("could not determine a PR title"))?;
-            let body = payload
+                .map(str::to_string);
+            let explicit_body = payload
                 .get("prBody")
                 .and_then(|v| v.as_str())
-                .map(str::to_string)
+                .map(str::to_string);
+            let generated = if explicit_title.is_none() || explicit_body.is_none() {
+                Some(generate_pr_content(cwd, &base, &head, payload)?)
+            } else {
+                None
+            };
+            let title = explicit_title
+                .or_else(|| generated.as_ref().map(|(title, _)| title.clone()))
+                .ok_or_else(|| err("could not determine a PR title"))?;
+            let body = explicit_body
+                .or_else(|| generated.map(|(_, body)| body))
                 .unwrap_or_default();
+            let body_file = std::env::temp_dir().join(format!(
+                "synara-pr-body-{}-{}.md",
+                std::process::id(),
+                uuid_short()
+            ));
+            std::fs::write(&body_file, body).map_err(|error| {
+                err(format!(
+                    "Failed to write pull request body temp file: {error}"
+                ))
+            })?;
             let mut args = vec![
                 "pr".to_string(),
                 "create".to_string(),
-                "--title".to_string(),
-                title.clone(),
-                "--body".to_string(),
-                body,
                 "--base".to_string(),
                 base,
+                "--head".to_string(),
+                head.clone(),
+                "--title".to_string(),
+                title.clone(),
+                "--body-file".to_string(),
+                body_file.display().to_string(),
             ];
             if payload
                 .get("prDraft")
@@ -2363,7 +2676,9 @@ pub(crate) fn run_stacked_action_streaming(
             {
                 args.push("--draft".to_string());
             }
-            let out = gh_run(&args, cwd).map_err(gh_err)?;
+            let create_result = gh_run(&args, cwd);
+            let _ = std::fs::remove_file(&body_file);
+            let out = create_result.map_err(gh_err)?;
             if out.code != 0 {
                 return Err(err(out.stderr.trim().to_string()));
             }
@@ -3140,6 +3455,134 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
 
 fn uuid_short() -> String {
     crate::orchestration_engine::uuid_v4()
+}
+
+#[cfg(test)]
+mod pr_content_generation_tests {
+    use super::*;
+
+    fn init_template_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "synara-pr-template-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "PR Template Test"]);
+        git(&["config", "user.email", "pr-template@example.test"]);
+        dir
+    }
+
+    fn commit_all(dir: &Path) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["add", "-A"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["commit", "-m", "seed"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn pr_template_detection_prefers_github_default_file() {
+        let dir = init_template_repo("github-default");
+        std::fs::create_dir_all(dir.join(".github")).unwrap();
+        std::fs::write(
+            dir.join(".github/pull_request_template.md"),
+            "## Checklist\n<!-- hidden -->\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("pull_request_template.md"), "root template\n").unwrap();
+        commit_all(&dir);
+        assert_eq!(
+            detect_pr_template(dir.to_str().unwrap(), "HEAD").as_deref(),
+            Some("## Checklist\n<!-- hidden -->")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_template_detection_reads_single_directory_template() {
+        let dir = init_template_repo("directory");
+        std::fs::create_dir_all(dir.join(".github/PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::write(
+            dir.join(".github/PULL_REQUEST_TEMPLATE/change.md"),
+            "## Directory template\n",
+        )
+        .unwrap();
+        commit_all(&dir);
+        assert_eq!(
+            detect_pr_template(dir.to_str().unwrap(), "HEAD").as_deref(),
+            Some("## Directory template")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_template_detection_rejects_multiple_nonempty_templates() {
+        let dir = init_template_repo("ambiguous");
+        std::fs::create_dir_all(dir.join(".github/PULL_REQUEST_TEMPLATE")).unwrap();
+        std::fs::write(dir.join(".github/PULL_REQUEST_TEMPLATE/a.md"), "A\n").unwrap();
+        std::fs::write(dir.join(".github/PULL_REQUEST_TEMPLATE/b.md"), "B\n").unwrap();
+        commit_all(&dir);
+        assert_eq!(detect_pr_template(dir.to_str().unwrap(), "HEAD"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_template_detection_ambiguous_github_default_stops_root_fallback() {
+        let dir = init_template_repo("github-ambiguous");
+        std::fs::create_dir_all(dir.join(".github")).unwrap();
+        std::fs::write(dir.join(".github/pull_request_template.md"), "markdown template
+").unwrap();
+        std::fs::write(dir.join(".github/pull_request_template.txt"), "text template
+").unwrap();
+        std::fs::write(dir.join("pull_request_template.md"), "root template
+").unwrap();
+        commit_all(&dir);
+        assert_eq!(detect_pr_template(dir.to_str().unwrap(), "HEAD"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_context_reads_commit_stat_and_patch() {
+        let dir = init_template_repo("range");
+        std::fs::write(dir.join("app.txt"), "one\n").unwrap();
+        commit_all(&dir);
+        std::fs::write(dir.join("app.txt"), "one\ntwo\n").unwrap();
+        commit_all(&dir);
+        let (commits, stat, patch) = read_range_context(dir.to_str().unwrap(), "HEAD~1").unwrap();
+        assert!(commits.contains("seed"));
+        assert!(stat.contains("app.txt"));
+        assert!(patch.contains("+two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
