@@ -3522,31 +3522,36 @@ fn resolve_current_upstream(cwd: &str) -> Option<CurrentUpstream> {
 }
 
 fn read_action_status(cwd: &str) -> Result<GitActionStatus, WsErr> {
-    let has_working_tree_changes = !stdout(cwd, &["status", "--porcelain"], "git status")?
-        .trim()
-        .is_empty();
-    let branch = crate::git_domain::current_branch(cwd);
-    let upstream = resolve_current_upstream(cwd);
-    let upstream_ref = upstream.as_ref().map(|value| value.upstream_ref.clone());
-    let (mut ahead_count, mut behind_count) = (0, 0);
-    if upstream_ref.is_some() {
-        if let Some(output) = git_stdout_lossy(
-            cwd,
-            &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-        ) {
-            let mut parts = output.split_whitespace();
-            ahead_count = parts.next().and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
-            behind_count = parts.next().and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
-        }
-    } else if let Some(branch) = branch.as_deref() {
-        ahead_count = compute_ahead_count_against_base(cwd, branch);
+    crate::git_domain::schedule_status_upstream_refresh(cwd);
+    let output = run(
+        cwd,
+        &["status", "--porcelain=2", "--branch", "-z"],
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(err(format!(
+            "git status: {}",
+            stderr.trim().lines().next().unwrap_or("git failed")
+        )));
     }
+    let parsed = crate::git_domain::parse_git_status_porcelain(&String::from_utf8_lossy(
+        &output.stdout,
+    ));
+    let ahead_count = if parsed.upstream_ref.is_none() {
+        parsed
+            .branch
+            .as_deref()
+            .map(|branch| compute_ahead_count_against_base(cwd, branch))
+            .unwrap_or(0)
+    } else {
+        parsed.ahead_count as i64
+    };
     Ok(GitActionStatus {
-        branch,
-        upstream_ref,
+        branch: parsed.branch,
+        upstream_ref: parsed.upstream_ref,
         ahead_count,
-        behind_count,
-        has_working_tree_changes,
+        behind_count: parsed.behind_count as i64,
+        has_working_tree_changes: parsed.has_working_tree_changes,
     })
 }
 

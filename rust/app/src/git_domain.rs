@@ -123,12 +123,12 @@ fn has_head(cwd: &str) -> bool {
 }
 
 #[derive(Default)]
-struct ParsedGitStatusPorcelain {
-    branch: Option<String>,
-    upstream_ref: Option<String>,
-    ahead_count: u64,
-    behind_count: u64,
-    has_working_tree_changes: bool,
+pub(crate) struct ParsedGitStatusPorcelain {
+    pub(crate) branch: Option<String>,
+    pub(crate) upstream_ref: Option<String>,
+    pub(crate) ahead_count: u64,
+    pub(crate) behind_count: u64,
+    pub(crate) has_working_tree_changes: bool,
     has_tracked_deletion: bool,
     has_untracked_directory: bool,
     changed_files_without_numstat: std::collections::HashSet<String>,
@@ -150,7 +150,7 @@ fn porcelain_path_after_fields(record: &str, field_count: usize) -> Option<Strin
     (!path.is_empty()).then(|| path.to_string())
 }
 
-fn parse_git_status_porcelain(output: &str) -> ParsedGitStatusPorcelain {
+pub(crate) fn parse_git_status_porcelain(output: &str) -> ParsedGitStatusPorcelain {
     let mut parsed = ParsedGitStatusPorcelain::default();
     let records: Vec<&str> = output.split('\0').collect();
     let mut index = 0usize;
@@ -434,7 +434,7 @@ fn fetch_upstream_ref_for_status(key: &StatusUpstreamRefreshKey) -> bool {
     .unwrap_or(false)
 }
 
-fn schedule_status_upstream_refresh(cwd: &str) {
+pub(crate) fn schedule_status_upstream_refresh(cwd: &str) {
     let Some((upstream_ref, remote_name, upstream_branch)) = resolve_current_upstream_for_status(cwd) else {
         return;
     };
