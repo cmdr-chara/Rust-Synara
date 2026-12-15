@@ -567,10 +567,18 @@ fn inbox_vars(repo: &str, state: &str) -> Vec<String> {
 // Project inventory + pins
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Project {
     id: String,
     title: String,
     workspace_root: String,
+}
+
+#[derive(Clone)]
+struct ProjectPin {
+    project_id: String,
+    repository_key: String,
+    number: i64,
 }
 
 fn live_projects() -> Vec<Project> {
@@ -596,28 +604,64 @@ fn live_projects() -> Vec<Project> {
     .collect()
 }
 
-fn pins() -> HashSet<(String, String, i64)> {
-    let mut set = HashSet::new();
+fn pin_rows() -> Vec<ProjectPin> {
     let Some(copy) = open_state_copy() else {
-        return set;
+        return Vec::new();
     };
     let Ok(mut stmt) = copy.conn.prepare(
-        "SELECT project_id, repository_key, pull_request_number FROM project_pull_request_pins",
+        "SELECT project_id, repository_key, pull_request_number FROM project_pull_request_pins \
+         ORDER BY project_id ASC, repository_key ASC, pull_request_number ASC",
     ) else {
-        return set;
+        return Vec::new();
     };
-    if let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    }) {
-        for row in rows.flatten() {
-            set.insert(row);
-        }
+    stmt.query_map([], |r| {
+        Ok(ProjectPin {
+            project_id: r.get::<_, String>(0)?,
+            repository_key: r.get::<_, String>(1)?,
+            number: r.get::<_, i64>(2)?,
+        })
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
+fn pins_from_rows(rows: &[ProjectPin]) -> HashSet<(String, String, i64)> {
+    rows.iter()
+        .map(|pin| {
+            (
+                pin.project_id.clone(),
+                pin.repository_key.to_lowercase(),
+                pin.number,
+            )
+        })
+        .collect()
+}
+
+fn set_pin_stored(
+    project_id: &str,
+    repository_key: &str,
+    number: i64,
+    is_pinned: bool,
+) -> Result<(), String> {
+    let conn = crate::orchestration_engine::open_state_rw().map_err(|error| error.0)?;
+    let key = repository_key.trim().to_lowercase();
+    if is_pinned {
+        conn.execute(
+            "INSERT INTO project_pull_request_pins \
+             (project_id, repository_key, pull_request_number) VALUES (?1, ?2, ?3) \
+             ON CONFLICT DO NOTHING",
+            rusqlite::params![project_id, key, number],
+        )
+        .map_err(|error| error.to_string())?;
+    } else {
+        conn.execute(
+            "DELETE FROM project_pull_request_pins \
+             WHERE project_id = ?1 AND repository_key = ?2 AND pull_request_number = ?3",
+            rusqlite::params![project_id, key, number],
+        )
+        .map_err(|error| error.to_string())?;
     }
-    set
+    Ok(())
 }
 
 fn project_by_id(id: &str) -> Option<Project> {
@@ -1115,6 +1159,13 @@ static INBOX_SNAPSHOT_IN_FLIGHT: std::sync::LazyLock<crate::pull_requests::Keyed
             GITHUB_INBOX_SNAPSHOT_CAPACITY,
         )
     });
+static PIN_RECOVERY_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            std::time::Duration::from_millis(GITHUB_INBOX_SNAPSHOT_TTL_MS),
+            64,
+        )
+    });
 
 fn unix_time_ms() -> u64 {
     std::time::SystemTime::now()
@@ -1423,6 +1474,181 @@ fn read_inbox_snapshot(
     }))
 }
 
+#[derive(Clone)]
+enum PinLookup {
+    Found(Value),
+    NotFound,
+}
+
+fn inbox_items_query(numbers: &[i64]) -> String {
+    let selections = numbers
+        .iter()
+        .map(|number| {
+            format!(
+                "    item_{number}: issueOrPullRequest(number: {number}) {{ __typename ...InboxPullRequestFields ...InboxIssueFields }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "query($owner: String!, $name: String!) {{\n  rateLimit {{ cost remaining resetAt }}\n  repository(owner: $owner, name: $name) {{\n{selections}\n  }}\n}}\n{}",
+        inbox_fragments()
+    )
+}
+
+fn load_repository_inbox_items_uncached(
+    repository: &str,
+    cwd: &str,
+    numbers: &[i64],
+) -> Result<HashMap<i64, PinLookup>, String> {
+    let (owner, name) = repository.split_once('/').unwrap_or(("", ""));
+    let args = vec![
+        "api".into(),
+        "graphql".into(),
+        "--hostname".into(),
+        GITHUB_HOST.into(),
+        "-f".into(),
+        format!("query={}", inbox_items_query(numbers)),
+        "-F".into(),
+        format!("owner={owner}"),
+        "-F".into(),
+        format!("name={name}"),
+    ];
+    let output = with_github_read(|| {
+        gh_run_with_options(
+            &args,
+            cwd,
+            GhRunOptions {
+                allow_nonzero_exit: true,
+                ..GhRunOptions::default()
+            },
+        )
+    })?;
+    if output.timed_out {
+        return Err(normalize_gh_timeout_output_error(&args, &output.stderr));
+    }
+    if output.code != 0 && !output.stdout.trim_start().starts_with('{') {
+        note_github_command_failure(&output.stderr);
+        return Err(normalize_gh_exit_error(&args, &output));
+    }
+    let response: Value = serde_json::from_str(output.stdout.trim())
+        .map_err(|_| "GitHub CLI returned invalid inbox item JSON.".to_string())?;
+    let mut not_found = HashSet::new();
+    let mut other_errors = Vec::new();
+    for error in get(&response, "errors").as_array().cloned().unwrap_or_default() {
+        let path = get(&error, "path").as_array().cloned().unwrap_or_default();
+        let alias = path.get(1).and_then(Value::as_str).unwrap_or("");
+        let number = alias
+            .strip_prefix("item_")
+            .and_then(|suffix| suffix.parse::<i64>().ok());
+        if str_at(&error, "type") == "NOT_FOUND"
+            && path.first().and_then(Value::as_str) == Some("repository")
+            && number.is_some()
+        {
+            not_found.insert(number.unwrap());
+        } else {
+            other_errors.push(error);
+        }
+    }
+    if !other_errors.is_empty() {
+        let detail = other_errors
+            .iter()
+            .filter_map(|error| opt_str(get(&error, "message")))
+            .next()
+            .unwrap_or_else(|| "GitHub GraphQL returned errors.".to_string());
+        let rate_limited = other_errors.iter().any(|error| {
+            matches!(str_at(error, "type"), "RATE_LIMITED" | "RATE_LIMIT")
+                || is_github_rate_limit_message(str_at(error, "message"))
+        });
+        return Err(if rate_limited {
+            github_cli_error_message(
+                "GitHub rate limit reached. Synara will retry after the limit resets.".to_string(),
+            )
+        } else {
+            github_cli_error_message(format!("GitHub CLI command failed: {detail}"))
+        });
+    }
+    let repository_value = get(&response, "data").get("repository").cloned().unwrap_or(Value::Null);
+    if repository_value.is_null() {
+        return Err(github_cli_error_message(
+            "GitHub CLI command failed: GitHub returned an incomplete inbox item response.".into(),
+        ));
+    }
+    let mut results = HashMap::new();
+    for number in numbers {
+        let node = repository_value
+            .get(format!("item_{number}"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let typename = get(&node, "__typename").as_str().unwrap_or("");
+        let node_number = non_negative(get(&node, "number"));
+        if matches!(typename, "PullRequest" | "Issue") && node_number == *number {
+            results.insert(*number, PinLookup::Found(node));
+        } else if not_found.contains(number) {
+            results.insert(*number, PinLookup::NotFound);
+        }
+    }
+    Ok(results)
+}
+
+fn pin_lookup_cache_value(results: &HashMap<i64, PinLookup>) -> Value {
+    Value::Array(
+        results
+            .iter()
+            .map(|(number, lookup)| match lookup {
+                PinLookup::Found(node) => json!({"number": number, "tag": "found", "node": node}),
+                PinLookup::NotFound => json!({"number": number, "tag": "not-found"}),
+            })
+            .collect(),
+    )
+}
+
+fn pin_lookup_from_cache_value(value: Value) -> HashMap<i64, PinLookup> {
+    let mut results = HashMap::new();
+    for row in value.as_array().cloned().unwrap_or_default() {
+        let number = non_negative(get(&row, "number"));
+        if number <= 0 {
+            continue;
+        }
+        match str_at(&row, "tag") {
+            "found" => {
+                results.insert(number, PinLookup::Found(get(&row, "node").clone()));
+            }
+            "not-found" => {
+                results.insert(number, PinLookup::NotFound);
+            }
+            _ => {}
+        }
+    }
+    results
+}
+
+fn load_repository_inbox_items(
+    repository: &str,
+    state: &str,
+    fetched_at_ms: u64,
+    cwd: &str,
+    numbers: &[i64],
+) -> Result<HashMap<i64, PinLookup>, WsErr> {
+    let mut sorted = numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let key = format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}",
+        repository.to_lowercase(),
+        state,
+        fetched_at_ms,
+        sorted.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    );
+    PIN_RECOVERY_CACHE
+        .get(&key, || {
+            load_repository_inbox_items_uncached(repository, cwd, &sorted)
+                .map(|results| pin_lookup_cache_value(&results))
+                .map_err(err)
+        })
+        .map(pin_lookup_from_cache_value)
+}
+
 fn load_inbox_snapshot(
     repository: &str,
     state: &str,
@@ -1573,6 +1799,7 @@ fn load_inbox_snapshot(
 }
 
 pub(crate) fn invalidate_inbox_repository(repository: &str) {
+    let repository_key = repository.to_lowercase();
     for state in ["open", "closed"] {
         for sort in ["created", "updated"] {
             let key = inbox_snapshot_key(repository, state, sort);
@@ -1585,6 +1812,11 @@ pub(crate) fn invalidate_inbox_repository(repository: &str) {
             INBOX_SNAPSHOT_IN_FLIGHT.invalidate(&key);
         }
     }
+    PIN_RECOVERY_CACHE.invalidate_where(|key| {
+        key.split('\u{0}')
+            .next()
+            .is_some_and(|repository| repository == repository_key)
+    });
 }
 
 fn list_error(
@@ -1619,6 +1851,74 @@ fn is_global_github_cli_error_message(message: &str) -> bool {
 // githubInbox.list
 // ---------------------------------------------------------------------------------------------
 
+const PULL_REQUEST_PIN_RECOVERY_LIMIT: usize = 24;
+
+struct PinRecoveryContext {
+    repository: String,
+    cwd: String,
+    fetched_at_ms: u64,
+    truncated: bool,
+    viewer: String,
+    involved: HashSet<i64>,
+    review_requested: HashSet<i64>,
+}
+
+fn project_pin_identity(project_id: &str, repository: &str, number: i64) -> String {
+    format!("{project_id}\u{0}{}\u{0}{number}", repository.trim().to_lowercase())
+}
+
+fn select_recoverable_pins(
+    pins: &[ProjectPin],
+    present_keys: &HashSet<String>,
+    repository_keys_by_project: &HashMap<String, HashSet<String>>,
+    contexts: &[PinRecoveryContext],
+    repo_projects: &BTreeMap<String, Vec<&Project>>,
+) -> Vec<ProjectPin> {
+    pins.iter()
+        .filter(|pin| {
+            let repository = pin.repository_key.trim().to_lowercase();
+            let Some(context) = contexts
+                .iter()
+                .find(|context| context.repository.trim().eq_ignore_ascii_case(&repository))
+            else {
+                return false;
+            };
+            context.truncated
+                && repo_projects
+                    .get(&context.repository)
+                    .is_some_and(|owners| owners.iter().any(|project| project.id == pin.project_id))
+                && repository_keys_by_project
+                    .get(&pin.project_id)
+                    .is_some_and(|repositories| repositories.contains(&repository))
+                && !present_keys.contains(&project_pin_identity(
+                    &pin.project_id,
+                    &repository,
+                    pin.number,
+                ))
+        })
+        .cloned()
+        .collect()
+}
+
+fn push_pin_recovery_error(
+    errors: &mut Vec<Value>,
+    error_keys: &mut HashSet<String>,
+    project: &Project,
+    repository: &str,
+    message: String,
+) {
+    if error_keys.insert(format!("{}\u{0}{message}", project.id)) {
+        errors.push(list_error(
+            project,
+            json!(repository),
+            message,
+            "unavailable",
+            Value::Null,
+            false,
+        ));
+    }
+}
+
 fn list(payload: &Value) -> Result<Value, WsErr> {
     let state = str_at(payload, "state");
     let state = if state == "closed" { "closed" } else { "open" };
@@ -1631,13 +1931,19 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let force_refresh = get(payload, "forceRefresh").as_bool().unwrap_or(false);
 
     let projects = live_projects();
-    let pin_set = pins();
+    let pin_rows = pin_rows();
+    let pin_set = pins_from_rows(&pin_rows);
     let mut repo_projects: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
+    let mut repository_keys_by_project: HashMap<String, HashSet<String>> = HashMap::new();
     let mut errors: Vec<Value> = Vec::new();
 
     for p in &projects {
         match crate::pull_requests::resolve_repositories(&p.workspace_root) {
             Ok(repos) => {
+                repository_keys_by_project.insert(
+                    p.id.clone(),
+                    repos.iter().map(|repo| repo.trim().to_lowercase()).collect(),
+                );
                 // Upstream's inbox defaults to the preferred remote only; the full inventory
                 // remains authoritative for access checks and pin ownership.
                 if let Some(repo) = repos.first() {
@@ -1663,6 +1969,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let mut rate_limit: Option<Value> = None;
     let mut review_requested_count: i64 = 0;
     let mut review_incomplete = false;
+    let mut recovery_contexts: Vec<PinRecoveryContext> = Vec::new();
 
     for (repo, owners) in &repo_projects {
         let cwd = &owners[0].workspace_root;
@@ -1732,8 +2039,9 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
         let resp = entry.response.clone();
 
         let data = get(&resp, "data");
+        let repo_viewer = opt_str(get(data, "viewer").get("login").unwrap_or(&Value::Null));
         if viewer.is_none() {
-            viewer = opt_str(get(data, "viewer").get("login").unwrap_or(&Value::Null));
+            viewer = repo_viewer.clone();
         }
         for key in ["rateLimit", "mineRateLimit"] {
             if let Some(rl) = data.get(key).and_then(|r| {
@@ -1772,6 +2080,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 .get("totalCount")
                 .unwrap_or(&Value::Null),
         );
+        let truncated = pr_total > PAGE_SIZE as i64 || issue_total > PAGE_SIZE as i64;
         batches.push(json!({
             "repository": repo,
             "projectIds": owners.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
@@ -1800,7 +2109,16 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 }
             }
         }
-        let v = viewer.clone().unwrap_or_default();
+        let v = repo_viewer.clone().unwrap_or_default();
+        recovery_contexts.push(PinRecoveryContext {
+            repository: repo.clone(),
+            cwd: cwd.clone(),
+            fetched_at_ms: entry.fetched_at_ms,
+            truncated,
+            viewer: v.clone(),
+            involved: involved.clone(),
+            review_requested: review_requested.clone(),
+        });
         for node in nodes(repository, "pullRequests") {
             if get(&node, "__typename").as_str() != Some("PullRequest") {
                 continue;
@@ -1823,12 +2141,226 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
         }
     }
 
+    let mut present_keys = HashSet::new();
+    for item in &items {
+        let repository = str_at(item, "repository");
+        let number = non_negative(get(item, "number"));
+        if number <= 0 {
+            continue;
+        }
+        for context in get(item, "projectContexts").as_array().cloned().unwrap_or_default() {
+            let project_id = str_at(&context, "projectId");
+            if !project_id.is_empty() {
+                present_keys.insert(project_pin_identity(project_id, repository, number));
+            }
+        }
+    }
+    let recoverable_pins = select_recoverable_pins(
+        &pin_rows,
+        &present_keys,
+        &repository_keys_by_project,
+        &recovery_contexts,
+        &repo_projects,
+    );
+    if !recoverable_pins.is_empty() {
+        let mut error_keys = HashSet::new();
+        let project_for = |project_id: &str| projects.iter().find(|project| project.id == project_id);
+        let mut groups: Vec<(String, i64, Vec<ProjectPin>)> = Vec::new();
+        let mut group_indexes: HashMap<String, usize> = HashMap::new();
+        for pin in recoverable_pins {
+            let repository_key = pin.repository_key.trim().to_lowercase();
+            if !recovery_contexts
+                .iter()
+                .any(|context| context.repository.eq_ignore_ascii_case(&repository_key))
+            {
+                continue;
+            }
+            let lookup_key = format!("{repository_key}\u{0}{}", pin.number);
+            if let Some(index) = group_indexes.get(&lookup_key).copied() {
+                groups[index].2.push(pin);
+            } else {
+                group_indexes.insert(lookup_key, groups.len());
+                groups.push((repository_key, pin.number, vec![pin]));
+            }
+        }
+        let active_group_count = groups.len().min(PULL_REQUEST_PIN_RECOVERY_LIMIT);
+        for (_, _, rows) in groups.iter().skip(active_group_count) {
+            for row in rows {
+                if let Some(project) = project_for(&row.project_id) {
+                    push_pin_recovery_error(
+                        &mut errors,
+                        &mut error_keys,
+                        project,
+                        &row.repository_key,
+                        format!(
+                            "Pinned item recovery was limited to {PULL_REQUEST_PIN_RECOVERY_LIMIT} items. Unpin items you no longer need to recover the rest."
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut numbers_by_repository: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for (repository_key, number, _) in groups.iter().take(active_group_count) {
+            let numbers = numbers_by_repository.entry(repository_key.clone()).or_default();
+            if !numbers.contains(number) {
+                numbers.push(*number);
+            }
+        }
+        for numbers in numbers_by_repository.values_mut() {
+            numbers.sort_unstable();
+        }
+        let lookup_jobs = numbers_by_repository
+            .iter()
+            .filter_map(|(repository_key, numbers)| {
+                recovery_contexts
+                    .iter()
+                    .find(|context| context.repository.eq_ignore_ascii_case(repository_key))
+                    .map(|context| (repository_key.clone(), numbers.clone(), context))
+            })
+            .collect::<Vec<_>>();
+        let mut lookups: HashMap<String, Result<HashMap<i64, PinLookup>, WsErr>> = HashMap::new();
+        for chunk in lookup_jobs.chunks(3) {
+            let chunk_results = std::thread::scope(|scope| {
+                let handles = chunk
+                    .iter()
+                    .map(|(repository_key, numbers, context)| {
+                        scope.spawn(move || {
+                            (
+                                repository_key.clone(),
+                                load_repository_inbox_items(
+                                    &context.repository,
+                                    state,
+                                    context.fetched_at_ms,
+                                    &context.cwd,
+                                    numbers,
+                                ),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            (
+                                String::new(),
+                                Err(err("GitHub pinned item recovery worker panicked.")),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (repository_key, result) in chunk_results {
+                if !repository_key.is_empty() {
+                    lookups.insert(repository_key, result);
+                }
+            }
+        }
+
+        for (repository_key, number, rows) in groups.iter().take(active_group_count) {
+            let Some(Ok(results)) = lookups.get(repository_key) else {
+                continue;
+            };
+            if results.get(number).is_some_and(|lookup| matches!(lookup, PinLookup::NotFound)) {
+                for row in rows {
+                    if let Err(error) = set_pin_stored(&row.project_id, &row.repository_key, row.number, false) {
+                        if let Some(project) = project_for(&row.project_id) {
+                            push_pin_recovery_error(
+                                &mut errors,
+                                &mut error_keys,
+                                project,
+                                &row.repository_key,
+                                format!("Missing pinned item cleanup failed: {error}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for (repository_key, number, rows) in groups.iter().take(active_group_count) {
+            let Some(context) = recovery_contexts
+                .iter()
+                .find(|context| context.repository.eq_ignore_ascii_case(repository_key))
+            else {
+                continue;
+            };
+            match lookups.get(repository_key) {
+                Some(Err(error)) => {
+                    for row in rows {
+                        if let Some(project) = project_for(&row.project_id) {
+                            push_pin_recovery_error(
+                                &mut errors,
+                                &mut error_keys,
+                                project,
+                                &context.repository,
+                                format!(
+                                    "Pinned #{} could not be recovered: {}",
+                                    row.number,
+                                    summarize_inbox_error(&error.0)
+                                ),
+                            );
+                        }
+                    }
+                }
+                Some(Ok(results)) => {
+                    let Some(PinLookup::Found(node)) = results.get(number) else {
+                        continue;
+                    };
+                    let typename = get(node, "__typename").as_str().unwrap_or("");
+                    let node_state = if typename == "PullRequest" {
+                        pr_state(node)
+                    } else if typename == "Issue" {
+                        issue_state(node)
+                    } else {
+                        continue;
+                    };
+                    if node_state != state {
+                        continue;
+                    }
+                    let Some(owners) = repo_projects.get(&context.repository) else {
+                        continue;
+                    };
+                    if typename == "PullRequest" {
+                        items.push(pr_entry(
+                            node,
+                            &context.repository,
+                            owners,
+                            &context.viewer,
+                            &context.review_requested,
+                            &context.involved,
+                            &pin_set,
+                        ));
+                    } else {
+                        items.push(issue_entry(
+                            node,
+                            &context.repository,
+                            owners,
+                            &context.viewer,
+                            &context.involved,
+                            &pin_set,
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     let sort_key = if sort == "created" {
         "createdAt"
     } else {
         "updatedAt"
     };
-    items.sort_by(|a, b| str_at(b, sort_key).cmp(str_at(a, sort_key)));
+    items.sort_by(|a, b| {
+        get(b, "isPinned")
+            .as_bool()
+            .unwrap_or(false)
+            .cmp(&get(a, "isPinned").as_bool().unwrap_or(false))
+            .then_with(|| str_at(b, sort_key).cmp(str_at(a, sort_key)))
+    });
+
 
     Ok(json!({
         "viewer": viewer,
@@ -2015,6 +2547,75 @@ fn issue_comment(payload: &Value) -> Result<Value, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recoverable_pins_require_truncated_owned_absent_batch() {
+        let project = Project {
+            id: "project-a".into(),
+            title: "Project A".into(),
+            workspace_root: "C:\repo".into(),
+        };
+        let mut repo_projects = BTreeMap::new();
+        repo_projects.insert("Owner/repo".to_string(), vec![&project]);
+        let context = PinRecoveryContext {
+            repository: "Owner/repo".into(),
+            cwd: "C:\repo".into(),
+            fetched_at_ms: 1,
+            truncated: true,
+            viewer: String::new(),
+            involved: HashSet::new(),
+            review_requested: HashSet::new(),
+        };
+        let pin = ProjectPin {
+            project_id: "project-a".into(),
+            repository_key: "owner/repo".into(),
+            number: 42,
+        };
+        let repository_keys = HashMap::from([(
+            "project-a".to_string(),
+            HashSet::from(["owner/repo".to_string()]),
+        )]);
+        let selected = select_recoverable_pins(
+            &[pin.clone()],
+            &HashSet::new(),
+            &repository_keys,
+            &[context],
+            &repo_projects,
+        );
+        assert_eq!(selected.len(), 1);
+
+        let present = HashSet::from([project_pin_identity("project-a", "owner/repo", 42)]);
+        assert!(select_recoverable_pins(
+            &[pin.clone()],
+            &present,
+            &repository_keys,
+            &[PinRecoveryContext {
+                repository: "Owner/repo".into(),
+                cwd: "C:\repo".into(),
+                fetched_at_ms: 1,
+                truncated: true,
+                viewer: String::new(),
+                involved: HashSet::new(),
+                review_requested: HashSet::new(),
+            }],
+            &repo_projects,
+        ).is_empty());
+        assert!(select_recoverable_pins(
+            &[pin],
+            &HashSet::new(),
+            &repository_keys,
+            &[PinRecoveryContext {
+                repository: "Owner/repo".into(),
+                cwd: "C:\repo".into(),
+                fetched_at_ms: 1,
+                truncated: false,
+                viewer: String::new(),
+                involved: HashSet::new(),
+                review_requested: HashSet::new(),
+            }],
+            &repo_projects,
+        ).is_empty());
+    }
 
     #[test]
     fn parses_github_api_include_headers_upstream() {
