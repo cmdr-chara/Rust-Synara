@@ -616,13 +616,13 @@ pub(crate) fn spawn_credential_keepalive() {
             // Run first, then wait: a boot-time refresh costs nothing and covers
             // sessions parked across the 8h boundary right after startup.
             let binary = claude_binary();
-            let mut command = crate::acp_runner::provider_process_command(&binary);
+            let account_plan = claude_account_plan(None, None);
+            let mut command = claude_process_command(&binary, &account_plan, None, None);
             command
                 .args(["auth", "status"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            crate::provider_env::sanitize_claude_child(&mut command);
             let child = command.spawn();
             if let Ok(mut child) = child {
                 // Bound the wait at the upstream 20s command timeout; a hung CLI
@@ -2041,29 +2041,45 @@ fn claude_launch_key(
     )
 }
 
-fn apply_claude_account_environment(command: &mut Command, account_plan: &ClaudeAccountPlan) {
-    crate::provider_env::sanitize_claude_child(command);
-    // A configured home or deliberate environment is an account boundary.
-    // Strip server-account routing first, then overlay only the selected
-    // instance environment and finally the effective home/profile mapping,
-    // upstream `buildClaudeInstanceProcessEnv`.
+fn claude_child_environment(
+    account_plan: &ClaudeAccountPlan,
+    enable_artifacts: Option<bool>,
+) -> Vec<(String, String)> {
+    let mut environment =
+        normalize_environment_entries(&crate::provider_env::sanitized_claude_environment());
     if account_plan.account_boundary {
-        crate::provider_env::isolate_claude_account_child(command);
+        crate::provider_env::isolate_claude_account_environment(&mut environment);
     }
     for (key, value) in &account_plan.environment {
-        command.env(key, value);
+        upsert_environment(&mut environment, key, value.clone());
     }
     if let Some(home) = account_plan.home_path.as_deref() {
         if account_plan.home_is_isolated {
             let _ = std::fs::create_dir_all(home);
         }
         for (key, value) in crate::claude_environment::home_environment(home) {
-            command.env(key, value);
+            upsert_environment(&mut environment, &key, value);
         }
         for (key, value) in &account_plan.home_overrides {
-            command.env(key, value);
+            upsert_environment(&mut environment, key, value.clone());
         }
     }
+    let artifact_key = canonical_environment_key("CLAUDE_CODE_ARTIFACT");
+    environment.retain(|(key, _)| *key != artifact_key);
+    if enable_artifacts == Some(true) {
+        environment.push((artifact_key, "1".to_string()));
+    }
+    environment
+}
+
+fn claude_process_command(
+    binary_path: &str,
+    account_plan: &ClaudeAccountPlan,
+    cwd: Option<&std::path::Path>,
+    enable_artifacts: Option<bool>,
+) -> Command {
+    let environment = claude_child_environment(account_plan, enable_artifacts);
+    crate::acp_runner::provider_process_command_in_environment(binary_path, &environment, cwd)
 }
 
 /// Build a version probe with the same account boundary a real session
@@ -2074,13 +2090,12 @@ pub(crate) fn claude_version_command(
     instance_id: Option<&str>,
 ) -> Command {
     let account_plan = claude_account_plan(instance_id, None);
-    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    let mut command = claude_process_command(binary_path, &account_plan, None, None);
     command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_claude_account_environment(&mut command, &account_plan);
     command
 }
 
@@ -2091,13 +2106,12 @@ pub(crate) fn claude_auth_status_command(
     instance_id: Option<&str>,
 ) -> Command {
     let account_plan = claude_account_plan(instance_id, None);
-    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    let mut command = claude_process_command(binary_path, &account_plan, None, None);
     command
         .args(["auth", "status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_claude_account_environment(&mut command, &account_plan);
     command
 }
 
@@ -2110,7 +2124,7 @@ pub(crate) fn claude_subscription_probe_command(
     instance_id: Option<&str>,
 ) -> Command {
     let account_plan = claude_account_plan(instance_id, None);
-    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    let mut command = claude_process_command(binary_path, &account_plan, None, None);
     command
         .args([
             "--output-format",
@@ -2125,7 +2139,6 @@ pub(crate) fn claude_subscription_probe_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_claude_account_environment(&mut command, &account_plan);
     command
 }
 
@@ -2186,15 +2199,18 @@ fn spawn_claude(
     args.push("--mcp-config".to_string());
     args.push(mcp_config.to_string());
 
-    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    let mut command = claude_process_command(
+        binary_path,
+        account_plan,
+        Some(std::path::Path::new(cwd)),
+        enable_artifacts,
+    );
     command
         .args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_claude_account_environment(&mut command, &account_plan);
-    crate::provider_env::apply_claude_artifact_opt_in(&mut command, enable_artifacts);
     let mut child = command
         .spawn()
         .map_err(|e| err(format!("could not launch `claude` CLI: {e}")))?;

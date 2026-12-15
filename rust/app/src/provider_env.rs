@@ -231,6 +231,19 @@ pub(crate) fn sanitized_provider_environment() -> Vec<(String, String)> {
     environment
 }
 
+/// Sanitized Claude parent environment as key/value pairs. This is the
+/// env-aware counterpart of `sanitize_claude_child` for launch sites that must
+/// resolve a bare executable against the exact child environment before spawn.
+pub(crate) fn sanitized_claude_environment() -> Vec<(String, String)> {
+    sanitized_provider_environment()
+}
+
+/// Remove Claude account-routing state from an environment vector, including
+/// dynamic AWS/Vertex service keys. Names follow the platform case rules.
+pub(crate) fn isolate_claude_account_environment(environment: &mut Vec<(String, String)>) {
+    environment.retain(|(key, _)| !is_claude_account_isolation_key(key));
+}
+
 /// Strip ambient provider credentials from a child command. Rust `Command`
 /// inherits the parent environment by default, so removal is explicit.
 pub(crate) fn sanitize_provider_child(command: &mut Command) {
@@ -330,6 +343,21 @@ mod tests {
     fn windows_account_isolation_keys_are_case_insensitive() {
         assert!(is_claude_account_isolation_key("aws_profile"));
         assert!(is_claude_account_isolation_key("Vertex_Region_Claude_Test"));
+    }
+
+    #[test]
+    fn environment_vector_account_isolation_removes_static_and_dynamic_keys() {
+        let mut environment = vec![
+            ("AWS_PROFILE".to_string(), "ambient".to_string()),
+            ("AWS_ENDPOINT_URL_FUTURE".to_string(), "ambient".to_string()),
+            ("VERTEX_REGION_CLAUDE_FUTURE".to_string(), "ambient".to_string()),
+            ("PATH".to_string(), "kept".to_string()),
+        ];
+        isolate_claude_account_environment(&mut environment);
+        assert_eq!(
+            environment,
+            vec![("PATH".to_string(), "kept".to_string())]
+        );
     }
 
     #[test]
