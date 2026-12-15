@@ -15,6 +15,7 @@ const DETAIL_FIELDS: &str = "number,title,body,url,author,state,isDraft,mergeabl
 const SUMMARY_FIELDS: &str = "number,title,url,baseRefName,headRefName,state,mergedAt,isDraft,mergeable,additions,deletions,changedFiles,isCrossRepository,headRepository,headRepositoryOwner,updatedAt";
 const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REVIEW_COMMENTS: usize = 20;
+const MAX_REVIEW_THREAD_PAGE_SIZE: usize = 50;
 const MAX_REVIEW_PAGES: usize = 5;
 const MAX_PINS: i64 = 20;
 
@@ -188,8 +189,22 @@ fn normalize_pr_url(url: &str) -> Option<String> {
     None
 }
 
-fn avatar_url_for(login: &str) -> String {
-    format!("https://github.com/{login}.png")
+fn avatar_url_for(login: &str) -> Option<String> {
+    let login = login.trim();
+    if login.is_empty() || login.starts_with("app/") {
+        return None;
+    }
+    let mut encoded = String::new();
+    for byte in login.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(format!(
+        "https://avatars.githubusercontent.com/{encoded}?size=64"
+    ))
 }
 
 fn actor(node: &Value) -> Value {
@@ -198,7 +213,7 @@ fn actor(node: &Value) -> Value {
             "login": login,
             "name": opt_str(get(node, "name")),
             "avatarUrl": opt_str(get(node, "avatarUrl")).map(str::to_string)
-                .or_else(|| Some(avatar_url_for(login))),
+                .or_else(|| avatar_url_for(login)),
             "url": opt_str(get(node, "url")),
         }),
         None => Value::Null,
@@ -539,7 +554,7 @@ fn normalize_commits(commits: &Value) -> Vec<Value> {
                     json!({
                         "login": real_login,
                         "name": opt_str(get(a, "name")).or_else(|| opt_str(get(user, "name"))),
-                        "avatarUrl": real_login.map(avatar_url_for)
+                        "avatarUrl": real_login.and_then(avatar_url_for)
                             .or_else(|| opt_str(get(user, "avatarUrl")).map(str::to_string)),
                         "url": real_login
                             .filter(|l| !l.starts_with("app/"))
@@ -621,77 +636,151 @@ fn review_comments(detail: &Value) -> Vec<Value> {
         .collect()
 }
 
-const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$cursor:String) { \
-repository(owner:$owner,name:$name) { pullRequest(number:$number) { \
-reviewThreads(first:50, after:$cursor) { pageInfo { hasNextPage endCursor } \
-nodes { path line comments(first:1) { nodes { id body url createdAt updatedAt \
-author { login avatarUrl url ... on User { name } } } } } } } } }";
+const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String) { \
+repository(owner:$owner,name:$repo) { pullRequest(number:$number) { \
+reviewThreads(first:$first, after:$after) { \
+nodes { isResolved comments(first:1) { nodes { id body path url createdAt author { login } } } } \
+pageInfo { hasNextPage endCursor } } } } }";
+
+fn invalid_review_threads_json() -> WsErr {
+    err("GitHub CLI failed in getPullRequestReviewComments: GitHub CLI returned invalid review threads JSON.")
+}
+
+fn trimmed_str(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn valid_review_comment_shape(comment: &Value) -> bool {
+    let body_valid = get(comment, "body").is_null() || get(comment, "body").is_string();
+    let path_valid = get(comment, "path").is_null() || get(comment, "path").is_string();
+    let url_valid = get(comment, "url").is_null() || get(comment, "url").is_string();
+    let created_valid = get(comment, "createdAt").is_null() || get(comment, "createdAt").is_string();
+    let author = get(comment, "author");
+    let author_valid = author.is_null()
+        || (author.is_object()
+            && (get(author, "login").is_null() || get(author, "login").is_string()));
+    trimmed_str(get(comment, "id")).is_some()
+        && body_valid
+        && path_valid
+        && url_valid
+        && created_valid
+        && author_valid
+}
+
+fn review_comment_actor(login: Option<&str>) -> Value {
+    let Some(login) = login.map(str::trim).filter(|login| !login.is_empty()) else {
+        return Value::Null;
+    };
+    json!({
+        "login": login,
+        "name": Value::Null,
+        "avatarUrl": avatar_url_for(login),
+        "url": Value::Null,
+    })
+}
 
 fn review_thread_comments(
     owner: &str,
     name: &str,
     number: i64,
     cwd: &str,
+    fallback_created_at: &str,
 ) -> Result<(Vec<Value>, bool), WsErr> {
     let mut out = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut incomplete = false;
-    for _ in 0..MAX_REVIEW_PAGES {
-        if out.len() >= MAX_REVIEW_COMMENTS {
-            break;
-        }
+    let mut after: Option<String> = None;
+    let mut fetched_pages = 0usize;
+    let mut truncated = false;
+    loop {
+        fetched_pages += 1;
         let mut vars = vec![
-            "-f".into(),
+            "-F".into(),
             format!("owner={owner}"),
-            "-f".into(),
-            format!("name={name}"),
+            "-F".into(),
+            format!("repo={name}"),
             "-F".into(),
             format!("number={number}"),
+            "-F".into(),
+            format!("first={MAX_REVIEW_THREAD_PAGE_SIZE}"),
         ];
-        if let Some(c) = &cursor {
-            vars.push("-f".into());
-            vars.push(format!("cursor={c}"));
+        if let Some(cursor) = &after {
+            vars.push("-F".into());
+            vars.push(format!("after={cursor}"));
         }
-        let data = graphql(
-            REVIEW_THREADS_QUERY,
-            &vars,
-            cwd,
-            "Failed to load pull request",
-        )?;
+        let args = graphql_args(REVIEW_THREADS_QUERY, &vars);
+        let output = gh(&args, cwd)?;
+        let data: Value = serde_json::from_str(&output.stdout)
+            .map_err(|_| invalid_review_threads_json())?;
+        let graphql_messages = get(&data, "errors")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| opt_str(get(error, "message")).map(str::trim))
+            .filter(|message| !message.is_empty())
+            .collect::<Vec<_>>();
+        if !graphql_messages.is_empty() {
+            return Err(err(format!(
+                "GitHub CLI failed in getPullRequestReviewComments: GitHub GraphQL returned errors: {}",
+                graphql_messages.join("; ")
+            )));
+        }
         let pr = get(get(get(&data, "data"), "repository"), "pullRequest");
         let threads = get(pr, "reviewThreads");
-        for t in nodes(threads, "nodes") {
-            for c in nodes(get(t, "comments"), "nodes").into_iter().take(1) {
-                out.push(json!({
-                    "id": str_at(c, "id"),
-                    "kind": "review-comment",
-                    "author": actor(get(c, "author")),
-                    "body": str_at(c, "body"),
-                    "createdAt": str_at(c, "createdAt"),
-                    "updatedAt": opt_str(get(c, "updatedAt")),
-                    "url": opt_str(get(c, "url")),
-                    "path": opt_str(get(t, "path")),
-                    "reviewState": Value::Null,
-                }));
-                if out.len() >= MAX_REVIEW_COMMENTS {
-                    break;
-                }
+        let mut page_comments = Vec::new();
+        for thread in nodes(threads, "nodes") {
+            if thread.is_null() {
+                continue;
             }
+            let resolved = get(thread, "isResolved");
+            if !(resolved.is_null() || resolved.is_boolean()) {
+                return Err(invalid_review_threads_json());
+            }
+            if resolved.as_bool() == Some(true) {
+                continue;
+            }
+            let root = nodes(get(thread, "comments"), "nodes")
+                .into_iter()
+                .find(|comment| !comment.is_null());
+            let Some(root) = root else {
+                continue;
+            };
+            if !valid_review_comment_shape(root) {
+                return Err(invalid_review_threads_json());
+            }
+            let login = opt_str(get(get(root, "author"), "login"));
+            let created_at = trimmed_str(get(root, "createdAt")).unwrap_or(fallback_created_at);
+            page_comments.push(json!({
+                "id": str_at(root, "id"),
+                "kind": "review-comment",
+                "author": review_comment_actor(login),
+                "body": get(root, "body").as_str().unwrap_or(""),
+                "createdAt": created_at,
+                "updatedAt": Value::Null,
+                "url": get(root, "url").as_str(),
+                "path": trimmed_str(get(root, "path")),
+                "reviewState": Value::Null,
+            }));
         }
+        let remaining = MAX_REVIEW_COMMENTS.saturating_sub(out.len());
+        if page_comments.len() > remaining {
+            truncated = true;
+        }
+        out.extend(page_comments.into_iter().take(remaining));
         let page = get(threads, "pageInfo");
-        if get(page, "hasNextPage").as_bool() == Some(true) {
-            cursor = opt_str(get(page, "endCursor")).map(str::to_string);
-            if cursor.is_none() {
-                break;
-            }
-        } else {
+        let has_next_page = get(page, "hasNextPage").as_bool() == Some(true);
+        let end_cursor = trimmed_str(get(page, "endCursor")).map(str::to_string);
+        let can_fetch_next_page = has_next_page
+            && end_cursor.is_some()
+            && out.len() < MAX_REVIEW_COMMENTS
+            && fetched_pages < MAX_REVIEW_PAGES;
+        if !can_fetch_next_page && has_next_page {
+            truncated = true;
+        }
+        if !can_fetch_next_page {
             break;
         }
+        after = end_cursor;
     }
-    if out.len() >= MAX_REVIEW_COMMENTS {
-        incomplete = true;
-    }
-    Ok((out, incomplete))
+    Ok((out, truncated))
 }
 
 const STACK_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String) { \
@@ -1052,14 +1141,19 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
         .or_else(|_| pr_view(&DETAIL_FIELDS.replace(",reviewRequests", "")))?;
     let (owner, name) = repo.split_once('/').unwrap();
     let caps = read_merge_caps(&repo, &cwd)?;
-    let (mut comments, incomplete) =
-        review_thread_comments(owner, name, number, &cwd).unwrap_or_default();
+    let review_result = crate::github_inbox::with_github_read(|| {
+        review_thread_comments(owner, name, number, &cwd, str_at(&d, "updatedAt"))
+            .map_err(|error| error.0)
+    })
+    .map_err(err);
+    let (thread_comments, review_truncated, review_incomplete) = match review_result {
+        Ok((comments, truncated)) => (comments, truncated, false),
+        Err(_) => (Vec::new(), false, true),
+    };
+    let mut comments = thread_comments;
     comments.extend(issue_comments(&d));
     comments.extend(review_comments(&d));
     comments.sort_by(|a, b| str_at(a, "createdAt").cmp(str_at(b, "createdAt")));
-    let truncated = get(get(&d, "comments"), "totalCount")
-        .as_i64()
-        .is_some_and(|t| t > 100);
     let (stack, stack_incomplete) = match read_stack(owner, name, number, &cwd, true) {
         Ok(Some(stack)) => (stack, false),
         Ok(None) => (Value::Null, false),
@@ -1098,8 +1192,8 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
         })).collect::<Vec<_>>(),
         "checks": normalize_checks(get(&d, "statusCheckRollup")),
         "comments": comments,
-        "commentsTruncated": truncated,
-        "commentsIncomplete": incomplete,
+        "commentsTruncated": review_truncated,
+        "commentsIncomplete": review_incomplete,
         "commits": normalize_commits(get(&d, "commits")),
         "mergeCapabilities": caps,
         "stack": stack,
