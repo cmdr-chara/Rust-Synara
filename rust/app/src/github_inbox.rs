@@ -19,6 +19,7 @@ const GITHUB_INBOX_FAILURE_BACKOFF_BASE_MS: u64 = 30_000;
 const GITHUB_INBOX_FAILURE_BACKOFF_MAX_MS: u64 = 10 * 60_000;
 const GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS: u64 = 60_000;
 const GITHUB_INBOX_RATE_LIMIT_FLOOR: i64 = 200;
+const GITHUB_INBOX_MAX_PROBE_EXTENSION_MS: u64 = 30 * 60_000;
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("GITHUB_INBOX"))
@@ -1028,6 +1029,7 @@ struct InboxError {
 #[derive(Clone)]
 struct InboxEntry {
     response: Value,
+    etag: Option<String>,
     fetched_at_ms: u64,
     validated_at_ms: u64,
     involvement_error: Option<InboxError>,
@@ -1049,6 +1051,7 @@ struct InboxLoad {
 fn cache_value_from_inbox_entry(entry: &InboxEntry) -> Value {
     json!({
         "response": entry.response,
+        "etag": entry.etag.clone(),
         "fetchedAtMs": entry.fetched_at_ms,
         "validatedAtMs": entry.validated_at_ms,
         "involvementError": entry.involvement_error.as_ref().map(|error| json!({
@@ -1072,6 +1075,7 @@ fn inbox_entry_from_cache_value(value: Value) -> InboxEntry {
         });
     InboxEntry {
         response: value.get("response").cloned().unwrap_or(Value::Null),
+        etag: value.get("etag").and_then(Value::as_str).map(str::to_string),
         fetched_at_ms: value.get("fetchedAtMs").and_then(Value::as_u64).unwrap_or(0),
         validated_at_ms: value.get("validatedAtMs").and_then(Value::as_u64).unwrap_or(0),
         involvement_error,
@@ -1261,7 +1265,103 @@ fn stale_after_inbox_failure(
     }
 }
 
-fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> Result<InboxEntry, WsErr> {
+fn parse_github_api_include_headers(stdout: &str) -> (Option<i32>, Option<String>) {
+    let header_end = stdout
+        .find("\r\n\r\n")
+        .or_else(|| stdout.find("\n\n"))
+        .unwrap_or(stdout.len());
+    let header_block = &stdout[..header_end];
+    let mut lines = header_block.lines();
+    let status = lines.next().and_then(|line| {
+        let line = line.trim();
+        line.starts_with("HTTP/")
+            .then(|| line.split_whitespace().nth(1)?.parse::<i32>().ok())
+            .flatten()
+    });
+    let etag = lines.filter_map(|line| {
+        let line = line.trim();
+        line.to_lowercase()
+            .starts_with("etag:")
+            .then(|| line.split_once(':').map(|(_, value)| value.trim().to_string()))
+            .flatten()
+    }).find(|etag| !etag.is_empty());
+    (status, etag)
+}
+
+struct InboxProbe {
+    changed: bool,
+    etag: Option<String>,
+}
+
+fn probe_inbox_changes(repository: &str, cwd: &str, etag: Option<&str>) -> Result<InboxProbe, String> {
+    let mut args = vec![
+        "api".into(),
+        "--hostname".into(),
+        GITHUB_HOST.into(),
+        "-i".into(),
+    ];
+    if let Some(etag) = etag {
+        args.push("-H".into());
+        args.push(format!("If-None-Match: {etag}"));
+    }
+    args.push(format!(
+        "repos/{repository}/issues?state=all&sort=updated&direction=desc&per_page=1"
+    ));
+    let output = with_github_read(|| {
+        gh_run_with_options(
+            &args,
+            cwd,
+            GhRunOptions {
+                allow_nonzero_exit: true,
+                max_buffer_bytes: 1024 * 1024,
+                ..GhRunOptions::default()
+            },
+        )
+    })?;
+    if output.timed_out {
+        return Err(normalize_gh_timeout_output_error(&args, &output.stderr));
+    }
+    let (status, response_etag) = parse_github_api_include_headers(&output.stdout);
+    if status == Some(304) && etag.is_some() {
+        return Ok(InboxProbe { changed: false, etag: None });
+    }
+    if status.is_some_and(|status| (200..300).contains(&status)) {
+        return Ok(InboxProbe { changed: true, etag: response_etag });
+    }
+    let status_line = status.map_or_else(|| "no HTTP status".to_string(), |status| format!("HTTP {status}"));
+    let detail = format!(
+        "gh api change probe failed ({status_line}). {}",
+        output.stderr.trim()
+    );
+    if is_global_github_cli_error_message(&detail) || is_github_rate_limit_message(&detail) {
+        return Err(normalize_gh_process_error(detail));
+    }
+    Err(github_cli_error_message(format!("GitHub CLI command failed: {detail}")))
+}
+
+enum InboxReadResult {
+    Unchanged,
+    Entry(InboxEntry),
+}
+
+fn read_inbox_snapshot(
+    repository: &str,
+    state: &str,
+    sort: &str,
+    cwd: &str,
+    conditional_etag: Option<String>,
+) -> Result<InboxReadResult, WsErr> {
+    let probe = match probe_inbox_changes(repository, cwd, conditional_etag.as_deref()) {
+        Ok(probe) => probe,
+        Err(error) if rate_limited(&error) || is_global_github_cli_error_message(&error) => {
+            return Err(err(error));
+        }
+        Err(_) => InboxProbe { changed: true, etag: None },
+    };
+    if !probe.changed {
+        return Ok(InboxReadResult::Unchanged);
+    }
+    let probe_etag = probe.etag;
     let (resp, inv_resp) = std::thread::scope(|scope| {
         let inbox_read = scope.spawn(|| {
             with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repository, state), cwd))
@@ -1309,12 +1409,18 @@ fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> 
         }
     }
     let read_at = unix_time_ms();
-    Ok(InboxEntry {
+    let etag = if involvement_error.is_none() {
+        probe_etag
+    } else {
+        None
+    };
+    Ok(InboxReadResult::Entry(InboxEntry {
         response,
+        etag,
         fetched_at_ms: read_at,
         validated_at_ms: read_at,
         involvement_error,
-    })
+    }))
 }
 
 fn load_inbox_snapshot(
@@ -1326,13 +1432,14 @@ fn load_inbox_snapshot(
 ) -> InboxLoad {
     let key = inbox_snapshot_key(repository, state, sort);
     let started_at = unix_time_ms();
-    let (existing, force_refresh, generation) = {
+    let (existing, force_refresh, generation, full_read_required) = {
         let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
         let existing = state.entries.get(&key).cloned();
+        let full_read_required = state.full_read_required.contains(&key);
         let force_refresh = requested_force_refresh
             && !(
                 existing.as_ref().is_some_and(|entry| entry.involvement_error.is_none())
-                    && !state.full_read_required.contains(&key)
+                    && !full_read_required
                     && existing.as_ref().is_some_and(|entry| {
                         started_at.saturating_sub(entry.fetched_at_ms) < GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS
                     })
@@ -1342,7 +1449,7 @@ fn load_inbox_snapshot(
             state.generations.insert(key.clone(), generation);
             state.failures.remove(&key);
         }
-        (existing, force_refresh, generation)
+        (existing, force_refresh, generation, full_read_required)
     };
     if force_refresh {
         INBOX_SNAPSHOT_IN_FLIGHT.invalidate(&key);
@@ -1396,12 +1503,48 @@ fn load_inbox_snapshot(
         };
     }
 
+    let conditional_probe_etag = existing.as_ref().and_then(|entry| {
+        (!force_refresh
+            && !full_read_required
+            && started_at.saturating_sub(entry.fetched_at_ms) < GITHUB_INBOX_MAX_PROBE_EXTENSION_MS)
+            .then(|| entry.etag.clone())
+            .flatten()
+    });
     let result = INBOX_SNAPSHOT_IN_FLIGHT.get(&key, || {
-        read_inbox_snapshot(repository, state, sort, cwd).map(|entry| cache_value_from_inbox_entry(&entry))
+        read_inbox_snapshot(repository, state, sort, cwd, conditional_probe_etag).map(|read| match read {
+            InboxReadResult::Unchanged => json!({ "probeUnchanged": true }),
+            InboxReadResult::Entry(entry) => cache_value_from_inbox_entry(&entry),
+        })
     });
     match result {
-        Ok(entry) => {
-            let entry = inbox_entry_from_cache_value(entry);
+        Ok(cache_value) if cache_value.get("probeUnchanged").and_then(Value::as_bool) == Some(true) => {
+            let Some(mut extended) = existing.clone() else {
+                return stale_after_inbox_failure(
+                    &key,
+                    generation,
+                    None,
+                    InboxError {
+                        message: "GitHub inbox change probe returned unchanged without a cached snapshot.".into(),
+                        reason: "unavailable",
+                    },
+                );
+            };
+            extended.validated_at_ms = unix_time_ms();
+            store_inbox_entry(&key, generation, &extended);
+            {
+                let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+                if is_current_generation(&state, &key, generation) {
+                    state.failures.remove(&key);
+                }
+            }
+            InboxLoad {
+                entry: Some(extended),
+                error: None,
+                retry_at_ms: None,
+            }
+        }
+        Ok(cache_value) => {
+            let entry = inbox_entry_from_cache_value(cache_value);
             record_inbox_rate_limit(&entry);
             store_inbox_entry(&key, generation, &entry);
             if let Some(error) = entry.involvement_error.clone() {
@@ -1872,6 +2015,30 @@ fn issue_comment(payload: &Value) -> Result<Value, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_github_api_include_headers_upstream() {
+        let (status, etag) = parse_github_api_include_headers(
+            "HTTP/2.0 200 OK
+etag: W/\"abc\"
+cache-control: private
+
+[]",
+        );
+        assert_eq!(status, Some(200));
+        assert_eq!(etag.as_deref(), Some("W/\"abc\""));
+
+        let (status, etag) = parse_github_api_include_headers(
+            "HTTP/2.0 304 Not Modified
+ETag: W/\"def\"
+
+",
+        );
+        assert_eq!(status, Some(304));
+        assert_eq!(etag.as_deref(), Some("W/\"def\""));
+
+        assert_eq!(parse_github_api_include_headers("not headers"), (None, None));
+    }
 
     #[test]
     fn inbox_failure_backoff_doubles_and_caps_upstream() {
