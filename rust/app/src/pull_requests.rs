@@ -380,10 +380,48 @@ pub(crate) fn resolve_repositories(cwd: &str) -> Result<Vec<String>, WsErr> {
     Ok(deduped)
 }
 
+const REPOSITORY_INVENTORY_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_millis(5 * 60_000);
+const REPOSITORY_INVENTORY_CACHE_CAPACITY: usize = 256;
+
+static REPOSITORY_INVENTORY_CACHE: std::sync::LazyLock<KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        KeyedSingleFlightCache::new(
+            REPOSITORY_INVENTORY_CACHE_TTL,
+            REPOSITORY_INVENTORY_CACHE_CAPACITY,
+        )
+    });
+
+/// Repository inventory is local git config and rarely changes; cache it per
+/// workspace like upstream while explicit project mutations/force refresh
+/// invalidate the affected key.
+pub(crate) fn resolve_repositories_cached(cwd: &str) -> Result<Vec<String>, WsErr> {
+    let value = REPOSITORY_INVENTORY_CACHE.get(cwd, || {
+        resolve_repositories(cwd).map(|repositories| json!(repositories))
+    })?;
+    Ok(value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub(crate) fn invalidate_repository_inventory(cwd: &str) {
+    REPOSITORY_INVENTORY_CACHE.invalidate(cwd);
+}
+
+pub(crate) fn invalidate_repository_inventories() {
+    REPOSITORY_INVENTORY_CACHE.invalidate_where(|_| true);
+}
+
 /// `validateProjectRepository`: identity + membership in the project's remote inventory.
 fn validate_project_repository(project: &Project, repo: &str) -> Result<String, WsErr> {
     let _ = validate_repository(repo)?;
-    let repos = resolve_repositories(&project.workspace_root)?;
+    let repos = resolve_repositories_cached(&project.workspace_root)?;
     repos
         .into_iter()
         .find(|r| r.eq_ignore_ascii_case(repo))

@@ -678,7 +678,7 @@ fn validate_project_repository(project: &Project, input: &str) -> Result<String,
     } else {
         crate::pull_requests::validate_repository(input)?
     };
-    let inventory = crate::pull_requests::resolve_repositories(&project.workspace_root)?;
+    let inventory = crate::pull_requests::resolve_repositories_cached(&project.workspace_root)?;
     inventory
         .into_iter()
         .find(|candidate| candidate.eq_ignore_ascii_case(&repository))
@@ -1919,6 +1919,64 @@ fn push_pin_recovery_error(
     }
 }
 
+fn resolve_project_inventories(projects: &[Project]) -> Vec<Result<Vec<String>, WsErr>> {
+    let mut initial = Vec::with_capacity(projects.len());
+    initial.resize_with(projects.len(), || None);
+    if projects.is_empty() {
+        return Vec::new();
+    }
+    let results = std::sync::Mutex::new(initial);
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    for index in 0..projects.len() {
+        let _ = tx.send(index);
+    }
+    drop(tx);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    std::thread::scope(|scope| {
+        let workers = projects.len().min(6);
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let rx = rx.clone();
+            let results = &results;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let index = {
+                        let Ok(receiver) = rx.lock() else {
+                            return;
+                        };
+                        receiver.recv()
+                    };
+                    let Ok(index) = index else {
+                        return;
+                    };
+                    let result = crate::pull_requests::resolve_repositories_cached(
+                        &projects[index].workspace_root,
+                    );
+                    if let Ok(mut results) = results.lock() {
+                        results[index] = Some(result);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .into_iter()
+        .map(|result| {
+            result.unwrap_or_else(|| {
+                Err(WsErr(
+                    "GitHub repository inventory is unavailable.".to_string(),
+                    None,
+                ))
+            })
+        })
+        .collect()
+}
+
 fn list(payload: &Value) -> Result<Value, WsErr> {
     let state = str_at(payload, "state");
     let state = if state == "closed" { "closed" } else { "open" };
@@ -1931,6 +1989,16 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let force_refresh = get(payload, "forceRefresh").as_bool().unwrap_or(false);
 
     let projects = live_projects();
+    if force_refresh {
+        for project in &projects {
+            crate::pull_requests::invalidate_repository_inventory(&project.workspace_root);
+        }
+    }
+    let include_upstreams = crate::server_settings::current()
+        .get("githubInboxIncludeUpstreams")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let inventory_results = resolve_project_inventories(&projects);
     let pin_rows = pin_rows();
     let pin_set = pins_from_rows(&pin_rows);
     let mut repo_projects: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
@@ -1938,19 +2006,23 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let mut authoritative_inventory_projects: HashSet<String> = HashSet::new();
     let mut errors: Vec<Value> = Vec::new();
 
-    for p in &projects {
-        match crate::pull_requests::resolve_repositories(&p.workspace_root) {
+    for (p, inventory) in projects.iter().zip(inventory_results) {
+        match inventory {
             Ok(repos) => {
                 authoritative_inventory_projects.insert(p.id.clone());
                 repository_keys_by_project.insert(
                     p.id.clone(),
                     repos.iter().map(|repo| repo.trim().to_lowercase()).collect(),
                 );
-                // Upstream's inbox defaults to the preferred remote only; the full inventory
+                // Upstream's inbox defaults to the preferred remote only unless
+                // `githubInboxIncludeUpstreams` is enabled; the full inventory
                 // remains authoritative for access checks and pin ownership.
-                if let Some(repo) = repos.first() {
-                    repo_projects.entry(repo.clone()).or_default().push(p);
+                let inbox_repos: &[String] = if include_upstreams {
+                    &repos
                 } else {
+                    &repos[..repos.len().min(1)]
+                };
+                if inbox_repos.is_empty() {
                     errors.push(list_error(
                         p,
                         Value::Null,
@@ -1959,6 +2031,9 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                         Value::Null,
                         false,
                     ));
+                }
+                for repo in inbox_repos {
+                    repo_projects.entry(repo.clone()).or_default().push(p);
                 }
             }
             Err(e) => errors.push(list_error(p, Value::Null, e.0, "unavailable", Value::Null, false)),
