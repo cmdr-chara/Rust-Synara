@@ -3174,7 +3174,7 @@ fn resolve_default_branch_name(cwd: &str, remote_name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn resolve_base_branch_for_no_upstream(cwd: &str, branch: &str) -> Option<String> {
+pub(crate) fn resolve_base_branch_for_no_upstream(cwd: &str, branch: &str) -> Option<String> {
     let configured = read_config_nullable(cwd, &format!("branch.{branch}.gh-merge-base"));
     let primary_remote = primary_remote_name(cwd).ok();
     let default_branch = primary_remote

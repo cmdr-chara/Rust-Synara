@@ -681,8 +681,25 @@ fn list_untracked_patch_files_with_env(
         .collect())
 }
 
-fn read_ref_patch(cwd: &str, compare_ref: &str) -> Result<Value, WsErr> {
-    let resolved_ref = resolve_commit_object_id(cwd, compare_ref)?;
+struct RefIndexGuard {
+    temp_index_dir: std::path::PathBuf,
+    index_value: String,
+    seeded_gitlinks: std::collections::HashSet<String>,
+}
+
+impl Drop for RefIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp_index_dir);
+    }
+}
+
+impl RefIndexGuard {
+    fn env(&self) -> [(&str, &str); 1] {
+        [("GIT_INDEX_FILE", self.index_value.as_str())]
+    }
+}
+
+fn prepare_ref_index(cwd: &str, resolved_ref: &str) -> Result<RefIndexGuard, WsErr> {
     let temp_index_dir = std::env::temp_dir().join(format!(
         "synara-ref-index-{}-{}",
         std::process::id(),
@@ -693,137 +710,151 @@ fn read_ref_patch(cwd: &str, compare_ref: &str) -> Result<Value, WsErr> {
     ));
     std::fs::create_dir_all(&temp_index_dir)
         .map_err(|error| err(format!("git read-tree failed: {error}")))?;
-    let result = (|| {
-        let index_file = temp_index_dir.join("index");
-        let index_value = index_file.to_string_lossy().to_string();
-        let index_env = [("GIT_INDEX_FILE", index_value.as_str())];
-        let read_tree = run_with_env(cwd, &["read-tree", &resolved_ref], &index_env)?;
-        if !read_tree.status.success() {
-            let stderr = String::from_utf8_lossy(&read_tree.stderr).trim().to_string();
-            return Err(err(if stderr.is_empty() {
-                "git read-tree failed".to_string()
-            } else {
-                format!("git read-tree failed: {stderr}")
-            }));
-        }
+    let index_value = temp_index_dir.join("index").to_string_lossy().to_string();
+    let mut guard = RefIndexGuard {
+        temp_index_dir,
+        index_value,
+        seeded_gitlinks: std::collections::HashSet::new(),
+    };
+    let index_env = guard.env();
+    let read_tree = run_with_env(cwd, &["read-tree", resolved_ref], &index_env)?;
+    if !read_tree.status.success() {
+        let stderr = String::from_utf8_lossy(&read_tree.stderr).trim().to_string();
+        return Err(err(if stderr.is_empty() {
+            "git read-tree failed".to_string()
+        } else {
+            format!("git read-tree failed: {stderr}")
+        }));
+    }
 
-        let additions_output = run_with_env(
+    let additions_output = run_with_env(
+        cwd,
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--diff-filter=AMT",
+            "-z",
+            resolved_ref,
+        ],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+    )?;
+    if !additions_output.status.success() {
+        let stderr = String::from_utf8_lossy(&additions_output.stderr).trim().to_string();
+        return Err(err(if stderr.is_empty() {
+            "git diff failed".to_string()
+        } else {
+            stderr
+        }));
+    }
+    let mut seeded_gitlinks = std::collections::HashSet::new();
+    for (object_id, file_path) in parse_gitlink_additions(&additions_output.stdout) {
+        let cacheinfo = format!("160000,{object_id},{file_path}");
+        let seeded = run_with_env(
             cwd,
             &[
-                "diff",
-                "--cached",
-                "--raw",
-                "--no-abbrev",
-                "--no-renames",
-                "--diff-filter=AMT",
-                "-z",
-                &resolved_ref,
+                "update-index",
+                "--add",
+                "--replace",
+                "--cacheinfo",
+                &cacheinfo,
             ],
-            &[("GIT_OPTIONAL_LOCKS", "0")],
+            &index_env,
         )?;
-        if !additions_output.status.success() {
-            let stderr = String::from_utf8_lossy(&additions_output.stderr).trim().to_string();
+        if !seeded.status.success() {
+            let stderr = String::from_utf8_lossy(&seeded.stderr).trim().to_string();
             return Err(err(if stderr.is_empty() {
-                "git diff failed".to_string()
+                "git update-index failed".to_string()
             } else {
                 stderr
             }));
         }
-        let mut seeded_gitlinks = std::collections::HashSet::new();
-        for (object_id, file_path) in parse_gitlink_additions(&additions_output.stdout) {
-            let cacheinfo = format!("160000,{object_id},{file_path}");
-            let seeded = run_with_env(
-                cwd,
-                &[
-                    "update-index",
-                    "--add",
-                    "--replace",
-                    "--cacheinfo",
-                    &cacheinfo,
-                ],
-                &index_env,
-            )?;
-            if !seeded.status.success() {
-                let stderr = String::from_utf8_lossy(&seeded.stderr).trim().to_string();
-                return Err(err(if stderr.is_empty() {
-                    "git update-index failed".to_string()
-                } else {
-                    stderr
-                }));
-            }
-            seeded_gitlinks.insert(file_path);
-        }
+        seeded_gitlinks.insert(file_path);
+    }
+    guard.seeded_gitlinks = seeded_gitlinks;
+    Ok(guard)
+}
 
-        let tracked_args = vec![
-            "diff".to_string(),
-            "--patch".to_string(),
-            "--no-color".to_string(),
-            "--no-ext-diff".to_string(),
-            "--no-textconv".to_string(),
-            "--src-prefix=a/".to_string(),
-            "--dst-prefix=b/".to_string(),
-            resolved_ref.clone(),
-        ];
-        let tracked_refs: Vec<&str> = tracked_args.iter().map(String::as_str).collect();
-        let tracked = run_with_env(cwd, &tracked_refs, &index_env)?;
-        if !tracked.status.success() {
-            let stderr = String::from_utf8_lossy(&tracked.stderr);
-            return Err(err(format!(
-                "git diff failed: {}",
-                stderr.trim().lines().next().unwrap_or("git failed")
-            )));
-        }
+fn list_working_tree_additions_against_ref(
+    cwd: &str,
+    resolved_ref: &str,
+    guard: &RefIndexGuard,
+) -> Result<Vec<String>, WsErr> {
+    let index_env = guard.env();
+    let mut addition_set = std::collections::HashSet::new();
+    for file in list_untracked_patch_files_with_env(cwd, None, &index_env)? {
+        addition_set.insert(file);
+    }
+    let tracked_additions = run_with_env(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "-z",
+            resolved_ref,
+        ],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+    )?;
+    if !tracked_additions.status.success() {
+        let stderr = String::from_utf8_lossy(&tracked_additions.stderr).trim().to_string();
+        return Err(err(if stderr.is_empty() {
+            "git diff failed".to_string()
+        } else {
+            stderr
+        }));
+    }
+    for file in String::from_utf8_lossy(&tracked_additions.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+    {
+        addition_set.insert(file.to_string());
+    }
+    Ok(addition_set
+        .into_iter()
+        .filter(|file| {
+            let without_slash = file.strip_suffix('/').unwrap_or(file);
+            !guard.seeded_gitlinks.contains(without_slash)
+        })
+        .collect())
+}
 
-        let mut addition_set = std::collections::HashSet::new();
-        for file in list_untracked_patch_files_with_env(cwd, None, &index_env)? {
-            addition_set.insert(file);
-        }
-        let tracked_additions = run_with_env(
-            cwd,
-            &[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "--diff-filter=A",
-                "-z",
-                &resolved_ref,
-            ],
-            &[("GIT_OPTIONAL_LOCKS", "0")],
-        )?;
-        if !tracked_additions.status.success() {
-            let stderr = String::from_utf8_lossy(&tracked_additions.stderr).trim().to_string();
-            return Err(err(if stderr.is_empty() {
-                "git diff failed".to_string()
-            } else {
-                stderr
-            }));
-        }
-        for file in String::from_utf8_lossy(&tracked_additions.stdout)
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-        {
-            addition_set.insert(file.to_string());
-        }
-        let additions: Vec<String> = addition_set
-            .into_iter()
-            .filter(|file| {
-                let without_slash = file.strip_suffix('/').unwrap_or(file);
-                !seeded_gitlinks.contains(without_slash)
-            })
-            .collect();
-
-        let max_output_bytes = BRANCH_DIFF_MAX_BYTES;
-        let mut accumulator = PatchAccumulator::new();
-        accumulator.append(
-            &tracked.stdout,
-            tracked.stdout.len() > max_output_bytes,
-            max_output_bytes,
-        );
-        append_untracked_patches(cwd, &mut accumulator, Some(additions), max_output_bytes)?;
-        Ok(accumulator.finish())
-    })();
-    let _ = std::fs::remove_dir_all(&temp_index_dir);
-    result
+fn read_ref_patch(cwd: &str, compare_ref: &str) -> Result<Value, WsErr> {
+    let resolved_ref = resolve_commit_object_id(cwd, compare_ref)?;
+    let guard = prepare_ref_index(cwd, &resolved_ref)?;
+    let index_env = guard.env();
+    let tracked_args = vec![
+        "diff".to_string(),
+        "--patch".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--src-prefix=a/".to_string(),
+        "--dst-prefix=b/".to_string(),
+        resolved_ref.clone(),
+    ];
+    let tracked_refs: Vec<&str> = tracked_args.iter().map(String::as_str).collect();
+    let tracked = run_with_env(cwd, &tracked_refs, &index_env)?;
+    if !tracked.status.success() {
+        let stderr = String::from_utf8_lossy(&tracked.stderr);
+        return Err(err(format!(
+            "git diff failed: {}",
+            stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
+    let additions = list_working_tree_additions_against_ref(cwd, &resolved_ref, &guard)?;
+    let max_output_bytes = BRANCH_DIFF_MAX_BYTES;
+    let mut accumulator = PatchAccumulator::new();
+    accumulator.append(
+        &tracked.stdout,
+        tracked.stdout.len() > max_output_bytes,
+        max_output_bytes,
+    );
+    append_untracked_patches(cwd, &mut accumulator, Some(additions), max_output_bytes)?;
+    Ok(accumulator.finish())
 }
 
 fn read_working_tree_diff(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
@@ -955,22 +986,227 @@ fn read_working_tree_diff(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     Ok(accumulator.finish())
 }
 
+fn parse_numstat_entries_z(raw: &[u8]) -> Vec<(String, u64, u64)> {
+    let records: Vec<&[u8]> = raw.split(|byte| *byte == 0).collect();
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+    while index < records.len() {
+        let record = String::from_utf8_lossy(records[index]).to_string();
+        index += 1;
+        if record.is_empty() {
+            continue;
+        }
+        let Some(first_tab) = record.find('\t') else {
+            continue;
+        };
+        let Some(second_tab_offset) = record[first_tab + 1..].find('\t') else {
+            continue;
+        };
+        let second_tab = first_tab + 1 + second_tab_offset;
+        let added_raw = &record[..first_tab];
+        let deleted_raw = &record[first_tab + 1..second_tab];
+        let mut file_path = record[second_tab + 1..].to_string();
+        if file_path.is_empty() {
+            index += 1;
+            file_path = records
+                .get(index)
+                .map(|value| String::from_utf8_lossy(value).to_string())
+                .unwrap_or_default();
+        }
+        if file_path.is_empty() {
+            continue;
+        }
+        entries.push((
+            file_path,
+            added_raw.parse::<u64>().unwrap_or(0),
+            deleted_raw.parse::<u64>().unwrap_or(0),
+        ));
+    }
+    entries
+}
+
+fn summarize_numstat_outputs_z(outputs: &[Vec<u8>]) -> (u64, u64, usize) {
+    let mut by_path: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
+    for output in outputs {
+        for (path, insertions, deletions) in parse_numstat_entries_z(output) {
+            let entry = by_path.entry(path).or_insert((0, 0));
+            entry.0 += insertions;
+            entry.1 += deletions;
+        }
+    }
+    let additions = by_path.values().map(|(insertions, _)| *insertions).sum();
+    let deletions = by_path.values().map(|(_, deletions)| *deletions).sum();
+    (additions, deletions, by_path.len())
+}
+
+fn successful_no_index_diff(output: &std::process::Output) -> bool {
+    output.status.success() || (output.status.code() == Some(1) && !output.stdout.is_empty())
+}
+
+fn read_untracked_numstats(
+    cwd: &str,
+    files: Option<Vec<String>>,
+) -> Result<Vec<Vec<u8>>, WsErr> {
+    let mut files = match files {
+        Some(files) => files,
+        None => list_untracked_patch_files(cwd, None)?,
+    };
+    files.sort();
+    let mut outputs = Vec::new();
+    for file in files {
+        let output = run(
+            cwd,
+            &[
+                "diff",
+                "--no-index",
+                "--numstat",
+                "-z",
+                "--",
+                "/dev/null",
+                &file,
+            ],
+        )?;
+        if successful_no_index_diff(&output) {
+            outputs.push(output.stdout);
+            continue;
+        }
+        if output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && std::fs::symlink_metadata(std::path::Path::new(cwd).join(&file))
+                .map(|_| false)
+                .unwrap_or_else(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(err(if stderr.is_empty() {
+            format!(
+                "git diff --no-index --numstat -z -- /dev/null {file} failed: code={}",
+                output.status.code().map(|code| code.to_string()).unwrap_or_else(|| "null".to_string())
+            )
+        } else {
+            stderr
+        }));
+    }
+    Ok(outputs)
+}
+
+fn tracked_numstat(
+    cwd: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<Vec<u8>, WsErr> {
+    let output = if env.is_empty() {
+        run(cwd, args)?
+    } else {
+        run_with_env(cwd, args, env)?
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(err(format!(
+            "git diff failed: {}",
+            stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
+    Ok(output.stdout)
+}
+
+fn resolve_branch_merge_base(cwd: &str) -> Result<String, WsErr> {
+    let base_branch = upstream_branch(cwd).or_else(|| {
+        current_branch(cwd)
+            .and_then(|branch| crate::git_pr::resolve_base_branch_for_no_upstream(cwd, &branch))
+    });
+    let Some(base_branch) = base_branch else {
+        return Err(err("Cannot resolve a base branch for the current branch diff."));
+    };
+    let output = run(cwd, &["merge-base", &base_branch, "HEAD"])?;
+    let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || merge_base.is_empty() {
+        return Err(err("Cannot resolve the merge base for the current branch diff."));
+    }
+    Ok(merge_base)
+}
+
+fn diff_stats_totals(cwd: &str, scope: &str, compare_ref: Option<&str>) -> Result<Value, WsErr> {
+    let mut outputs = Vec::new();
+    match scope {
+        "staged" => {
+            outputs.push(tracked_numstat(
+                cwd,
+                &["diff", "--cached", "--numstat", "-z", "--no-ext-diff"],
+                &[],
+            )?);
+        }
+        "unstaged" => {
+            outputs.push(tracked_numstat(
+                cwd,
+                &["diff", "--numstat", "-z", "--no-ext-diff"],
+                &[],
+            )?);
+            outputs.extend(read_untracked_numstats(cwd, None)?);
+        }
+        "branch" => {
+            let merge_base = resolve_branch_merge_base(cwd)?;
+            outputs.push(tracked_numstat(
+                cwd,
+                &[
+                    "diff",
+                    "--numstat",
+                    "-z",
+                    "--minimal",
+                    "--no-ext-diff",
+                    &merge_base,
+                ],
+                &[],
+            )?);
+            outputs.extend(read_untracked_numstats(cwd, None)?);
+        }
+        "ref" => {
+            let resolved_ref = resolve_commit_object_id(cwd, compare_ref.unwrap_or(""))?;
+            let guard = prepare_ref_index(cwd, &resolved_ref)?;
+            let index_env = guard.env();
+            outputs.push(tracked_numstat(
+                cwd,
+                &["diff", "--numstat", "-z", "--no-ext-diff", &resolved_ref],
+                &index_env,
+            )?);
+            let additions = list_working_tree_additions_against_ref(cwd, &resolved_ref, &guard)?;
+            outputs.extend(read_untracked_numstats(cwd, Some(additions))?);
+        }
+        _ => {
+            let base = if has_head(cwd) { "HEAD" } else { EMPTY_TREE };
+            outputs.push(tracked_numstat(
+                cwd,
+                &["diff", "--numstat", "-z", "--no-ext-diff", base],
+                &[],
+            )?);
+            outputs.extend(read_untracked_numstats(cwd, None)?);
+        }
+    }
+    let (additions, deletions, file_count) = summarize_numstat_outputs_z(&outputs);
+    Ok(json!({
+        "additions": additions,
+        "deletions": deletions,
+        "fileCount": file_count,
+    }))
+}
+
 fn working_tree_diff_stats(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     require_repo(cwd)?;
+    if payload.get("filePath").is_some() {
+        return Err(err("File-scoped diff statistics are not supported."));
+    }
     let scope = payload
         .get("scope")
         .and_then(Value::as_str)
         .unwrap_or("workingTree");
     let compare_ref = payload.get("compareRef").and_then(Value::as_str);
-    let file = payload.get("filePath").and_then(Value::as_str);
-    let rows = numstat(cwd, scope, compare_ref, file)?;
-    let additions: u64 = rows.iter().map(|(_, a, _)| a).sum();
-    let deletions: u64 = rows.iter().map(|(_, _, d)| d).sum();
-    Ok(json!({
-        "additions": additions,
-        "deletions": deletions,
-        "fileCount": rows.len(),
-    }))
+    if scope == "ref" && compare_ref.map(str::trim).unwrap_or("").is_empty() {
+        return Err(err(
+            "A branch or commit is required to compare the working tree against.",
+        ));
+    }
+    diff_stats_totals(cwd, scope, compare_ref.map(str::trim))
 }
 
 /// Seconds since epoch → `YYYY-MM-DDTHH:MM:SSZ` (UTC).
@@ -1932,6 +2168,35 @@ mod commit_history_tests {
             parse_gitlink_additions(&raw),
             vec![(object.to_string(), "modules/lib".to_string())]
         );
+    }
+
+    #[test]
+    fn numstat_z_parser_handles_renames_binary_and_dedupes_paths() {
+        let mut raw = b"3\t2\tfile.txt".to_vec();
+        raw.push(0);
+        raw.extend_from_slice(b"1\t1\t");
+        raw.push(0);
+        raw.extend_from_slice(b"old-name.txt");
+        raw.push(0);
+        raw.extend_from_slice(b"new-name.txt");
+        raw.push(0);
+        raw.extend_from_slice(b"-\t-\tblob.bin");
+        raw.push(0);
+        let entries = parse_numstat_entries_z(&raw);
+        assert_eq!(
+            entries,
+            vec![
+                ("file.txt".to_string(), 3, 2),
+                ("new-name.txt".to_string(), 1, 1),
+                ("blob.bin".to_string(), 0, 0),
+            ]
+        );
+
+        let mut duplicate = b"4\t1\tfile.txt".to_vec();
+        duplicate.push(0);
+        let (additions, deletions, file_count) =
+            summarize_numstat_outputs_z(&[raw.clone(), duplicate]);
+        assert_eq!((additions, deletions, file_count), (8, 4, 3));
     }
 
     #[test]
