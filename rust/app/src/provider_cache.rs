@@ -4083,31 +4083,11 @@ fn shell_escape(s: &str) -> String {
 
 #[cfg(windows)]
 fn resolve_windows_binary_path(binary: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    if binary.contains('/') || binary.contains(char::from(92)) {
-        return std::path::Path::new(binary)
-            .is_file()
-            .then(|| binary.to_string());
-    }
-    let out = std::process::Command::new("where")
-        .arg(binary)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x08000000)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && std::path::Path::new(line).is_file())
-        .map(str::to_string)
+    crate::acp_runner::resolve_executable_on_path(binary)
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct CliCommandResult {
     code: i32,
     stdout: String,
@@ -4141,26 +4121,79 @@ fn run_command_with_timeout(
     mut command: std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<Option<CliCommandResult>, String> {
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let pid = child.id();
+    enum CommandProbeEvent {
+        SpawnError(String),
+        Spawned(u32),
+        Finished(Result<std::process::Output, String>),
+    }
+
+    // Even `CreateProcess` can remain stuck in the OS loader/compatibility
+    // path for a corrupt executable on Windows. The upstream health probe has
+    // one timeout around the whole command attempt, so spawn happens on the
+    // helper thread too; otherwise that OS-level hang would poison the shared
+    // provider refresh forever.
     let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(output)) => Ok(Some(CliCommandResult {
-            code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            terminate_process_id(pid);
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-            Ok(None)
+        match command.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                if tx.send(CommandProbeEvent::Spawned(pid)).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = child.kill();
+                }
+                let result = child
+                    .wait_with_output()
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(CommandProbeEvent::Finished(result));
+            }
+            Err(error) => {
+                let _ = tx.send(CommandProbeEvent::SpawnError(error.to_string()));
+            }
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("provider command output pipe disconnected".to_string())
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut pid = None;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(pid) = pid {
+                terminate_process_id(pid);
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+            return Ok(None);
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(CommandProbeEvent::SpawnError(error)) => return Err(error),
+            Ok(CommandProbeEvent::Spawned(spawned_pid)) => {
+                pid = Some(spawned_pid);
+            }
+            Ok(CommandProbeEvent::Finished(Ok(output))) => {
+                return Ok(Some(CliCommandResult {
+                    code: output.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                }));
+            }
+            Ok(CommandProbeEvent::Finished(Err(error))) => return Err(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(pid) = pid {
+                    terminate_process_id(pid);
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                }
+                return Ok(None);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("provider command output pipe disconnected".to_string());
+            }
         }
     }
 }
@@ -4794,6 +4827,189 @@ fn probe_claude_auth_status(
 }
 
 
+#[derive(Debug)]
+enum ClaudeVersionProbeOutcome {
+    Missing,
+    Failure(String),
+    Timeout,
+    Nonzero(CliCommandResult),
+    Success(CliCommandResult),
+}
+
+#[cfg(windows)]
+fn invalid_windows_pe_image(path: &std::path::Path) -> bool {
+    // `CreateProcess` can remain stuck in the Windows compatibility path for
+    // a malformed image. Reject obviously invalid PE files before spawning:
+    // upstream still surfaces this as a health-check execution failure, but
+    // the probe cannot poison later process creation in the backend.
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("exe"))
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return true;
+    };
+    if bytes.len() < 0x40 || bytes.get(0..2) != Some(b"MZ") {
+        return true;
+    }
+    let pe_offset = u32::from_le_bytes([
+        bytes[0x3c],
+        bytes[0x3d],
+        bytes[0x3e],
+        bytes[0x3f],
+    ]) as usize;
+    pe_offset
+        .checked_add(4)
+        .is_none_or(|end| end > bytes.len() || bytes[pe_offset..end] != *b"PE\0\0")
+}
+
+fn is_missing_command_spawn_error(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    lower.contains("enoent")
+        || lower.contains("notfound")
+        || lower.contains("program not found")
+        || lower.contains("command not found")
+        || lower.contains("cannot find the file")
+        || lower.contains("(os error 2)")
+}
+
+fn probe_claude_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> ClaudeVersionProbeOutcome {
+    // Path-like executables can be classified before shell wrapping. Bare
+    // commands must still be spawned with the instance environment: upstream
+    // resolves them in that child environment and maps cmd-shim 9009 output
+    // back to ENOENT.
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        let path = std::path::Path::new(binary);
+        if !path.is_file() {
+            return ClaudeVersionProbeOutcome::Missing;
+        }
+        #[cfg(windows)]
+        if invalid_windows_pe_image(path) {
+            return ClaudeVersionProbeOutcome::Failure(
+                "executable is not a valid Windows PE image".to_string(),
+            );
+        }
+    }
+    let command = crate::claude_runner::claude_version_command(binary, Some(&instance.instance_id));
+    match run_command_with_timeout(command, std::time::Duration::from_secs(20)) {
+        Ok(Some(result)) if result.code == 0 => ClaudeVersionProbeOutcome::Success(result),
+        Ok(Some(result)) if cfg!(windows) && (result.code == 9009
+            || result.stderr.to_lowercase().contains("is not recognized as an internal or external command")) => {
+            ClaudeVersionProbeOutcome::Missing
+        }
+        Ok(Some(result)) => ClaudeVersionProbeOutcome::Nonzero(result),
+        Ok(None) => ClaudeVersionProbeOutcome::Timeout,
+        Err(error) => {
+            if is_missing_command_spawn_error(&error) {
+                ClaudeVersionProbeOutcome::Missing
+            } else {
+                ClaudeVersionProbeOutcome::Failure(error)
+            }
+        }
+    }
+}
+
+fn parse_generic_cli_version_output(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
+    let caps = re.captures(text)?;
+    Some(caps.get(1)?.as_str().trim_start_matches('v').to_string())
+}
+
+fn apply_claude_auth_probe_result(
+    snap: &mut Value,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) {
+    let auth = probe_claude_auth_status(binary, instance);
+    snap["status"] = json!(auth.parsed.status);
+    snap["authStatus"] = json!(auth.parsed.auth_status);
+    if let Some(message) = auth.parsed.message {
+        snap["message"] = json!(message);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("message");
+    }
+    if let Some(auth_type) = auth.auth_type {
+        snap["authType"] = json!(auth_type);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("authType");
+    }
+    if let Some(auth_label) = auth.auth_label {
+        snap["authLabel"] = json!(auth_label);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("authLabel");
+    }
+    if let Some(email) = auth.account_email {
+        snap["accountEmail"] = json!(email);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("accountEmail");
+    }
+    if let Some(organization) = auth.account_organization {
+        snap["accountOrganization"] = json!(organization);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("accountOrganization");
+    }
+}
+
+fn apply_provider_version_advisory(
+    snap: &mut Value,
+    provider: &str,
+    binary: &str,
+    version: Option<&str>,
+    settings: &Value,
+) {
+    if settings
+        .get("enableProviderUpdateChecks")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        return;
+    }
+    let Some(version) = version else {
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        return;
+    };
+    let latest = npm_package_for(provider).and_then(npm_latest_version);
+    let update_command = native_update_command(provider, binary).or_else(|| {
+        npm_package_for(provider).map(|pkg| format!("npm i -g {pkg}@latest"))
+    });
+    let registry_is_knowable = npm_package_for(provider).is_some();
+    let (status, latest_value, latest_knowable) = if let Some(latest) = latest {
+        let newer = is_newer_version(version, latest.as_str());
+        (
+            if newer { "behind_latest" } else { "current" },
+            Value::from(latest),
+            true,
+        )
+    } else {
+        ("unknown", Value::Null, registry_is_knowable)
+    };
+    let advisory_message = if status == "behind_latest" {
+        Value::from("Install the update now or review provider settings.")
+    } else {
+        Value::Null
+    };
+    let can_update = update_command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty());
+    snap["versionAdvisory"] = json!({
+        "status": status,
+        "currentVersion": version,
+        "latestVersion": latest_value,
+        "latestVersionKnowable": latest_knowable,
+        "updateCommand": update_command,
+        "canUpdate": can_update,
+        "checkedAt": iso_now(),
+        "message": advisory_message,
+    });
+}
+
 fn compare_semverish(left: &str, right: &str) -> std::cmp::Ordering {
     fn parts(value: &str) -> Vec<u64> {
         value
@@ -4827,28 +5043,28 @@ fn probe_cli_version(binary: &str) -> Option<String> {
         #[cfg(windows)]
         if let Some(resolved) = resolve_windows_binary_path(binary) {
             use std::os::windows::process::CommandExt;
-            std::process::Command::new(resolved)
+            let mut command = std::process::Command::new(resolved);
+            command
                 .arg("--version")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .creation_flags(0x08000000)
-                .output()
-                .ok()?
+                .creation_flags(0x08000000);
+            run_command_with_timeout(command, std::time::Duration::from_secs(20)).ok()??
         } else {
             return None;
         }
         #[cfg(not(windows))]
         {
-            shell_command(&format!("{} --version 2>/dev/null", shell_escape(binary)))
-                .output()
-                .ok()?
+            run_command_with_timeout(
+                shell_command(&format!("{} --version 2>/dev/null", shell_escape(binary))),
+                std::time::Duration::from_secs(20),
+            )
+            .ok()??
         }
     };
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
-    let caps = re.captures(&text)?;
-    Some(caps.get(1)?.as_str().trim_start_matches('v').to_string())
+    let text = out.stdout;
+    parse_generic_cli_version_output(&text)
 }
 
 fn npm_latest_version(pkg: &str) -> Option<String> {
@@ -5032,103 +5248,131 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 .filter(|binary| !binary.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| default_binary.to_string());
-            let installed = binary_on_path(&binary);
+            let claude_version_probe = if provider == "claudeAgent" {
+                Some(probe_claude_version(&binary, instance))
+            } else {
+                None
+            };
+            let claude_version_failure = claude_version_probe.as_ref().and_then(|probe| {
+                match probe {
+                    ClaudeVersionProbeOutcome::Missing => Some((
+                        "Claude Agent CLI (`claude`) is not installed or not on PATH.".to_string(),
+                        true,
+                    )),
+                    ClaudeVersionProbeOutcome::Failure(error) => Some((
+                        format!("Failed to execute Claude Agent CLI health check: {error}."),
+                        false,
+                    )),
+                    ClaudeVersionProbeOutcome::Timeout => Some((
+                        "Claude Agent CLI is installed but failed to run. Timed out while running command."
+                            .to_string(),
+                        false,
+                    )),
+                    ClaudeVersionProbeOutcome::Nonzero(result) => {
+                        let detail = detail_from_command_result(result);
+                        Some((
+                            match detail {
+                                Some(detail) => format!(
+                                    "Claude Agent CLI is installed but failed to run. {detail}"
+                                ),
+                                None => "Claude Agent CLI is installed but failed to run.".to_string(),
+                            },
+                            false,
+                        ))
+                    }
+                    ClaudeVersionProbeOutcome::Success(_) => None,
+                }
+            });
+            let missing_binary = matches!(
+                claude_version_probe.as_ref(),
+                Some(ClaudeVersionProbeOutcome::Missing)
+            );
+            let installed = if provider == "claudeAgent" {
+                !missing_binary
+            } else {
+                binary_on_path(&binary)
+            };
             snap["installed"] = json!(installed);
             snap["checkedAt"] = json!(iso_now());
             if provider == "claudeAgent" {
                 snap["autoRuntimeModeBinaryPath"] = json!(binary);
             }
-            if installed {
+            if let Some((message, explicit_missing)) = claude_version_failure {
+                snap["status"] = json!("error");
+                snap["available"] = json!(false);
+                snap["authStatus"] = json!("unknown");
+                if let Some(object) = snap.as_object_mut() {
+                    object.remove("version");
+                    object.remove("installedVersion");
+                    if explicit_missing {
+                        object.insert("installed".to_string(), json!(false));
+                    } else {
+                        object.remove("installed");
+                    }
+                }
+                clear_claude_probe_metadata(&mut snap);
+                // Upstream still reports the executable selected for auto
+                // runtime mode even when the health probe itself failed.
+                snap["autoRuntimeModeBinaryPath"] = json!(binary);
+                snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
+                snap["message"] = json!(message);
+            } else if installed {
                 snap["status"] = json!("ready");
                 snap["available"] = json!(true);
                 if let Some(object) = snap.as_object_mut() {
                     object.remove("message");
                 }
-                if let Some(version) = probe_cli_version(&binary) {
+                let version = if provider == "claudeAgent" {
+                    match claude_version_probe.as_ref() {
+                        Some(ClaudeVersionProbeOutcome::Success(result)) => {
+                            parse_generic_cli_version_output(&format!(
+                                "{}\n{}",
+                                result.stdout, result.stderr
+                            ))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    probe_cli_version(&binary)
+                };
+                if let Some(version) = version {
                     snap["version"] = json!(version);
                     snap["installedVersion"] = snap["version"].clone();
                     if provider == "claudeAgent" {
                         snap["supportsAutoRuntimeMode"] = json!(claude_auto_runtime_mode_supported(
                             version.as_str()
                         ));
-                        let auth = probe_claude_auth_status(&binary, instance);
-                        snap["status"] = json!(auth.parsed.status);
-                        snap["authStatus"] = json!(auth.parsed.auth_status);
-                        if let Some(message) = auth.parsed.message {
-                            snap["message"] = json!(message);
-                        } else if let Some(object) = snap.as_object_mut() {
-                            object.remove("message");
-                        }
-                        if let Some(auth_type) = auth.auth_type {
-                            snap["authType"] = json!(auth_type);
-                        } else if let Some(object) = snap.as_object_mut() {
-                            object.remove("authType");
-                        }
-                        if let Some(auth_label) = auth.auth_label {
-                            snap["authLabel"] = json!(auth_label);
-                        } else if let Some(object) = snap.as_object_mut() {
-                            object.remove("authLabel");
-                        }
-                        if let Some(email) = auth.account_email {
-                            snap["accountEmail"] = json!(email);
-                        } else if let Some(object) = snap.as_object_mut() {
-                            object.remove("accountEmail");
-                        }
-                        if let Some(organization) = auth.account_organization {
-                            snap["accountOrganization"] = json!(organization);
-                        } else if let Some(object) = snap.as_object_mut() {
-                            object.remove("accountOrganization");
-                        }
+                        apply_claude_auth_probe_result(&mut snap, &binary, instance);
                     }
-                    if settings
-                        .get("enableProviderUpdateChecks")
-                        .and_then(Value::as_bool)
-                        == Some(false)
-                    {
-                        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
-                    } else {
-                        let latest = npm_package_for(provider).and_then(npm_latest_version);
-                        let update_command = native_update_command(provider, &binary).or_else(|| {
-                            npm_package_for(provider).map(|pkg| format!("npm i -g {pkg}@latest"))
-                        });
-                        let registry_is_knowable = npm_package_for(provider).is_some();
-                        let (status, latest_value, latest_knowable) = if let Some(latest) = latest {
-                            let newer = is_newer_version(
-                                version.as_str(),
-                                latest.as_str(),
-                            );
-                            (
-                                if newer { "behind_latest" } else { "current" },
-                                Value::from(latest),
-                                true,
-                            )
-                        } else {
-                            ("unknown", Value::Null, registry_is_knowable)
-                        };
-                        let advisory_message = if status == "behind_latest" {
-                            Value::from("Install the update now or review provider settings.")
-                        } else {
-                            Value::Null
-                        };
-                        let can_update = update_command
-                            .as_deref()
-                            .is_some_and(|command| !command.trim().is_empty());
-                        snap["versionAdvisory"] = json!({
-                            "status": status,
-                            "currentVersion": version,
-                            "latestVersion": latest_value,
-                            "latestVersionKnowable": latest_knowable,
-                            "updateCommand": update_command,
-                            "canUpdate": can_update,
-                            "checkedAt": iso_now(),
-                            "message": advisory_message,
-                        });
-                    }
+                    apply_provider_version_advisory(
+                        &mut snap,
+                        provider,
+                        &binary,
+                        Some(version.as_str()),
+                        &settings,
+                    );
                 } else {
-                    snap["version"] = Value::Null;
-                    snap["installedVersion"] = Value::Null;
-                    clear_claude_probe_metadata(&mut snap);
-                    snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
+                    let successful_unparseable_claude = matches!(
+                        claude_version_probe.as_ref(),
+                        Some(ClaudeVersionProbeOutcome::Success(_))
+                    );
+                    if provider == "claudeAgent" && successful_unparseable_claude {
+                        // A zero-exit `--version` whose output has no x.y.z
+                        // token is still a reachable CLI upstream: continue
+                        // to the auth probe with no version and auto mode off.
+                        if let Some(object) = snap.as_object_mut() {
+                            object.remove("version");
+                            object.remove("installedVersion");
+                        }
+                        snap["supportsAutoRuntimeMode"] = json!(false);
+                        apply_claude_auth_probe_result(&mut snap, &binary, instance);
+                        apply_provider_version_advisory(&mut snap, provider, &binary, None, &settings);
+                    } else {
+                        snap["version"] = Value::Null;
+                        snap["installedVersion"] = Value::Null;
+                        clear_claude_probe_metadata(&mut snap);
+                        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
+                    }
                 }
             } else {
                 snap["status"] = json!("error");
@@ -5382,23 +5626,17 @@ pub(crate) fn binary_on_path(binary: &str) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        return std::process::Command::new("where")
-            .arg(binary)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x08000000)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        return resolve_windows_binary_path(binary).is_some();
     }
     #[cfg(not(windows))]
     {
-        shell_command(&format!("command -v {}", shell_escape(binary)))
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        matches!(
+            run_command_with_timeout(
+                shell_command(&format!("command -v {}", shell_escape(binary))),
+                std::time::Duration::from_secs(5),
+            ),
+            Ok(Some(result)) if result.code == 0
+        )
     }
 }
 
@@ -5645,6 +5883,54 @@ mod tests {
             claude_auth_metadata(None, Some("api-key")),
             Some(("apiKey".to_string(), "Claude API Key".to_string()))
         );
+    }
+
+    #[test]
+    fn missing_spawn_error_matching_does_not_include_os_error_216() {
+        assert!(is_missing_command_spawn_error("spawn claude ENOENT"));
+        assert!(is_missing_command_spawn_error("program not found."));
+        assert!(is_missing_command_spawn_error("The system cannot find the file specified. (os error 2)"));
+        assert!(!is_missing_command_spawn_error(
+            "This version of %1 is not compatible with the version of Windows you're running. (os error 216)"
+        ));
+    }
+
+    #[test]
+    fn generic_cli_version_parser_reads_first_semver_token() {
+        assert_eq!(
+            parse_generic_cli_version_output("claude-code 2.5.1-beta.2
+"),
+            Some("2.5.1-beta.2".to_string())
+        );
+        assert_eq!(
+            parse_generic_cli_version_output("noise
+v2.4.9"),
+            Some("2.4.9".to_string())
+        );
+        assert_eq!(parse_generic_cli_version_output("development"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_windows_executable_is_version_failure_not_missing() {
+        let path = std::env::temp_dir().join(format!(
+            "synara-invalid-claude-{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"not a real executable").unwrap();
+        let instance = crate::provider_instances::ResolvedInstance {
+            instance_id: "claude-version-test".to_string(),
+            driver: "claudeAgent".to_string(),
+            display_name: "Claude".to_string(),
+            enabled: true,
+            is_default: false,
+            config: json!({}),
+            environment: Vec::new(),
+            has_environment: false,
+        };
+        let outcome = probe_claude_version(&path.to_string_lossy(), &instance);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(outcome, ClaudeVersionProbeOutcome::Failure(_)), "{outcome:?}");
     }
 
     #[test]

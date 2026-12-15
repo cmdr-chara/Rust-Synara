@@ -2066,6 +2066,24 @@ fn apply_claude_account_environment(command: &mut Command, account_plan: &Claude
     }
 }
 
+/// Build a version probe with the same account boundary a real session
+/// launch would use. Provider health owns execution, timeout, and outcome
+/// classification.
+pub(crate) fn claude_version_command(
+    binary_path: &str,
+    instance_id: Option<&str>,
+) -> Command {
+    let account_plan = claude_account_plan(instance_id, None);
+    let mut command = crate::acp_runner::provider_process_command(binary_path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_claude_account_environment(&mut command, &account_plan);
+    command
+}
+
 /// Build a short-lived Claude CLI probe with the same account boundary a real
 /// session launch would use. Provider health owns execution and timeout.
 pub(crate) fn claude_auth_status_command(
