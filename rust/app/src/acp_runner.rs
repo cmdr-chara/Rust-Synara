@@ -1824,6 +1824,7 @@ fn default_binary_for_instance_driver(driver: &str) -> Option<&'static str> {
         "droid" => Some("droid"),
         "opencode" => Some("opencode"),
         "pi" => Some("pi"),
+        "codex" => Some("codex"),
         "antigravity" => Some("agy"),
         _ => None,
     }

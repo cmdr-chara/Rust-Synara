@@ -1980,7 +1980,11 @@ fn omp_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
 
 fn codex_discovery_result(payload: &Value) -> Result<Value, WsErr> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let models = crate::codex_runner::discover_models(cwd)?;
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let models = crate::codex_runner::discover_models(cwd, instance_id)?;
     Ok(json!({
         "models": models,
         "source": "app-server",

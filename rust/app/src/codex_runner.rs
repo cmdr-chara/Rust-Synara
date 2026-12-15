@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
@@ -273,15 +273,14 @@ fn spawn_codex_app_server_io(
     cwd: &str,
     instance_id: Option<&str>,
 ) -> Result<(Child, ChildStdin, std::sync::mpsc::Receiver<Value>), WsErr> {
-    let mut __cmd = crate::acp_runner::provider_process_command(&codex_binary());
-    crate::provider_env::sanitize_provider_child(&mut __cmd);
-    crate::provider_instances::apply_instance_environment_for(&mut __cmd, "codex", instance_id);
-    let child_command = __cmd.arg("app-server");
-    if cwd.trim().is_empty() {
-        if let Ok(current_dir) = std::env::current_dir() {
-            child_command.current_dir(current_dir);
-        }
+    let working_cwd = if cwd.trim().is_empty() {
+        std::env::current_dir().ok()
     } else {
+        Some(std::path::PathBuf::from(cwd))
+    };
+    let mut command = codex_process_command(instance_id, working_cwd.as_deref());
+    let child_command = command.arg("app-server");
+    if let Some(cwd) = working_cwd.as_deref() {
         child_command.current_dir(cwd);
     }
     let mut child = child_command
@@ -698,6 +697,20 @@ pub(crate) fn codex_binary() -> String {
         }
     }
     "codex".to_string()
+}
+
+fn codex_binary_for_instance(instance_id: Option<&str>) -> String {
+    crate::acp_runner::provider_instance_binary_path("codex", instance_id)
+        .unwrap_or_else(codex_binary)
+}
+
+fn codex_process_command(instance_id: Option<&str>, cwd: Option<&std::path::Path>) -> Command {
+    let environment = crate::provider_instances::instance_child_environment("codex", instance_id);
+    crate::acp_runner::provider_process_command_in_environment(
+        &codex_binary_for_instance(instance_id),
+        &environment,
+        cwd,
+    )
 }
 
 /// Runtime mode -> turn/thread overrides, mirroring upstream's mapping for
@@ -1310,8 +1323,8 @@ pub fn parse_codex_models_response(response: &Value) -> Vec<Value> {
 /// Like upstream, `model/list` uses the warm cwd/account-scoped discovery
 /// session when no active turn session is available; no credential file is
 /// opened or copied by Synara.
-pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
-    let response = codex_discovery_app_server_request(cwd, "model/list", &json!({}), None)?;
+pub fn discover_models(cwd: &str, instance_id: Option<&str>) -> Result<Vec<Value>, WsErr> {
+    let response = codex_discovery_app_server_request(cwd, "model/list", &json!({}), instance_id)?;
     Ok(parse_codex_models_response(
         response.get("result").unwrap_or(&Value::Null),
     ))
@@ -1774,11 +1787,13 @@ fn codex_launch_key(
     instance_id: Option<&str>,
 ) -> String {
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         runtime_mode,
         selected_model.unwrap_or(""),
         cwd,
-        instance_id.unwrap_or("")
+        instance_id.unwrap_or(""),
+        codex_binary_for_instance(instance_id),
+        crate::acp_runner::provider_instance_launch_options_fingerprint("codex", instance_id)
     )
 }
 
@@ -1826,19 +1841,18 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             .and_then(Value::as_str)
             .map(str::to_string)
     });
+    let instance_id = model_selection_parsed
+        .as_ref()
+        .and_then(|v| v.get("instanceId"))
+        .and_then(Value::as_str);
     let launch_key = codex_launch_key(
         &turn_runtime_mode,
         selected_model.as_deref(),
         &cwd,
-        model_selection_parsed
-            .as_ref()
-            .and_then(|v| v.get("instanceId"))
-            .and_then(Value::as_str),
+        instance_id,
     );
 
-    let mut command = crate::acp_runner::provider_process_command(&codex_binary());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, "codex");
+    let mut command = codex_process_command(instance_id, Some(std::path::Path::new(&cwd)));
     command
         .arg("app-server")
         .current_dir(&cwd)
@@ -2130,12 +2144,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             let provider_thread_id = parked.provider_thread_id.clone();
             (parked.child, parked.rpc, Some(provider_thread_id))
         } else {
-            let mut command = crate::acp_runner::provider_process_command(&codex_binary());
-            crate::provider_env::sanitize_provider_child(&mut command);
-            crate::provider_instances::apply_instance_environment_for(
-                &mut command,
-                "codex",
+            let mut command = codex_process_command(
                 model_selection.get("instanceId").and_then(Value::as_str),
+                Some(std::path::Path::new(&cwd)),
             );
             command
                 .arg("app-server")
@@ -3074,7 +3085,7 @@ for line in sys.stdin:
         for concurrent_result in plugin_results {
             concurrent_result.expect("concurrent plugin/list should complete");
         }
-        let models_result = super::discover_models(&work.to_string_lossy());
+        let models_result = super::discover_models(&work.to_string_lossy(), None);
         let detail_result = super::read_plugin_detail(
             &work.to_string_lossy(),
             None,

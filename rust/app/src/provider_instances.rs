@@ -663,11 +663,55 @@ pub(crate) fn instance_home_path(instance: &ResolvedInstance) -> Option<String> 
     }
 }
 
-/// Resolve the default instance for a driver and apply its start
-/// environment to a child command, after spawn sanitization. Shared by all
-/// runtime spawners; driver-specific home isolation beyond environment
-/// configuration (Codex overlays, Claude instance homes) stays in the
-/// owning runner.
+fn canonical_child_environment_key(key: &str) -> String {
+    if cfg!(windows) {
+        key.to_uppercase()
+    } else {
+        key.to_string()
+    }
+}
+
+fn upsert_child_environment(
+    environment: &mut Vec<(String, String)>,
+    key: &str,
+    value: String,
+) {
+    let key = canonical_child_environment_key(key);
+    if let Some((name, existing)) = environment
+        .iter_mut()
+        .find(|(name, _)| canonical_child_environment_key(name) == key)
+    {
+        *name = key;
+        *existing = value;
+    } else {
+        environment.push((key, value));
+    }
+}
+
+/// Exact child environment for an instance-aware process boundary. This is
+/// the value-form counterpart of `apply_instance_environment_for`: provider
+/// credentials stay filtered, deliberate instance values overlay the parent,
+/// and Windows aliases collapse before executable resolution.
+pub(crate) fn instance_child_environment(
+    driver: &str,
+    instance_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut environment = Vec::new();
+    for (key, value) in crate::provider_env::sanitized_provider_environment() {
+        upsert_child_environment(&mut environment, &key, value);
+    }
+    let settings = crate::server_settings::current();
+    if let Some(instance) = resolve_instance(&settings, instance_id, Some(driver)) {
+        for (key, value) in instance_start_environment(&instance) {
+            upsert_child_environment(&mut environment, &key, value);
+        }
+    }
+    environment
+}
+
+/// Resolve the default instance for a driver and apply its start environment
+/// to a child command, after spawn sanitization. Driver-specific home
+/// isolation beyond environment configuration stays in the owning runner.
 pub(crate) fn apply_instance_environment(command: &mut std::process::Command, driver: &str) {
     apply_instance_environment_for(command, driver, None);
 }
@@ -693,6 +737,17 @@ mod tests {
 
     fn settings_with(map: Value) -> Value {
         json!({ "providerInstances": map })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_environment_overlay_collapses_windows_case_aliases() {
+        let mut environment = vec![("Path".to_string(), "parent".to_string())];
+        upsert_child_environment(&mut environment, "PATH", "child".to_string());
+        assert_eq!(
+            environment,
+            vec![("PATH".to_string(), "child".to_string())]
+        );
     }
 
     #[test]
