@@ -605,14 +605,22 @@ fn parse_opencode_models_output(output: &str) -> Vec<Value> {
     models
 }
 
+fn opencode_cli_process_command(
+    binary: &str,
+    instance_id: Option<&str>,
+) -> Result<std::process::Command, WsErr> {
+    let environment =
+        crate::opencode_runner::opencode_process_environment_for_instance(instance_id)?;
+    Ok(crate::acp_runner::provider_process_command_in_environment(
+        binary,
+        &environment,
+        None,
+    ))
+}
+
 fn discover_opencode_models(instance_id: Option<&str>) -> Result<Vec<Value>, WsErr> {
     let binary = crate::opencode_runner::opencode_binary_for_instance(instance_id);
-    let mut command = crate::acp_runner::provider_process_command(&binary);
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
-        "opencode",
-        instance_id,
-    )?;
+    let mut command = opencode_cli_process_command(&binary, instance_id)?;
     let mut output = command
         .args(["models", "--verbose"])
         .output()
@@ -625,12 +633,7 @@ fn discover_opencode_models(instance_id: Option<&str>) -> Result<Vec<Value>, WsE
         )
         .to_lowercase();
         if combined.contains("unknown") && combined.contains("verbose") {
-            let mut fallback_command = crate::acp_runner::provider_process_command(&binary);
-            crate::acp_runner::apply_provider_instance_process_environment(
-                &mut fallback_command,
-                "opencode",
-                instance_id,
-            )?;
+            let mut fallback_command = opencode_cli_process_command(&binary, instance_id)?;
             output = fallback_command
                 .args(["models"])
                 .output()

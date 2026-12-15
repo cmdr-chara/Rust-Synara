@@ -477,16 +477,14 @@ fn append_opencode_path_fallbacks(mut environment: EnvironmentPairs) -> Environm
     environment
 }
 
-fn apply_opencode_server_process_environment(
-    command: &mut Command,
+pub(crate) fn opencode_process_environment_for_instance(
     instance_id: Option<&str>,
-) -> Result<(), WsErr> {
+) -> Result<EnvironmentPairs, WsErr> {
     let settings = crate::server_settings::current();
     let Some(instance) =
         crate::provider_instances::resolve_instance(&settings, instance_id, Some("opencode"))
     else {
-        return crate::acp_runner::apply_provider_instance_process_environment(
-            command,
+        return crate::acp_runner::provider_process_environment_for_instance(
             "opencode",
             instance_id,
         );
@@ -497,11 +495,20 @@ fn apply_opencode_server_process_environment(
                 "Failed to prepare the private provider account home. {cause}"
             ))
         })?;
-    command.env_clear();
-    for (key, value) in append_opencode_path_fallbacks(environment) {
-        command.env(key, value);
-    }
-    Ok(())
+    Ok(append_opencode_path_fallbacks(environment))
+}
+
+fn opencode_server_process_command(
+    binary: &str,
+    instance_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Result<Command, WsErr> {
+    let environment = opencode_process_environment_for_instance(instance_id)?;
+    Ok(crate::acp_runner::provider_process_command_in_environment(
+        binary,
+        &environment,
+        cwd,
+    ))
 }
 
 pub fn supports_provider(provider: &str) -> bool {
@@ -1949,9 +1956,12 @@ pub fn read_external_history(
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command =
-        crate::acp_runner::provider_process_command(&opencode_binary_for_instance(instance_id));
-    apply_opencode_server_process_environment(&mut command, instance_id)?;
+    let binary = opencode_binary_for_instance(instance_id);
+    let mut command = opencode_server_process_command(
+        &binary,
+        instance_id,
+        Some(std::path::Path::new(cwd.as_str())),
+    )?;
     command
         .args([
             "serve",
@@ -2070,9 +2080,12 @@ fn spawn_opencode_discovery_server(
         .map(|a| a.port())
         .unwrap_or(4096);
     let password = random_token();
-    let mut command =
-        crate::acp_runner::provider_process_command(&opencode_binary_for_instance(instance_id));
-    apply_opencode_server_process_environment(&mut command, instance_id)?;
+    let binary = opencode_binary_for_instance(instance_id);
+    let mut command = opencode_server_process_command(
+        &binary,
+        instance_id,
+        Some(std::path::Path::new(cwd.as_str())),
+    )?;
     command
         .args([
             "serve",
@@ -2255,10 +2268,12 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         .unwrap_or(4096);
     let password = random_token();
     let opencode_instance_id = model_selection.get("instanceId").and_then(Value::as_str);
-    let mut command = crate::acp_runner::provider_process_command(
-        &opencode_binary_for_instance(opencode_instance_id),
-    );
-    apply_opencode_server_process_environment(&mut command, opencode_instance_id)?;
+    let binary = opencode_binary_for_instance(opencode_instance_id);
+    let mut command = opencode_server_process_command(
+        &binary,
+        opencode_instance_id,
+        Some(std::path::Path::new(cwd.as_str())),
+    )?;
     command
         .args([
             "serve",
@@ -2568,16 +2583,19 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             let password = random_token();
             let opencode_instance_id =
                 model_selection.get("instanceId").and_then(Value::as_str);
-            let mut command = crate::acp_runner::provider_process_command(
-                &opencode_binary_for_instance(opencode_instance_id),
-            );
-            if let Err(error) =
-                apply_opencode_server_process_environment(&mut command, opencode_instance_id)
-            {
-                let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
-                let _ = set_session(&conn, thread_id, "error", Some(""), Some(&error.0), None);
-                return Err(error);
-            }
+            let binary = opencode_binary_for_instance(opencode_instance_id);
+            let mut command = match opencode_server_process_command(
+                &binary,
+                opencode_instance_id,
+                Some(std::path::Path::new(cwd.as_str())),
+            ) {
+                Ok(command) => command,
+                Err(error) => {
+                    let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    let _ = set_session(&conn, thread_id, "error", Some(""), Some(&error.0), None);
+                    return Err(error);
+                }
+            };
             command
                 .args([
                     "serve",
