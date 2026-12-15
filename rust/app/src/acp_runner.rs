@@ -5449,6 +5449,15 @@ fn run_turn(
                     reasoning_effort.as_deref(),
                 )?;
             }
+            if provider == "acp" {
+                apply_generic_acp_session_configuration(
+                    &mut rpc,
+                    &session_id,
+                    model_value.get("instanceId").and_then(Value::as_str),
+                    selected_model.as_deref(),
+                    reasoning_effort.as_deref(),
+                )?;
+            }
             session_id
         };
         session_id_out = session_id.clone();
