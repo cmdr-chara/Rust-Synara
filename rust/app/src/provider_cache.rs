@@ -1946,7 +1946,11 @@ fn codex_discovery_result(payload: &Value) -> Result<Value, WsErr> {
 
 fn pi_discovery_result(payload: &Value) -> Result<Value, WsErr> {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let models = crate::pi_runner::discover_models(cwd)?;
+    let instance_id = payload
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let models = crate::pi_runner::discover_models(cwd, instance_id)?;
     Ok(json!({
         "models": models,
         "source": "cli-rpc",
@@ -2508,7 +2512,11 @@ fn dynamic_discovery_result_uncached(
         "grok" => Some(grok_discovery_result()),
         "antigravity" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-            Some(match crate::acp_runner::discover_antigravity_models(cwd) {
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            Some(match crate::acp_runner::discover_antigravity_models(cwd, instance_id) {
                 Ok(result) => Ok(result),
                 Err(_) => antigravity_discovery_result(),
             })
@@ -2521,19 +2529,30 @@ fn dynamic_discovery_result_uncached(
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
             Some(crate::acp_runner::discover_generic_acp_models(
                 cwd,
-                payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
+                payload
+                    .get("instanceId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty()),
             ))
         }
         "cursor" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-            Some(match crate::acp_runner::discover_cursor_models(cwd) {
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            Some(match crate::acp_runner::discover_cursor_models(cwd, instance_id) {
                 Ok(result) => Ok(result),
                 Err(_) => cursor_discovery_result(),
             })
         }
         "droid" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
-            Some(crate::acp_runner::discover_droid_models(cwd))
+            let instance_id = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            Some(crate::acp_runner::discover_droid_models(cwd, instance_id))
         }
         "claudeAgent" => {
             let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
@@ -2559,7 +2578,10 @@ fn discovery_instance(payload: &Value, provider: &str) -> Result<crate::provider
     crate::provider_instances::resolve_discovery_instance(
         &settings,
         provider,
-        payload.get("instanceId").and_then(Value::as_str).filter(|value| !value.is_empty()),
+        payload
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty()),
     )
     .map_err(err)
 }
@@ -2788,7 +2810,10 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
     }
     if provider == "pi" {
         return Ok(json!({
-            "commands": crate::pi_runner::discover_commands(cwd)?,
+            "commands": crate::pi_runner::discover_commands(
+                cwd,
+                Some(resolved_instance.instance_id.as_str()),
+            )?,
             "source": "cli-rpc",
             "cached": false,
         }));
@@ -2876,13 +2901,20 @@ fn list_commands(payload: &Value) -> Result<Value, WsErr> {
             .get("forceReload")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let cache_key = format!("commands:{provider}:{cwd}");
+        let cache_key = format!(
+            "commands:{provider}:{}:{cwd}",
+            resolved_instance.instance_id
+        );
         if let Some(cached) = cached_discovery(&cache_key, force_reload) {
             return Ok(cached);
         }
         let source = format!("{provider}-acp");
         let result = json!({
-            "commands": crate::acp_runner::discover_acp_commands(provider, cwd)?,
+            "commands": crate::acp_runner::discover_acp_commands(
+                provider,
+                cwd,
+                Some(resolved_instance.instance_id.as_str()),
+            )?,
             "source": source,
             "cached": false,
         });
@@ -5060,7 +5092,7 @@ fn probe_credential_key_granted(provider: &str, key: &str) -> bool {
                 | "GOOGLE_APPLICATION_CREDENTIALS"
         ),
         "cursor" => key == "CURSOR_API_KEY",
-        "devin" => matches!(key.as_str(), "DEVIN_API_KEY" | "WINDSURF_API_KEY"),
+        "devin" | "devinCloud" => matches!(key.as_str(), "DEVIN_API_KEY" | "WINDSURF_API_KEY"),
         "droid" => key == "FACTORY_API_KEY",
         "grok" => matches!(key.as_str(), "XAI_API_KEY" | "GROK_CODE_XAI_API_KEY"),
         _ => false,
@@ -5327,9 +5359,10 @@ fn account_isolated_probe_driver(driver: &str) -> bool {
     )
 }
 
-fn build_provider_probe_environment(
+fn build_provider_probe_environment_with_child_filter(
     driver: &str,
     instance: &crate::provider_instances::ResolvedInstance,
+    child_filter_provider: &str,
 ) -> Result<Vec<(String, String)>, String> {
     let selected_pairs = crate::provider_instances::instance_start_environment(instance);
     let mut selected = probe_environment_from_pairs(&selected_pairs);
@@ -5345,7 +5378,7 @@ fn build_provider_probe_environment(
         for (key, value) in selected {
             env.insert(key, value);
         }
-        return Ok(provider_child_probe_environment(driver, env)
+        return Ok(provider_child_probe_environment(child_filter_provider, env)
             .into_iter()
             .collect());
     }
@@ -5354,7 +5387,7 @@ fn build_provider_probe_environment(
     let isolates_account = instance.has_environment || nondefault_instance;
     if !isolates_account {
         let env = current_probe_process_environment();
-        return Ok(provider_child_probe_environment(driver, env)
+        return Ok(provider_child_probe_environment(child_filter_provider, env)
             .into_iter()
             .collect());
     }
@@ -5430,9 +5463,33 @@ fn build_provider_probe_environment(
         }
     }
 
-    Ok(provider_child_probe_environment(driver, env)
+    Ok(provider_child_probe_environment(child_filter_provider, env)
         .into_iter()
         .collect())
+}
+
+fn build_provider_probe_environment(
+    driver: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Result<Vec<(String, String)>, String> {
+    build_provider_probe_environment_with_child_filter(driver, instance, driver)
+}
+
+/// Prepared child environment for an ACP provider launch. Cursor and Grok use
+/// upstream's generic ACP final environment filter; the other dedicated
+/// adapters pre-filter with their provider-specific credential grant first.
+pub(crate) fn provider_process_environment(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Result<Vec<(String, String)>, String> {
+    let child_filter_provider = match instance.driver.as_str() {
+        "cursor" | "grok" => "acp",
+        driver => driver,
+    };
+    build_provider_probe_environment_with_child_filter(
+        &instance.driver,
+        instance,
+        child_filter_provider,
+    )
 }
 
 fn apply_provider_probe_environment(

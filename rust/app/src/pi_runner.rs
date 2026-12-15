@@ -196,8 +196,11 @@ fn spawn_pi(
         args.push(model.to_string());
     }
     let mut __cmd = Command::new(pi_binary());
-    crate::provider_env::sanitize_provider_child(&mut __cmd);
-    crate::provider_instances::apply_instance_environment_for(&mut __cmd, "pi", instance_id);
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut __cmd,
+        "pi",
+        instance_id,
+    )?;
     let mut child = __cmd
         .args(&args)
         .current_dir(cwd)
@@ -213,10 +216,13 @@ fn spawn_pi(
 
 /// Run one discovery command against a temporary Pi RPC process. The process
 /// uses `--no-session`, so discovery cannot mutate the user's session store.
-fn rpc_query(cwd: &str, command: &str) -> Result<Value, WsErr> {
+fn rpc_query(cwd: &str, command: &str, instance_id: Option<&str>) -> Result<Value, WsErr> {
     let mut cmd = Command::new(pi_binary());
-    crate::provider_env::sanitize_provider_child(&mut cmd);
-    crate::provider_instances::apply_instance_environment(&mut cmd, "pi");
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut cmd,
+        "pi",
+        instance_id,
+    )?;
     cmd.arg("--mode")
         .arg("rpc")
         .arg("--no-session")
@@ -277,8 +283,11 @@ fn rpc_query(cwd: &str, command: &str) -> Result<Value, WsErr> {
     Ok(response.get("data").cloned().unwrap_or(json!({})))
 }
 
-pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
-    let data = rpc_query(cwd, "get_available_models")?;
+pub fn discover_models(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Vec<Value>, WsErr> {
+    let data = rpc_query(cwd, "get_available_models", instance_id)?;
     let models = data
         .get("models")
         .and_then(Value::as_array)
@@ -307,8 +316,11 @@ pub fn discover_models(cwd: &str) -> Result<Vec<Value>, WsErr> {
         .collect())
 }
 
-pub fn discover_commands(cwd: &str) -> Result<Vec<Value>, WsErr> {
-    let data = rpc_query(cwd, "get_commands")?;
+pub fn discover_commands(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Vec<Value>, WsErr> {
+    let data = rpc_query(cwd, "get_commands", instance_id)?;
     let commands = data
         .get("commands")
         .and_then(Value::as_array)

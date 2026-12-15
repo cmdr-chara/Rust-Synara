@@ -1274,6 +1274,37 @@ pub(crate) fn provider_process_command_for_provider(provider: &str, binary: &str
     }
 }
 
+/// Apply the provider account boundary to a real child launch. This is the
+/// runtime counterpart of upstream's provider process/child environment
+/// composition: each adapter keeps its credential filtering contract, Synara
+/// and native injection keys do not leak, and account-isolated instances
+/// receive their prepared private home before spawn.
+pub(crate) fn apply_provider_instance_process_environment(
+    command: &mut Command,
+    driver: &str,
+    instance_id: Option<&str>,
+) -> Result<(), WsErr> {
+    let settings = crate::server_settings::current();
+    let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some(driver))
+    else {
+        crate::provider_env::sanitize_provider_child(command);
+        crate::provider_instances::apply_instance_environment_for(command, driver, instance_id);
+        return Ok(());
+    };
+    let environment = crate::provider_cache::provider_process_environment(&instance)
+        .map_err(|cause| {
+            err(format!(
+                "Failed to prepare the private provider account home. {cause}"
+            ))
+        })?;
+    command.env_clear();
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    Ok(())
+}
+
 /// Package-manager global bin locations used by provider CLIs when the shell
 /// that launched Synara did not export the user's interactive PATH.
 fn package_manager_binary_dirs() -> Vec<PathBuf> {
@@ -1998,19 +2029,10 @@ fn build_acp_model_descriptor(model: &Value, level_option: Option<&Value>) -> Va
     descriptor
 }
 
-/// Discover Droid's runtime model matrix through its ACP session config
+/// Discover a provider's runtime model matrix through its ACP session config
 /// options. This mirrors upstream: probe each model sequentially because the
 /// reasoning ladder can change with the selected model, then restore the
 /// original config before discarding the temporary process.
-fn discover_acp_config_models(
-    provider: &str,
-    cwd: &str,
-    reasoning_config_id: &str,
-    source: &str,
-) -> Result<Value, WsErr> {
-    discover_acp_config_models_for_instance(provider, cwd, reasoning_config_id, source, None)
-}
-
 fn discover_acp_config_models_for_instance(
     provider: &str,
     cwd: &str,
@@ -2038,8 +2060,7 @@ fn discover_acp_config_models_for_instance(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment_for(&mut command, provider, instance_id);
+    apply_provider_instance_process_environment(&mut command, provider, instance_id)?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -2174,7 +2195,7 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::provider_env::sanitize_provider_child(&mut command);
+    apply_provider_instance_process_environment(&mut command, "devinCloud", None)?;
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for Devin Cloud ACP: {e}",
@@ -2573,12 +2594,11 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment_for(
+    apply_provider_instance_process_environment(
         &mut command,
         provider,
         model_value.get("instanceId").and_then(Value::as_str),
-    );
+    )?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -3147,7 +3167,10 @@ fn build_cursor_acp_model_descriptor(model: &Value) -> Option<Value> {
 }
 
 /// Discover Cursor's parameterized model matrix through its ACP extension.
-pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
+pub(crate) fn discover_cursor_models(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Value, WsErr> {
     let launch = acp_launch_profile_ex("cursor", "full-access", None, None, &[])
         .ok_or_else(|| err("Cursor does not support ACP discovery"))?;
     let mut launch_wrapped = {
@@ -3163,8 +3186,7 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, "cursor");
+    apply_provider_instance_process_environment(&mut command, "cursor", instance_id)?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -3278,7 +3300,11 @@ pub(crate) fn discover_copilot_models(cwd: &str) -> Result<Value, WsErr> {
 }
 
 /// Discover provider-native slash commands advertised by an ACP session.
-pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Value>, WsErr> {
+pub(crate) fn discover_acp_commands(
+    provider: &str,
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Vec<Value>, WsErr> {
     let launch = acp_launch_profile_ex(provider, "full-access", None, None, &[])
         .ok_or_else(|| err(format!("{provider} does not support ACP command discovery")))?;
     let mut launch_wrapped = {
@@ -3294,8 +3320,7 @@ pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Val
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, provider);
+    apply_provider_instance_process_environment(&mut command, provider, instance_id)?;
     for (key, value) in &launch.env {
         command.env(key, value);
     }
@@ -3413,12 +3438,30 @@ pub(crate) fn discover_generic_acp_models(cwd: &str, instance_id: Option<&str>) 
     discover_acp_config_models_for_instance("acp", cwd, &effort_id, "acp.live", instance_id)
 }
 
-pub(crate) fn discover_droid_models(cwd: &str) -> Result<Value, WsErr> {
-    discover_acp_config_models("droid", cwd, "reasoning_effort", "droid-acp")
+pub(crate) fn discover_droid_models(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    discover_acp_config_models_for_instance(
+        "droid",
+        cwd,
+        "reasoning_effort",
+        "droid-acp",
+        instance_id,
+    )
 }
 
-pub(crate) fn discover_antigravity_models(cwd: &str) -> Result<Value, WsErr> {
-    discover_acp_config_models("antigravity", cwd, "thought_level", "antigravity.acp")
+pub(crate) fn discover_antigravity_models(
+    cwd: &str,
+    instance_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    discover_acp_config_models_for_instance(
+        "antigravity",
+        cwd,
+        "thought_level",
+        "antigravity.acp",
+        instance_id,
+    )
 }
 
 /// Compact a warm ACP session by sending the provider-native `/compact`
@@ -4973,12 +5016,11 @@ fn run_turn(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
-            crate::provider_env::sanitize_provider_child(&mut command);
-            crate::provider_instances::apply_instance_environment_for(
+            apply_provider_instance_process_environment(
                 &mut command,
                 provider,
                 model_value.get("instanceId").and_then(Value::as_str),
-            );
+            )?;
             for (key, value) in &launch.env {
                 command.env(key, value);
             }

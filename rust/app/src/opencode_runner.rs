@@ -1629,12 +1629,11 @@ pub fn read_external_history(
         .unwrap_or(4096);
     let password = random_token();
     let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment_for(
+    crate::acp_runner::apply_provider_instance_process_environment(
         &mut command,
         "opencode",
         instance_id,
-    );
+    )?;
     command
         .args([
             "serve",
@@ -1754,12 +1753,11 @@ fn spawn_opencode_discovery_server(
         .unwrap_or(4096);
     let password = random_token();
     let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment_for(
+    crate::acp_runner::apply_provider_instance_process_environment(
         &mut command,
         "opencode",
         instance_id,
-    );
+    )?;
     command
         .args([
             "serve",
@@ -1942,8 +1940,11 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         .unwrap_or(4096);
     let password = random_token();
     let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
-    crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, "opencode");
+    crate::acp_runner::apply_provider_instance_process_environment(
+        &mut command,
+        "opencode",
+        model_selection.get("instanceId").and_then(Value::as_str),
+    )?;
     command
         .args([
             "serve",
@@ -2253,12 +2254,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 .unwrap_or(4096);
             let password = random_token();
             let mut command = crate::acp_runner::provider_process_command(&opencode_binary());
-            crate::provider_env::sanitize_provider_child(&mut command);
-            crate::provider_instances::apply_instance_environment_for(
+            if let Err(error) = crate::acp_runner::apply_provider_instance_process_environment(
                 &mut command,
                 "opencode",
                 model_selection.get("instanceId").and_then(Value::as_str),
-            );
+            ) {
+                let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                let _ = set_session(&conn, thread_id, "error", Some(""), Some(&error.0), None);
+                return Err(error);
+            }
             command
                 .args([
                     "serve",
