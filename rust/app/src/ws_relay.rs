@@ -752,6 +752,8 @@ async fn intercept_todo(
         && !text.contains("server.generateAutomationIntent")
         && !text.contains("server.generateComposerPrediction")
         && !text.contains("server.generateThreadRecap")
+        && !text.contains("server.generateThreadTitle")
+        && !text.contains("server.generateBranchName")
         && !text.contains("server.consumeCodexResetCredit")
         && !text.contains("server.listProviderUsage")
         && !text.contains("server.getProviderUsageSnapshot")
