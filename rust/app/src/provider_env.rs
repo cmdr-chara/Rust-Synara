@@ -12,7 +12,7 @@ use std::process::Command;
 /// `PROVIDER_CREDENTIAL_KEYS`. Provider-specific env the runtime sets
 /// deliberately (per-account config dirs, SYNARA_* test overrides) is applied
 /// after sanitization and never passes through this list.
-const PROVIDER_CREDENTIAL_KEYS: &[&str] = &[
+pub(crate) const PROVIDER_CREDENTIAL_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",

@@ -495,6 +495,9 @@ pub(crate) fn profile_directory_environment(
     if profile_dir.trim().is_empty() {
         return Vec::new();
     }
+    if matches!(driver, "codex" | "claudeAgent" | "pi" | "omp") {
+        return Vec::new();
+    }
     let key = match driver {
         "cursor" => "CURSOR_CONFIG_DIR",
         "grok" => "GROK_HOME",
@@ -777,10 +780,9 @@ mod tests {
             profile_directory_environment("grok", "/p"),
             vec![("GROK_HOME".to_string(), "/p".to_string())]
         );
-        assert_eq!(
-            profile_directory_environment("codex", "/p"),
-            vec![("HOME".to_string(), "/p".to_string())]
-        );
+        assert!(profile_directory_environment("codex", "/p").is_empty());
+        assert!(profile_directory_environment("pi", "/p").is_empty());
+        assert!(profile_directory_environment("omp", "/p").is_empty());
         assert!(profile_directory_environment("codex", "").is_empty());
     }
 }
