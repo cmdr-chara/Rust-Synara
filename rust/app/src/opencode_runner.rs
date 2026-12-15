@@ -215,6 +215,29 @@ fn environment_value<'a>(environment: &'a EnvironmentPairs, key: &str) -> Option
         .map(|(_, value)| value.as_str())
 }
 
+fn upsert_environment_value(environment: &mut EnvironmentPairs, key: &str, value: &str) {
+    if let Some((_, existing)) = environment
+        .iter_mut()
+        .find(|(name, _)| environment_key_eq(name, key))
+    {
+        *existing = value.to_string();
+    } else {
+        environment.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn opencode_experimental_websockets_enabled(instance_id: Option<&str>) -> bool {
+    let settings = crate::server_settings::current();
+    crate::provider_instances::resolve_instance(&settings, instance_id, Some("opencode"))
+        .and_then(|instance| {
+            instance
+                .config
+                .get("experimentalWebSockets")
+                .and_then(Value::as_bool)
+        })
+        == Some(true)
+}
+
 fn push_unique_directory(directories: &mut Vec<std::path::PathBuf>, directory: std::path::PathBuf) {
     if !directories.iter().any(|existing| existing == &directory) {
         directories.push(directory);
@@ -503,7 +526,14 @@ fn opencode_server_process_command(
     instance_id: Option<&str>,
     cwd: Option<&std::path::Path>,
 ) -> Result<Command, WsErr> {
-    let environment = opencode_process_environment_for_instance(instance_id)?;
+    let mut environment = opencode_process_environment_for_instance(instance_id)?;
+    if opencode_experimental_websockets_enabled(instance_id) {
+        upsert_environment_value(
+            &mut environment,
+            "OPENCODE_EXPERIMENTAL_WEBSOCKETS",
+            "true",
+        );
+    }
     Ok(crate::acp_runner::provider_process_command_in_environment(
         binary,
         &environment,
@@ -3723,5 +3753,27 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         assert_eq!(entries.iter().filter(|entry| *entry == &bun_bin).count(), 1);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn server_feature_environment_overrides_case_insensitive_existing_key() {
+        let mut environment = vec![(
+            if cfg!(windows) {
+                "opencode_experimental_websockets".to_string()
+            } else {
+                "OPENCODE_EXPERIMENTAL_WEBSOCKETS".to_string()
+            },
+            "false".to_string(),
+        )];
+        super::upsert_environment_value(
+            &mut environment,
+            "OPENCODE_EXPERIMENTAL_WEBSOCKETS",
+            "true",
+        );
+        assert_eq!(environment.len(), 1);
+        assert_eq!(
+            super::environment_value(&environment, "OPENCODE_EXPERIMENTAL_WEBSOCKETS"),
+            Some("true")
+        );
     }
 }
