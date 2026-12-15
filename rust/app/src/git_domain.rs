@@ -381,48 +381,349 @@ fn parse_github_nwo(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+const BRANCH_DIFF_MAX_BYTES: usize = 10_000_000;
+
+fn truncate_utf8_prefix_bytes(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let mut end = max_bytes;
+    while end > 0 && (bytes.get(end).copied().unwrap_or(0) & 0xc0) == 0x80 {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+struct PatchAccumulator {
+    chunks: Vec<Vec<u8>>,
+    bytes: usize,
+    truncated: bool,
+    ends_with_newline: bool,
+}
+
+impl PatchAccumulator {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            bytes: 0,
+            truncated: false,
+            ends_with_newline: false,
+        }
+    }
+
+    fn append(&mut self, segment: &[u8], segment_truncated: bool, max_output_bytes: usize) {
+        if self.truncated {
+            return;
+        }
+        if segment.is_empty() {
+            self.truncated = segment_truncated;
+            return;
+        }
+        if self.bytes > 0 && !self.ends_with_newline {
+            if self.bytes >= max_output_bytes {
+                self.truncated = true;
+                return;
+            }
+            self.chunks.push(b"\n".to_vec());
+            self.bytes += 1;
+            self.ends_with_newline = true;
+        }
+        let remaining = max_output_bytes.saturating_sub(self.bytes);
+        let retained = truncate_utf8_prefix_bytes(segment, remaining);
+        if !retained.is_empty() {
+            self.chunks.push(retained.to_vec());
+            self.bytes += retained.len();
+            self.ends_with_newline = retained.ends_with(b"\n");
+        }
+        self.truncated = segment_truncated || retained.len() < segment.len();
+    }
+
+    fn finish(self) -> Value {
+        let size = self.chunks.iter().map(Vec::len).sum::<usize>();
+        let mut bytes = Vec::with_capacity(size);
+        for chunk in self.chunks {
+            bytes.extend_from_slice(&chunk);
+        }
+        json!({
+            "patch": String::from_utf8_lossy(&bytes),
+            "truncated": self.truncated,
+        })
+    }
+}
+
+fn is_windows_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == 92))
+}
+
+fn workspace_relative_path_safe(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !is_windows_absolute_path(trimmed)
+        && trimmed
+            .split(|ch| ch == '/' || ch as u32 == 92)
+            .all(|segment| segment != "." && segment != "..")
+}
+
+fn list_untracked_patch_files(cwd: &str, file_path: Option<&str>) -> Result<Vec<String>, WsErr> {
+    let mut args = vec![
+        "ls-files".to_string(),
+        "--others".to_string(),
+        "--exclude-standard".to_string(),
+        "-z".to_string(),
+    ];
+    if let Some(file_path) = file_path {
+        args.push("--".to_string());
+        args.push(format!(":(literal){file_path}"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run(cwd, &refs)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(err(format!(
+            "git ls-files failed: {}",
+            stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|entry| !entry.is_empty() && !entry.ends_with('/'))
+        .map(str::to_string)
+        .collect())
+}
+
+fn append_untracked_patches(
+    cwd: &str,
+    accumulator: &mut PatchAccumulator,
+    files: Option<Vec<String>>,
+    max_output_bytes: usize,
+) -> Result<(), WsErr> {
+    if accumulator.truncated {
+        return Ok(());
+    }
+    let mut files = match files {
+        Some(files) => files,
+        None => list_untracked_patch_files(cwd, None)?,
+    };
+    files.sort();
+    for file_path in files {
+        if accumulator.truncated {
+            break;
+        }
+        let separator_bytes = usize::from(accumulator.bytes > 0 && !accumulator.ends_with_newline);
+        if max_output_bytes <= accumulator.bytes + separator_bytes {
+            accumulator.truncated = true;
+            break;
+        }
+        let remaining_bytes = max_output_bytes - accumulator.bytes - separator_bytes;
+        let args = vec![
+            "diff".to_string(),
+            "--no-index".to_string(),
+            "--patch".to_string(),
+            "--no-color".to_string(),
+            "--no-ext-diff".to_string(),
+            "--no-textconv".to_string(),
+            "--src-prefix=a/".to_string(),
+            "--dst-prefix=b/".to_string(),
+            "--".to_string(),
+            "/dev/null".to_string(),
+            file_path.clone(),
+        ];
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = run(cwd, &refs)?;
+        let code = output.status.code().unwrap_or(-1);
+        let successful = code == 0 || (code == 1 && !output.stdout.is_empty());
+        if !successful {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(err(if stderr.is_empty() {
+                format!("git diff --no-index failed: code={code}")
+            } else {
+                stderr
+            }));
+        }
+        let truncated = output.stdout.len() > remaining_bytes;
+        accumulator.append(&output.stdout, truncated, max_output_bytes);
+    }
+    Ok(())
+}
+
+fn tracked_patch_output(cwd: &str, args: &[String], max_output_bytes: usize) -> Result<(Vec<u8>, bool), WsErr> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run(cwd, &refs)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(err(format!(
+            "git diff failed: {}",
+            stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
+    let truncated = output.stdout.len() > max_output_bytes;
+    Ok((output.stdout, truncated))
+}
+
+fn working_tree_rename_source(cwd: &str, file_path: &str) -> Option<String> {
+    let output = run(
+        cwd,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--diff-filter=R",
+            "--no-ext-diff",
+            "HEAD",
+        ],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    let mut index = 0usize;
+    while index + 2 < fields.len() {
+        let source = String::from_utf8_lossy(fields[index + 1]).to_string();
+        let destination = String::from_utf8_lossy(fields[index + 2]).to_string();
+        if destination == file_path {
+            return Some(source);
+        }
+        index += 3;
+    }
+    None
+}
+
 fn read_working_tree_diff(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     require_repo(cwd)?;
     let scope = payload
         .get("scope")
         .and_then(Value::as_str)
         .unwrap_or("workingTree");
+    let file_path = payload.get("filePath").and_then(Value::as_str);
+    if file_path.is_some() && scope != "workingTree" {
+        return Err(err(
+            "File-scoped diffs are only supported for the working tree scope.",
+        ));
+    }
     let compare_ref = payload.get("compareRef").and_then(Value::as_str);
+    if scope == "ref" && compare_ref.map(str::trim).unwrap_or("").is_empty() {
+        return Err(err(
+            "A branch or commit is required to compare the working tree against.",
+        ));
+    }
     if let Some(r) = compare_ref {
         if !rev_ok(r) {
             return Err(err("invalid `compareRef`"));
         }
     }
-    let file = payload.get("filePath").and_then(Value::as_str);
-    let mut args = diff_args(scope, compare_ref, cwd);
-    if let Some(f) = file {
-        args.push("--".to_string());
-        args.push(f.to_string());
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run(cwd, &refs)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(err(format!(
-            "git diff failed: {}",
-            stderr.trim().lines().next().unwrap_or("git failed")
-        )));
-    }
-    let bytes = out.stdout;
-    let truncated = bytes.len() > DIFF_MAX_BYTES;
-    let cut = if truncated {
-        let mut end = DIFF_MAX_BYTES;
-        while end > 0 && bytes[end - 1] != b'\n' {
-            end -= 1;
+
+    let head_exists = has_head(cwd);
+    let mut paths = Vec::new();
+    let mut scoped_untracked = None;
+    if let Some(file_path) = file_path {
+        if !workspace_relative_path_safe(file_path) || file_path.contains('\0') {
+            return Err(err("File path must be a workspace-relative file path."));
         }
-        if end == 0 { DIFF_MAX_BYTES } else { end }
-    } else {
-        bytes.len()
+        let native_path = std::path::Path::new(cwd).join(file_path);
+        let is_directory = match std::fs::symlink_metadata(&native_path) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(err(error.to_string())),
+        };
+        let base_type = if head_exists {
+            let object = format!("HEAD:{file_path}");
+            run(cwd, &["cat-file", "-t", &object]).ok()
+        } else {
+            None
+        };
+        if is_directory
+            || base_type
+                .as_ref()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+                .as_deref()
+                == Some("tree")
+        {
+            return Err(err("A file diff cannot target a directory."));
+        }
+        let untracked = list_untracked_patch_files(cwd, Some(file_path))?;
+        if head_exists
+            && base_type
+                .as_ref()
+                .map(|output| !output.status.success())
+                .unwrap_or(false)
+            && !untracked.iter().any(|entry| entry == file_path)
+        {
+            if let Some(source) = working_tree_rename_source(cwd, file_path) {
+                paths.push(file_path.to_string());
+                paths.push(source);
+            }
+        }
+        if paths.is_empty() {
+            paths.push(file_path.to_string());
+        }
+        scoped_untracked = Some(untracked);
+    }
+
+    let mut args = vec!["diff".to_string()];
+    let (max_output_bytes, include_untracked) = match scope {
+        "staged" => {
+            args.push("--cached".to_string());
+            args.push("--patch".to_string());
+            (DIFF_MAX_BYTES, false)
+        }
+        "branch" => {
+            args.push("--patch".to_string());
+            args.push("--minimal".to_string());
+            (BRANCH_DIFF_MAX_BYTES, true)
+        }
+        "ref" => {
+            args.push("--patch".to_string());
+            (BRANCH_DIFF_MAX_BYTES, false)
+        }
+        "unstaged" => {
+            args.push("--patch".to_string());
+            (DIFF_MAX_BYTES, true)
+        }
+        _ => {
+            args.push("--patch".to_string());
+            (DIFF_MAX_BYTES, true)
+        }
     };
-    Ok(json!({
-        "patch": String::from_utf8_lossy(&bytes[..cut]),
-        "truncated": truncated,
-    }))
+    for flag in [
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ] {
+        args.push(flag.to_string());
+    }
+    match scope {
+        "unstaged" | "staged" => {}
+        "branch" => args.push(branch_base(cwd)),
+        "ref" => args.push(compare_ref.unwrap_or("HEAD").to_string()),
+        _ => args.push(if head_exists {
+            "HEAD".to_string()
+        } else {
+            EMPTY_TREE.to_string()
+        }),
+    }
+    if file_path.is_some() {
+        args.push("--".to_string());
+        for path in &paths {
+            args.push(format!(":(literal){path}"));
+        }
+    }
+    let (tracked, tracked_truncated) = tracked_patch_output(cwd, &args, max_output_bytes)?;
+    let mut accumulator = PatchAccumulator::new();
+    accumulator.append(&tracked, tracked_truncated, max_output_bytes);
+    if include_untracked {
+        append_untracked_patches(cwd, &mut accumulator, scoped_untracked, max_output_bytes)?;
+    }
+    Ok(accumulator.finish())
 }
 
 fn working_tree_diff_stats(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
@@ -1340,6 +1641,52 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
 #[cfg(test)]
 mod commit_history_tests {
     use super::*;
+
+    #[test]
+    fn patch_accumulator_separates_segments_and_marks_truncation() {
+        let newline = 10u8;
+        let mut second = b"second".to_vec();
+        second.push(newline);
+        let mut expected_bytes = b"first".to_vec();
+        expected_bytes.push(newline);
+        expected_bytes.extend_from_slice(&second);
+        let expected = String::from_utf8(expected_bytes).unwrap();
+
+        let mut accumulator = PatchAccumulator::new();
+        accumulator.append(b"first", false, 20);
+        accumulator.append(&second, false, 20);
+        let value = accumulator.finish();
+        assert_eq!(value.get("patch").and_then(Value::as_str), Some(expected.as_str()));
+        assert_eq!(value.get("truncated").and_then(Value::as_bool), Some(false));
+
+        let mut truncated = PatchAccumulator::new();
+        truncated.append(b"abcdef", true, 4);
+        let value = truncated.finish();
+        assert_eq!(value.get("patch").and_then(Value::as_str), Some("abcd"));
+        assert_eq!(value.get("truncated").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn utf8_prefix_never_splits_a_codepoint() {
+        let euro = "€".as_bytes();
+        assert!(truncate_utf8_prefix_bytes(euro, 2).is_empty());
+        assert_eq!(truncate_utf8_prefix_bytes(euro, 3), euro);
+    }
+
+    #[test]
+    fn workspace_relative_path_validation_matches_upstream() {
+        let backslash = char::from(92);
+        let windows_relative = format!("nested{}file.txt", backslash);
+        let unc_path = format!("{}{}server{}share", backslash, backslash, backslash);
+        assert!(workspace_relative_path_safe("src/main.rs"));
+        assert!(workspace_relative_path_safe(&windows_relative));
+        assert!(!workspace_relative_path_safe(""));
+        assert!(!workspace_relative_path_safe("../outside"));
+        assert!(!workspace_relative_path_safe("./local"));
+        assert!(!workspace_relative_path_safe("/absolute"));
+        assert!(!workspace_relative_path_safe("C:/absolute"));
+        assert!(!workspace_relative_path_safe(&unc_path));
+    }
 
     #[test]
     fn commit_ref_decorations_map_head_branch_remote_and_tag() {
