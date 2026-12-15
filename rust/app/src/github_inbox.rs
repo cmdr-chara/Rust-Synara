@@ -309,6 +309,22 @@ pub(crate) fn summarize_error(stderr: &str) -> String {
     "GitHub request failed.".to_string()
 }
 
+fn summarize_inbox_error(message: &str) -> String {
+    if rate_limited(message) {
+        return "GitHub rate limit reached.".to_string();
+    }
+    let mut text = message.trim();
+    if let Some(position) = text.find("failed (code=") {
+        if let Some(end) = text[position..].find(").") {
+            text = text[position + end + 2..].trim();
+        }
+    } else if let Some(position) = text.find("timed out.") {
+        text = text[position + "timed out.".len()..].trim();
+    }
+    text = text.trim_start_matches("gh:").trim();
+    summarize_error(text)
+}
+
 pub(crate) fn gh_json(args: &[String], cwd: &str) -> Result<Value, String> {
     let out = gh_run(args, cwd)?;
     serde_json::from_str(&out.stdout).map_err(|e| format!("gh returned invalid JSON ({e})"))
@@ -1015,6 +1031,12 @@ fn unix_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn iso_from_unix_ms(ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(now_iso)
+}
+
 fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> Result<Value, WsErr> {
     let (resp, inv_resp) = std::thread::scope(|scope| {
         let inbox_read = scope.spawn(|| {
@@ -1037,8 +1059,13 @@ fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> 
             involvement_read.join().unwrap_or_else(|_| Err("GitHub involvement read worker panicked.".into())),
         )
     });
-    match (resp, inv_resp) {
-        (Ok(mut response), Ok(involvement)) => {
+    let mut response = match resp {
+        Ok(response) => response,
+        Err(error) => return Err(err(error)),
+    };
+    let mut involvement_error = Value::Null;
+    match inv_resp {
+        Ok(involvement) => {
             if let Some(data) = response.get_mut("data").and_then(Value::as_object_mut) {
                 data.insert(
                     "mine".into(),
@@ -1049,10 +1076,26 @@ fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> 
                     involvement.pointer("/data/rateLimit").cloned().unwrap_or(Value::Null),
                 );
             }
-            Ok(json!({"fetchedAtMs": unix_time_ms(), "response": response}))
         }
-        (Err(error), _) | (_, Err(error)) => Err(err(error)),
+        Err(error) => {
+            if is_global_github_cli_error_message(&error) {
+                return Err(err(error));
+            }
+            involvement_error = json!({
+                "message": if rate_limited(&error) {
+                    "GitHub rate limit reached.".to_string()
+                } else {
+                    format!("Older items involving you could not be loaded: {}", summarize_inbox_error(&error))
+                },
+                "reason": if rate_limited(&error) { "rate-limited" } else { "unavailable" },
+            });
+        }
     }
+    Ok(json!({
+        "fetchedAtMs": unix_time_ms(),
+        "response": response,
+        "involvementError": involvement_error,
+    }))
 }
 
 fn load_inbox_snapshot(
@@ -1066,6 +1109,7 @@ fn load_inbox_snapshot(
     let now = unix_time_ms();
     let within_force_cooldown = INBOX_SNAPSHOT_CACHE
         .peek(&key)
+        .filter(|entry| entry.get("involvementError").is_none_or(Value::is_null))
         .and_then(|entry| entry.get("fetchedAtMs").and_then(Value::as_u64))
         .is_some_and(|fetched_at| now.saturating_sub(fetched_at) < GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS);
     let force_refresh = force_refresh && !within_force_cooldown;
@@ -1081,6 +1125,7 @@ fn list_error(
     message: String,
     reason: &str,
     retry_at: Value,
+    showing_cached_data: bool,
 ) -> Value {
     json!({
         "projectId": project.id,
@@ -1089,12 +1134,17 @@ fn list_error(
         "message": message,
         "reason": reason,
         "retryAt": retry_at,
-        "showingCachedData": false,
+        "showingCachedData": showing_cached_data,
     })
 }
 
 fn rate_limited(message: &str) -> bool {
     message.to_lowercase().contains("rate limit")
+}
+
+fn is_global_github_cli_error_message(message: &str) -> bool {
+    message.contains("GitHub CLI (`gh`) is required but not available on PATH")
+        || message.contains("GitHub CLI is not authenticated")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1131,10 +1181,11 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                         "No GitHub repository could be resolved for this project.".into(),
                         "unavailable",
                         Value::Null,
+                        false,
                     ));
                 }
             }
-            Err(e) => errors.push(list_error(p, Value::Null, e.0, "unavailable", Value::Null)),
+            Err(e) => errors.push(list_error(p, Value::Null, e.0, "unavailable", Value::Null, false)),
         }
     }
 
@@ -1180,6 +1231,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                             e.0.clone(),
                             "unavailable",
                             Value::Null,
+                            false,
                         ));
                     }
                 }
@@ -1202,6 +1254,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                         message.clone(),
                         reason,
                         retry_at.clone(),
+                        false,
                     ));
                 }
                 if state == "open" {
@@ -1210,6 +1263,27 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 continue;
             }
         };
+        if let Some(involvement_error) = snapshot
+            .get("involvementError")
+            .filter(|error| !error.is_null())
+        {
+            let message = str_at(involvement_error, "message").to_string();
+            let reason = if str_at(involvement_error, "reason") == "rate-limited" {
+                "rate-limited"
+            } else {
+                "unavailable"
+            };
+            for p in owners {
+                errors.push(list_error(
+                    p,
+                    json!(repo),
+                    message.clone(),
+                    reason,
+                    Value::Null,
+                    true,
+                ));
+            }
+        }
         let resp = snapshot.get("response").cloned().unwrap_or(Value::Null);
 
         let data = get(&resp, "data");
@@ -1234,6 +1308,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                     "GitHub repository lookup failed.".into(),
                     "unavailable",
                     Value::Null,
+                    false,
                 ));
             }
             if state == "open" {
@@ -1259,7 +1334,11 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             "truncatedIssues": issue_total > PAGE_SIZE as i64,
             "totalPullRequests": pr_total,
             "totalIssues": issue_total,
-            "fetchedAt": now_iso(),
+            "fetchedAt": snapshot
+                .get("fetchedAtMs")
+                .and_then(Value::as_u64)
+                .map(iso_from_unix_ms)
+                .unwrap_or_else(now_iso),
         }));
 
         let mut involved: HashSet<i64> = HashSet::new();
