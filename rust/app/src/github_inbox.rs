@@ -64,17 +64,45 @@ pub(crate) struct GhOutput {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GhRunOptions {
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) allow_nonzero_exit: bool,
+    pub(crate) max_buffer_bytes: usize,
+    pub(crate) output_mode: crate::process_command::CliOutputMode,
+}
+
+impl Default for GhRunOptions {
+    fn default() -> Self {
+        Self {
+            timeout: std::time::Duration::from_secs(30),
+            allow_nonzero_exit: false,
+            max_buffer_bytes: 8 * 1024 * 1024,
+            output_mode: crate::process_command::CliOutputMode::Error,
+        }
+    }
 }
 
 pub(crate) fn gh_run(args: &[String], cwd: &str) -> Result<GhOutput, String> {
-    gh_run_with_timeout(args, cwd, std::time::Duration::from_secs(30))
+    gh_run_with_options(args, cwd, GhRunOptions::default())
 }
 
 /// Opt-in escape hatch for upstream `allowNonZeroExit` flows such as async
 /// merge probes and duplicate-create recovery. Ordinary callers must use
 /// `gh_run`, which treats a nonzero exit as the normalized command error.
 pub(crate) fn gh_run_allow_nonzero(args: &[String], cwd: &str) -> Result<GhOutput, String> {
-    gh_run_with_timeout_inner(args, cwd, std::time::Duration::from_secs(30), true)
+    gh_run_with_options(
+        args,
+        cwd,
+        GhRunOptions {
+            allow_nonzero_exit: true,
+            ..GhRunOptions::default()
+        },
+    )
 }
 
 fn github_cli_error_message(detail: String) -> String {
@@ -94,29 +122,7 @@ pub(crate) fn normalize_gh_spawn_error(args: &[String], error: &str) -> String {
     ))
 }
 
-pub(crate) fn normalize_gh_timeout_error(args: &[String]) -> String {
-    github_cli_error_message(format!(
-        "GitHub CLI command failed: gh {} timed out.",
-        args.join(" ")
-    ))
-}
-
-/// Port of `normalizeExitError` followed by `normalizeGitHubCliError` for a
-/// nonzero gh exit. `stdout` is intentionally not part of the process error,
-/// matching upstream.
-pub(crate) fn normalize_gh_exit_error(args: &[String], output: &GhOutput) -> String {
-    let stderr = output.stderr.trim();
-    let detail = if stderr.is_empty() {
-        String::new()
-    } else {
-        format!(" {stderr}")
-    };
-    let process_error = format!(
-        "gh {} failed (code={}, signal=null).{}",
-        args.join(" "),
-        output.code,
-        detail
-    );
+fn normalize_gh_process_error(process_error: String) -> String {
     let lower = process_error.to_lowercase();
     if lower.contains("authentication failed")
         || lower.contains("not logged in")
@@ -145,39 +151,127 @@ pub(crate) fn normalize_gh_exit_error(args: &[String], output: &GhOutput) -> Str
     github_cli_error_message(format!("GitHub CLI command failed: {process_error}"))
 }
 
+pub(crate) fn normalize_gh_timeout_error(args: &[String]) -> String {
+    normalize_gh_timeout_output_error(args, "")
+}
+
+pub(crate) fn normalize_gh_timeout_output_error(args: &[String], stderr: &str) -> String {
+    let stderr = stderr.trim();
+    let detail = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(" {stderr}")
+    };
+    normalize_gh_process_error(format!("gh {} timed out.{}", args.join(" "), detail))
+}
+
+/// Port of `normalizeExitError` followed by `normalizeGitHubCliError` for a
+/// nonzero gh exit. `stdout` is intentionally not part of the process error,
+/// matching upstream.
+pub(crate) fn normalize_gh_exit_error(args: &[String], output: &GhOutput) -> String {
+    let stderr = output.stderr.trim();
+    let detail = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(" {stderr}")
+    };
+    normalize_gh_process_error(format!(
+        "gh {} failed (code={}, signal=null).{}",
+        args.join(" "),
+        output.code,
+        detail
+    ))
+}
+
 pub(crate) fn gh_run_with_timeout(
     args: &[String],
     cwd: &str,
     timeout: std::time::Duration,
 ) -> Result<GhOutput, String> {
-    gh_run_with_timeout_inner(args, cwd, timeout, false)
+    gh_run_with_options(
+        args,
+        cwd,
+        GhRunOptions {
+            timeout,
+            ..GhRunOptions::default()
+        },
+    )
 }
 
-fn gh_run_with_timeout_inner(
+fn normalize_gh_command_error(
+    args: &[String],
+    error: &crate::process_command::CliCommandError,
+) -> String {
+    match error {
+        crate::process_command::CliCommandError::Spawn(message) => {
+            normalize_gh_spawn_error(args, message)
+        }
+        crate::process_command::CliCommandError::Run(message)
+        | crate::process_command::CliCommandError::Internal(message) => github_cli_error_message(
+            format!("GitHub CLI command failed: {message}"),
+        ),
+    }
+}
+
+pub(crate) fn gh_run_with_options(
     args: &[String],
     cwd: &str,
-    timeout: std::time::Duration,
-    allow_nonzero_exit: bool,
+    options: GhRunOptions,
+) -> Result<GhOutput, String> {
+    gh_run_inner(args, cwd, None, options)
+}
+
+pub(crate) fn gh_stdin(args: &[String], stdin: &str, cwd: &str) -> Result<GhOutput, String> {
+    gh_run_inner(
+        args,
+        cwd,
+        Some(stdin.to_string()),
+        GhRunOptions::default(),
+    )
+}
+
+fn gh_run_inner(
+    args: &[String],
+    cwd: &str,
+    stdin: Option<String>,
+    options: GhRunOptions,
 ) -> Result<GhOutput, String> {
     let mut command = Command::new("gh");
     command
         .args(args)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
         .env("GH_HOST", GITHUB_HOST)
-        .stdin(std::process::Stdio::null())
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let out = crate::process_command::run_command_with_timeout(command, timeout)
-    .map_err(|e| normalize_gh_spawn_error(args, &e))?
-    .ok_or_else(|| normalize_gh_timeout_error(args))?;
+    let out = crate::process_command::run_command_capture_with_timeout(
+        command,
+        options.timeout,
+        stdin,
+        crate::process_command::CliCommandOptions {
+            max_buffer_bytes: options.max_buffer_bytes,
+            output_mode: options.output_mode,
+        },
+    )
+    .map_err(|error| normalize_gh_command_error(args, &error))?;
     let output = GhOutput {
         code: out.code,
         stdout: out.stdout,
         stderr: out.stderr,
+        stdout_truncated: out.stdout_truncated,
+        stderr_truncated: out.stderr_truncated,
     };
+    if out.timed_out {
+        note_github_command_failure(&output.stderr);
+        return Err(normalize_gh_timeout_output_error(args, &output.stderr));
+    }
     if output.code != 0 {
         note_github_command_failure(&output.stderr);
-        if !allow_nonzero_exit {
+        if !options.allow_nonzero_exit {
             return Err(normalize_gh_exit_error(args, &output));
         }
     }
@@ -1299,7 +1393,7 @@ fn issue_comment(payload: &Value) -> Result<Value, WsErr> {
             "GitLab issues are read-only in Synara; open the issue in GitLab to comment.",
         ));
     }
-    let out = crate::pull_requests::gh_stdin(
+    let out = gh_stdin(
         &[
             "issue".into(),
             "comment".into(),
@@ -1377,6 +1471,8 @@ mod tests {
             code: 1,
             stdout: String::new(),
             stderr: stderr.to_string(),
+            stdout_truncated: false,
+            stderr_truncated: false,
         };
         assert_eq!(
             normalize_gh_exit_error(&args, &output("gh: not logged in")),
@@ -1405,6 +1501,19 @@ mod tests {
         assert_eq!(
             normalize_gh_timeout_error(&args),
             "GitHub CLI failed in execute: GitHub CLI command failed: gh pr view 7 timed out."
+        );
+        assert_eq!(
+            normalize_gh_timeout_output_error(&args, "partial stderr"),
+            "GitHub CLI failed in execute: GitHub CLI command failed: gh pr view 7 timed out. partial stderr"
+        );
+        assert_eq!(
+            normalize_gh_command_error(
+                &args,
+                &crate::process_command::CliCommandError::Run(
+                    "gh pr view 7 exceeded stdout buffer limit (16000 bytes).".to_string(),
+                ),
+            ),
+            "GitHub CLI failed in execute: GitHub CLI command failed: gh pr view 7 exceeded stdout buffer limit (16000 bytes)."
         );
     }
 

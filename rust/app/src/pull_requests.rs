@@ -5,7 +5,7 @@
 use rusqlite::params;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::git_domain::run as git;
 use crate::github_inbox::{GhOutput, gh_run, summarize_error};
@@ -378,31 +378,7 @@ fn validate_project_repository(project: &Project, repo: &str) -> Result<String, 
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn gh_stdin(args: &[String], stdin: &str, cwd: &str) -> Result<GhOutput, String> {
-    let mut command = Command::new("gh");
-    command
-        .args(args)
-        .current_dir(if cwd.is_empty() { "." } else { cwd })
-        .env("GH_HOST", "github.com")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = crate::process_command::run_command_with_stdin_and_timeout(
-        command,
-        std::time::Duration::from_secs(30),
-        stdin.to_string(),
-    )
-    .map_err(|e| crate::github_inbox::normalize_gh_spawn_error(args, &e))?
-    .ok_or_else(|| crate::github_inbox::normalize_gh_timeout_error(args))?;
-    let output = GhOutput {
-        code: out.code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-    };
-    if output.code != 0 {
-        crate::github_inbox::note_github_command_failure(&output.stderr);
-        return Err(crate::github_inbox::normalize_gh_exit_error(args, &output));
-    }
-    Ok(output)
+    crate::github_inbox::gh_stdin(args, stdin, cwd)
 }
 
 fn is_rate_limit(stderr: &str) -> bool {
@@ -1079,17 +1055,26 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
         selector(&repo),
         "--color".into(),
         "never".into(),
+        "--patch".into(),
     ];
     let out = crate::github_inbox::with_github_read(|| {
-        crate::github_inbox::gh_run_allow_nonzero(&args, &cwd)
+        crate::github_inbox::gh_run_with_options(
+            &args,
+            &cwd,
+            crate::github_inbox::GhRunOptions {
+                allow_nonzero_exit: true,
+                output_mode: crate::process_command::CliOutputMode::Truncate,
+                ..crate::github_inbox::GhRunOptions::default()
+            },
+        )
     })
     .map_err(gh_spawn)?;
-    let patch = if out.code == 0 {
-        out.stdout
+    let (patch, truncated) = if out.code == 0 {
+        (out.stdout, out.stdout_truncated)
     } else {
         let low = out.stderr.to_lowercase();
         if low.contains("exceeded the maximum number of files") || low.contains("too_large") {
-            local_pr_diff(&repo, number, &cwd)?
+            (local_pr_diff(&repo, number, &cwd)?, false)
         } else {
             return Err(gh_failed(&out, "Failed to load pull request diff"));
         }
@@ -1097,7 +1082,7 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
     let (patch, truncated) = if patch.len() > MAX_DIFF_BYTES {
         (patch[..MAX_DIFF_BYTES].to_string(), true)
     } else {
-        (patch, false)
+        (patch, truncated)
     };
     Ok(json!({ "patch": patch, "truncated": truncated }))
 }

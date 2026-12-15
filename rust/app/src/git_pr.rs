@@ -1752,17 +1752,18 @@ fn recent_pull_request_titles(cwd: &str) -> Vec<String> {
         "title".to_string(),
     ];
     let Ok(output) = crate::github_inbox::with_github_read(|| {
-        crate::github_inbox::gh_run_with_timeout(
+        crate::github_inbox::gh_run_with_options(
             &args,
             cwd,
-            std::time::Duration::from_millis(2500),
+            crate::github_inbox::GhRunOptions {
+                timeout: std::time::Duration::from_millis(2500),
+                max_buffer_bytes: 16_000,
+                ..crate::github_inbox::GhRunOptions::default()
+            },
         )
     }) else {
         return Vec::new();
     };
-    if output.code != 0 {
-        return Vec::new();
-    }
     serde_json::from_str::<Value>(&output.stdout)
         .ok()
         .and_then(|rows| rows.as_array().cloned())

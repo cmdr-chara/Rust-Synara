@@ -1,12 +1,71 @@
-//! Shared synchronous command execution boundary with a hard timeout and
-//! process-tree teardown. Keep OS-specific process termination here rather
-//! than open-coding it in provider or GitHub callers.
+//! Shared synchronous command execution boundary with a hard timeout, bounded
+//! output capture, and process-tree teardown. Keep OS-specific termination
+//! here rather than open-coding it in provider or GitHub callers.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CliOutputMode {
+    Error,
+    Truncate,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct CliCommandResult {
     pub(crate) code: i32,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CliCommandCapture {
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
+}
+
+impl CliCommandCapture {
+    fn into_basic(self) -> CliCommandResult {
+        CliCommandResult {
+            code: self.code,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CliCommandError {
+    /// Process creation failed; the payload is the operating-system error.
+    Spawn(String),
+    /// The process ran, but stdin/write or output-buffer enforcement failed.
+    /// The payload is already in upstream process-runner message shape.
+    Run(String),
+    Internal(String),
+}
+
+impl CliCommandError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Spawn(message) | Self::Run(message) | Self::Internal(message) => message,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CliCommandOptions {
+    pub(crate) max_buffer_bytes: usize,
+    pub(crate) output_mode: CliOutputMode,
+}
+
+impl Default for CliCommandOptions {
+    fn default() -> Self {
+        Self {
+            max_buffer_bytes: 8 * 1024 * 1024,
+            output_mode: CliOutputMode::Error,
+        }
+    }
 }
 
 pub(crate) fn terminate_process_id(pid: u32) {
@@ -36,7 +95,11 @@ pub(crate) fn run_command_with_timeout(
     command: std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<Option<CliCommandResult>, String> {
-    run_command_with_timeout_inner(command, timeout, None)
+    match run_command_capture_with_timeout(command, timeout, None, CliCommandOptions::default()) {
+        Ok(output) if output.timed_out => Ok(None),
+        Ok(output) => Ok(Some(output.into_basic())),
+        Err(error) => Err(error.message().to_string()),
+    }
 }
 
 pub(crate) fn run_command_with_stdin_and_timeout(
@@ -44,25 +107,153 @@ pub(crate) fn run_command_with_stdin_and_timeout(
     timeout: std::time::Duration,
     stdin: String,
 ) -> Result<Option<CliCommandResult>, String> {
-    run_command_with_timeout_inner(command, timeout, Some(stdin))
+    match run_command_capture_with_timeout(
+        command,
+        timeout,
+        Some(stdin),
+        CliCommandOptions::default(),
+    ) {
+        Ok(output) if output.timed_out => Ok(None),
+        Ok(output) => Ok(Some(output.into_basic())),
+        Err(error) => Err(error.message().to_string()),
+    }
 }
 
-fn run_command_with_timeout_inner(
+fn command_label(command: &std::process::Command) -> String {
+    let program = command.get_program().to_string_lossy();
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>();
+    if args.is_empty() {
+        program.into_owned()
+    } else {
+        format!("{} {}", program, args.join(" "))
+    }
+}
+
+fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(error) if error.error_len().is_none() => {
+            // Node's StringDecoder holds an incomplete trailing sequence instead
+            // of turning it into U+FFFD when capture stops at the limit.
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[derive(Default)]
+struct CaptureState {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    run_error: Option<String>,
+}
+
+enum CaptureStream {
+    Stdout,
+    Stderr,
+}
+
+fn append_capture(
+    state: &mut CaptureState,
+    stream: &CaptureStream,
+    chunk: &[u8],
+    max_buffer_bytes: usize,
+    output_mode: CliOutputMode,
+    label: &str,
+) -> bool {
+    let (target, total, truncated, name) = match stream {
+        CaptureStream::Stdout => (
+            &mut state.stdout,
+            &mut state.stdout_bytes,
+            &mut state.stdout_truncated,
+            "stdout",
+        ),
+        CaptureStream::Stderr => (
+            &mut state.stderr,
+            &mut state.stderr_bytes,
+            &mut state.stderr_truncated,
+            "stderr",
+        ),
+    };
+    if output_mode == CliOutputMode::Truncate {
+        let remaining = max_buffer_bytes.saturating_sub(*total);
+        let accepted = remaining.min(chunk.len());
+        target.extend_from_slice(&chunk[..accepted]);
+        *total += accepted;
+        if accepted < chunk.len() || (remaining == 0 && !chunk.is_empty()) {
+            *truncated = true;
+        }
+        return false;
+    }
+    target.extend_from_slice(chunk);
+    *total += chunk.len();
+    if *total > max_buffer_bytes && state.run_error.is_none() {
+        state.run_error = Some(format!(
+            "{label} exceeded {name} buffer limit ({max_buffer_bytes} bytes)."
+        ));
+        return true;
+    }
+    false
+}
+
+fn spawn_capture_reader<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    stream: CaptureStream,
+    capture: std::sync::Arc<std::sync::Mutex<CaptureState>>,
+    label: String,
+    pid: u32,
+    options: CliCommandOptions,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let should_kill = {
+                        let mut state = match capture.lock() {
+                            Ok(state) => state,
+                            Err(_) => break,
+                        };
+                        append_capture(
+                            &mut state,
+                            &stream,
+                            &buffer[..read],
+                            options.max_buffer_bytes,
+                            options.output_mode,
+                            &label,
+                        )
+                    };
+                    if should_kill {
+                        terminate_process_id(pid);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+pub(crate) fn run_command_capture_with_timeout(
     mut command: std::process::Command,
     timeout: std::time::Duration,
     stdin: Option<String>,
-) -> Result<Option<CliCommandResult>, String> {
+    options: CliCommandOptions,
+) -> Result<CliCommandCapture, CliCommandError> {
     enum CommandProbeEvent {
         SpawnError(String),
         Spawned(u32),
-        Finished(Result<std::process::Output, String>),
+        Finished(Result<CliCommandCapture, CliCommandError>),
     }
 
-    // Even `CreateProcess` can remain stuck in the OS loader/compatibility
-    // path for a corrupt executable on Windows. The upstream health probe has
-    // one timeout around the whole command attempt, so spawn happens on the
-    // helper thread too; otherwise that OS-level hang would poison the shared
-    // provider refresh forever.
+    let label = command_label(&command);
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancel = cancel.clone();
@@ -78,15 +269,79 @@ fn run_command_with_timeout_inner(
                 if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     let _ = child.kill();
                 }
+
+                let capture = std::sync::Arc::new(std::sync::Mutex::new(CaptureState::default()));
+                let mut readers = Vec::new();
+                if let Some(pipe) = child.stdout.take() {
+                    readers.push(spawn_capture_reader(
+                        pipe,
+                        CaptureStream::Stdout,
+                        capture.clone(),
+                        label.clone(),
+                        pid,
+                        options,
+                    ));
+                }
+                if let Some(pipe) = child.stderr.take() {
+                    readers.push(spawn_capture_reader(
+                        pipe,
+                        CaptureStream::Stderr,
+                        capture.clone(),
+                        label.clone(),
+                        pid,
+                        options,
+                    ));
+                }
+
                 if let Some(input) = stdin {
                     if let Some(mut pipe) = child.stdin.take() {
                         use std::io::Write;
-                        let _ = pipe.write_all(input.as_bytes());
+                        if let Err(error) = pipe.write_all(input.as_bytes()) {
+                            let should_kill = {
+                                if let Ok(mut state) = capture.lock() {
+                                    if state.run_error.is_none() {
+                                        state.run_error = Some(format!(
+                                            "Failed to write stdin for {label}: {error}"
+                                        ));
+                                    }
+                                    true
+                                } else {
+                                    true
+                                }
+                            };
+                            if should_kill {
+                                terminate_process_id(pid);
+                            }
+                        }
                     }
                 }
-                let result = child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string());
+
+                let wait_result = child.wait();
+                for reader in readers {
+                    let _ = reader.join();
+                }
+                let result = match wait_result {
+                    Ok(status) => match capture.lock() {
+                        Ok(capture) => {
+                            if let Some(error) = &capture.run_error {
+                                Err(CliCommandError::Run(error.clone()))
+                            } else {
+                                Ok(CliCommandCapture {
+                                    code: status.code().unwrap_or(-1),
+                                    stdout: decode_output(&capture.stdout),
+                                    stderr: decode_output(&capture.stderr),
+                                    timed_out: false,
+                                    stdout_truncated: capture.stdout_truncated,
+                                    stderr_truncated: capture.stderr_truncated,
+                                })
+                            }
+                        }
+                        Err(_) => Err(CliCommandError::Internal(
+                            "command output capture lock failed".to_string(),
+                        )),
+                    },
+                    Err(error) => Err(CliCommandError::Internal(error.to_string())),
+                };
                 let _ = tx.send(CommandProbeEvent::Finished(result));
             }
             Err(error) => {
@@ -103,38 +358,62 @@ fn run_command_with_timeout_inner(
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(pid) = pid {
                 terminate_process_id(pid);
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                if let Ok(CommandProbeEvent::Finished(mut result)) =
+                    rx.recv_timeout(std::time::Duration::from_secs(2))
+                {
+                    if let Ok(output) = &mut result {
+                        output.timed_out = true;
+                    }
+                    return result;
+                }
             }
-            return Ok(None);
+            return Ok(CliCommandCapture {
+                code: -1,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: true,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
         }
         match rx.recv_timeout(deadline - now) {
-            Ok(CommandProbeEvent::SpawnError(error)) => return Err(error),
+            Ok(CommandProbeEvent::SpawnError(error)) => {
+                return Err(CliCommandError::Spawn(error));
+            }
             Ok(CommandProbeEvent::Spawned(spawned_pid)) => {
                 pid = Some(spawned_pid);
             }
-            Ok(CommandProbeEvent::Finished(Ok(output))) => {
-                return Ok(Some(CliCommandResult {
-                    code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                }));
-            }
-            Ok(CommandProbeEvent::Finished(Err(error))) => return Err(error),
+            Ok(CommandProbeEvent::Finished(result)) => return result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 if let Some(pid) = pid {
                     terminate_process_id(pid);
-                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                    if let Ok(CommandProbeEvent::Finished(mut result)) =
+                        rx.recv_timeout(std::time::Duration::from_secs(2))
+                    {
+                        if let Ok(output) = &mut result {
+                            output.timed_out = true;
+                        }
+                        return result;
+                    }
                 }
-                return Ok(None);
+                return Ok(CliCommandCapture {
+                    code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("provider command output pipe disconnected".to_string());
+                return Err(CliCommandError::Internal(
+                    "provider command output pipe disconnected".to_string(),
+                ));
             }
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -191,5 +470,102 @@ mod tests {
         let output = run_command_with_timeout(command, std::time::Duration::from_millis(300)).unwrap();
         assert!(output.is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn timeout_preserves_partial_output() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args([
+                "/C",
+                "echo partial-out&& echo partial-err 1>&2&& ping -n 5 127.0.0.1 >nul",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "echo partial-out; echo partial-err >&2; sleep 5"]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = run_command_capture_with_timeout(
+            command,
+            std::time::Duration::from_millis(400),
+            None,
+            CliCommandOptions::default(),
+        )
+        .unwrap();
+        assert!(output.timed_out);
+        assert!(output.stdout.contains("partial-out"), "{}", output.stdout);
+        assert!(output.stderr.contains("partial-err"), "{}", output.stderr);
+    }
+
+    #[test]
+    fn truncate_mode_retains_bounded_output() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", "echo 123456789"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "echo 123456789"]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = run_command_capture_with_timeout(
+            command,
+            std::time::Duration::from_secs(3),
+            None,
+            CliCommandOptions {
+                max_buffer_bytes: 5,
+                output_mode: CliOutputMode::Truncate,
+            },
+        )
+        .unwrap();
+        assert_eq!(output.stdout, "12345");
+        assert!(output.stdout_truncated);
+    }
+
+    #[test]
+    fn error_mode_fails_when_output_exceeds_the_buffer() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", "echo 123456789"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", "echo 123456789"]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let error = run_command_capture_with_timeout(
+            command,
+            std::time::Duration::from_secs(3),
+            None,
+            CliCommandOptions {
+                max_buffer_bytes: 5,
+                output_mode: CliOutputMode::Error,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, CliCommandError::Run(_)));
+        assert!(error.message().contains("exceeded stdout buffer limit (5 bytes)"));
     }
 }
