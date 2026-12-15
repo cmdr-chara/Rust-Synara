@@ -1935,11 +1935,13 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let pin_set = pins_from_rows(&pin_rows);
     let mut repo_projects: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
     let mut repository_keys_by_project: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut authoritative_inventory_projects: HashSet<String> = HashSet::new();
     let mut errors: Vec<Value> = Vec::new();
 
     for p in &projects {
         match crate::pull_requests::resolve_repositories(&p.workspace_root) {
             Ok(repos) => {
+                authoritative_inventory_projects.insert(p.id.clone());
                 repository_keys_by_project.insert(
                     p.id.clone(),
                     repos.iter().map(|repo| repo.trim().to_lowercase()).collect(),
@@ -1960,6 +1962,29 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 }
             }
             Err(e) => errors.push(list_error(p, Value::Null, e.0, "unavailable", Value::Null, false)),
+        }
+    }
+
+    for pin in &pin_rows {
+        let repository = pin.repository_key.trim().to_lowercase();
+        if !authoritative_inventory_projects.contains(&pin.project_id)
+            || repository_keys_by_project
+                .get(&pin.project_id)
+                .is_some_and(|repositories| repositories.contains(&repository))
+        {
+            continue;
+        }
+        if let Err(error) = set_pin_stored(&pin.project_id, &pin.repository_key, pin.number, false) {
+            if let Some(project) = projects.iter().find(|project| project.id == pin.project_id) {
+                errors.push(list_error(
+                    project,
+                    json!(pin.repository_key),
+                    format!("Stale pin cleanup failed: {error}"),
+                    "unavailable",
+                    Value::Null,
+                    false,
+                ));
+            }
         }
     }
 

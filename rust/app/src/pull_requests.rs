@@ -353,16 +353,18 @@ pub(crate) fn resolve_repositories(cwd: &str) -> Result<Vec<String>, WsErr> {
             });
         if repo.is_none() {
             // Alias expansion: `git remote get-url` resolves insteadOf/shortnames.
-            if let Ok(out) = git(cwd, &["remote", "get-url", &name]) {
-                if out.status.success() {
-                    repo = repo_from_remote_url(&String::from_utf8_lossy(&out.stdout))
-                        .or_else(|| {
-                            crate::gitlab_mrs::repo_from_gitlab_remote(&String::from_utf8_lossy(
-                                &out.stdout,
-                            ))
-                        });
-                }
+            // As upstream, a failed expansion makes the inventory non-authoritative
+            // instead of silently dropping that remote.
+            let out = git(cwd, &["remote", "get-url", &name]).map_err(|_| unavailable())?;
+            if !out.status.success() {
+                return Err(unavailable());
             }
+            repo = repo_from_remote_url(&String::from_utf8_lossy(&out.stdout))
+                .or_else(|| {
+                    crate::gitlab_mrs::repo_from_gitlab_remote(&String::from_utf8_lossy(
+                        &out.stdout,
+                    ))
+                });
         }
         if let Some(r) = repo {
             repos.push(r);
