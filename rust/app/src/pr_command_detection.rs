@@ -389,20 +389,20 @@ pub(crate) fn link_command_created_pull_requests(thread_id: &str, urls: Vec<Stri
             }
         }
         // Resolve the PR through gh, same as upstream gitManager.resolvePullRequest.
-        let out = std::process::Command::new("gh")
-            .args([
-                "pr",
-                "view",
-                &url,
-                "--json",
-                "number,title,url,state,headRefName,baseRefName,isDraft",
-            ])
-            .output();
-        let Ok(out) = out else { continue };
-        if !out.status.success() {
+        let args = [
+            "pr".to_string(),
+            "view".to_string(),
+            url.clone(),
+            "--json".to_string(),
+            "number,title,url,state,headRefName,baseRefName,isDraft".to_string(),
+        ];
+        let Ok(out) = crate::github_inbox::gh_run(&args, "") else {
+            continue;
+        };
+        if out.code != 0 {
             continue;
         }
-        let Ok(info) = serde_json::from_slice::<Value>(&out.stdout) else {
+        let Ok(info) = serde_json::from_str::<Value>(&out.stdout) else {
             continue;
         };
         let state = match info.get("state").and_then(Value::as_str).unwrap_or("") {

@@ -8,6 +8,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::orchestration_snapshot::open_state_copy;
+use crate::process_command::{CliCommandResult, run_command_with_timeout, terminate_process_id};
 use crate::todo::{WsErr, state_dir};
 
 fn err(msg: impl Into<String>) -> WsErr {
@@ -4171,117 +4172,6 @@ fn shell_escape(s: &str) -> String {
 fn resolve_windows_binary_path(binary: &str) -> Option<String> {
     crate::acp_runner::resolve_executable_on_path(binary)
         .map(|path| path.to_string_lossy().into_owned())
-}
-
-#[derive(Clone, Debug)]
-struct CliCommandResult {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn terminate_process_id(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x08000000)
-            .output();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-    }
-}
-
-fn run_command_with_timeout(
-    mut command: std::process::Command,
-    timeout: std::time::Duration,
-) -> Result<Option<CliCommandResult>, String> {
-    enum CommandProbeEvent {
-        SpawnError(String),
-        Spawned(u32),
-        Finished(Result<std::process::Output, String>),
-    }
-
-    // Even `CreateProcess` can remain stuck in the OS loader/compatibility
-    // path for a corrupt executable on Windows. The upstream health probe has
-    // one timeout around the whole command attempt, so spawn happens on the
-    // helper thread too; otherwise that OS-level hang would poison the shared
-    // provider refresh forever.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
-    std::thread::spawn(move || {
-        match command.spawn() {
-            Ok(mut child) => {
-                let pid = child.id();
-                if tx.send(CommandProbeEvent::Spawned(pid)).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-                if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    let _ = child.kill();
-                }
-                let result = child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string());
-                let _ = tx.send(CommandProbeEvent::Finished(result));
-            }
-            Err(error) => {
-                let _ = tx.send(CommandProbeEvent::SpawnError(error.to_string()));
-            }
-        }
-    });
-
-    let deadline = std::time::Instant::now() + timeout;
-    let mut pid = None;
-    loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(pid) = pid {
-                terminate_process_id(pid);
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-            }
-            return Ok(None);
-        }
-        match rx.recv_timeout(deadline - now) {
-            Ok(CommandProbeEvent::SpawnError(error)) => return Err(error),
-            Ok(CommandProbeEvent::Spawned(spawned_pid)) => {
-                pid = Some(spawned_pid);
-            }
-            Ok(CommandProbeEvent::Finished(Ok(output))) => {
-                return Ok(Some(CliCommandResult {
-                    code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                }));
-            }
-            Ok(CommandProbeEvent::Finished(Err(error))) => return Err(error),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Some(pid) = pid {
-                    terminate_process_id(pid);
-                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-                }
-                return Ok(None);
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("provider command output pipe disconnected".to_string());
-            }
-        }
-    }
 }
 
 fn detail_from_command_result(result: &CliCommandResult) -> Option<String> {

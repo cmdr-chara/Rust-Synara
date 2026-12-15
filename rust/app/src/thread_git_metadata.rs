@@ -134,24 +134,21 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
 /// `gitManager.pullRequestForBranch`. Returns Err for "unavailable" (gh
 /// missing/failing), Ok(Value::Null) for "resolved, no PR".
 fn lookup_pr_for_branch(cwd: &Path, branch: &str) -> Result<Value, ()> {
-    let out = Command::new("gh")
-        .args([
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--json",
-            "number,title,url,state,headRefName,baseRefName,isDraft",
-            "--limit",
-            "1",
-        ])
-        .current_dir(cwd)
-        .output()
-        .map_err(|_| ())?;
-    if !out.status.success() {
+    let args = [
+        "pr".to_string(),
+        "list".to_string(),
+        "--head".to_string(),
+        branch.to_string(),
+        "--json".to_string(),
+        "number,title,url,state,headRefName,baseRefName,isDraft".to_string(),
+        "--limit".to_string(),
+        "1".to_string(),
+    ];
+    let out = crate::github_inbox::gh_run(&args, &cwd.to_string_lossy()).map_err(|_| ())?;
+    if out.code != 0 {
         return Err(());
     }
-    let arr: Value = serde_json::from_slice(&out.stdout).map_err(|_| ())?;
+    let arr: Value = serde_json::from_str(&out.stdout).map_err(|_| ())?;
     let Some(first) = arr.as_array().and_then(|a| a.first()) else {
         return Ok(Value::Null);
     };

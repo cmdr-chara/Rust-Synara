@@ -1731,47 +1731,26 @@ pub(crate) fn configured_git_textgen_payload(payload: &Value) -> Value {
 
 fn recent_pull_request_titles(cwd: &str) -> Vec<String> {
     let args = [
-        "pr",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "10",
-        "--json",
-        "title",
+        "pr".to_string(),
+        "list".to_string(),
+        "--state".to_string(),
+        "all".to_string(),
+        "--limit".to_string(),
+        "10".to_string(),
+        "--json".to_string(),
+        "title".to_string(),
     ];
-    let mut child = match Command::new("gh")
-        .args(args)
-        .current_dir(cwd)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return Vec::new(),
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Vec::new();
-            }
-            Err(_) => return Vec::new(),
-        }
-    }
-    let Ok(output) = child.wait_with_output() else {
+    let Ok(output) = crate::github_inbox::gh_run_with_timeout(
+        &args,
+        cwd,
+        std::time::Duration::from_millis(2500),
+    ) else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if output.code != 0 {
         return Vec::new();
     }
-    serde_json::from_str::<Value>(&String::from_utf8_lossy(&output.stdout))
+    serde_json::from_str::<Value>(&output.stdout)
         .ok()
         .and_then(|rows| rows.as_array().cloned())
         .map(|rows| {

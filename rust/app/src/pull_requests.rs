@@ -5,7 +5,6 @@
 use rusqlite::params;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crate::git_domain::run as git;
@@ -379,24 +378,25 @@ fn validate_project_repository(project: &Project, repo: &str) -> Result<String, 
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn gh_stdin(args: &[String], stdin: &str, cwd: &str) -> Result<GhOutput, String> {
-    let mut child = Command::new("gh")
+    let mut command = Command::new("gh");
+    command
         .args(args)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
+        .env("GH_HOST", "github.com")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("gh CLI is not installed or failed to launch ({e})"))?;
-    if let Some(mut pipe) = child.stdin.take() {
-        let _ = pipe.write_all(stdin.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("gh failed to finish ({e})"))?;
+        .stderr(Stdio::piped());
+    let out = crate::process_command::run_command_with_stdin_and_timeout(
+        command,
+        std::time::Duration::from_secs(30),
+        stdin.to_string(),
+    )
+    .map_err(|e| format!("gh CLI is not installed or failed to launch ({e})"))?
+    .ok_or_else(|| format!("GitHub CLI command failed: gh {} timed out.", args.join(" ")))?;
     Ok(GhOutput {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
     })
 }
 

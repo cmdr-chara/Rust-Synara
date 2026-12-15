@@ -92,6 +92,7 @@ fn regex_lite(repo: &str) -> bool {
 fn clone(repo: &str, dest: &std::path::Path) -> Result<(), WsErr> {
     // Prefer gh (authenticated) and fall back to a public git clone.
     let gh = Command::new("gh")
+        .env("GH_HOST", "github.com")
         .args(["repo", "clone", repo])
         .arg(dest)
         .output();

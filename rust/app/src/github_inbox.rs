@@ -67,15 +67,29 @@ pub(crate) struct GhOutput {
 }
 
 pub(crate) fn gh_run(args: &[String], cwd: &str) -> Result<GhOutput, String> {
-    let out = Command::new("gh")
+    gh_run_with_timeout(args, cwd, std::time::Duration::from_secs(30))
+}
+
+pub(crate) fn gh_run_with_timeout(
+    args: &[String],
+    cwd: &str,
+    timeout: std::time::Duration,
+) -> Result<GhOutput, String> {
+    let mut command = Command::new("gh");
+    command
         .args(args)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
-        .output()
-        .map_err(|e| format!("gh CLI is not installed or failed to launch ({e})"))?;
+        .env("GH_HOST", GITHUB_HOST)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = crate::process_command::run_command_with_timeout(command, timeout)
+    .map_err(|e| format!("gh CLI is not installed or failed to launch ({e})"))?
+    .ok_or_else(|| format!("GitHub CLI command failed: gh {} timed out.", args.join(" ")))?;
     Ok(GhOutput {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
     })
 }
 
