@@ -1800,7 +1800,7 @@ fn refresh_reopened_link(thread_id: &str, repo: &str, number: i64) {
     let _ = crate::orchestration_engine::handle("orchestration.dispatchCommand", &command);
 }
 
-fn action(payload: &Value) -> Result<Value, WsErr> {
+pub(crate) fn action(payload: &Value) -> Result<Value, WsErr> {
     let project = find_project(&str_field(payload, "projectId")?)?;
     let repo_raw = str_field(payload, "repository")?;
     let number = int_field(payload, "number")?;

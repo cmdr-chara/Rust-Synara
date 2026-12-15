@@ -1861,7 +1861,8 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
         "threadId":thread_id,"prNumber":detail.get("number"),"prUrl":detail.get("url"),"headSha":head_sha,"baseBranch":detail.get("baseBranch"),
         "state":state,"checks":checks_state,"failingChecks":failing,"behind":behind,"conflicts":conflicts,
         "redFlags":find_merge_red_flags(&patch,&scope_paths),"additions":detail.get("additions"),"deletions":detail.get("deletions"),"changedFiles":detail.get("changedFiles"),
-        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id,"_repository":repository
+        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id,"_repository":repository,
+        "_mergeCapabilities":detail.get("mergeCapabilities").cloned().unwrap_or(Value::Null)
     });
     Ok(proof)
 }
@@ -1869,7 +1870,7 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
 fn public_merge_proof(proof: &Value) -> Value {
     let mut out = proof.clone();
     if let Some(obj) = out.as_object_mut() {
-        obj.remove("_cwd"); obj.remove("_number"); obj.remove("_mergeState"); obj.remove("_projectId"); obj.remove("_repository");
+        obj.remove("_cwd"); obj.remove("_number"); obj.remove("_mergeState"); obj.remove("_projectId"); obj.remove("_repository"); obj.remove("_mergeCapabilities");
     }
     out
 }
@@ -1881,28 +1882,57 @@ fn merge_proof_rpc(payload: &Value) -> Result<Value, WsErr> {
 
 fn merge_rpc(payload: &Value) -> Result<Value, WsErr> {
     let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+    let requested_method = payload.get("method").and_then(Value::as_str);
+    if let Some(method) = requested_method {
+        if !matches!(method, "merge" | "squash" | "rebase") {
+            return Err(err("method must be merge, squash, or rebase."));
+        }
+    }
+    let expected = payload.get("headSha").and_then(Value::as_str).unwrap_or("");
+    if expected.is_empty() {
+        return Err(err("Missing required argument: headSha"));
+    }
     let proof = compute_merge_proof(thread_id)?;
     if !proof.get("ready").and_then(Value::as_bool).unwrap_or(false) {
         return Ok(json!({"outcome":"refused","message":"The proof is not green; Merge stays off.","proof":public_merge_proof(&proof)}));
     }
-    let expected = payload.get("headSha").and_then(Value::as_str).unwrap_or("");
-    if !expected.is_empty() && expected != proof.get("headSha").and_then(Value::as_str).unwrap_or("") {
+    if expected != proof.get("headSha").and_then(Value::as_str).unwrap_or("") {
         return Ok(json!({"outcome":"refused","message":"The pull request changed since you looked. Check the new proof.","proof":public_merge_proof(&proof)}));
     }
-    let cwd = proof.get("_cwd").and_then(Value::as_str).unwrap_or("");
-    let number = proof.get("_number").and_then(Value::as_str).unwrap_or("");
-    let method = payload.get("method").and_then(Value::as_str).unwrap_or("squash");
-    let flag = match method { "merge"=>"--merge", "rebase"=>"--rebase", _=>"--squash" };
-    let result = crate::github_inbox::gh_run_allow_nonzero(&["pr".into(),"merge".into(),number.into(),flag.into()], cwd);
-    invalidate_detail_cache_from_proof(&proof, true);
-    crate::git_pr::invalidate_status_pull_request_lookups();
-    let result = result.map_err(|e| err(format!("GitHub refused the merge: {e}")))?;
-    if result.code != 0 {
-        return Err(err(format!("GitHub refused the merge: {}",crate::github_inbox::summarize_error(&result.stderr))));
-    }
+    let capabilities = proof.get("_mergeCapabilities").cloned().unwrap_or(Value::Null);
+    let method = requested_method.map(str::to_string).unwrap_or_else(|| {
+        if capabilities.get("squash").and_then(Value::as_bool).unwrap_or(false) {
+            "squash".into()
+        } else if capabilities.get("merge").and_then(Value::as_bool).unwrap_or(false) {
+            "merge".into()
+        } else {
+            "rebase".into()
+        }
+    });
+    let number = proof
+        .get("_number")
+        .and_then(Value::as_str)
+        .and_then(|number| number.parse::<i64>().ok())
+        .unwrap_or(0);
+    let action_input = json!({
+        "projectId": proof.get("_projectId").and_then(Value::as_str).unwrap_or(""),
+        "repository": proof.get("_repository").and_then(Value::as_str).unwrap_or(""),
+        "number": number,
+        "action": "merge",
+        "mergeMethod": method,
+    });
+    let result = crate::pull_requests::action(&action_input)
+        .map_err(|_| err("GitHub refused the merge."))?;
+    let merge_outcome = result.get("mergeOutcome").and_then(Value::as_str).unwrap_or("merged");
     let mut after = proof.clone();
-    after["state"] = json!("merged"); after["ready"] = json!(false);
-    Ok(json!({"outcome":"merged","proof":public_merge_proof(&after)}))
+    if merge_outcome == "merged" {
+        after["state"] = json!("merged");
+    }
+    after["ready"] = json!(false);
+    Ok(json!({
+        "outcome": if merge_outcome == "enqueued" { "enqueued" } else { "merged" },
+        "proof": public_merge_proof(&after),
+    }))
 }
 
 fn git_in_dir(cwd: &str, args: &[&str]) -> Result<std::process::Output, WsErr> {
