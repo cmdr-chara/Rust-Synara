@@ -5225,6 +5225,174 @@ fn apply_antigravity_probe_result(
     apply_provider_version_advisory(snap, "antigravity", binary, version.as_deref(), settings);
 }
 
+fn probe_opencode_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> CliVersionProbeOutcome {
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    classify_version_command(
+        provider_probe_command(binary, &["--version"], instance, &[]),
+        std::time::Duration::from_secs(20),
+    )
+}
+
+fn expand_probe_home_path(binary: &str) -> String {
+    if binary != "~" && !binary.starts_with("~/") && !binary.starts_with("~\\") {
+        return binary.to_string();
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .unwrap_or_else(|| "~".to_string());
+    crate::claude_environment::expand_account_home_path(binary, &home)
+}
+
+fn valid_opencode_server_url(server_url: &str) -> bool {
+    let Some((scheme, rest)) = server_url.split_once("://") else {
+        return false;
+    };
+    !scheme.trim().is_empty()
+        && scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        && !rest.trim_matches('/').is_empty()
+}
+
+fn apply_opencode_external_server_status(snap: &mut Value, instance: &crate::provider_instances::ResolvedInstance) {
+    let server_url = instance
+        .config
+        .get("serverUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("");
+    snap["checkedAt"] = json!(iso_now());
+    snap["authStatus"] = json!("unknown");
+    if !valid_opencode_server_url(server_url) {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            object.remove("authType");
+            object.remove("authLabel");
+        }
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!("Configured OpenCode server URL is invalid.");
+        return;
+    }
+    let has_password = instance
+        .config
+        .get("serverPassword")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    let experimental = instance
+        .config
+        .get("experimentalWebSockets")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    snap["installed"] = json!(true);
+    if has_password {
+        snap["authType"] = json!("serverPassword");
+        snap["authLabel"] = json!("Configured server password");
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("authType");
+        object.remove("authLabel");
+    }
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+    snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+    snap["message"] = json!(format!(
+        "OpenCode will use the configured server at {server_url}{}.",
+        if experimental { " with experimental WebSockets enabled" } else { "" }
+    ));
+}
+
+fn apply_opencode_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "OpenCode CLI (`opencode`) is not installed or not on PATH.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            format!("Failed to execute OpenCode CLI health check: {error}."),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "OpenCode CLI is installed but failed to run. Timed out while running command.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some((
+                match detail {
+                    Some(detail) => format!("OpenCode CLI is installed but failed to run. {detail}"),
+                    None => "OpenCode CLI is installed but failed to run.".to_string(),
+                },
+                false,
+            ))
+        }
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((message, explicit_missing)) = failure {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            object.remove("authType");
+            object.remove("authLabel");
+            if explicit_missing {
+                object.insert("installed".to_string(), json!(false));
+            } else {
+                object.remove("installed");
+            }
+        }
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+
+    snap["installed"] = json!(true);
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    snap["authStatus"] = json!("unknown");
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("authType");
+        object.remove("authLabel");
+    }
+    let version = match probe {
+        CliVersionProbeOutcome::Success(result) => {
+            parse_generic_cli_version_output(&format!("{}\n{}", result.stdout, result.stderr))
+        }
+        _ => None,
+    };
+    if let Some(version) = version.as_deref() {
+        snap["version"] = json!(version);
+        snap["installedVersion"] = json!(version);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+    snap["message"] = json!(
+        "OpenCode CLI is installed. Configure provider credentials inside OpenCode as needed."
+    );
+    apply_provider_version_advisory(snap, "opencode", binary, version.as_deref(), settings);
+}
+
 fn parse_generic_cli_version_output(text: &str) -> Option<String> {
     let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
     let caps = re.captures(text)?;
@@ -5573,6 +5741,28 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
             if provider == "antigravity" {
                 let probe = probe_antigravity_version(&binary, instance);
                 apply_antigravity_probe_result(&mut snap, &probe, &binary, instance, &settings);
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
+            if provider == "opencode" {
+                let uses_external_server = instance
+                    .config
+                    .get("serverUrl")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty());
+                if uses_external_server {
+                    apply_opencode_external_server_status(&mut snap, instance);
+                } else {
+                    let binary = expand_probe_home_path(&binary);
+                    let probe = probe_opencode_version(&binary, instance);
+                    apply_opencode_probe_result(&mut snap, &probe, &binary, &settings);
+                }
                 set_provider_account_identity(
                     provider,
                     &instance.instance_id,
@@ -6670,6 +6860,82 @@ v2.4.9"),
         assert_eq!(
             timeout["message"],
             json!("Antigravity CLI version check timed out.")
+        );
+    }
+
+    #[test]
+    fn opencode_external_server_status_maps_password_and_invalid_url() {
+        fn instance(config: Value) -> crate::provider_instances::ResolvedInstance {
+            crate::provider_instances::ResolvedInstance {
+                instance_id: "opencode-test".to_string(),
+                driver: "opencode".to_string(),
+                display_name: "OpenCode".to_string(),
+                enabled: true,
+                is_default: false,
+                config,
+                environment: vec![],
+                has_environment: false,
+            }
+        }
+        let mut ready = json!({});
+        apply_opencode_external_server_status(
+            &mut ready,
+            &instance(json!({
+                "serverUrl": "https://opencode.example.com",
+                "serverPassword": "secret",
+                "experimentalWebSockets": true
+            })),
+        );
+        assert_eq!(ready["status"], json!("ready"));
+        assert_eq!(ready["authType"], json!("serverPassword"));
+        assert_eq!(ready["authLabel"], json!("Configured server password"));
+        assert_eq!(
+            ready["message"],
+            json!("OpenCode will use the configured server at https://opencode.example.com with experimental WebSockets enabled.")
+        );
+
+        let mut invalid = json!({});
+        apply_opencode_external_server_status(
+            &mut invalid,
+            &instance(json!({"serverUrl": "not a url"})),
+        );
+        assert_eq!(invalid["status"], json!("error"));
+        assert_eq!(invalid["available"], json!(false));
+        assert_eq!(
+            invalid["message"],
+            json!("Configured OpenCode server URL is invalid.")
+        );
+    }
+
+    #[test]
+    fn opencode_probe_failure_and_success_messages_match_upstream() {
+        let settings = json!({"enableProviderUpdateChecks": false});
+        let mut missing = json!({});
+        apply_opencode_probe_result(
+            &mut missing,
+            &CliVersionProbeOutcome::Missing,
+            "opencode",
+            &settings,
+        );
+        assert_eq!(missing["installed"], json!(false));
+        assert_eq!(
+            missing["message"],
+            json!("OpenCode CLI (`opencode`) is not installed or not on PATH.")
+        );
+
+        let success = CliVersionProbeOutcome::Success(CliCommandResult {
+            code: 0,
+            stdout: "opencode 1.2.3\n".to_string(),
+            stderr: String::new(),
+        });
+        let mut ready = json!({});
+        apply_opencode_probe_result(&mut ready, &success, "opencode", &settings);
+        assert_eq!(ready["status"], json!("ready"));
+        assert_eq!(ready["authStatus"], json!("unknown"));
+        assert_eq!(ready["version"], json!("1.2.3"));
+        assert_eq!(
+            ready["message"],
+            json!("OpenCode CLI is installed. Configure provider credentials inside OpenCode as needed.")
         );
     }
 
