@@ -4953,6 +4953,20 @@ fn provider_probe_command(
     command
 }
 
+fn probe_provider_cli_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    timeout: std::time::Duration,
+) -> CliVersionProbeOutcome {
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    classify_version_command(
+        provider_probe_command(binary, &["--version"], instance, &[]),
+        timeout,
+    )
+}
+
 fn probe_droid_version(
     binary: &str,
     instance: &crate::provider_instances::ResolvedInstance,
@@ -5393,6 +5407,159 @@ fn apply_opencode_probe_result(
     apply_provider_version_advisory(snap, "opencode", binary, version.as_deref(), settings);
 }
 
+fn configured_agent_dir(instance: &crate::provider_instances::ResolvedInstance) -> Option<&str> {
+    instance
+        .config
+        .get("agentDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn probed_cli_version(probe: &CliVersionProbeOutcome) -> Option<String> {
+    match probe {
+        CliVersionProbeOutcome::Success(result) => {
+            parse_generic_cli_version_output(&format!("{}\n{}", result.stdout, result.stderr))
+        }
+        _ => None,
+    }
+}
+
+fn apply_version_fields(snap: &mut Value, version: Option<&str>) {
+    if let Some(version) = version {
+        snap["version"] = json!(version);
+        snap["installedVersion"] = json!(version);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+}
+
+fn apply_pi_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    configured_binary: bool,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    if matches!(probe, CliVersionProbeOutcome::Missing) {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        snap["installed"] = json!(false);
+        apply_version_fields(snap, None);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(if configured_binary {
+            format!("The configured Pi CLI ({binary}) is unavailable.")
+        } else {
+            "Pi is not installed. Install the Pi CLI with `npm install -g @earendil-works/pi-coding-agent` or `bun install -g @earendil-works/pi-coding-agent`.".to_string()
+        });
+        return;
+    }
+    let failure = match probe {
+        CliVersionProbeOutcome::Failure(error) => Some(format!(
+            "Pi is installed, but the CLI health check failed: {error}."
+        )),
+        CliVersionProbeOutcome::Timeout => Some(
+            "Pi is installed, but the CLI health check timed out before Synara could verify the installed version."
+                .to_string(),
+        ),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some(match detail {
+                Some(detail) => format!("Pi is installed, but the CLI health check failed. {detail}"),
+                None => "Pi is installed, but the CLI health check failed.".to_string(),
+            })
+        }
+        _ => None,
+    };
+    if let Some(message) = failure {
+        snap["status"] = json!("warning");
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!("unknown");
+        snap["installed"] = json!(true);
+        apply_version_fields(snap, None);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+
+    let version = probed_cli_version(probe);
+    snap["installed"] = json!(true);
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    snap["authStatus"] = json!("unknown");
+    apply_version_fields(snap, version.as_deref());
+    snap["message"] = json!(match configured_agent_dir(instance) {
+        Some(agent_dir) => format!("Pi CLI is installed. Synara will use Pi agent dir {agent_dir}."),
+        None => "Pi CLI is installed. Configure provider credentials inside Pi as needed.".to_string(),
+    });
+    apply_provider_version_advisory(snap, "pi", binary, version.as_deref(), settings);
+}
+
+fn apply_omp_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "OMP CLI (`omp`) is not on PATH. Install it to use the OMP provider.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            format!("OMP CLI health check failed: {error}."),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "OMP CLI health check timed out before Synara could verify the installed version.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some((
+                match detail {
+                    Some(detail) => format!("OMP CLI health check failed. {detail}"),
+                    None => "OMP CLI health check failed.".to_string(),
+                },
+                false,
+            ))
+        }
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((message, explicit_missing)) = failure {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        if explicit_missing {
+            snap["installed"] = json!(false);
+        } else if let Some(object) = snap.as_object_mut() {
+            object.remove("installed");
+        }
+        apply_version_fields(snap, None);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+
+    let version = probed_cli_version(probe);
+    snap["installed"] = json!(true);
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    snap["authStatus"] = json!("unknown");
+    apply_version_fields(snap, version.as_deref());
+    snap["message"] = json!(match configured_agent_dir(instance) {
+        Some(agent_dir) => format!("OMP CLI is installed. Synara will use the OMP agent dir {agent_dir}."),
+        None => "OMP CLI is installed. Configure provider credentials inside the OMP app as needed.".to_string(),
+    });
+    apply_provider_version_advisory(snap, "omp", binary, version.as_deref(), settings);
+}
+
 fn parse_generic_cli_version_output(text: &str) -> Option<String> {
     let re = regex::Regex::new(r"\bv?(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b").ok()?;
     let caps = re.captures(text)?;
@@ -5763,6 +5930,50 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                     let probe = probe_opencode_version(&binary, instance);
                     apply_opencode_probe_result(&mut snap, &probe, &binary, &settings);
                 }
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
+            if provider == "pi" {
+                let configured_binary = instance
+                    .config
+                    .get("binaryPath")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty());
+                let probe = probe_provider_cli_version(
+                    &binary,
+                    instance,
+                    std::time::Duration::from_secs(20),
+                );
+                apply_pi_probe_result(
+                    &mut snap,
+                    &probe,
+                    &binary,
+                    configured_binary,
+                    instance,
+                    &settings,
+                );
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
+            if provider == "omp" {
+                let probe = probe_provider_cli_version(
+                    &binary,
+                    instance,
+                    std::time::Duration::from_secs(4),
+                );
+                apply_omp_probe_result(&mut snap, &probe, &binary, instance, &settings);
                 set_provider_account_identity(
                     provider,
                     &instance.instance_id,
@@ -6936,6 +7147,77 @@ v2.4.9"),
         assert_eq!(
             ready["message"],
             json!("OpenCode CLI is installed. Configure provider credentials inside OpenCode as needed.")
+        );
+    }
+
+    #[test]
+    fn pi_and_omp_probe_messages_match_upstream() {
+        fn instance(driver: &str, config: Value) -> crate::provider_instances::ResolvedInstance {
+            crate::provider_instances::ResolvedInstance {
+                instance_id: format!("{driver}-test"),
+                driver: driver.to_string(),
+                display_name: driver.to_string(),
+                enabled: true,
+                is_default: false,
+                config,
+                environment: vec![],
+                has_environment: false,
+            }
+        }
+        let settings = json!({"enableProviderUpdateChecks": false});
+        let pi_instance = instance("pi", json!({"agentDir": "C:\\pi-agent"}));
+        let pi_success = CliVersionProbeOutcome::Success(CliCommandResult {
+            code: 0,
+            stdout: "pi 0.8.1\n".to_string(),
+            stderr: String::new(),
+        });
+        let mut pi = json!({});
+        apply_pi_probe_result(&mut pi, &pi_success, "pi", false, &pi_instance, &settings);
+        assert_eq!(pi["status"], json!("ready"));
+        assert_eq!(pi["version"], json!("0.8.1"));
+        assert_eq!(
+            pi["message"],
+            json!("Pi CLI is installed. Synara will use Pi agent dir C:\\pi-agent.")
+        );
+
+        let mut pi_missing = json!({});
+        apply_pi_probe_result(
+            &mut pi_missing,
+            &CliVersionProbeOutcome::Missing,
+            "pi",
+            false,
+            &pi_instance,
+            &settings,
+        );
+        assert_eq!(pi_missing["installed"], json!(false));
+        assert!(pi_missing["message"].as_str().unwrap().contains("npm install -g @earendil-works/pi-coding-agent"));
+
+        let omp_instance = instance("omp", json!({"agentDir": "C:\\omp-agent"}));
+        let omp_success = CliVersionProbeOutcome::Success(CliCommandResult {
+            code: 0,
+            stdout: "omp 2.0.0\n".to_string(),
+            stderr: String::new(),
+        });
+        let mut omp = json!({});
+        apply_omp_probe_result(&mut omp, &omp_success, "omp", &omp_instance, &settings);
+        assert_eq!(omp["status"], json!("ready"));
+        assert_eq!(
+            omp["message"],
+            json!("OMP CLI is installed. Synara will use the OMP agent dir C:\\omp-agent.")
+        );
+
+        let mut omp_timeout = json!({});
+        apply_omp_probe_result(
+            &mut omp_timeout,
+            &CliVersionProbeOutcome::Timeout,
+            "omp",
+            &omp_instance,
+            &settings,
+        );
+        assert_eq!(omp_timeout["status"], json!("error"));
+        assert_eq!(
+            omp_timeout["message"],
+            json!("OMP CLI health check timed out before Synara could verify the installed version.")
         );
     }
 
