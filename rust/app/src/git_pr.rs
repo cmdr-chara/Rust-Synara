@@ -1557,6 +1557,413 @@ pub(crate) fn create_detached_worktree_streaming(
     Ok(result)
 }
 
+#[derive(Clone)]
+struct CommitSuggestion {
+    subject: String,
+    body: String,
+    branch: Option<String>,
+}
+
+fn parse_custom_commit_message(raw: &str) -> Option<(String, String)> {
+    let normalized = raw.replace("\r\n", "\n").trim().to_string();
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut lines = normalized.split('\n');
+    let subject = lines.next().unwrap_or("").trim().to_string();
+    if subject.is_empty() {
+        return None;
+    }
+    let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    Some((subject, body))
+}
+
+fn summarize_path_for_commit_subject(file_path: &str) -> String {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return "project files".to_string();
+    }
+    trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .last()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn derive_fallback_commit_subject(staged_summary: &str) -> String {
+    let lines: Vec<&str> = staged_summary
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "Update project files".to_string();
+    }
+    let first_entry: Vec<&str> = lines[0].split('\t').collect();
+    let raw_status = first_entry.first().unwrap_or(&"").trim().to_uppercase();
+    let first_path = first_entry.last().unwrap_or(&"").trim();
+    let file_label = summarize_path_for_commit_subject(first_path);
+    if lines.len() == 1 {
+        if raw_status.starts_with('A') {
+            return format!("Add {file_label}");
+        }
+        if raw_status.starts_with('D') {
+            return format!("Remove {file_label}");
+        }
+        if raw_status.starts_with('R') {
+            return format!("Rename {file_label}");
+        }
+        return format!("Update {file_label}");
+    }
+    let mut unique_top_level = Vec::<String>::new();
+    for line in lines {
+        let file_path = line.split('\t').last().unwrap_or("").trim();
+        let top = file_path.split('/').next().unwrap_or("").trim();
+        if !top.is_empty() && !unique_top_level.iter().any(|existing| existing == top) {
+            unique_top_level.push(top.to_string());
+        }
+    }
+    if unique_top_level.len() == 1 {
+        format!("Update {} files", unique_top_level[0])
+    } else {
+        "Update project files".to_string()
+    }
+}
+
+fn fallback_commit_suggestion(staged_summary: &str, include_branch: bool) -> CommitSuggestion {
+    let subject = derive_fallback_commit_subject(staged_summary);
+    CommitSuggestion {
+        branch: include_branch.then(|| crate::textgen::sanitize_feature_branch_name(&subject)),
+        subject,
+        body: String::new(),
+    }
+}
+
+fn prepare_commit_context(
+    cwd: &str,
+    file_paths: &[String],
+) -> Result<Option<(String, String)>, WsErr> {
+    if file_paths.is_empty() {
+        let output = run(cwd, &["add", "-A"])
+            .map_err(|e| err(format!("git add failed: {}", e.0)))?;
+        if !output.status.success() {
+            return Err(err(format!(
+                "git add failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    } else {
+        if file_paths.iter().any(|path| path.contains('\0')) {
+            return Err(err("Selected file paths cannot contain NUL characters."));
+        }
+        let _ = run(cwd, &["reset"]);
+        let mut args = vec!["add", "-A", "--"];
+        args.extend(file_paths.iter().map(String::as_str));
+        let output = run(cwd, &args).map_err(|e| err(format!("git add failed: {}", e.0)))?;
+        if !output.status.success() {
+            return Err(err(format!(
+                "git add failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    let staged_summary = stdout(
+        cwd,
+        &["diff", "--cached", "--name-status"],
+        "git diff",
+    )?
+    .trim()
+    .to_string();
+    if staged_summary.is_empty() {
+        return Ok(None);
+    }
+    let staged_patch = stdout(
+        cwd,
+        &[
+            "diff",
+            "--cached",
+            "--patch",
+            "--minimal",
+            "--no-ext-diff",
+            "--no-textconv",
+        ],
+        "git diff",
+    )?;
+    Ok(Some((staged_summary, staged_patch)))
+}
+
+fn configured_commit_textgen_payload(payload: &Value) -> Value {
+    if payload
+        .get("textGenerationModelSelection")
+        .is_some_and(Value::is_object)
+    {
+        return payload.clone();
+    }
+    let settings = crate::server_settings::current();
+    let configured = settings
+        .get("textGenerationModelSelection")
+        .filter(|selection| selection.is_object())
+        .cloned();
+    let with_call_options = |selection: Value| {
+        let mut generation = json!({"textGenerationModelSelection": selection});
+        if let Some(provider_options) = payload.get("providerOptions") {
+            generation["providerOptions"] = provider_options.clone();
+        }
+        if let Some(model) = payload.get("textGenerationModel") {
+            generation["textGenerationModel"] = model.clone();
+        }
+        generation
+    };
+    if configured
+        .as_ref()
+        .and_then(|selection| selection.get("provider"))
+        .and_then(Value::as_str)
+        == Some("claudeAgent")
+    {
+        return with_call_options(configured.unwrap_or(Value::Null));
+    }
+    // Transitional fallback until the provider router and non-Claude textgen
+    // backends exist: commit generation degrades to the historical Claude path.
+    with_call_options(crate::orchestration_engine::default_model_selection_for_provider(
+        "claudeAgent",
+    ))
+}
+
+fn recent_pull_request_titles(cwd: &str) -> Vec<String> {
+    let args = [
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        "10",
+        "--json",
+        "title",
+    ];
+    let mut child = match Command::new("gh")
+        .args(args)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return Vec::new(),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Value>(&String::from_utf8_lossy(&output.stdout))
+        .ok()
+        .and_then(|rows| rows.as_array().cloned())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("title"))
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn repository_writing_preferences(cwd: &str) -> Value {
+    let settings = crate::server_settings::current();
+    let style = settings
+        .get("sourceControlWritingStyle")
+        .and_then(Value::as_str)
+        .unwrap_or("repository")
+        .to_string();
+    let custom = settings
+        .get("sourceControlCustomInstructions")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let recent_commit_subjects = if style == "repository" {
+        stdout(cwd, &["log", "-10", "--pretty=%s"], "git log")
+            .map(|output| {
+                output
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let recent_pr_titles = if style == "repository" {
+        recent_pull_request_titles(cwd)
+    } else {
+        Vec::new()
+    };
+    json!({
+        "style": style,
+        "customInstructions": custom,
+        "recentCommitSubjects": recent_commit_subjects,
+        "recentPrTitles": recent_pr_titles,
+    })
+}
+
+fn resolve_commit_suggestion(
+    cwd: &str,
+    branch: Option<&str>,
+    custom_message: Option<&str>,
+    payload: &Value,
+    include_branch: bool,
+    staged_summary: &str,
+    staged_patch: &str,
+) -> CommitSuggestion {
+    if let Some(custom) = custom_message.and_then(parse_custom_commit_message) {
+        let (subject, body) = custom;
+        return CommitSuggestion {
+            branch: include_branch.then(|| crate::textgen::sanitize_feature_branch_name(&subject)),
+            subject,
+            body,
+        };
+    }
+    let prompt = crate::textgen::build_commit_message_prompt(
+        branch,
+        staged_summary,
+        staged_patch,
+        include_branch,
+        Some(&repository_writing_preferences(cwd)),
+    );
+    let schema = if include_branch {
+        json!({
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+                "branch": {"type": "string"},
+            },
+            "required": ["subject", "body", "branch"],
+        })
+    } else {
+        json!({
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+            },
+            "required": ["subject", "body"],
+        })
+    };
+    let generation_payload = configured_commit_textgen_payload(payload);
+    match crate::textgen::claude_json_generate_with_payload(&prompt, &schema, &generation_payload) {
+        Ok(generated)
+            if generated.get("subject").is_some_and(Value::is_string)
+                && generated.get("body").is_some_and(Value::is_string)
+                && (!include_branch || generated.get("branch").is_some_and(Value::is_string)) =>
+        {
+            let subject = generated
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(crate::textgen::sanitize_commit_subject)
+                .unwrap_or_else(|| "Update project files".to_string());
+            CommitSuggestion {
+                branch: if include_branch {
+                    generated
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| Some(crate::textgen::sanitize_feature_branch_name(&subject)))
+                } else {
+                    None
+                },
+                subject,
+                body: generated
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            }
+        }
+        _ => fallback_commit_suggestion(staged_summary, include_branch),
+    }
+}
+
+fn conflict_component(existing: &std::collections::HashSet<String>, name: &str) -> Option<usize> {
+    let components: Vec<&str> = name.split('/').collect();
+    for index in 0..components.len() {
+        if existing.contains(&components[..=index].join("/").to_lowercase()) {
+            return Some(index);
+        }
+    }
+    if existing
+        .iter()
+        .any(|branch| branch.starts_with(&format!("{name}/")))
+    {
+        return Some(components.len() - 1);
+    }
+    None
+}
+
+fn resolve_unique_branch_name(existing_branch_names: &[String], resolved_base: &str) -> String {
+    let existing: std::collections::HashSet<String> = existing_branch_names
+        .iter()
+        .map(|branch| branch.to_lowercase())
+        .collect();
+    let Some(mut component) = conflict_component(&existing, resolved_base) else {
+        return resolved_base.to_string();
+    };
+    let components: Vec<&str> = resolved_base.split('/').collect();
+    let mut suffix = 2;
+    loop {
+        let mut candidate_components: Vec<String> =
+            components.iter().map(|component| component.to_string()).collect();
+        candidate_components[component] = format!("{}-{suffix}", components[component]);
+        let candidate = candidate_components.join("/");
+        match conflict_component(&existing, &candidate) {
+            None => return candidate,
+            Some(conflict) if conflict < component => {
+                component = conflict;
+                suffix = 2;
+            }
+            _ => suffix += 1,
+        }
+    }
+}
+
+fn resolve_auto_feature_branch_name(existing: &[String], preferred: Option<&str>) -> String {
+    let preferred = preferred.map(str::trim).filter(|value| !value.is_empty());
+    let base = crate::textgen::sanitize_feature_branch_name(preferred.unwrap_or("feature/update"));
+    resolve_unique_branch_name(existing, &base)
+}
+
+fn local_branch_names(cwd: &str) -> Vec<String> {
+    stdout(cwd, &["branch", "--format=%(refname:short)"], "git branch")
+        .map(|output| {
+            output
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------------------------
 // git.runStackedAction — linear commit/push/create_pr pipeline.
 // Progress-event streaming is not emitted natively (recovery/resume bookkeeping
@@ -1652,45 +2059,94 @@ pub(crate) fn run_stacked_action_streaming(
         ));
     }
 
-    // -- branch step -------------------------------------------------------------
-    if payload
+    let feature_branch = payload
         .get("featureBranch")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    let file_paths: Vec<String> = payload
+        .get("filePaths")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let commit_context = if wants_commit || feature_branch {
+        prepare_commit_context(cwd, &file_paths)?
+    } else {
+        None
+    };
+    let custom_commit_message = payload
+        .get("commitMessage")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            wants_pr.then(|| {
+                payload
+                    .get("prTitle")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                    .map(str::to_string)
+            })?
+        });
+    let mut pre_resolved_commit_suggestion: Option<CommitSuggestion> = None;
+
+    // -- branch step -------------------------------------------------------------
+    if feature_branch {
         let mut m = serde_json::Map::new();
         m.insert("phase".into(), json!("branch"));
-        m.insert("label".into(), json!("Creating feature branch"));
+        m.insert("label".into(), json!("Preparing feature branch..."));
         emit("phase_started", m);
     }
     let mut branch_status = "skipped_not_requested";
     let mut branch_name = Value::Null;
-    if payload
-        .get("featureBranch")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        let base = payload
-            .get("commitMessage")
-            .and_then(|v| v.as_str())
-            .or_else(|| payload.get("threadId").and_then(|v| v.as_str()))
-            .unwrap_or("work");
-        let slug: String = base
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
+    if feature_branch {
+        let initial_branch = crate::git_domain::current_branch(cwd);
+        let suggestion = commit_context.as_ref().map(|(staged_summary, staged_patch)| {
+            resolve_commit_suggestion(
+                cwd,
+                initial_branch.as_deref(),
+                custom_commit_message.as_deref(),
+                payload,
+                true,
+                staged_summary,
+                staged_patch,
+            )
+        });
+        if suggestion.is_none() && wants_commit {
+            return Err(err(
+                "Cannot create a feature branch because there are no changes to commit.",
+            ));
+        }
+        let preferred = if let Some(suggestion) = suggestion.clone() {
+            suggestion
+                .branch
+                .clone()
+                .unwrap_or_else(|| crate::textgen::sanitize_feature_branch_name(&suggestion.subject))
+        } else {
+            let latest_subject = stdout(cwd, &["log", "-1", "--pretty=%s"], "git log")
+                .ok()
+                .and_then(|output| {
+                    output
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string)
+                });
+            latest_subject.unwrap_or_else(|| {
+                initial_branch
+                    .as_deref()
+                    .map(|branch| format!("{branch}-update"))
+                    .unwrap_or_else(|| "feature/update".to_string())
             })
-            .collect::<String>()
-            .split('-')
-            .filter(|s| !s.is_empty())
-            .take(6)
-            .collect::<Vec<_>>()
-            .join("-");
-        let name = format!("synara/{slug}");
+        };
+        pre_resolved_commit_suggestion = suggestion;
+        let name = resolve_auto_feature_branch_name(&local_branch_names(cwd), Some(&preferred));
         run(cwd, &["checkout", "-b", &name]).and_then(|o| {
             if o.status.success() {
                 Ok(())
@@ -1703,12 +2159,6 @@ pub(crate) fn run_stacked_action_streaming(
     }
 
     // -- commit step -------------------------------------------------------------
-    if wants_commit {
-        let mut m = serde_json::Map::new();
-        m.insert("phase".into(), json!("commit"));
-        m.insert("label".into(), json!("Committing changes"));
-        emit("phase_started", m);
-    }
     let mut commit_status = if wants_commit {
         "skipped_no_changes"
     } else {
@@ -1717,36 +2167,48 @@ pub(crate) fn run_stacked_action_streaming(
     let mut commit_sha = Value::Null;
     let mut commit_subject = Value::Null;
     if wants_commit {
-        let file_paths: Vec<String> = payload
-            .get("filePaths")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if file_paths.is_empty() {
-            run(cwd, &["add", "-A"]).map_err(|e| err(format!("git add failed: {}", e.0)))?;
-        } else {
-            let mut args = vec!["add", "--"];
-            for f in &file_paths {
-                args.push(f.as_str());
-            }
-            run(cwd, &args).map_err(|e| err(format!("git add failed: {}", e.0)))?;
-        }
         let staged = !stdout(cwd, &["diff", "--cached", "--name-only"], "git diff")?
             .trim()
             .is_empty();
         if staged {
-            let msg = payload
-                .get("commitMessage")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    err("commitMessage is required (text generation needs a provider runtime)")
-                })?;
-            run(cwd, &["commit", "-m", &msg]).and_then(|o| {
+            if pre_resolved_commit_suggestion.is_none() && custom_commit_message.is_none() {
+                let mut m = serde_json::Map::new();
+                m.insert("phase".into(), json!("commit"));
+                m.insert("label".into(), json!("Generating commit message..."));
+                emit("phase_started", m);
+            }
+            let (staged_summary, staged_patch) = commit_context
+                .clone()
+                .unwrap_or_else(|| (String::new(), String::new()));
+            let current_branch = crate::git_domain::current_branch(cwd);
+            let suggestion = pre_resolved_commit_suggestion.clone().unwrap_or_else(|| {
+                resolve_commit_suggestion(
+                    cwd,
+                    current_branch.as_deref(),
+                    custom_commit_message.as_deref(),
+                    payload,
+                    false,
+                    &staged_summary,
+                    &staged_patch,
+                )
+            });
+            {
+                let mut m = serde_json::Map::new();
+                m.insert("phase".into(), json!("commit"));
+                m.insert("label".into(), json!("Committing..."));
+                emit("phase_started", m);
+            }
+            let mut args = vec![
+                "commit".to_string(),
+                "-m".to_string(),
+                suggestion.subject.clone(),
+            ];
+            if !suggestion.body.trim().is_empty() {
+                args.push("-m".to_string());
+                args.push(suggestion.body.trim().to_string());
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run(cwd, &arg_refs).and_then(|o| {
                 if o.status.success() {
                     Ok(())
                 } else {
@@ -1759,11 +2221,7 @@ pub(crate) fn run_stacked_action_streaming(
                     .trim()
                     .to_string()
             );
-            commit_subject = json!(
-                stdout(cwd, &["log", "-1", "--pretty=%s"], "log")?
-                    .trim()
-                    .to_string()
-            );
+            commit_subject = json!(suggestion.subject);
         }
     }
 
@@ -1771,7 +2229,7 @@ pub(crate) fn run_stacked_action_streaming(
     if wants_push {
         let mut m = serde_json::Map::new();
         m.insert("phase".into(), json!("push"));
-        m.insert("label".into(), json!("Pushing to origin"));
+        m.insert("label".into(), json!("Pushing..."));
         emit("phase_started", m);
     }
     let mut push_status = if wants_push {
@@ -1827,7 +2285,7 @@ pub(crate) fn run_stacked_action_streaming(
     if wants_pr {
         let mut m = serde_json::Map::new();
         m.insert("phase".into(), json!("pr"));
-        m.insert("label".into(), json!("Opening pull request"));
+        m.insert("label".into(), json!("Creating PR..."));
         emit("phase_started", m);
     }
     let mut pr_status = "skipped_not_requested";
@@ -2684,6 +3142,85 @@ fn uuid_short() -> String {
     crate::orchestration_engine::uuid_v4()
 }
 
+#[cfg(test)]
+mod commit_generation_tests {
+    use super::*;
+
+    #[test]
+    fn custom_commit_message_splits_subject_and_body() {
+        assert_eq!(
+            parse_custom_commit_message("Fix OAuth race\n\n- handle retries\n"),
+            Some(("Fix OAuth race".to_string(), "- handle retries".to_string()))
+        );
+        assert_eq!(
+            parse_custom_commit_message("\nbody only"),
+            Some(("body only".to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_custom_commit_message("subject only"),
+            Some(("subject only".to_string(), String::new()))
+        );
+    }
+
+    #[test]
+    fn fallback_commit_subject_matches_upstream_cases() {
+        assert_eq!(
+            derive_fallback_commit_subject("A\tsrc/new.rs"),
+            "Add new.rs"
+        );
+        assert_eq!(derive_fallback_commit_subject("D\told.rs"), "Remove old.rs");
+        assert_eq!(
+            derive_fallback_commit_subject("R100\told.rs\tnew.rs"),
+            "Rename new.rs"
+        );
+        assert_eq!(
+            derive_fallback_commit_subject("M\tsrc/lib.rs"),
+            "Update lib.rs"
+        );
+        assert_eq!(
+            derive_fallback_commit_subject("M\tsrc/a.rs\nA\tsrc/b.rs"),
+            "Update src files"
+        );
+        assert_eq!(
+            derive_fallback_commit_subject("M\tsrc/a.rs\nA\tweb/b.ts"),
+            "Update project files"
+        );
+    }
+
+    #[test]
+    fn auto_feature_branch_resolution_matches_shared_collision_contract() {
+        let existing = vec!["feature/foo".to_string()];
+        assert_eq!(
+            resolve_auto_feature_branch_name(&existing, Some("feature/foo")),
+            "feature/foo-2"
+        );
+        let existing = vec!["feature".to_string()];
+        assert_eq!(
+            resolve_auto_feature_branch_name(&existing, Some("feature/foo")),
+            "feature-2/foo"
+        );
+        let existing = vec!["feature/foo/bar".to_string()];
+        assert_eq!(
+            resolve_auto_feature_branch_name(&existing, Some("feature/foo")),
+            "feature/foo-2"
+        );
+        assert_eq!(
+            resolve_auto_feature_branch_name(&[], Some("Fix OAuth Callback!")),
+            "feature/fix-oauth-callback"
+        );
+    }
+
+    #[test]
+    fn fallback_suggestion_includes_sanitized_feature_branch() {
+        let suggestion = fallback_commit_suggestion("M\tsrc/lib.rs", true);
+        assert_eq!(suggestion.subject, "Update lib.rs");
+        assert_eq!(suggestion.body, "");
+        assert_eq!(
+            suggestion.branch.as_deref(),
+            Some("feature/update-lib-rs")
+        );
+    }
+}
 #[cfg(test)]
 mod worktree_link_tests {
     use super::*;
