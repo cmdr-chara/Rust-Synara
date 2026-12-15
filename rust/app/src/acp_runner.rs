@@ -2649,6 +2649,9 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         ))
     })?;
     let prewarm_instance_id = model_value.get("instanceId").and_then(Value::as_str);
+    if provider == "acp" {
+        apply_generic_acp_instance_launch(&mut launch, prewarm_instance_id)?;
+    }
     apply_provider_instance_binary_path(&mut launch, provider, prewarm_instance_id);
     let launch_key = acp_launch_key(
         provider,

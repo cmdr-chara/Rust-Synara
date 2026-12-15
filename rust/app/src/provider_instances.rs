@@ -631,6 +631,21 @@ pub(crate) fn instance_launch_options_fingerprint(instance: &ResolvedInstance) -
         "claudeAgent" => {
             copy_config_string(&mut fields, &instance.config, "homePath");
         }
+        "acp" => {
+            copy_config_string(&mut fields, &instance.config, "command");
+            let args = instance
+                .config
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| {
+                    args.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec!["acp".to_string()]);
+            fields.insert("args".to_string(), json!(args));
+        }
         _ => {}
     }
     stable_digest(&Value::Object(fields).to_string())
@@ -967,6 +982,30 @@ mod tests {
         assert_eq!(
             instance_launch_options_fingerprint(&opencode_a),
             instance_launch_options_fingerprint(&display_changed)
+        );
+
+        let mut acp_a = fingerprint_fixture(Vec::new(), false);
+        acp_a.driver = "acp".to_string();
+        acp_a.config = json!({"command": "agent-cli", "args": ["acp", "--one"]});
+        let mut acp_args_changed = acp_a.clone();
+        acp_args_changed.config = json!({"command": "agent-cli", "args": ["acp", "--two"]});
+        assert_ne!(
+            instance_launch_options_fingerprint(&acp_a),
+            instance_launch_options_fingerprint(&acp_args_changed)
+        );
+        let mut acp_default_args = acp_a.clone();
+        acp_default_args.config = json!({"command": "agent-cli"});
+        let mut acp_explicit_default_args = acp_a.clone();
+        acp_explicit_default_args.config = json!({"command": "agent-cli", "args": ["acp"]});
+        assert_eq!(
+            instance_launch_options_fingerprint(&acp_default_args),
+            instance_launch_options_fingerprint(&acp_explicit_default_args)
+        );
+        let mut acp_empty_args = acp_a.clone();
+        acp_empty_args.config = json!({"command": "agent-cli", "args": []});
+        assert_ne!(
+            instance_launch_options_fingerprint(&acp_default_args),
+            instance_launch_options_fingerprint(&acp_empty_args)
         );
     }
 }
