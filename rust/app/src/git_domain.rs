@@ -252,6 +252,253 @@ fn count_text_file_lines(contents: &[u8]) -> u64 {
     }
 }
 
+const STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY: usize = 2_048;
+const STATUS_UPSTREAM_REFRESH_SUCCESS_MS: u64 = 15_000;
+const STATUS_UPSTREAM_REFRESH_SKIPPED_MS: u64 = 1_000;
+const STATUS_UPSTREAM_REFRESH_FAILURE_BASE_MS: u64 = 30_000;
+const STATUS_UPSTREAM_REFRESH_FAILURE_MAX_MS: u64 = 300_000;
+const STATUS_UPSTREAM_REFRESH_TIMEOUT_MS: u64 = 15_000;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StatusUpstreamRefreshKey {
+    cwd: String,
+    upstream_ref: String,
+    remote_name: String,
+    upstream_branch: String,
+}
+
+#[derive(Default)]
+struct StatusUpstreamRefreshState {
+    entries: std::collections::HashMap<StatusUpstreamRefreshKey, std::time::Instant>,
+    entry_order: std::collections::VecDeque<StatusUpstreamRefreshKey>,
+    failures: std::collections::HashMap<StatusUpstreamRefreshKey, u32>,
+    failure_order: std::collections::VecDeque<StatusUpstreamRefreshKey>,
+    in_progress: std::collections::HashSet<StatusUpstreamRefreshKey>,
+}
+
+static STATUS_UPSTREAM_REFRESH_STATE: std::sync::LazyLock<std::sync::Mutex<StatusUpstreamRefreshState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(StatusUpstreamRefreshState::default()));
+
+fn remove_refresh_key(
+    queue: &mut std::collections::VecDeque<StatusUpstreamRefreshKey>,
+    key: &StatusUpstreamRefreshKey,
+) {
+    if let Some(position) = queue.iter().position(|candidate| candidate == key) {
+        queue.remove(position);
+    }
+}
+
+fn insert_refresh_entry(
+    state: &mut StatusUpstreamRefreshState,
+    key: StatusUpstreamRefreshKey,
+    ttl: std::time::Duration,
+) {
+    remove_refresh_key(&mut state.entry_order, &key);
+    state.entry_order.push_back(key.clone());
+    state.entries.insert(key, std::time::Instant::now() + ttl);
+    while state.entries.len() > STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY {
+        let Some(oldest) = state.entry_order.pop_front() else {
+            break;
+        };
+        state.entries.remove(&oldest);
+    }
+}
+
+fn record_refresh_failure(state: &mut StatusUpstreamRefreshState, key: &StatusUpstreamRefreshKey) -> u32 {
+    let failures = state.failures.get(key).copied().unwrap_or(0);
+    remove_refresh_key(&mut state.failure_order, key);
+    state.failure_order.push_back(key.clone());
+    state.failures.insert(key.clone(), (failures + 1).min(5));
+    while state.failures.len() > STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY {
+        let Some(oldest) = state.failure_order.pop_front() else {
+            break;
+        };
+        state.failures.remove(&oldest);
+    }
+    failures
+}
+
+fn clear_refresh_failure(state: &mut StatusUpstreamRefreshState, key: &StatusUpstreamRefreshKey) {
+    state.failures.remove(key);
+    remove_refresh_key(&mut state.failure_order, key);
+}
+
+fn resolve_current_upstream_for_status(cwd: &str) -> Option<(String, String, String)> {
+    let output = run(
+        cwd,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let upstream_ref = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if upstream_ref.is_empty() || upstream_ref == "@{upstream}" {
+        return None;
+    }
+    let (remote_name, upstream_branch) = upstream_ref.split_once('/')?;
+    if remote_name.is_empty() || upstream_branch.is_empty() {
+        return None;
+    }
+    let remote_name = remote_name.to_string();
+    let upstream_branch = upstream_branch.to_string();
+    Some((upstream_ref, remote_name, upstream_branch))
+}
+
+fn run_git_with_timeout(
+    cwd: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, ()> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(|_| ())?;
+    let mut stdout_pipe = child.stdout.take().ok_or(())?;
+    let mut stderr_pipe = child.stderr.take().ok_or(())?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut output);
+        output
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut output);
+        output
+    });
+    let started = std::time::Instant::now();
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => break false,
+        }
+    };
+    let status = match child.try_wait() {
+        Ok(Some(status)) => status,
+        _ => child.wait().map_err(|_| ())?,
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if timed_out {
+        return Err(());
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn fetch_upstream_ref_for_status(key: &StatusUpstreamRefreshKey) -> bool {
+    let refspec = format!(
+        "+refs/heads/{}:refs/remotes/{}",
+        key.upstream_branch, key.upstream_ref
+    );
+    let args = vec![
+        "fetch".to_string(),
+        "--quiet".to_string(),
+        "--no-tags".to_string(),
+        "--no-write-fetch-head".to_string(),
+        key.remote_name.clone(),
+        refspec,
+    ];
+    run_git_with_timeout(
+        &key.cwd,
+        &args,
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        std::time::Duration::from_millis(STATUS_UPSTREAM_REFRESH_TIMEOUT_MS),
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
+}
+
+fn schedule_status_upstream_refresh(cwd: &str) {
+    let Some((upstream_ref, remote_name, upstream_branch)) = resolve_current_upstream_for_status(cwd) else {
+        return;
+    };
+    let key = StatusUpstreamRefreshKey {
+        cwd: cwd.to_string(),
+        upstream_ref,
+        remote_name,
+        upstream_branch,
+    };
+    let mut state = match STATUS_UPSTREAM_REFRESH_STATE.lock() {
+        Ok(state) => state,
+        Err(_) => return,
+    };
+    if state.in_progress.contains(&key) {
+        return;
+    }
+    if state
+        .entries
+        .get(&key)
+        .is_some_and(|expires| *expires > std::time::Instant::now())
+    {
+        return;
+    }
+    state.in_progress.insert(key.clone());
+    drop(state);
+    let thread_key = key.clone();
+    if std::thread::Builder::new().spawn(move || {
+        let refreshed = fetch_upstream_ref_for_status(&thread_key);
+        if let Ok(mut state) = STATUS_UPSTREAM_REFRESH_STATE.lock() {
+            state.in_progress.remove(&thread_key);
+            if refreshed {
+                clear_refresh_failure(&mut state, &thread_key);
+                insert_refresh_entry(
+                    &mut state,
+                    thread_key,
+                    std::time::Duration::from_millis(STATUS_UPSTREAM_REFRESH_SUCCESS_MS),
+                );
+            } else {
+                let failures = record_refresh_failure(&mut state, &thread_key);
+                let exponent = failures.min(5);
+                let ttl_ms = STATUS_UPSTREAM_REFRESH_FAILURE_BASE_MS
+                    .saturating_mul(1u64 << exponent)
+                    .min(STATUS_UPSTREAM_REFRESH_FAILURE_MAX_MS);
+                insert_refresh_entry(
+                    &mut state,
+                    thread_key,
+                    std::time::Duration::from_millis(ttl_ms),
+                );
+            }
+        }
+    })
+    .is_err()
+    {
+        if let Ok(mut state) = STATUS_UPSTREAM_REFRESH_STATE.lock() {
+            state.in_progress.remove(&key);
+            insert_refresh_entry(
+                &mut state,
+                key,
+                std::time::Duration::from_millis(STATUS_UPSTREAM_REFRESH_SKIPPED_MS),
+            );
+        }
+    }
+}
+
 fn empty_git_status() -> Value {
     json!({
         "branch": Value::Null,
@@ -343,6 +590,7 @@ fn git_status(cwd: &str) -> Result<Value, WsErr> {
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
         return Ok(empty_git_status());
     }
+    schedule_status_upstream_refresh(cwd);
     let status = run(
         cwd,
         &["status", "--porcelain=2", "--branch", "-z"],
