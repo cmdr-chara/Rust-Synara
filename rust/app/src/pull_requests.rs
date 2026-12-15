@@ -1148,61 +1148,114 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
 // action
 // ---------------------------------------------------------------------------------------------
 
+fn decode_async_merge_result(output: &GhOutput) -> Result<Value, WsErr> {
+    if output.timed_out {
+        return Err(err("GitHub's asynchronous merge request timed out."));
+    }
+    let stdout = output.stdout.trim();
+    if stdout.is_empty() {
+        let stderr = output.stderr.trim();
+        return Err(err(if stderr.is_empty() {
+            format!(
+                "GitHub returned an empty asynchronous merge response (command exit {}).",
+                output.code
+            )
+        } else {
+            stderr.to_string()
+        }));
+    }
+    let value: Value = serde_json::from_str(stdout)
+        .map_err(|_| err("GitHub returned an invalid asynchronous merge response."))?;
+    let status_valid = matches!(
+        value.get("status").and_then(Value::as_str),
+        Some("pending" | "merged" | "enqueued" | "failed")
+    );
+    if !status_valid || !value.get("details").is_some_and(Value::is_object) {
+        return Err(err("GitHub returned an invalid asynchronous merge response."));
+    }
+    Ok(value)
+}
+
 fn merge_async(repo: &str, number: i64, method: &str, cwd: &str) -> Result<String, WsErr> {
     let endpoint = format!("repos/{repo}/pulls/{number}/merge-async");
     let args = [
         "api".into(),
-        "-X".into(),
+        "--hostname".into(),
+        "github.com".into(),
+        "--method".into(),
         "PUT".into(),
         endpoint.clone(),
-        "-f".into(),
-        format!("merge_method={method}"),
-        "-f".into(),
-        "merge_action=default".into(),
+        "--input".into(),
+        "-".into(),
     ];
-    let out = crate::github_inbox::gh_run_allow_nonzero(&args, cwd).map_err(gh_spawn)?;
-    if out.code != 0 {
-        let low = out.stderr.to_lowercase();
-        if out.code == 4 || low.contains("404") || low.contains("not found") {
-            // Endpoint unavailable (older GHES): synchronous merge.
-            let sync = gh(
-                &[
-                    "pr".into(),
-                    "merge".into(),
-                    number.to_string(),
-                    "--repo".into(),
-                    selector(repo),
-                    format!("--{method}"),
-                ],
-                cwd,
-            )?;
-            let _ = sync;
-            return Ok("merged".into());
-        }
-        return Err(gh_failed(&out, "Pull request action failed"));
-    }
-    let v: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
-    let uuid = opt_str(get(&v, "uuid")).unwrap_or("").to_string();
-    if uuid.is_empty() {
+    let stdin = json!({"merge_method": method, "merge_action": "default"}).to_string();
+    let out = crate::github_inbox::gh_stdin_with_options(
+        &args,
+        &stdin,
+        cwd,
+        crate::github_inbox::GhRunOptions {
+            allow_nonzero_exit: true,
+            ..crate::github_inbox::GhRunOptions::default()
+        },
+    )
+    .map_err(gh_spawn)?;
+    let combined = format!("{}\n{}", out.stdout, out.stderr).to_lowercase();
+    let words: Vec<&str> = combined.split_whitespace().collect();
+    let http_404 = words
+        .windows(2)
+        .any(|pair| pair[0] == "http" && pair[1] == "404");
+    if out.code != 0 && (http_404 || combined.contains("not found")) {
+        // Async merge is a stacked-PR preview API; repositories without it keep
+        // the synchronous merge path.
+        let sync = gh(
+            &[
+                "pr".into(),
+                "merge".into(),
+                number.to_string(),
+                "--repo".into(),
+                selector(repo),
+                format!("--{method}"),
+            ],
+            cwd,
+        )?;
+        let _ = sync;
         return Ok("merged".into());
     }
-    let poll_ep = format!("{endpoint}/{uuid}");
-    for _ in 0..300 {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let status = gh_json_v(
-            &["api".into(), poll_ep.clone()],
-            cwd,
-            "Pull request action failed",
-        )?;
-        match str_at(&status, "status") {
+    let mut result = decode_async_merge_result(&out)?;
+    for poll_count in 0..=300 {
+        match str_at(&result, "status") {
             "merged" => return Ok("merged".into()),
             "enqueued" => return Ok("enqueued".into()),
             "failed" => {
-                return Err(err(opt_str(get(&status, "message"))
-                    .unwrap_or("GitHub could not merge the pull request.")
-                    .to_string()));
+                let message = opt_str(get(get(&result, "details"), "message"))
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or("GitHub could not merge the pull request.");
+                return Err(err(message));
             }
-            _ => continue,
+            _ => {
+                let uuid = opt_str(get(get(&result, "details"), "uuid"))
+                    .map(str::trim)
+                    .filter(|uuid| !uuid.is_empty())
+                    .ok_or_else(|| {
+                        err("GitHub returned a pending merge request without an identifier.")
+                    })?;
+                if poll_count == 300 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let poll_ep = format!("{endpoint}/{uuid}");
+                let poll = gh(
+                    &[
+                        "api".into(),
+                        "--hostname".into(),
+                        "github.com".into(),
+                        poll_ep,
+                    ],
+                    cwd,
+                )?;
+                result = decode_async_merge_result(&poll)?;
+            }
         }
     }
     Err(err(

@@ -66,6 +66,7 @@ pub(crate) struct GhOutput {
     pub stderr: String,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    pub timed_out: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,12 +223,16 @@ pub(crate) fn gh_run_with_options(
 }
 
 pub(crate) fn gh_stdin(args: &[String], stdin: &str, cwd: &str) -> Result<GhOutput, String> {
-    gh_run_inner(
-        args,
-        cwd,
-        Some(stdin.to_string()),
-        GhRunOptions::default(),
-    )
+    gh_stdin_with_options(args, stdin, cwd, GhRunOptions::default())
+}
+
+pub(crate) fn gh_stdin_with_options(
+    args: &[String],
+    stdin: &str,
+    cwd: &str,
+    options: GhRunOptions,
+) -> Result<GhOutput, String> {
+    gh_run_inner(args, cwd, Some(stdin.to_string()), options)
 }
 
 fn gh_run_inner(
@@ -264,16 +269,15 @@ fn gh_run_inner(
         stderr: out.stderr,
         stdout_truncated: out.stdout_truncated,
         stderr_truncated: out.stderr_truncated,
+        timed_out: out.timed_out,
     };
-    if out.timed_out {
+    if out.timed_out && !options.allow_nonzero_exit {
         note_github_command_failure(&output.stderr);
         return Err(normalize_gh_timeout_output_error(args, &output.stderr));
     }
-    if output.code != 0 {
+    if output.code != 0 && !options.allow_nonzero_exit {
         note_github_command_failure(&output.stderr);
-        if !options.allow_nonzero_exit {
-            return Err(normalize_gh_exit_error(args, &output));
-        }
+        return Err(normalize_gh_exit_error(args, &output));
     }
     Ok(output)
 }
@@ -1473,6 +1477,7 @@ mod tests {
             stderr: stderr.to_string(),
             stdout_truncated: false,
             stderr_truncated: false,
+            timed_out: false,
         };
         assert_eq!(
             normalize_gh_exit_error(&args, &output("gh: not logged in")),
