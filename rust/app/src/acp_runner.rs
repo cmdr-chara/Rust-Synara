@@ -644,10 +644,11 @@ struct ParkedSession {
     rpc: Rpc,
     session_id: String,
     /// provider|runtimeMode|cwd — spawn-fixed inputs invalidate the parked
-    /// process. Devin's model is deliberately excluded because current ACP
-    /// versions switch it live through the `model` config option.
+    /// process. Devin/generic ACP model and effort stay outside that identity
+    /// because session config options can switch them live.
     launch_key: String,
     active_model: Option<String>,
+    active_effort: Option<String>,
     history: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1723,9 +1724,9 @@ fn acp_launch_key(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(provider);
-    // Devin models are runtime config, not spawn-fixed identity: current ACP
-    // exposes live switching through the `model` config option.
-    let launch_model_key = if provider == "devin" {
+    // Devin and generic ACP models are runtime config, not spawn-fixed
+    // identity: both switch live through session config options.
+    let launch_model_key = if provider == "devin" || provider == "acp" {
         ""
     } else {
         model.unwrap_or("")
@@ -2868,6 +2869,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
                 session_id,
                 launch_key,
                 active_model: selected_model.clone(),
+                active_effort: reasoning_effort.clone(),
                 history: Arc::new(Mutex::new(Vec::new())),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
@@ -4883,6 +4885,34 @@ fn generic_acp_config_string(instance_id: Option<&str>, key: &str, default: &str
         .unwrap_or_else(|| default.to_string())
 }
 
+fn set_generic_acp_model_config(
+    rpc: &mut Rpc,
+    session_id: &str,
+    instance_id: Option<&str>,
+    model: &str,
+) -> Result<(), WsErr> {
+    let config_id = generic_acp_config_string(instance_id, "modelConfigId", "model");
+    rpc.call(
+        "session/set_config_option",
+        json!({"sessionId": session_id, "configId": config_id, "value": model}),
+    )?;
+    Ok(())
+}
+
+fn set_generic_acp_effort_config(
+    rpc: &mut Rpc,
+    session_id: &str,
+    instance_id: Option<&str>,
+    effort: &str,
+) -> Result<(), WsErr> {
+    let config_id = generic_acp_config_string(instance_id, "effortConfigId", "thinking");
+    rpc.call(
+        "session/set_config_option",
+        json!({"sessionId": session_id, "configId": config_id, "value": effort}),
+    )?;
+    Ok(())
+}
+
 fn apply_generic_acp_session_configuration(
     rpc: &mut Rpc,
     session_id: &str,
@@ -4891,21 +4921,13 @@ fn apply_generic_acp_session_configuration(
     reasoning_effort: Option<&str>,
 ) -> Result<(), WsErr> {
     if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
-        let config_id = generic_acp_config_string(instance_id, "modelConfigId", "model");
-        rpc.call(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": config_id, "value": model}),
-        )?;
+        set_generic_acp_model_config(rpc, session_id, instance_id, model)?;
     }
     if let Some(effort) = reasoning_effort
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let config_id = generic_acp_config_string(instance_id, "effortConfigId", "thinking");
-        rpc.call(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": config_id, "value": effort}),
-        )?;
+        set_generic_acp_effort_config(rpc, session_id, instance_id, effort)?;
     }
     Ok(())
 }
@@ -5104,9 +5126,11 @@ fn run_turn(
         .unwrap_or_else(|_| "default".to_string());
 
     let mut active_model_out = selected_model.clone();
+    let mut active_effort_out = reasoning_effort.clone();
     let (mut child, mut rpc, stdin, reused_session_id) = match parked {
         Some(mut p) => {
             active_model_out = p.active_model.clone();
+            active_effort_out = p.active_effort.clone();
             let stdin = p.rpc.stdin.clone();
             let history = p.history.clone();
             p.rpc.approval_ctx = Some(ApprovalCtx {
@@ -5223,6 +5247,29 @@ fn run_turn(
                     &model_value,
                     selected_model.as_deref(),
                 )?;
+            }
+            if provider == "acp" {
+                let instance_id = model_value.get("instanceId").and_then(Value::as_str);
+                if let Some(desired) = selected_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    if active_model_out.as_deref() != Some(desired) {
+                        set_generic_acp_model_config(&mut rpc, &sid, instance_id, desired)?;
+                        active_model_out = Some(desired.to_string());
+                    }
+                }
+                if let Some(desired) = reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    if active_effort_out.as_deref() != Some(desired) {
+                        set_generic_acp_effort_config(&mut rpc, &sid, instance_id, desired)?;
+                        active_effort_out = Some(desired.to_string());
+                    }
+                }
             }
             sid
         } else {
@@ -5859,6 +5906,7 @@ fn run_turn(
                     session_id: session_id_out.clone(),
                     launch_key,
                     active_model: active_model_out.clone(),
+                    active_effort: active_effort_out.clone(),
                     history,
                 },
             );
@@ -6064,6 +6112,9 @@ mod tests {
             "/tmp/work",
         );
         assert_eq!(first, second);
+        let generic_first = acp_launch_key("acp", Some("acp"), Some("model-a"), "full-access", "/tmp/work");
+        let generic_second = acp_launch_key("acp", Some("acp"), Some("model-b"), "full-access", "/tmp/work");
+        assert_eq!(generic_first, generic_second);
         let omp_first = acp_launch_key("omp", Some("omp"), Some("model-a"), "full-access", "/tmp/work");
         let omp_second = acp_launch_key("omp", Some("omp"), Some("model-b"), "full-access", "/tmp/work");
         assert_ne!(omp_first, omp_second);
