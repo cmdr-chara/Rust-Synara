@@ -2756,6 +2756,37 @@ fn generate_pr_content(
     Ok((title, body))
 }
 
+const PULL_REQUEST_ATTRIBUTION_FOOTER: &str =
+    "Created with [Synara](https://www.trysynara.com/)";
+
+fn append_pull_request_attribution(body: &str) -> String {
+    static FOOTER_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^created with (?:synara|\[synara\]\(https?://(?:www\.)?trysynara\.com/?\))$",
+        )
+        .unwrap()
+    });
+    if body
+        .lines()
+        .any(|line| FOOTER_PATTERN.is_match(line.trim()))
+    {
+        return body.to_string();
+    }
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() {
+        PULL_REQUEST_ATTRIBUTION_FOOTER.to_string()
+    } else {
+        format!("{trimmed}\n\n{PULL_REQUEST_ATTRIBUTION_FOOTER}")
+    }
+}
+
+fn git_attribution_enabled() -> bool {
+    crate::server_settings::current()
+        .get("gitAttributionEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GitActionStatus {
     branch: Option<String>,
@@ -3493,7 +3524,12 @@ pub(crate) fn run_stacked_action_streaming(
                 std::process::id(),
                 uuid_short()
             ));
-            std::fs::write(&body_file, body).map_err(|error| {
+            let final_body = if git_attribution_enabled() {
+                append_pull_request_attribution(&body)
+            } else {
+                body
+            };
+            std::fs::write(&body_file, final_body).map_err(|error| {
                 err(format!(
                     "Failed to write pull request body temp file: {error}"
                 ))
@@ -4366,6 +4402,26 @@ mod pr_content_generation_tests {
             .output()
             .unwrap();
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn pull_request_attribution_append_matches_upstream_contract() {
+        assert_eq!(
+            append_pull_request_attribution("Body text  "),
+            format!("Body text\n\n{PULL_REQUEST_ATTRIBUTION_FOOTER}")
+        );
+        assert_eq!(
+            append_pull_request_attribution("  \n"),
+            PULL_REQUEST_ATTRIBUTION_FOOTER
+        );
+        for existing in [
+            "Created with Synara",
+            "created with [Synara](https://trysynara.com)",
+            "Created with [Synara](http://www.trysynara.com/)",
+        ] {
+            let body = format!("Before\n{existing}\nAfter");
+            assert_eq!(append_pull_request_attribution(&body), body);
+        }
     }
 
     #[test]
