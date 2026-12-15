@@ -1660,25 +1660,54 @@ pub(crate) fn spawn_settlement_loop() {
 }
 
 
-fn scope_path_matches(path: &str, pattern: &str) -> bool {
-    let pattern = pattern.trim().trim_start_matches("./").trim_end_matches('/');
-    if pattern.is_empty() { return false; }
-    if !pattern.contains('*') {
-        return path == pattern || path.starts_with(&format!("{pattern}/"));
-    }
-    let mut re = String::from("^");
-    for ch in pattern.chars() {
-        match ch {
-            '*' => re.push_str(".*"),
-            '?' => re.push('.'),
-            '.' | '+' | '(' | ')' | '|' | '^' | '$' | '[' | ']' | '{' | '}' | '\\' => {
-                re.push('\\'); re.push(ch);
+fn compile_scope_glob(glob: &str) -> Option<regex::Regex> {
+    let normalized = regex::Regex::new(r"/+$")
+        .ok()?
+        .replace(glob, "/**")
+        .to_string();
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut pattern = String::from("^");
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '*' => {
+                if chars.get(index + 1) == Some(&'*') {
+                    let slash_after = chars.get(index + 2) == Some(&'/');
+                    if slash_after {
+                        pattern.push_str("(?:.*/)?");
+                        index += 2;
+                    } else {
+                        pattern.push_str(".*");
+                        index += 1;
+                    }
+                } else {
+                    pattern.push_str("[^/]*");
+                }
             }
-            _ => re.push(ch),
+            '?' => pattern.push_str("[^/]"),
+            '.' | '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\' => {
+                pattern.push('\\');
+                pattern.push(chars[index]);
+            }
+            ch => pattern.push(ch),
         }
+        index += 1;
     }
-    re.push('$');
-    regex::Regex::new(&re).ok().is_some_and(|rx| rx.is_match(path))
+    pattern.push('$');
+    regex::Regex::new(&pattern).ok()
+}
+
+fn scope_path_matches(path: &str, pattern: &str) -> bool {
+    let normalized_path = path.replace('\\', "/");
+    let normalized_path = normalized_path.strip_prefix("./").unwrap_or(&normalized_path);
+    let trimmed = pattern.trim();
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if trimmed.is_empty() { return false; }
+    if !trimmed.contains('*') && !trimmed.contains('?') {
+        let folder = trimmed.trim_end_matches('/');
+        return normalized_path == folder || normalized_path.starts_with(&format!("{folder}/"));
+    }
+    compile_scope_glob(trimmed).is_some_and(|rx| rx.is_match(normalized_path))
 }
 
 fn clip160(text: &str) -> String {
@@ -1697,17 +1726,20 @@ fn clip_chars(text: &str, max: usize) -> String {
 fn find_merge_red_flags(patch: &str, scope_paths: &[String]) -> Value {
     let test_file = regex::Regex::new(r"(?i)(^|/)(__tests__|tests?|spec)/|\.(test|spec)\.[cm]?[jt]sx?$|_test\.(go|py|rs)$|Tests?\.swift$|(^|/)test_[^/]+\.py$").unwrap();
     let workflow_file = regex::Regex::new(r"(?i)^\.github/workflows/[^/]+\.ya?ml$").unwrap();
-    let skip_marker = regex::Regex::new("(?i)\\b(?:it|test|describe)\\.(?:skip|todo)\\s*\\(|\\bx(?:it|describe|test)\\s*\\(|@(?:Disabled|Ignore)\\b|#\\[ignore\\]|pytest\\.mark\\.skip|\\bt\\.Skip\\(|\\bXCTSkip\\b|\\.skip\\(\\s*[\\\"'`]").unwrap();
-    let assertion = regex::Regex::new(r"(?i)\b(?:expect|assert(?:[A-Z][A-Za-z]*)?|XCTAssert[A-Za-z]*|should)\s*[.(]").unwrap();
-    let failure_ignored = regex::Regex::new(r"(?i)\|\|\s*true\b|continue-on-error:\s*true").unwrap();
+    let skip_marker = regex::Regex::new(r#"\b(?:it|test|describe)\.(?:skip|todo)\s*\(|\bx(?:it|describe|test)\s*\(|@(?:Disabled|Ignore)\b|#\[ignore\]|pytest\.mark\.skip|\bt\.Skip\(|\bXCTSkip\b|\.skip\(\s*["'`]"#).unwrap();
+    let assertion = regex::Regex::new(r"\b(?:expect|assert(?:[A-Z][A-Za-z]*)?|XCTAssert[A-Za-z]*|should)\s*[.(]").unwrap();
+    let failure_ignored = regex::Regex::new(r"\|\|\s*true\b|continue-on-error:\s*true").unwrap();
     let test_step = regex::Regex::new(r"(?i)^\s*(?:-\s*)?run:\s*.*\b(test|vitest|jest|pytest|cargo test|go test|xcodebuild test|swift test|bun run test)\b").unwrap();
     struct FileDiff { path:String, deleted:bool, added:Vec<String>, removed:Vec<String> }
+    let diff_header = regex::Regex::new(r"^diff --git a/(.*?) b/(.*)$").unwrap();
     let mut files: Vec<FileDiff> = Vec::new();
     for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            let path = parts.get(1).or_else(|| parts.first()).copied().unwrap_or("")
-                .trim_start_matches("b/").trim_start_matches("a/").to_string();
+        if line.starts_with("diff --git ") {
+            let path = diff_header
+                .captures(line)
+                .and_then(|captures| captures.get(2))
+                .map(|capture| capture.as_str().to_string())
+                .unwrap_or_default();
             files.push(FileDiff{path,deleted:false,added:vec![],removed:vec![]});
             continue;
         }
