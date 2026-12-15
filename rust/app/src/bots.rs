@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::acp_runner::err;
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
+use crate::process_command::{CliCommandResult, run_command_with_timeout};
 use crate::todo::{WsErr, iso_now_ms};
 
 const MAX_BRIEF: usize = 8_000;
@@ -1920,12 +1921,23 @@ fn merge_rpc(payload: &Value) -> Result<Value, WsErr> {
     }))
 }
 
-fn git_in_dir(cwd: &str, args: &[&str]) -> Result<std::process::Output, WsErr> {
-    std::process::Command::new("git")
-        .arg("-C").arg(cwd)
+fn git_apply_local(cwd: &str, args: &[&str], allow_non_zero_exit: bool) -> Result<CliCommandResult, WsErr> {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(cwd)
         .args(args)
-        .output()
-        .map_err(|e| err(format!("Could not run git: {e}")))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = run_command_with_timeout(command, std::time::Duration::from_secs(30))
+        .ok()
+        .flatten()
+        .ok_or_else(|| err("Git could not apply the task."))?;
+    if output.code != 0 && !allow_non_zero_exit {
+        return Err(err("Git could not apply the task."));
+    }
+    Ok(output)
 }
 
 fn apply_local_rpc(payload: &Value) -> Result<Value, WsErr> {
@@ -1935,49 +1947,80 @@ fn apply_local_rpc(payload: &Value) -> Result<Value, WsErr> {
         "SELECT project_id,COALESCE(associated_worktree_branch,branch),last_known_pr_json FROM projection_threads WHERE thread_id=?1 AND deleted_at IS NULL",
         [thread_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
     ).map_err(|_| err("Task was not found."))?;
-    let branch = branch.filter(|b| !b.is_empty())
-        .ok_or_else(|| err("This task has no worktree branch to apply."))?;
-    let pr = pr_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
-    let url = pr.pointer("/pullRequest/url").and_then(Value::as_str)
-        .or_else(|| pr.pointer("/url").and_then(Value::as_str)).unwrap_or("");
-    if !url.is_empty() {
-        return Err(err("This task already has a pull request — merge it there instead."));
-    }
+    let Some(branch) = branch.filter(|branch| !branch.is_empty()) else {
+        return Ok(json!({
+            "outcome":"refused",
+            "message":"This task has no branch to apply.",
+        }));
+    };
     let running: i64 = conn.query_row(
         "SELECT COUNT(*) FROM projection_turns WHERE thread_id=?1 AND state IN ('pending','running')",
         [thread_id], |r| r.get(0),
     ).unwrap_or(0);
     if running > 0 {
-        return Err(err("Wait for the current turn to finish before applying."));
+        return Ok(json!({
+            "outcome":"refused",
+            "message":"The task is still running; wait for it to finish.",
+        }));
+    }
+    let pr = pr_raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or(Value::Null);
+    if !pr.is_null() {
+        return Ok(json!({
+            "outcome":"refused",
+            "message":"This task has a pull request; merge it through the proof instead.",
+        }));
     }
     let root: String = conn.query_row(
         "SELECT workspace_root FROM projection_projects WHERE project_id=?1",
         [project_id.clone()], |r| r.get(0),
     ).map_err(|_| err("Project was not found."))?;
-    let status = git_in_dir(&root, &["status","--porcelain"])?;
-    if !status.status.success() {
-        return Err(err("The project folder is not a git repository."));
+    let dirty = git_apply_local(&root, &["status","--porcelain"], false)?;
+    if !dirty.stdout.trim().is_empty() {
+        return Ok(json!({
+            "outcome":"refused",
+            "message":"The project checkout has uncommitted changes. Commit or stash them before applying.",
+        }));
     }
-    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
-        return Err(err("The project has uncommitted changes — commit or stash them before applying."));
+    let ancestry = git_apply_local(&root, &["merge-base","--is-ancestor",&branch,"HEAD"], true)?;
+    if ancestry.code == 0 {
+        return Ok(json!({
+            "outcome":"uptodate",
+            "message":"The branch is already applied.",
+        }));
     }
-    let ancestor = git_in_dir(&root, &["merge-base","--is-ancestor",&branch,"HEAD"])?;
-    if ancestor.status.success() {
-        return Ok(json!({"outcome":"uptodate"}));
+    let verify = git_apply_local(&root, &["rev-parse","--verify",&branch], true)?;
+    if verify.code != 0 {
+        return Ok(json!({
+            "outcome":"refused",
+            "message":format!("Branch {branch} no longer exists."),
+        }));
     }
-    let merge = git_in_dir(&root, &["merge","--no-edit",&branch])?;
-    if merge.status.success() {
+    let merged = git_apply_local(&root, &["merge","--no-edit",&branch], true)?;
+    if merged.code == 0 {
         return Ok(json!({"outcome":"merged"}));
     }
-    let conflicts: Vec<String> = git_in_dir(&root, &["diff","--name-only","--diff-filter=U"]).ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
-        .unwrap_or_default();
-    let _ = git_in_dir(&root, &["merge","--abort"]);
-    Ok(json!({
+    let conflicts = git_apply_local(&root, &["diff","--name-only","--diff-filter=U"], true)?;
+    let conflicting_files: Vec<String> = conflicts
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    let _ = git_apply_local(&root, &["merge","--abort"], true);
+    let count = conflicting_files.len();
+    let mut result = json!({
         "outcome":"refused",
-        "message":String::from_utf8_lossy(&merge.stderr).trim().to_string(),
-        "conflictingFiles":conflicts,
-    }))
+        "message": if count > 0 {
+            format!("The branch conflicts with the project in {count} file{}.", if count == 1 { "" } else { "s" })
+        } else {
+            "Git refused the merge.".to_string()
+        },
+    });
+    if count > 0 {
+        result["conflictingFiles"] = json!(conflicting_files);
+    }
+    Ok(result)
 }
 
 fn update_branch_rpc(payload: &Value) -> Result<Value, WsErr> {
