@@ -4,7 +4,7 @@
 
 use rusqlite::params;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::process::Command;
 
 use crate::git_domain::run as git;
@@ -441,7 +441,7 @@ fn gh_read_json_v(args: &[String], cwd: &str, fallback: &str) -> Result<Value, W
         .map_err(|e| err(format!("{fallback}: gh returned invalid JSON ({e})")))
 }
 
-fn graphql(query: &str, vars: &[String], cwd: &str, fallback: &str) -> Result<Value, WsErr> {
+fn graphql_args(query: &str, vars: &[String]) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "api".into(),
         "graphql".into(),
@@ -451,7 +451,11 @@ fn graphql(query: &str, vars: &[String], cwd: &str, fallback: &str) -> Result<Va
         format!("query={query}"),
     ];
     args.extend(vars.iter().cloned());
-    gh_read_json_v(&args, cwd, fallback)
+    args
+}
+
+fn graphql(query: &str, vars: &[String], cwd: &str, fallback: &str) -> Result<Value, WsErr> {
+    gh_read_json_v(&graphql_args(query, vars), cwd, fallback)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -690,125 +694,324 @@ fn review_thread_comments(
     Ok((out, incomplete))
 }
 
-const STACK_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$cursor:String) { \
-repository(owner:$owner,name:$name) { pullRequest(number:$number) { \
-stackEntry { position stack { number size baseRefName \
-entries(first:100, after:$cursor) { pageInfo { hasNextPage endCursor } \
-nodes { position pullRequest { number title url state isDraft headRefName baseRefName \
-mergeable mergeStateStatus } } } } } } } }";
+const STACK_QUERY: &str = "query($owner:String!,$repo:String!,$number:Int!,$first:Int!,$after:String) { \
+repository(owner:$owner,name:$repo) { pullRequest(number:$number) { \
+stackEntry { position } \
+stack { number size baseRefName \
+entries(first:$first, after:$after) { totalCount \
+nodes { position pullRequest { number title url headRefName baseRefName state isDraft mergedAt \
+mergeable mergeStateStatus } } \
+pageInfo { hasNextPage endCursor } } } } } }";
 
-/// Stack lookup is best-effort: `Ok(None)` means standalone, `Err` means metadata incomplete.
+fn incomplete_stack_metadata() -> WsErr {
+    err("GitHub CLI failed in getPullRequestStack: GitHub returned incomplete pull request stack metadata.")
+}
+
+fn inconsistent_stack_metadata() -> WsErr {
+    err("GitHub CLI failed in getPullRequestStack: GitHub returned a partial or inconsistent pull request stack.")
+}
+
+/// Stack lookup is best-effort in detail and authoritative before merge mutations.
 fn read_stack(
     owner: &str,
     name: &str,
     number: i64,
     cwd: &str,
-) -> Result<Option<(Value, bool)>, WsErr> {
+    use_read_gate: bool,
+) -> Result<Option<Value>, WsErr> {
     let mut entries: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
-    let mut meta: Option<Value> = None;
-    let mut position = 0_i64;
-    for _ in 0..10 {
+    let mut seen_cursors = HashSet::new();
+    let mut first_stack: Option<Value> = None;
+    let mut selected_entry_present = false;
+    let mut position: Option<i64> = None;
+    let mut total_count: Option<i64> = None;
+    let mut first_page = true;
+    loop {
         let mut vars = vec![
-            "-f".into(),
+            "-F".into(),
             format!("owner={owner}"),
-            "-f".into(),
-            format!("name={name}"),
+            "-F".into(),
+            format!("repo={name}"),
             "-F".into(),
             format!("number={number}"),
+            "-F".into(),
+            "first=100".into(),
         ];
-        if let Some(c) = &cursor {
-            vars.push("-f".into());
-            vars.push(format!("cursor={c}"));
+        if let Some(after) = &cursor {
+            vars.push("-F".into());
+            vars.push(format!("after={after}"));
         }
-        let data = match graphql(STACK_QUERY, &vars, cwd, "") {
-            Ok(d) => d,
-            Err(e) => {
-                // GraphQL schema lacks stack fields on older GHES/GH errors: treat as standalone.
-                if e.0.is_empty() || e.0.contains("stack") {
-                    return Ok(None);
-                }
-                return Err(e);
-            }
-        };
-        let pr = get(get(get(&data, "data"), "repository"), "pullRequest");
-        let entry = get(pr, "stackEntry");
-        let stack = get(entry, "stack");
-        if stack.is_null() {
-            return Ok(None);
-        }
-        position = get(entry, "position").as_i64().unwrap_or(0);
-        if meta.is_none() {
-            meta = Some(stack.clone());
-        }
-        for n in nodes(get(stack, "entries"), "nodes") {
-            entries.push(n.clone());
-        }
-        // Entries hold `position` + `pullRequest`; flatten below.
-        let page = get(get(stack, "entries"), "pageInfo");
-        if get(page, "hasNextPage").as_bool() == Some(true) {
-            cursor = opt_str(get(page, "endCursor")).map(str::to_string);
-            if cursor.is_none() {
-                break;
-            }
+        let args = graphql_args(STACK_QUERY, &vars);
+        let output = if use_read_gate {
+            gh_read(&args, cwd)?
         } else {
+            gh(&args, cwd)?
+        };
+        let data: Value = serde_json::from_str(&output.stdout).map_err(|_| {
+            err("GitHub CLI failed in getPullRequestStack: GitHub CLI returned invalid pull request stack JSON.")
+        })?;
+        let graphql_messages = get(&data, "errors")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| opt_str(get(error, "message")).map(str::trim))
+            .filter(|message| !message.is_empty())
+            .collect::<Vec<_>>();
+        if !graphql_messages.is_empty() {
+            return Err(err(format!(
+                "GitHub CLI failed in getPullRequestStack: GitHub GraphQL returned errors: {}",
+                graphql_messages.join("; ")
+            )));
+        }
+        let pr = get(get(get(&data, "data"), "repository"), "pullRequest");
+        let selected_entry = get(pr, "stackEntry");
+        let stack = get(pr, "stack");
+        if first_page {
+            first_page = false;
+            selected_entry_present = !selected_entry.is_null();
+            position = get(selected_entry, "position").as_i64();
+            if !stack.is_null() {
+                first_stack = Some(stack.clone());
+                total_count = get(get(stack, "entries"), "totalCount").as_i64();
+            }
+        }
+        for node in nodes(get(stack, "entries"), "nodes") {
+            if !node.is_null() {
+                entries.push(node.clone());
+            }
+        }
+        let page = get(get(stack, "entries"), "pageInfo");
+        if get(page, "hasNextPage").as_bool() != Some(true) {
             break;
         }
+        let Some(end_cursor) = opt_str(get(page, "endCursor")) else {
+            return Err(err("GitHub CLI failed in getPullRequestStack: GitHub returned invalid pull request stack pagination metadata."));
+        };
+        if !seen_cursors.insert(end_cursor.to_string()) {
+            return Err(err("GitHub CLI failed in getPullRequestStack: GitHub returned invalid pull request stack pagination metadata."));
+        }
+        cursor = Some(end_cursor.to_string());
     }
-    let Some(stack) = meta else {
+    if first_stack.is_none() && !selected_entry_present {
         return Ok(None);
+    }
+    let (Some(stack), Some(position)) = (first_stack, position) else {
+        return Err(incomplete_stack_metadata());
     };
-    let size = get(&stack, "size").as_i64().unwrap_or(entries.len() as i64);
-    let incomplete = size != entries.len() as i64;
-    let normalized: Vec<Value> = entries
+    if !selected_entry_present {
+        return Err(incomplete_stack_metadata());
+    }
+    let size = get(&stack, "size").as_i64().unwrap_or(0);
+    let stack_has_upstream_shape = get(&stack, "number").as_i64().is_some_and(|value| value > 0)
+        && get(&stack, "size").as_i64().is_some_and(|value| value > 0)
+        && !str_at(&stack, "baseRefName").trim().is_empty()
+        && total_count.is_some_and(|value| value > 0);
+    let entries_have_upstream_shape = entries.iter().all(|entry| {
+        let node = get(entry, "pullRequest");
+        get(entry, "position").as_i64().is_some_and(|value| value > 0)
+            && get(node, "number").as_i64().is_some_and(|value| value > 0)
+            && !str_at(node, "title").trim().is_empty()
+            && !str_at(node, "url").trim().is_empty()
+            && !str_at(node, "headRefName").trim().is_empty()
+            && !str_at(node, "baseRefName").trim().is_empty()
+    });
+    let mut normalized: Vec<Value> = entries
         .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let n = get(e, "pullRequest");
+        .map(|entry| {
+            let node = get(entry, "pullRequest");
             json!({
-                "position": get(e, "position").as_i64().unwrap_or(i as i64 + 1),
-                "number": get(n, "number").as_i64().unwrap_or(0),
-                "title": str_at(n, "title"),
-                "url": str_at(n, "url"),
-                "headBranch": str_at(n, "headRefName"),
-                "baseBranch": str_at(n, "baseRefName"),
-                "state": pr_state(n),
-                "isDraft": get(n, "isDraft").as_bool().unwrap_or(false),
-                "mergeability": mergeability(get(n, "mergeable").as_str()),
-                "mergeStateStatus": opt_str(get(n, "mergeStateStatus")),
+                "position": get(entry, "position").as_i64().unwrap_or(0),
+                "number": get(node, "number").as_i64().unwrap_or(0),
+                "title": str_at(node, "title"),
+                "url": str_at(node, "url"),
+                "headBranch": str_at(node, "headRefName"),
+                "baseBranch": str_at(node, "baseRefName"),
+                "state": pr_state(node),
+                "isDraft": get(node, "isDraft").as_bool().unwrap_or(false),
+                "mergeability": mergeability(get(node, "mergeable").as_str()),
+                "mergeStateStatus": opt_str(get(node, "mergeStateStatus")),
             })
         })
         .collect();
-    Ok(Some((
-        json!({
-            "number": get(&stack, "number").as_i64().unwrap_or(0),
-            "size": size,
-            "position": position,
-            "baseBranch": str_at(&stack, "baseRefName"),
-            "entries": normalized,
-        }),
-        incomplete,
-    )))
+    normalized.sort_by_key(|entry| get(entry, "position").as_i64().unwrap_or(0));
+    let positions_are_contiguous = normalized.iter().enumerate().all(|(index, entry)| {
+        get(entry, "position").as_i64() == Some(index as i64 + 1)
+    });
+    let selected_entry_matches = usize::try_from(position)
+        .ok()
+        .and_then(|position| position.checked_sub(1))
+        .and_then(|index| normalized.get(index))
+        .and_then(|entry| get(entry, "number").as_i64())
+        == Some(number);
+    if Some(size) != total_count
+        || normalized.len() as i64 != size
+        || position > size
+        || !positions_are_contiguous
+        || !selected_entry_matches
+        || !stack_has_upstream_shape
+        || !entries_have_upstream_shape
+    {
+        return Err(inconsistent_stack_metadata());
+    }
+    Ok(Some(json!({
+        "number": get(&stack, "number").as_i64().unwrap_or(0),
+        "size": size,
+        "position": position,
+        "baseBranch": str_at(&stack, "baseRefName"),
+        "entries": normalized,
+    })))
 }
 
-fn read_merge_caps(repo: &str, cwd: &str) -> Result<Value, WsErr> {
+const MERGE_CAPABILITIES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const MERGE_CAPABILITIES_CACHE_CAPACITY: usize = 64;
+
+type SharedMergeCapabilitiesResult = Result<Value, (String, Option<&'static str>)>;
+
+struct MergeCapabilitiesInFlight {
+    completed: std::sync::Mutex<Option<SharedMergeCapabilitiesResult>>,
+    condvar: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct MergeCapabilitiesCacheState {
+    entries: HashMap<String, (std::time::Instant, Value)>,
+    order: VecDeque<String>,
+    in_flight: HashMap<String, std::sync::Arc<MergeCapabilitiesInFlight>>,
+}
+
+impl MergeCapabilitiesCacheState {
+    fn remove_order_entry(&mut self, key: &str) {
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            self.order.remove(position);
+        }
+    }
+
+    fn prune_for_insert(&mut self, now: std::time::Instant) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|(key, (expires, _))| (*expires <= now).then(|| key.clone()))
+            .collect();
+        for key in expired {
+            self.entries.remove(&key);
+            self.remove_order_entry(&key);
+        }
+        while self.entries.len() >= MERGE_CAPABILITIES_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn read_cached(&mut self, key: &str) -> Option<Value> {
+        let now = std::time::Instant::now();
+        let (expires, value) = self.entries.get(key)?.clone();
+        if expires <= now {
+            self.entries.remove(key);
+            self.remove_order_entry(key);
+            return None;
+        }
+        self.remove_order_entry(key);
+        self.order.push_back(key.to_string());
+        Some(value)
+    }
+
+    fn insert(&mut self, key: &str, value: Value) {
+        let now = std::time::Instant::now();
+        self.prune_for_insert(now);
+        self.remove_order_entry(key);
+        self.entries.insert(key.to_string(), (now + MERGE_CAPABILITIES_CACHE_TTL, value));
+        self.order.push_back(key.to_string());
+    }
+}
+
+static MERGE_CAPABILITIES_STATE: std::sync::LazyLock<
+    std::sync::Mutex<MergeCapabilitiesCacheState>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(MergeCapabilitiesCacheState::default()));
+
+fn normalize_merge_capabilities(v: &Value) -> Value {
+    json!({
+        "merge": get(v, "mergeCommitAllowed").as_bool().unwrap_or(false),
+        "squash": get(v, "squashMergeAllowed").as_bool().unwrap_or(false),
+        "rebase": get(v, "rebaseMergeAllowed").as_bool().unwrap_or(false),
+        "deleteBranchOnMerge": get(v, "deleteBranchOnMerge").as_bool().unwrap_or(false),
+    })
+}
+
+fn merge_capabilities_args(repo: &str) -> Vec<String> {
+    vec![
+        "repo".into(),
+        "view".into(),
+        selector(repo),
+        "--json".into(),
+        "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge".into(),
+    ]
+}
+
+fn load_merge_capabilities(repo: &str, cwd: &str) -> Result<Value, WsErr> {
     let v = gh_read_json_v(
-        &[
-            "repo".into(),
-            "view".into(),
-            selector(repo),
-            "--json".into(),
-            "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge".into(),
-        ],
+        &merge_capabilities_args(repo),
         cwd,
         "Failed to load pull request merge capabilities",
     )?;
-    Ok(json!({
-        "merge": get(&v, "mergeCommitAllowed").as_bool().unwrap_or(false),
-        "squash": get(&v, "squashMergeAllowed").as_bool().unwrap_or(false),
-        "rebase": get(&v, "rebaseMergeAllowed").as_bool().unwrap_or(false),
-        "deleteBranchOnMerge": get(&v, "deleteBranchOnMerge").as_bool().unwrap_or(false),
-    }))
+    Ok(normalize_merge_capabilities(&v))
+}
+
+/// Merge authorization is part of the user mutation and bypasses the read gate upstream.
+fn load_merge_capabilities_for_mutation(repo: &str, cwd: &str) -> Result<Value, WsErr> {
+    let v = gh_json_v(
+        &merge_capabilities_args(repo),
+        cwd,
+        "Failed to load pull request merge capabilities",
+    )?;
+    Ok(normalize_merge_capabilities(&v))
+}
+
+fn read_merge_caps(repo: &str, cwd: &str) -> Result<Value, WsErr> {
+    let key = repo.to_lowercase();
+    let (leader, flight) = {
+        let mut state = MERGE_CAPABILITIES_STATE.lock().unwrap();
+        if let Some(value) = state.read_cached(&key) {
+            return Ok(value);
+        }
+        if let Some(existing) = state.in_flight.get(&key) {
+            (false, existing.clone())
+        } else {
+            let flight = std::sync::Arc::new(MergeCapabilitiesInFlight {
+                completed: std::sync::Mutex::new(None),
+                condvar: std::sync::Condvar::new(),
+            });
+            state.in_flight.insert(key.clone(), flight.clone());
+            (true, flight)
+        }
+    };
+    if !leader {
+        let mut completed = flight.completed.lock().unwrap();
+        while completed.is_none() {
+            completed = flight.condvar.wait(completed).unwrap();
+        }
+        return match completed.clone().unwrap() {
+            Ok(value) => Ok(value),
+            Err((message, code)) => Err(WsErr(message, code)),
+        };
+    }
+    let result = load_merge_capabilities(repo, cwd);
+    let shared: SharedMergeCapabilitiesResult = match &result {
+        Ok(value) => Ok(value.clone()),
+        Err(error) => Err((error.0.clone(), error.1)),
+    };
+    {
+        let mut state = MERGE_CAPABILITIES_STATE.lock().unwrap();
+        if let Ok(value) = &shared {
+            state.insert(&key, value.clone());
+        }
+        state.in_flight.remove(&key);
+    }
+    *flight.completed.lock().unwrap() = Some(shared);
+    flight.condvar.notify_all();
+    result
 }
 
 fn detail(payload: &Value) -> Result<Value, WsErr> {
@@ -857,8 +1060,8 @@ fn detail(payload: &Value) -> Result<Value, WsErr> {
     let truncated = get(get(&d, "comments"), "totalCount")
         .as_i64()
         .is_some_and(|t| t > 100);
-    let (stack, stack_incomplete) = match read_stack(owner, name, number, &cwd) {
-        Ok(Some((s, inc))) => (s, inc),
+    let (stack, stack_incomplete) = match read_stack(owner, name, number, &cwd, true) {
+        Ok(Some(stack)) => (stack, false),
         Ok(None) => (Value::Null, false),
         Err(_) => (Value::Null, true),
     };
@@ -1114,26 +1317,25 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
         "never".into(),
         "--patch".into(),
     ];
-    let out = crate::github_inbox::with_github_read(|| {
+    let result = crate::github_inbox::with_github_read(|| {
         crate::github_inbox::gh_run_with_options(
             &args,
             &cwd,
             crate::github_inbox::GhRunOptions {
-                allow_nonzero_exit: true,
                 output_mode: crate::process_command::CliOutputMode::Truncate,
                 ..crate::github_inbox::GhRunOptions::default()
             },
         )
-    })
-    .map_err(gh_spawn)?;
-    let (patch, truncated) = if out.code == 0 {
-        (out.stdout, out.stdout_truncated)
-    } else {
-        let low = out.stderr.to_lowercase();
-        if low.contains("exceeded the maximum number of files") || low.contains("too_large") {
-            local_pr_diff(&repo, number, &cwd)?
-        } else {
-            return Err(gh_failed(&out, "Failed to load pull request diff"));
+    });
+    let (patch, truncated) = match result {
+        Ok(out) => (out.stdout, out.stdout_truncated),
+        Err(error) => {
+            let low = error.to_lowercase();
+            if low.contains("exceeded the maximum number of files") || low.contains("too_large") {
+                local_pr_diff(&repo, number, &cwd)?
+            } else {
+                return Err(gh_spawn(error));
+            }
         }
     };
     let (patch, truncated) = if patch.len() > MAX_DIFF_BYTES {
@@ -1348,7 +1550,7 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
             let method = opt_str(get(payload, "mergeMethod"))
                 .unwrap_or("merge")
                 .to_string();
-            let caps = read_merge_caps(&repo, &cwd)?;
+            let caps = load_merge_capabilities_for_mutation(&repo, &cwd)?;
             let allowed = match method.as_str() {
                 "merge" | "squash" | "rebase" => get(&caps, &method).as_bool().unwrap_or(false),
                 _ => false,
@@ -1358,6 +1560,8 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
                     "The repository does not allow the {method} merge method."
                 )));
             }
+            let (owner, name) = repo.split_once('/').unwrap();
+            read_stack(owner, name, number, &cwd, false)?;
             merge_outcome = Some(merge_async(&repo, number, &method, &cwd)?);
         }
         "ready" | "draft" | "close" | "reopen" => {
