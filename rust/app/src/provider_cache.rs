@@ -1392,16 +1392,19 @@ pub(crate) fn devin_discovery_result_for_instance(instance_id: Option<&str>) -> 
     else {
         return fallback;
     };
-    let mut command = crate::acp_runner::provider_process_command(&binary);
-    if let Err(error) = crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
+    let mut command = match crate::acp_runner::provider_process_command_for_provider_instance(
         "devin",
+        &binary,
         instance_id,
+        None,
     ) {
-        let mut result = fallback;
-        result["error"] = json!(error.0);
-        return result;
-    }
+        Ok(command) => command,
+        Err(error) => {
+            let mut result = fallback;
+            result["error"] = json!(error.0);
+            return result;
+        }
+    };
     let output = match command
         .args(["models", "list", "--format", "json"])
         .output()
@@ -1573,12 +1576,11 @@ fn parse_cursor_models_output(output: &str) -> Vec<Value> {
 fn cursor_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli_for_instance("cursor", instance_id)
         .ok_or_else(|| err("Cursor does not support CLI discovery"))?;
-    let mut command =
-        crate::acp_runner::provider_process_command_for_provider("cursor", &binary);
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
+    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
         "cursor",
+        &binary,
         instance_id,
+        None,
     )?;
     command.env("NO_BROWSER", "true");
     command.env("BROWSER", "www-browser");
@@ -1721,11 +1723,11 @@ fn parse_antigravity_models_output(output: &str) -> Vec<Value> {
 fn antigravity_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli_for_instance("antigravity", instance_id)
         .ok_or_else(|| err("Antigravity does not support CLI discovery"))?;
-    let mut command = crate::acp_runner::provider_process_command(&binary);
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
+    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
         "antigravity",
+        &binary,
         instance_id,
+        None,
     )?;
     command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     command.env("NO_BROWSER", "true");
@@ -1902,11 +1904,11 @@ fn parse_grok_models_output(output: &str) -> Vec<(String, bool)> {
 fn grok_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli_for_instance("grok", instance_id)
         .ok_or_else(|| err("Grok does not support CLI discovery"))?;
-    let mut command = crate::acp_runner::provider_process_command(&binary);
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
+    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
         "grok",
+        &binary,
         instance_id,
+        None,
     )?;
     let output = command
         .arg("models")
@@ -1946,11 +1948,11 @@ fn grok_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
 fn omp_discovery_result(instance_id: Option<&str>) -> Result<Value, WsErr> {
     let binary = crate::acp_runner::resolve_provider_cli_for_instance("omp", instance_id)
         .ok_or_else(|| err("OMP does not support CLI discovery"))?;
-    let mut command = crate::acp_runner::provider_process_command(&binary);
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
+    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
         "omp",
+        &binary,
         instance_id,
+        None,
     )?;
     let output = command
         .args(["models", "--json"])

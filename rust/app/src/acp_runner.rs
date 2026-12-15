@@ -874,6 +874,9 @@ fn devin_auth_payload(methods: &[Value]) -> Option<Value> {
 struct AcpLaunchProfile {
     display_name: String,
     binary: String,
+    /// Logical command before host-PATH/package-manager resolution. Instance
+    /// launches resolve this against the child environment at process creation.
+    process_binary: String,
     args: Vec<String>,
     env: Vec<(&'static str, &'static str)>,
 }
@@ -1469,7 +1472,7 @@ fn provider_process_command_with_prefix_lookup(
     cwd: Option<&std::path::Path>,
 ) -> Command {
     let resolved = match environment {
-        Some(env) => resolve_executable_in_environment(binary, env, cwd),
+        Some(env) => resolve_provider_executable_in_environment(binary, env, cwd),
         None => resolve_executable_on_path(binary),
     }
     .map(|path| path.to_string_lossy().into_owned())
@@ -1621,68 +1624,163 @@ pub(crate) fn apply_provider_instance_process_environment(
 
 /// Package-manager global bin locations used by provider CLIs when the shell
 /// that launched Synara did not export the user's interactive PATH.
-fn package_manager_binary_dirs() -> Vec<PathBuf> {
+fn package_manager_binary_dirs_in_environment(environment: &[(String, String)]) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let mut dirs = Vec::new();
+        let user_profile = provider_environment_value(environment, "USERPROFILE").map(str::trim);
+        if let Some(profile) = user_profile.filter(|value| !value.is_empty()) {
+            let profile = PathBuf::from(profile);
+            dirs.push(profile.join(".bun/bin"));
+            dirs.push(profile.join("scoop/shims"));
+            dirs.push(profile.join(".local/bin"));
+            dirs.push(profile.join(".volta/bin"));
+        }
+        let local_app_data = provider_environment_value(environment, "LOCALAPPDATA")
+            .map(str::to_string)
+            .or_else(|| {
+                user_profile
+                    .filter(|value| !value.is_empty())
+                    .map(|profile| format!(r"{profile}\AppData\Local"))
+            });
+        if let Some(local_app_data) = local_app_data {
+            let local_app_data = PathBuf::from(local_app_data);
+            dirs.push(local_app_data.join("pnpm"));
+            dirs.push(local_app_data.join("mise/shims"));
+            dirs.push(local_app_data.join("Yarn/bin"));
+        }
+        if let Some(pnpm_home) = provider_environment_value(environment, "PNPM_HOME") {
+            dirs.push(PathBuf::from(pnpm_home));
+        }
+        let roaming_app_data = provider_environment_value(environment, "APPDATA")
+            .map(str::to_string)
+            .or_else(|| {
+                user_profile
+                    .filter(|value| !value.is_empty())
+                    .map(|profile| format!(r"{profile}\AppData\Roaming"))
+            });
+        if let Some(roaming_app_data) = roaming_app_data {
+            dirs.push(PathBuf::from(roaming_app_data).join("npm"));
+        }
+        if let Some(chocolatey) = provider_environment_value(environment, "ChocolateyInstall") {
+            dirs.push(PathBuf::from(chocolatey).join("bin"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        }
+        return dirs;
+    }
+
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
         PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
         PathBuf::from("/opt/local/bin"),
     ];
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return dirs;
-    };
-    for rel in [
-        ".bun/bin",
-        ".local/bin",
-        "bin",
-        ".npm-global/bin",
-        ".volta/bin",
-        ".asdf/shims",
-        ".local/share/mise/shims",
-        ".proto/shims",
-        ".deno/bin",
-        ".local/share/pnpm",
-        "Library/pnpm",
-        ".yarn/bin",
-        "scoop/shims",
-    ] {
-        dirs.push(home.join(rel));
-    }
-    if cfg!(windows) {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(appdata).join("npm"));
+    if let Some(home) = provider_environment_value(environment, "HOME").map(PathBuf::from) {
+        for rel in [
+            ".bun/bin",
+            ".local/bin",
+            "bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".proto/shims",
+            ".deno/bin",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            ".yarn/bin",
+        ] {
+            dirs.push(home.join(rel));
         }
-        if let Some(programdata) = std::env::var_os("ProgramData") {
-            dirs.push(PathBuf::from(programdata).join("chocolatey").join("bin"));
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                dirs.push(entry.path().join("bin"));
-            }
-        }
-    }
-    for fnm_root in [
-        home.join("Library/Application Support/fnm/node-versions"),
-        home.join(".local/share/fnm/node-versions"),
-    ] {
-        if let Ok(entries) = std::fs::read_dir(fnm_root) {
+        if let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) {
             for entry in entries.flatten() {
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    dirs.push(entry.path().join("installation/bin"));
+                    dirs.push(entry.path().join("bin"));
+                }
+            }
+        }
+        for fnm_root in [
+            home.join("Library/Application Support/fnm/node-versions"),
+            home.join(".local/share/fnm/node-versions"),
+        ] {
+            if let Ok(entries) = std::fs::read_dir(fnm_root) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        dirs.push(entry.path().join("installation/bin"));
+                    }
                 }
             }
         }
     }
-    if let Some(pnpm_home) = std::env::var_os("PNPM_HOME") {
+    if let Some(pnpm_home) = provider_environment_value(environment, "PNPM_HOME") {
         dirs.push(PathBuf::from(pnpm_home));
     }
-    if let Some(prefix) = std::env::var_os("npm_config_prefix") {
-        let prefix = PathBuf::from(prefix);
-        dirs.push(if cfg!(windows) { prefix } else { prefix.join("bin") });
+    if let Some(prefix) = provider_environment_value(environment, "npm_config_prefix") {
+        dirs.push(PathBuf::from(prefix).join("bin"));
     }
     dirs
+}
+
+fn package_manager_binary_dirs() -> Vec<PathBuf> {
+    let environment = std::env::vars().collect::<Vec<_>>();
+    package_manager_binary_dirs_in_environment(&environment)
+}
+
+fn resolve_provider_executable_in_environment(
+    binary: &str,
+    environment: &[(String, String)],
+    cwd: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(resolved) = resolve_executable_in_environment(binary, environment, cwd) {
+        return Some(resolved);
+    }
+    if binary.contains('/') || binary.contains(char::from(92)) {
+        return None;
+    }
+    let names = executable_names_in_environment(binary, environment);
+    if !cfg!(windows) && matches!(binary, "devin" | "droid" | "omp") {
+        if let Some(home) = provider_environment_value(environment, "HOME") {
+            let candidate = PathBuf::from(home).join(".local/bin").join(binary);
+            let stat_path = lookup_stat_path(&candidate, cwd);
+            if executable_file_in_environment(&stat_path, environment) {
+                return Some(candidate);
+            }
+        }
+    }
+    if binary == "devin" && !cfg!(windows) {
+        for candidate in [
+            PathBuf::from("/opt/homebrew/bin/devin"),
+            PathBuf::from("/usr/local/bin/devin"),
+        ] {
+            let stat_path = lookup_stat_path(&candidate, cwd);
+            if executable_file_in_environment(&stat_path, environment) {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut directories = package_manager_binary_dirs_in_environment(environment);
+    if binary == "devin" && cfg!(windows) {
+        if let Some(local_app_data) = provider_environment_value(environment, "LOCALAPPDATA")
+            .map(str::to_string)
+            .or_else(|| {
+                provider_environment_value(environment, "USERPROFILE")
+                    .map(|profile| format!(r"{profile}\AppData\Local"))
+            })
+        {
+            directories.insert(0, PathBuf::from(&local_app_data).join("devin/bin"));
+            directories.insert(0, PathBuf::from(&local_app_data).join("devin/cli/bin"));
+        }
+    }
+    for directory in directories {
+        for name in &names {
+            let candidate = directory.join(name);
+            let stat_path = lookup_stat_path(&candidate, cwd);
+            if executable_file_in_environment(&stat_path, environment) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_provider_binary(
@@ -1771,6 +1869,7 @@ fn apply_provider_instance_binary_path(
         return;
     }
     if let Some(binary) = provider_instance_binary_path(driver, instance_id) {
+        launch.process_binary = binary.clone();
         launch.binary = binary;
     }
 }
@@ -2313,9 +2412,11 @@ fn acp_launch_profile_ex(
     if provider == "grok" {
         args.push("stdio".into());
     }
+    let process_binary = executable_override(override_keys).unwrap_or_else(|| default_binary.clone());
     Some(AcpLaunchProfile {
         display_name: display_name.to_string(),
         binary: resolve_provider_binary(&default_binary, override_keys, home_candidates),
+        process_binary,
         args,
         env,
     })
@@ -2335,8 +2436,10 @@ pub(crate) fn resolve_provider_cli_for_instance(
     provider: &str,
     instance_id: Option<&str>,
 ) -> Option<String> {
-    provider_instance_binary_path(provider, instance_id)
-        .or_else(|| resolve_provider_cli(provider))
+    provider_instance_binary_path(provider, instance_id).or_else(|| {
+        acp_launch_profile_ex(provider, "full-access", None, None, &[])
+            .map(|profile| profile.process_binary)
+    })
 }
 
 fn flatten_acp_config_options(options: &Value) -> Vec<Value> {
@@ -2434,9 +2537,9 @@ fn discover_acp_config_models_for_instance(
     }
     apply_provider_instance_binary_path(&mut launch, provider, instance_id);
     apply_devin_instance_launch(&mut launch, provider, instance_id, None)?;
-    ensure_devin_cloud_cli_ready(provider, &launch)?;
+    ensure_devin_cloud_cli_ready(provider, &launch, instance_id)?;
     let mut launch_wrapped = {
-        let mut b = launch.binary.clone();
+        let mut b = launch.process_binary.clone();
         let mut a = launch.args.clone();
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
@@ -2459,7 +2562,7 @@ fn discover_acp_config_models_for_instance(
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for {provider} ACP discovery: {e}",
-            launch.binary
+            launch.process_binary
         ))
     })?;
     let result = (|| -> Result<Value, WsErr> {
@@ -2580,10 +2683,10 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
     let mut launch = acp_launch_profile("devinCloud", "full-access", None)
         .ok_or_else(|| err("Devin Cloud does not support ACP stdio"))?;
     apply_provider_instance_binary_path(&mut launch, "devinCloud", None);
-    ensure_devin_cloud_cli_ready("devinCloud", &launch)?;
+    ensure_devin_cloud_cli_ready("devinCloud", &launch, None)?;
     let mut command = provider_process_command_for_provider_instance(
         "devinCloud",
-        &launch.binary,
+        &launch.process_binary,
         None,
         None,
     )?;
@@ -2596,7 +2699,7 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for Devin Cloud ACP: {e}",
-            launch.binary
+            launch.process_binary
         ))
     })?;
     let child_stdin = child.stdin.take().ok_or_else(|| err("acp stdin"))?;
@@ -2843,11 +2946,21 @@ pub fn supports_provider(provider: &str) -> bool {
     )
 }
 
-fn ensure_devin_cloud_cli_ready(provider: &str, launch: &AcpLaunchProfile) -> Result<(), WsErr> {
+fn ensure_devin_cloud_cli_ready(
+    provider: &str,
+    launch: &AcpLaunchProfile,
+    instance_id: Option<&str>,
+) -> Result<(), WsErr> {
     if provider != "devinCloud" {
         return Ok(());
     }
-    match provider_process_command(&launch.binary)
+    let mut command = provider_process_command_for_provider_instance(
+        provider,
+        &launch.process_binary,
+        instance_id,
+        None,
+    )?;
+    match command
         .args(["auth", "status"])
         .stdin(Stdio::null())
         .output()
@@ -2872,7 +2985,7 @@ fn ensure_devin_cloud_cli_ready(provider: &str, launch: &AcpLaunchProfile) -> Re
         }
         Err(e) => Err(err(format!(
             "could not launch `{}` for Devin Cloud CLI authentication check: {e}",
-            launch.binary
+            launch.process_binary
         ))),
     }
 }
@@ -2982,9 +3095,9 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         &turn_runtime_mode,
         &cwd,
     );
-    ensure_devin_cloud_cli_ready(provider, &launch)?;
+    ensure_devin_cloud_cli_ready(provider, &launch, prewarm_instance_id)?;
     let mut launch_wrapped = {
-        let mut b = launch.binary.clone();
+        let mut b = launch.process_binary.clone();
         let mut a = launch.args.clone();
         let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
         (b, a)
@@ -3007,7 +3120,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for {} ACP: {e}",
-            launch.binary, launch.display_name
+            launch.process_binary, launch.display_name
         ))
     })?;
     let child_stdin = child.stdin.take().ok_or_else(|| err("acp stdin"))?;
@@ -3578,7 +3691,7 @@ pub(crate) fn discover_cursor_models(
         .ok_or_else(|| err("Cursor does not support ACP discovery"))?;
     apply_provider_instance_binary_path(&mut launch, "cursor", instance_id);
     let mut launch_wrapped = {
-        let mut b = launch.binary.clone();
+        let mut b = launch.process_binary.clone();
         let mut a = launch.args.clone();
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
@@ -3601,7 +3714,7 @@ pub(crate) fn discover_cursor_models(
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for Cursor ACP discovery: {e}",
-            launch.binary
+            launch.process_binary
         ))
     })?;
     let result = (|| -> Result<Value, WsErr> {
@@ -3677,17 +3790,21 @@ pub(crate) fn discover_cursor_models(
 pub(crate) fn discover_copilot_models(cwd: &str) -> Result<Value, WsErr> {
     let launch = acp_launch_profile_ex("copilot", "full-access", None, None, &[])
         .ok_or_else(|| err("Copilot does not support ACP discovery"))?;
-    let binary_missing = provider_process_command(&launch.binary)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| !s.success())
-        .unwrap_or(true);
+    let binary_missing = provider_process_command_for_provider_instance(
+        "copilot",
+        &launch.process_binary,
+        None,
+        Some(std::path::Path::new(cwd)),
+    )?
+    .arg("--version")
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .map(|s| !s.success())
+    .unwrap_or(true);
     if binary_missing {
         return Err(err("Copilot CLI is not installed"));
     }
-    let _ = cwd;
     // Static catalog: the models Copilot CLI documents, led by `auto` which
     // delegates the choice to the Copilot service. When authenticated ACP
     // discovery becomes available this list is replaced by the live one.
@@ -3717,7 +3834,7 @@ pub(crate) fn discover_acp_commands(
         .ok_or_else(|| err(format!("{provider} does not support ACP command discovery")))?;
     apply_provider_instance_binary_path(&mut launch, provider, instance_id);
     let mut launch_wrapped = {
-        let mut b = launch.binary.clone();
+        let mut b = launch.process_binary.clone();
         let mut a = launch.args.clone();
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
@@ -3740,7 +3857,7 @@ pub(crate) fn discover_acp_commands(
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for {provider} command discovery: {e}",
-            launch.binary
+            launch.process_binary
         ))
     })?;
     let result = (|| -> Result<Vec<Value>, WsErr> {
@@ -5152,6 +5269,8 @@ fn apply_generic_acp_instance_launch(
             "Generic ACP provider instance needs a `command` (or legacy `binaryPath`).",
         ));
     }
+    launch.process_binary = executable_override(&["SYNARA_ACP_CLI", "ACP_BINARY_PATH"])
+        .unwrap_or_else(|| command.to_string());
     launch.binary = resolve_provider_binary(command, &["SYNARA_ACP_CLI", "ACP_BINARY_PATH"], &[]);
     launch.args = config
         .get("args")
@@ -5442,9 +5561,13 @@ fn run_turn(
             (p.child, p.rpc, stdin, Some(session_id))
         }
         None => {
-            ensure_devin_cloud_cli_ready(provider, &launch)?;
+            ensure_devin_cloud_cli_ready(
+                provider,
+                &launch,
+                model_value.get("instanceId").and_then(Value::as_str),
+            )?;
             let mut launch_wrapped = {
-                let mut b = launch.binary.clone();
+                let mut b = launch.process_binary.clone();
                 let mut a = launch.args.clone();
                 let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
                 (b, a)
@@ -5471,7 +5594,7 @@ fn run_turn(
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
                     let msg = format!(
                         "could not launch `{}` for {} ACP: {e}",
-                        launch.binary, launch.display_name
+                        launch.process_binary, launch.display_name
                     );
                     let _ = set_session(&conn, thread_id, "error", Some(""), Some(&msg), None);
                     return Err(err(msg));
@@ -6416,6 +6539,27 @@ mod tests {
         let extensionless = child_bin.join("extensionless");
         std::fs::write(&extensionless, "x").unwrap();
         assert!(resolve_executable_in_environment("extensionless", &environment, None).is_none());
+
+        let fallback_home = root.join("home");
+        let fallback_bin = fallback_home.join(".local/bin");
+        std::fs::create_dir_all(&fallback_bin).unwrap();
+        let fallback_cli = fallback_bin.join("droid.cmd");
+        std::fs::write(&fallback_cli, "x").unwrap();
+        let fallback_environment = vec![
+            ("PATH".to_string(), String::new()),
+            ("HOME".to_string(), fallback_home.to_string_lossy().into_owned()),
+            ("USERPROFILE".to_string(), fallback_home.to_string_lossy().into_owned()),
+            ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
+        ];
+        let fallback = resolve_provider_executable_in_environment(
+            "droid",
+            &fallback_environment,
+            None,
+        )
+        .unwrap();
+        assert!(fallback
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&fallback_cli.to_string_lossy()));
         std::fs::remove_dir_all(&root).ok();
     }
 
