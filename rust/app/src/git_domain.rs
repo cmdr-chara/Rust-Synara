@@ -1290,9 +1290,12 @@ fn blame_line(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
 
 fn read_file_at_rev(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     require_repo(cwd)?;
-    let file = str_arg(payload, "filePath")?;
+    let file = str_arg(payload, "filePath")?.trim().to_string();
     if file.len() > 2048 {
         return Err(err("`filePath` is too long"));
+    }
+    if !workspace_relative_path_safe(&file) {
+        return Err(err("File path must be a workspace-relative path."));
     }
     let max_bytes = payload
         .get("maxBytes")
@@ -1300,41 +1303,53 @@ fn read_file_at_rev(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
         .map(|n| n.min(READ_FILE_MAX_BYTES as u64) as usize)
         .unwrap_or(READ_FILE_MAX_BYTES);
     let base = payload.get("base").and_then(Value::as_str);
-    let (resolved_rev, spec) = match base {
-        Some("index") => (":".to_string(), format!(":{file}")),
+    let (resolved_rev, blob_ref) = match base {
+        Some("index") => ("index".to_string(), format!(":0:{file}")),
         Some("branch") => {
-            let r = branch_base(cwd);
-            (r.clone(), format!("{r}:{file}"))
+            let merge_base = resolve_branch_merge_base(cwd)?;
+            (merge_base.clone(), format!("{merge_base}:{file}"))
         }
         _ => {
-            let r = payload.get("rev").and_then(Value::as_str).unwrap_or("HEAD");
-            if !rev_ok(r) {
-                return Err(err("invalid `rev`"));
-            }
-            let resolved = stdout(
-                cwd,
-                &["rev-parse", "--verify", "-q", r],
-                "git rev-parse failed",
-            )
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| r.to_string());
-            (resolved, format!("{r}:{file}"))
+            let requested = payload
+                .get("rev")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|rev| !rev.is_empty())
+                .unwrap_or("HEAD");
+            let resolved = resolve_commit_object_id(cwd, requested)?;
+            (resolved.clone(), format!("{resolved}:{file}"))
         }
     };
-    let out = run(cwd, &["show", &spec])?;
-    if !out.status.success() {
+
+    let size = run(cwd, &["cat-file", "-s", &blob_ref])?;
+    if !size.status.success() {
         return Ok(json!({
             "contents": "",
-            "resolvedRev": resolved_rev.trim_start_matches(':'),
+            "resolvedRev": resolved_rev,
             "missing": true,
             "truncated": false,
         }));
     }
-    let bytes = out.stdout;
-    let truncated = bytes.len() > max_bytes;
+    let blob_size = String::from_utf8_lossy(&size.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    let truncated = blob_size > max_bytes;
+    let output = run(cwd, &["cat-file", "blob", &blob_ref])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(err(format!(
+            "git cat-file failed: {}",
+            stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
+    let bytes = &output.stdout[..output.stdout.len().min(max_bytes)];
+    if bytes.contains(&0) {
+        return Err(err("File at this revision appears to be binary."));
+    }
     Ok(json!({
-        "contents": String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]),
-        "resolvedRev": resolved_rev.trim_start_matches(':'),
+        "contents": String::from_utf8_lossy(bytes),
+        "resolvedRev": resolved_rev,
         "missing": false,
         "truncated": truncated,
     }))
