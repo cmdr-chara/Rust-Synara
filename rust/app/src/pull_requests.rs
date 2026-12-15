@@ -1265,7 +1265,7 @@ impl Drop for FinalizeMutationCachesOnDrop {
     }
 }
 
-fn detail(payload: &Value) -> Result<Value, WsErr> {
+pub(crate) fn detail(payload: &Value) -> Result<Value, WsErr> {
     let project = find_project(&str_field(payload, "projectId")?)?;
     let repo_raw = str_field(payload, "repository")?;
     let number = int_field(payload, "number")?;
@@ -1585,7 +1585,7 @@ fn local_pr_diff(repo: &str, number: i64, cwd: &str) -> Result<(String, bool), W
     }
 }
 
-fn diff(payload: &Value) -> Result<Value, WsErr> {
+pub(crate) fn diff(payload: &Value) -> Result<Value, WsErr> {
     let project = find_project(&str_field(payload, "projectId")?)?;
     let repo_raw = str_field(payload, "repository")?;
     let number = int_field(payload, "number")?;

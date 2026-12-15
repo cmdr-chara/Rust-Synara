@@ -1756,27 +1756,6 @@ fn find_merge_red_flags(patch: &str, scope_paths: &[String]) -> Value {
     json!(flags)
 }
 
-fn normalize_merge_check(item: &Value) -> Option<Value> {
-    let name = item.get("name").and_then(Value::as_str).or_else(|| item.get("context").and_then(Value::as_str))?;
-    let status = match item.get("state").and_then(Value::as_str) {
-        Some("SUCCESS") => "success",
-        Some("FAILURE") | Some("ERROR") => "failure",
-        Some(_) => "pending",
-        None => match item.get("status").and_then(Value::as_str) {
-            Some(state) if state != "COMPLETED" => "pending",
-            _ => match item.get("conclusion").and_then(Value::as_str) {
-                Some("SUCCESS") => "success",
-                Some("FAILURE") | Some("TIMED_OUT") | Some("ACTION_REQUIRED") | Some("STARTUP_FAILURE") => "failure",
-                Some("SKIPPED") => "skipped",
-                Some("CANCELLED") => "cancelled",
-                Some("NEUTRAL") | Some("STALE") => "neutral",
-                _ => "pending",
-            },
-        },
-    };
-    Some(json!({"name":name,"status":status,"url":item.get("detailsUrl").or_else(|| item.get("targetUrl")).cloned().unwrap_or(Value::Null)}))
-}
-
 fn merge_pr_reference(thread_id: &str) -> Result<(String,String,String,String), WsErr> {
     let conn = conn()?;
     let (project_id, worktree, associated, pr_raw): (String,Option<String>,Option<String>,Option<String>) = conn.query_row(
@@ -1794,19 +1773,11 @@ fn merge_pr_reference(thread_id: &str) -> Result<(String,String,String,String), 
 }
 
 fn repository_from_pull_url(url: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
-    let Some(rest) = trimmed.strip_prefix("https://github.com/") else {
-        return String::new();
-    };
-    let Some((repository, _)) = rest.split_once("/pull/") else {
-        return String::new();
-    };
-    let parts: Vec<&str> = repository.split('/').collect();
-    if parts.len() == 2 && parts.iter().all(|part| !part.is_empty()) {
-        repository.to_string()
-    } else {
-        String::new()
-    }
+    let pattern = regex::Regex::new(r"(?i)github\.com/([^/]+)/([^/]+)/pull/\d+").unwrap();
+    pattern
+        .captures(url)
+        .map(|captures| format!("{}/{}", &captures[1], &captures[2]))
+        .unwrap_or_default()
 }
 
 fn invalidate_detail_cache_from_proof(proof: &Value, whole_repository: bool) {
@@ -1827,29 +1798,59 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
         return Err(err("Turn on the merge proof in Settings → SynBot first."));
     }
     let (cwd,number,url,project_id) = merge_pr_reference(thread_id)?;
-    let fields = "number,title,url,baseRefName,headRefName,state,mergedAt,isDraft,mergeable,mergeStateStatus,additions,deletions,changedFiles,headRefOid,statusCheckRollup";
-    let detail = crate::github_inbox::with_github_read(|| {
-        crate::github_inbox::gh_json(&[
-            "pr".into(),"view".into(),number.clone(),"--json".into(),fields.into()
-        ], &cwd)
-    }).map_err(|e| err(format!("Could not read the pull request: {e}")))?;
-    let diff = crate::github_inbox::with_github_read(|| {
-        crate::github_inbox::gh_run(&["pr".into(),"diff".into(),number.clone()], &cwd)
-    }).ok();
-    let patch_complete = diff.as_ref().is_some_and(|out| out.code == 0);
-    let patch = diff.as_ref().filter(|out| out.code == 0).map(|out| out.stdout.clone()).unwrap_or_default();
-    let checks: Vec<Value> = detail.get("statusCheckRollup").and_then(Value::as_array).map(|arr| arr.iter().filter_map(normalize_merge_check).collect()).unwrap_or_default();
-    let failing: Vec<String> = checks.iter().filter(|c| matches!(c.get("status").and_then(Value::as_str),Some("failure"|"cancelled"))).filter_map(|c|c.get("name").and_then(Value::as_str).map(str::to_string)).collect();
-    let pending = checks.iter().any(|c| c.get("status").and_then(Value::as_str)==Some("pending"));
-    let checks_state = if checks.is_empty() {"none"} else if !failing.is_empty() {"failing"} else if pending {"pending"} else {"passing"};
+    let repository = repository_from_pull_url(&url);
+    let number_i64 = number.parse::<i64>().unwrap_or(0);
+    if repository.is_empty() || number_i64 <= 0 {
+        return Err(err("This task has no pull request yet."));
+    }
+    let service_input = json!({
+        "projectId": project_id,
+        "repository": repository,
+        "number": number_i64,
+    });
+    let mut detail_input = service_input.clone();
+    detail_input["forceRefresh"] = json!(true);
+    let detail = crate::pull_requests::detail(&detail_input)
+        .map_err(|_| err("Could not read the pull request."))?;
+    let diff = crate::pull_requests::diff(&service_input).ok();
+    let patch_complete = diff
+        .as_ref()
+        .is_some_and(|diff| !diff.get("truncated").and_then(Value::as_bool).unwrap_or(true));
+    let patch = diff
+        .as_ref()
+        .and_then(|diff| diff.get("patch"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let checks: Vec<Value> = detail
+        .get("checks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let failing: Vec<String> = checks
+        .iter()
+        .filter(|check| matches!(check.get("status").and_then(Value::as_str), Some("failure" | "cancelled")))
+        .filter_map(|check| check.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let pending = checks.iter().any(|check| check.get("status").and_then(Value::as_str) == Some("pending"));
+    let checks_state = if checks.is_empty() { "none" } else if !failing.is_empty() { "failing" } else if pending { "pending" } else { "passing" };
     let merge_state = detail.get("mergeStateStatus").and_then(Value::as_str).unwrap_or("").to_uppercase();
-    let mergeability = match detail.get("mergeable").and_then(Value::as_str) { Some("MERGEABLE")=>"mergeable",Some("CONFLICTING")=>"conflicting",_=>"unknown" };
-    let merged_at = detail.get("mergedAt").and_then(Value::as_str).unwrap_or("");
-    let state_raw = detail.get("state").and_then(Value::as_str).unwrap_or("");
-    let state = if !merged_at.is_empty() || state_raw=="MERGED" {"merged"} else if state_raw=="CLOSED" {"closed"} else {"open"};
+    let mergeability = detail.get("mergeability").and_then(Value::as_str).unwrap_or("unknown");
+    let state = match detail.get("state").and_then(Value::as_str) {
+        Some("merged") => "merged",
+        Some("closed") => "closed",
+        _ => "open",
+    };
     let behind = merge_state == "BEHIND";
     let conflicts = merge_state == "DIRTY" || mergeability == "conflicting";
-    let head_sha = detail.get("headRefOid").and_then(Value::as_str).unwrap_or("unknown").to_string();
+    let head_sha = detail
+        .get("commits")
+        .and_then(Value::as_array)
+        .and_then(|commits| commits.last())
+        .and_then(|commit| commit.get("oid"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
     let scope_paths: Vec<String> = conn.query_row("SELECT scope_json FROM bot_profiles WHERE project_id=(SELECT project_id FROM project_agent_work_items WHERE worker_thread_id=?1 LIMIT 1)",[thread_id],|r|r.get::<_,String>(0))
         .ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|scope| scope.pointer("/paths").and_then(Value::as_array).map(|arr|arr.iter().filter_map(|v|v.as_str().map(str::to_string)).collect()))
@@ -1857,10 +1858,10 @@ fn compute_merge_proof(thread_id: &str) -> Result<Value, WsErr> {
     let ready = head_sha != "unknown" && patch_complete && state=="open" && !detail.get("isDraft").and_then(Value::as_bool).unwrap_or(false)
         && checks_state=="passing" && !behind && !conflicts && merge_state!="BLOCKED" && merge_state!="DRAFT";
     let proof = json!({
-        "threadId":thread_id,"prNumber":detail.get("number"),"prUrl":url,"headSha":head_sha,"baseBranch":detail.get("baseRefName"),
+        "threadId":thread_id,"prNumber":detail.get("number"),"prUrl":detail.get("url"),"headSha":head_sha,"baseBranch":detail.get("baseBranch"),
         "state":state,"checks":checks_state,"failingChecks":failing,"behind":behind,"conflicts":conflicts,
         "redFlags":find_merge_red_flags(&patch,&scope_paths),"additions":detail.get("additions"),"deletions":detail.get("deletions"),"changedFiles":detail.get("changedFiles"),
-        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id,"_repository":repository_from_pull_url(&url)
+        "ready":ready,"checkedAt":now(),"_cwd":cwd,"_number":number,"_mergeState":merge_state,"_projectId":project_id,"_repository":repository
     });
     Ok(proof)
 }
