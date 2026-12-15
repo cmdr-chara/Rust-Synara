@@ -2756,6 +2756,291 @@ fn generate_pr_content(
     Ok((title, body))
 }
 
+fn sanitize_progress_text(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.encode_utf16().count() <= 500 {
+        return Some(trimmed.to_string());
+    }
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (index, ch) in trimmed.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > 500 {
+            break;
+        }
+        units += width;
+        end = index + ch.len_utf8();
+    }
+    Some(trimmed[..end].trim_end().to_string())
+}
+
+fn trace2_child_key(record: &Value) -> Option<String> {
+    if let Some(child_id) = record.get("child_id") {
+        if let Some(number) = child_id.as_i64() {
+            return Some(number.to_string());
+        }
+        if let Some(text) = child_id.as_str() {
+            return Some(text.to_string());
+        }
+    }
+    record
+        .get("hook_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+struct Trace2Tail {
+    processed_bytes: usize,
+    remainder: Vec<u8>,
+}
+
+fn handle_trace2_hook_line(
+    line: &str,
+    hook_starts: &mut std::collections::HashMap<String, (String, std::time::Instant)>,
+    current_hook: &mut Option<String>,
+    emit: &mut dyn FnMut(&str, serde_json::Map<String, Value>),
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    if record.get("child_class").and_then(Value::as_str) != Some("hook") {
+        return;
+    }
+    let Some(child_key) = trace2_child_key(&record) else {
+        return;
+    };
+    let hook_name = record
+        .get("hook_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| hook_starts.get(&child_key).map(|(name, _)| name.clone()));
+    let Some(hook_name) = hook_name.filter(|name| !name.is_empty()) else {
+        return;
+    };
+    match record.get("event").and_then(Value::as_str) {
+        Some("child_start") => {
+            hook_starts.insert(child_key, (hook_name.clone(), std::time::Instant::now()));
+            *current_hook = Some(hook_name.clone());
+            let mut event = serde_json::Map::new();
+            event.insert("hookName".into(), json!(hook_name));
+            emit("hook_started", event);
+        }
+        Some("child_exit") => {
+            let started = hook_starts.remove(&child_key);
+            let resolved_name = started
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .unwrap_or(hook_name);
+            if current_hook.as_deref() == Some(resolved_name.as_str()) {
+                *current_hook = None;
+            }
+            let exit_code = record
+                .get("code")
+                .and_then(Value::as_i64)
+                .map(|value| json!(value))
+                .unwrap_or(Value::Null);
+            let duration_ms = started
+                .map(|(_, started_at)| json!(started_at.elapsed().as_millis() as u64))
+                .unwrap_or(Value::Null);
+            let mut event = serde_json::Map::new();
+            event.insert("hookName".into(), json!(resolved_name));
+            event.insert("exitCode".into(), exit_code);
+            event.insert("durationMs".into(), duration_ms);
+            emit("hook_finished", event);
+        }
+        _ => {}
+    }
+}
+
+fn read_trace2_delta(
+    path: &Path,
+    tail: &mut Trace2Tail,
+    final_flush: bool,
+    hook_starts: &mut std::collections::HashMap<String, (String, std::time::Instant)>,
+    current_hook: &mut Option<String>,
+    emit: &mut dyn FnMut(&str, serde_json::Map<String, Value>),
+) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    if bytes.len() < tail.processed_bytes {
+        tail.processed_bytes = 0;
+        tail.remainder.clear();
+    }
+    if bytes.len() > tail.processed_bytes {
+        tail.remainder
+            .extend_from_slice(&bytes[tail.processed_bytes..]);
+        tail.processed_bytes = bytes.len();
+    }
+    if tail.remainder.is_empty() {
+        return;
+    }
+    let mut complete_len = 0usize;
+    for (index, byte) in tail.remainder.iter().enumerate() {
+        if *byte == b'\n' {
+            complete_len = index + 1;
+        }
+    }
+    let take_len = if final_flush { tail.remainder.len() } else { complete_len };
+    if take_len == 0 {
+        return;
+    }
+    let complete = tail.remainder[..take_len].to_vec();
+    tail.remainder.drain(..take_len);
+    for line in String::from_utf8_lossy(&complete).lines() {
+        handle_trace2_hook_line(line, hook_starts, current_hook, emit);
+    }
+}
+
+fn run_git_commit_with_progress(
+    cwd: &str,
+    args: &[String],
+    emit: &mut dyn FnMut(&str, serde_json::Map<String, Value>),
+) -> Result<(), WsErr> {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let trace_path = std::env::temp_dir().join(format!(
+        "synara-git-trace2-{}-{}.json",
+        std::process::id(),
+        uuid_short()
+    ));
+    std::fs::write(&trace_path, []).map_err(|error| {
+        err(format!(
+            "Failed to initialize git trace file: {error}"
+        ))
+    })?;
+    let result = (|| {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_TRACE2_EVENT", &trace_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| err(format!("failed to spawn git: {error}")))?;
+        let (sender, receiver) = mpsc::channel::<(&'static str, String)>();
+        let mut spawn_reader = |stream: &'static str, pipe: Option<std::process::ChildStdout>, sender: mpsc::Sender<(&'static str, String)>| {
+            std::thread::spawn(move || {
+                if let Some(pipe) = pipe {
+                    for line in std::io::BufReader::new(pipe).lines() {
+                        if sender.send((stream, line.unwrap_or_default())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        let stdout_reader = spawn_reader("stdout", child.stdout.take(), sender.clone());
+        let stderr_sender = sender.clone();
+        let stderr_pipe = child.stderr.take();
+        drop(sender);
+        let stderr_reader = std::thread::spawn(move || {
+            if let Some(pipe) = stderr_pipe {
+                for line in std::io::BufReader::new(pipe).lines() {
+                    if stderr_sender.send(("stderr", line.unwrap_or_default())).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut tail = Trace2Tail {
+            processed_bytes: 0,
+            remainder: Vec::new(),
+        };
+        let mut hook_starts = std::collections::HashMap::new();
+        let mut current_hook: Option<String> = None;
+        let mut stdout_text = String::new();
+        let mut stderr_text = String::new();
+        loop {
+            read_trace2_delta(
+                &trace_path,
+                &mut tail,
+                false,
+                &mut hook_starts,
+                &mut current_hook,
+                emit,
+            );
+            match receiver.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok((stream, line)) => {
+                    if stream == "stdout" {
+                        stdout_text.push_str(&line);
+                        stdout_text.push('\n');
+                    } else {
+                        stderr_text.push_str(&line);
+                        stderr_text.push('\n');
+                    }
+                    if let Some(text) = sanitize_progress_text(&line) {
+                        let mut event = serde_json::Map::new();
+                        event.insert(
+                            "hookName".into(),
+                            current_hook.as_deref().map(|name| json!(name)).unwrap_or(Value::Null),
+                        );
+                        event.insert("stream".into(), json!(stream));
+                        event.insert("text".into(), json!(text));
+                        emit("hook_output", event);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|error| err(format!("failed to wait for git: {error}")))?;
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        read_trace2_delta(
+            &trace_path,
+            &mut tail,
+            true,
+            &mut hook_starts,
+            &mut current_hook,
+            emit,
+        );
+        if let Some(hook_name) = current_hook.take() {
+            let mut event = serde_json::Map::new();
+            event.insert("hookName".into(), json!(hook_name));
+            event.insert("exitCode".into(), json!(0));
+            event.insert("durationMs".into(), Value::Null);
+            emit("hook_finished", event);
+        }
+        if status.success() {
+            Ok(())
+        } else {
+            let message = if stderr_text.trim().is_empty() {
+                stdout_text.trim().to_string()
+            } else {
+                stderr_text.trim().to_string()
+            };
+            Err(err(if message.is_empty() {
+                format!("git commit failed with exit code {:?}", status.code())
+            } else {
+                summarize_error(&message)
+            }))
+        }
+    })();
+    let _ = std::fs::remove_file(&trace_path);
+    result
+}
+
 const PULL_REQUEST_ATTRIBUTION_FOOTER: &str =
     "Created with [Synara](https://www.trysynara.com/)";
 
@@ -3394,13 +3679,8 @@ pub(crate) fn run_stacked_action_streaming(
                 args.push("-m".to_string());
                 args.push(suggestion.body.trim().to_string());
             }
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run(cwd, &arg_refs).and_then(|o| {
-                if o.status.success() {
-                    Ok(())
-                } else {
-                    Err(err(String::from_utf8_lossy(&o.stderr).trim().to_string()))
-                }
+            run_git_commit_with_progress(cwd, &args, &mut |kind, extra| {
+                emit(kind, extra);
             })?;
             commit_status = "created";
             commit_sha = json!(
@@ -4402,6 +4682,52 @@ mod pr_content_generation_tests {
             .output()
             .unwrap();
         assert!(output.status.success());
+    }
+
+    #[test]
+    fn commit_hook_progress_helpers_match_upstream_contract() {
+        assert_eq!(sanitize_progress_text("  output  "), Some("output".to_string()));
+        assert_eq!(sanitize_progress_text(" \n "), None);
+        assert_eq!(
+            sanitize_progress_text(&"x".repeat(501)).map(|value| value.chars().count()),
+            Some(500)
+        );
+        assert_eq!(
+            trace2_child_key(&json!({"child_id": 7})),
+            Some("7".to_string())
+        );
+        assert_eq!(
+            trace2_child_key(&json!({"hook_name": "pre-commit"})),
+            Some("pre-commit".to_string())
+        );
+
+        let mut events = Vec::new();
+        let mut starts = std::collections::HashMap::new();
+        let mut current = None;
+        {
+            let mut emit = |kind: &str, extra: serde_json::Map<String, Value>| {
+                events.push((kind.to_string(), Value::Object(extra)));
+            };
+            handle_trace2_hook_line(
+                r#"{"event":"child_start","child_class":"hook","child_id":1,"hook_name":"pre-commit"}"#,
+                &mut starts,
+                &mut current,
+                &mut emit,
+            );
+            assert_eq!(current.as_deref(), Some("pre-commit"));
+            handle_trace2_hook_line(
+                r#"{"event":"child_exit","child_class":"hook","child_id":1,"hook_name":"pre-commit","code":0}"#,
+                &mut starts,
+                &mut current,
+                &mut emit,
+            );
+        }
+        assert_eq!(events[0].0, "hook_started");
+        assert_eq!(events[0].1.get("hookName").and_then(Value::as_str), Some("pre-commit"));
+        assert_eq!(events[1].0, "hook_finished");
+        assert_eq!(events[1].1.get("exitCode").and_then(Value::as_i64), Some(0));
+        assert!(events[1].1.get("durationMs").and_then(Value::as_u64).is_some());
+        assert_eq!(current, None);
     }
 
     #[test]
