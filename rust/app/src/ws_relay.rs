@@ -917,6 +917,39 @@ async fn intercept_todo(
         });
         return Some(Some(ClientMessage::Text(reply.to_string().into())));
     }
+    if tag == "server.consumeCodexResetCredit" {
+        // Upstream evaluates independent RPCs concurrently. Reset redemption
+        // blocks on a child app-server, so it must leave the socket read loop
+        // for active-reset dedupe to observe simultaneous attempts.
+        let tx = native_tx.clone();
+        let rid = request_id.clone();
+        let tag_owned = tag.to_string();
+        tokio::spawn(async move {
+            let payload2 = payload.clone();
+            let tag2 = tag_owned.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                crate::provider_usage::handle(&tag2, &payload2)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => Err(crate::todo::WsErr(
+                    format!("codex reset task failed: {error}"),
+                    Some("PROVIDER"),
+                )),
+            };
+            let exit = match outcome {
+                Ok(value) => serde_json::json!({"_tag": "Success", "value": value}),
+                Err(error) => serde_json::json!({
+                    "_tag": "Failure",
+                    "cause": [{"_tag": "Fail", "error": error_json(error)}],
+                }),
+            };
+            let reply = serde_json::json!({"_tag": "Exit", "requestId": rid, "exit": exit});
+            let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
+        });
+        return Some(None);
+    }
     let concurrent_claude_discovery = matches!(
         tag,
         "provider.listCommands" | "provider.listModels" | "provider.listAgents"

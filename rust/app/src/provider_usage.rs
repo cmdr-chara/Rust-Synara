@@ -9,7 +9,9 @@
 //! `ServerProviderUsageSnapshot` contract.
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::todo::WsErr;
 
@@ -499,19 +501,20 @@ impl ShortLivedRpc {
     }
 }
 
-fn consume_codex_reset_credit(payload: &Value) -> Result<&'static str, WsErr> {
-    let account_id = payload
-        .get("accountId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| err("server.consumeCodexResetCredit requires accountId"))?;
-    let idempotency_key = payload
-        .get("idempotencyKey")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| err("server.consumeCodexResetCredit requires idempotencyKey"))?;
-    let credit_id = payload.get("creditId").and_then(Value::as_str);
+struct ActiveReset {
+    idempotency_key: String,
+    result: Mutex<Option<Result<&'static str, String>>>,
+    finished: Condvar,
+}
 
+static ACTIVE_RESETS: LazyLock<Mutex<HashMap<String, Arc<ActiveReset>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn consume_codex_reset_credit_once(
+    account_id: &str,
+    idempotency_key: &str,
+    credit_id: Option<&str>,
+) -> Result<&'static str, WsErr> {
     let (mut rpc, mut child) = ShortLivedRpc::spawn()?;
     let result = (|| -> Result<&'static str, WsErr> {
         rpc.call(
@@ -556,6 +559,62 @@ fn consume_codex_reset_credit(payload: &Value) -> Result<&'static str, WsErr> {
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+fn consume_codex_reset_credit(payload: &Value) -> Result<&'static str, WsErr> {
+    let account_id = payload
+        .get("accountId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("server.consumeCodexResetCredit requires accountId"))?;
+    let idempotency_key = payload
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err("server.consumeCodexResetCredit requires idempotencyKey"))?;
+    let credit_id = payload.get("creditId").and_then(Value::as_str);
+
+    let (state, owner) = {
+        let mut active = ACTIVE_RESETS.lock().unwrap();
+        if let Some(existing) = active.get(account_id) {
+            if existing.idempotency_key != idempotency_key {
+                return Err(err("A reset is already in progress for this Codex account."));
+            }
+            (Arc::clone(existing), false)
+        } else {
+            let state = Arc::new(ActiveReset {
+                idempotency_key: idempotency_key.to_string(),
+                result: Mutex::new(None),
+                finished: Condvar::new(),
+            });
+            active.insert(account_id.to_string(), Arc::clone(&state));
+            (state, true)
+        }
+    };
+
+    if !owner {
+        let mut result = state.result.lock().unwrap();
+        while result.is_none() {
+            result = state.finished.wait(result).unwrap();
+        }
+        return match result.as_ref().unwrap() {
+            Ok(outcome) => Ok(outcome),
+            Err(message) => Err(err(message)),
+        };
+    }
+
+    let outcome = consume_codex_reset_credit_once(account_id, idempotency_key, credit_id);
+    let stored = match &outcome {
+        Ok(value) => Ok(*value),
+        Err(cause) => Err(cause.0.clone()),
+    };
+    {
+        let mut result = state.result.lock().unwrap();
+        *result = Some(stored);
+        state.finished.notify_all();
+    }
+    ACTIVE_RESETS.lock().unwrap().remove(account_id);
+    outcome
 }
 
 #[cfg(test)]
