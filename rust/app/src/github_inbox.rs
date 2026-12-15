@@ -98,9 +98,102 @@ pub(crate) fn summarize_error(stderr: &str) -> String {
 pub(crate) fn gh_json(args: &[String], cwd: &str) -> Result<Value, String> {
     let out = gh_run(args, cwd)?;
     if out.code != 0 {
+        if is_github_rate_limit_message(&out.stderr) {
+            return Err(GITHUB_RATE_LIMIT_MESSAGE.to_string());
+        }
         return Err(summarize_error(&out.stderr));
     }
     serde_json::from_str(&out.stdout).map_err(|e| format!("gh returned invalid JSON ({e})"))
+}
+
+const GITHUB_READ_SLOTS: usize = 6;
+const GITHUB_RATE_LIMIT_FALLBACK_PAUSE: std::time::Duration =
+    std::time::Duration::from_millis(60_000);
+const GITHUB_RATE_LIMIT_MESSAGE: &str =
+    "GitHub rate limit reached. Synara will retry after the limit resets.";
+
+#[derive(Default)]
+struct GitHubReadGateState {
+    in_use: usize,
+    paused_until: Option<std::time::Instant>,
+}
+
+static GITHUB_READ_GATE: std::sync::LazyLock<(
+    std::sync::Mutex<GitHubReadGateState>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(|| {
+    (
+        std::sync::Mutex::new(GitHubReadGateState::default()),
+        std::sync::Condvar::new(),
+    )
+});
+
+struct GitHubReadSlot;
+
+impl Drop for GitHubReadSlot {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*GITHUB_READ_GATE;
+        if let Ok(mut state) = lock.lock() {
+            state.in_use = state.in_use.saturating_sub(1);
+            condvar.notify_one();
+        }
+    }
+}
+
+pub(crate) fn is_github_rate_limit_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("api rate limit")
+        || lower.contains("secondary rate limit")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("rate limit already exceeded")
+        || lower.contains("http 429")
+        || (lower.contains("http 403") && lower.contains("rate limit"))
+}
+
+fn note_github_read_failure(error: &str) {
+    if error != GITHUB_RATE_LIMIT_MESSAGE && !is_github_rate_limit_message(error) {
+        return;
+    }
+    let (lock, _) = &*GITHUB_READ_GATE;
+    if let Ok(mut state) = lock.lock() {
+        let until = std::time::Instant::now() + GITHUB_RATE_LIMIT_FALLBACK_PAUSE;
+        state.paused_until = Some(state.paused_until.map_or(until, |current| current.max(until)));
+    }
+}
+
+fn github_read_paused(state: &GitHubReadGateState) -> bool {
+    state
+        .paused_until
+        .is_some_and(|paused_until| paused_until > std::time::Instant::now())
+}
+
+pub(crate) fn with_github_read<T>(
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let (lock, condvar) = &*GITHUB_READ_GATE;
+    let mut state = lock
+        .lock()
+        .map_err(|_| "GitHub read gate lock failed".to_string())?;
+    loop {
+        if github_read_paused(&state) {
+            return Err(GITHUB_RATE_LIMIT_MESSAGE.to_string());
+        }
+        if state.in_use < GITHUB_READ_SLOTS {
+            state.in_use += 1;
+            break;
+        }
+        state = condvar
+            .wait(state)
+            .map_err(|_| "GitHub read gate lock failed".to_string())?;
+    }
+    drop(state);
+
+    let _slot = GitHubReadSlot;
+    let result = operation();
+    if let Err(error) = &result {
+        note_github_read_failure(error);
+    }
+    result
 }
 
 pub(crate) fn graphql_host(
@@ -1141,6 +1234,44 @@ mod tests {
         assert_eq!(labels(&node).len(), 2);
         assert_eq!(inbox_actors(&node, "assignees").len(), 1);
         assert_eq!(str_at(&node, "body"), "body");
+    }
+
+    #[test]
+    fn github_rate_limit_detection_matches_upstream_phrases() {
+        assert!(is_github_rate_limit_message(
+            "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
+        ));
+        assert!(is_github_rate_limit_message("secondary rate limit"));
+        assert!(is_github_rate_limit_message("HTTP 429 too many requests"));
+        assert!(!is_github_rate_limit_message(
+            "query selects rateLimit but succeeded"
+        ));
+        assert!(!is_github_rate_limit_message("pull request not found"));
+    }
+
+    #[test]
+    fn github_read_gate_allows_at_most_six_concurrent_reads() {
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..10 {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            threads.push(std::thread::spawn(move || {
+                with_github_read(|| {
+                    let current = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, String>(())
+                })
+                .expect("read gate operation");
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("read gate thread");
+        }
+        assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) <= GITHUB_READ_SLOTS);
     }
 
     #[test]

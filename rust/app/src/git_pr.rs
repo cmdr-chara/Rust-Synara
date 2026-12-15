@@ -2442,7 +2442,7 @@ fn list_status_pull_requests(cwd: &str, head_selector: &str) -> Result<Vec<Value
         "--json".to_string(),
         PULL_REQUEST_SUMMARY_JSON_FIELDS.to_string(),
     ];
-    let result = gh_json(&args, cwd).and_then(|value| {
+    let result = crate::github_inbox::with_github_read(|| gh_json(&args, cwd)).and_then(|value| {
         value
             .as_array()
             .cloned()
