@@ -1218,6 +1218,13 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
     }
     let repo = validate_project_repository(&project, &repo_raw)?;
     let cwd = project.workspace_root.clone();
+    struct InvalidateStatusPullRequestLookupsOnDrop;
+    impl Drop for InvalidateStatusPullRequestLookupsOnDrop {
+        fn drop(&mut self) {
+            crate::git_pr::invalidate_status_pull_request_lookups();
+        }
+    }
+    let _invalidate_status_pull_request_lookups = InvalidateStatusPullRequestLookupsOnDrop;
     let mut merge_outcome: Option<String> = None;
     match action_kind.as_str() {
         "merge" => {

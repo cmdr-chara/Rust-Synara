@@ -2256,120 +2256,174 @@ const STATUS_PULL_REQUEST_LOOKUP_CACHE_TTL_MS: u64 = 20_000;
 const STATUS_PULL_REQUEST_LOOKUP_CACHE_CAPACITY: usize = 256;
 const STATUS_PULL_REQUEST_LOOKUP_LIMIT: usize = 20;
 
-#[derive(Default)]
-struct StatusPullRequestListCache {
-    entries: std::collections::HashMap<String, (std::time::Instant, Vec<Value>)>,
-    order: std::collections::VecDeque<String>,
+#[derive(Clone)]
+struct CachedStatusPrList {
+    expires: std::time::Instant,
+    values: Vec<Value>,
+    generation: u64,
 }
 
-static STATUS_PR_LIST_CACHE: std::sync::LazyLock<std::sync::Mutex<StatusPullRequestListCache>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(StatusPullRequestListCache::default()));
-static STATUS_PR_LIST_IN_FLIGHT: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            std::sync::Arc<(
-                std::sync::Mutex<Option<Result<Vec<Value>, String>>>,
-                std::sync::Condvar,
-            )>,
-        >,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+struct StatusPullRequestInFlight {
+    generation: u64,
+    completed: std::sync::Mutex<Option<Result<Vec<Value>, String>>>,
+    condvar: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct StatusPullRequestLookupState {
+    entries: std::collections::HashMap<String, CachedStatusPrList>,
+    order: std::collections::VecDeque<String>,
+    generations: std::collections::HashMap<String, u64>,
+    next_generation: u64,
+    in_flight: std::collections::HashMap<String, std::sync::Arc<StatusPullRequestInFlight>>,
+}
+
+impl StatusPullRequestLookupState {
+    fn generation_for(&mut self, key: &str) -> u64 {
+        if let Some(generation) = self.generations.get(key) {
+            return *generation;
+        }
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.generations.insert(key.to_string(), generation);
+        generation
+    }
+
+    fn remove_order_entry(&mut self, key: &str) {
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            self.order.remove(position);
+        }
+    }
+
+    fn release_generation_if_unused(&mut self, key: &str, generation: u64) {
+        if self.generations.get(key) != Some(&generation) {
+            return;
+        }
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|cached| cached.generation == generation)
+        {
+            return;
+        }
+        let suffix = format!("\0{key}");
+        if self.in_flight.iter().any(|(in_flight_key, entry)| {
+            entry.generation == generation && in_flight_key.ends_with(&suffix)
+        }) {
+            return;
+        }
+        self.generations.remove(key);
+    }
+
+    fn delete_cached(&mut self, key: &str) {
+        if let Some(cached) = self.entries.remove(key) {
+            self.remove_order_entry(key);
+            self.release_generation_if_unused(key, cached.generation);
+        }
+    }
+
+    fn prune_for_insert(&mut self, now: std::time::Instant) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter_map(|(candidate, cached)| (cached.expires <= now).then(|| candidate.clone()))
+            .collect();
+        for candidate in expired {
+            self.delete_cached(&candidate);
+        }
+        while self.entries.len() >= STATUS_PULL_REQUEST_LOOKUP_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.delete_cached(&oldest);
+        }
+    }
+
+    fn read_cached(&mut self, key: &str) -> Option<Vec<Value>> {
+        let now = std::time::Instant::now();
+        let cached = self.entries.get(key)?.clone();
+        if cached.expires <= now {
+            self.delete_cached(key);
+            return None;
+        }
+        if self.generations.get(key) != Some(&cached.generation) {
+            return None;
+        }
+        self.remove_order_entry(key);
+        self.order.push_back(key.to_string());
+        Some(cached.values)
+    }
+
+    fn insert_cached(&mut self, key: &str, generation: u64, values: Vec<Value>) {
+        let now = std::time::Instant::now();
+        self.prune_for_insert(now);
+        self.remove_order_entry(key);
+        self.entries.insert(
+            key.to_string(),
+            CachedStatusPrList {
+                expires: now + std::time::Duration::from_millis(STATUS_PULL_REQUEST_LOOKUP_CACHE_TTL_MS),
+                values,
+                generation,
+            },
+        );
+        self.order.push_back(key.to_string());
+    }
+}
+
+static STATUS_PR_LIST_LOOKUP_STATE: std::sync::LazyLock<
+    std::sync::Mutex<StatusPullRequestLookupState>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(StatusPullRequestLookupState::default()));
 
 fn status_pr_list_key(cwd: &str, head_selector: &str, limit: usize) -> String {
     format!("{cwd}\0{head_selector}\0{limit}")
 }
 
-fn read_cached_status_pr_list(key: &str) -> Option<Vec<Value>> {
-    let mut cache = STATUS_PR_LIST_CACHE.lock().ok()?;
-    let now = std::time::Instant::now();
-    let (expires, values) = cache.entries.get(key)?.clone();
-    if expires <= now {
-        cache.entries.remove(key);
-        if let Some(position) = cache.order.iter().position(|candidate| candidate == key) {
-            cache.order.remove(position);
-        }
-        return None;
-    }
-    if let Some(position) = cache.order.iter().position(|candidate| candidate == key) {
-        cache.order.remove(position);
-    }
-    cache.order.push_back(key.to_string());
-    Some(values)
-}
-
-fn insert_cached_status_pr_list(key: &str, values: Vec<Value>) {
-    let Ok(mut cache) = STATUS_PR_LIST_CACHE.lock() else {
-        return;
-    };
-    let now = std::time::Instant::now();
-    let expired: Vec<String> = cache
-        .entries
-        .iter()
-        .filter_map(|(candidate, (expires, _))| (*expires <= now).then(|| candidate.clone()))
-        .collect();
-    for candidate in expired {
-        cache.entries.remove(&candidate);
-        if let Some(position) = cache.order.iter().position(|entry| entry == &candidate) {
-            cache.order.remove(position);
-        }
-    }
-    if let Some(position) = cache.order.iter().position(|candidate| candidate == key) {
-        cache.order.remove(position);
-    }
-    while cache.entries.len() >= STATUS_PULL_REQUEST_LOOKUP_CACHE_CAPACITY {
-        let Some(oldest) = cache.order.pop_front() else {
-            break;
-        };
-        cache.entries.remove(&oldest);
-    }
-    cache.entries.insert(
-        key.to_string(),
-        (
-            now + std::time::Duration::from_millis(STATUS_PULL_REQUEST_LOOKUP_CACHE_TTL_MS),
-            values,
-        ),
-    );
-    cache.order.push_back(key.to_string());
-}
-
-fn invalidate_status_pull_request_lookups() {
-    if let Ok(mut cache) = STATUS_PR_LIST_CACHE.lock() {
-        cache.entries.clear();
-        cache.order.clear();
+pub(crate) fn invalidate_status_pull_request_lookups() {
+    if let Ok(mut state) = STATUS_PR_LIST_LOOKUP_STATE.lock() {
+        state.entries.clear();
+        state.order.clear();
+        state.generations.clear();
     }
 }
 
 fn list_status_pull_requests(cwd: &str, head_selector: &str) -> Result<Vec<Value>, String> {
     let key = status_pr_list_key(cwd, head_selector, STATUS_PULL_REQUEST_LOOKUP_LIMIT);
-    if let Some(values) = read_cached_status_pr_list(&key) {
-        return Ok(values);
-    }
-
-    type InFlightStatusPrList = std::sync::Arc<(
-        std::sync::Mutex<Option<Result<Vec<Value>, String>>>,
-        std::sync::Condvar,
-    )>;
-    let (in_flight, owner): (InFlightStatusPrList, bool) = {
-        let Ok(mut flights) = STATUS_PR_LIST_IN_FLIGHT.lock() else {
-            return Err("pull request lookup cache lock failed".to_string());
-        };
-        if let Some(existing) = flights.get(&key) {
-            (existing.clone(), false)
+    let (in_flight_key, in_flight, owner): (
+        String,
+        std::sync::Arc<StatusPullRequestInFlight>,
+        bool,
+    ) = {
+        let mut state = STATUS_PR_LIST_LOOKUP_STATE
+            .lock()
+            .map_err(|_| "pull request lookup cache lock failed".to_string())?;
+        if let Some(values) = state.read_cached(&key) {
+            return Ok(values);
+        }
+        let generation = state.generation_for(&key);
+        let in_flight_key = format!("{generation}\0{key}");
+        if let Some(existing) = state.in_flight.get(&in_flight_key) {
+            (in_flight_key, existing.clone(), false)
         } else {
-            let created = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
-            flights.insert(key.clone(), created.clone());
-            (created, true)
+            let created = std::sync::Arc::new(StatusPullRequestInFlight {
+                generation,
+                completed: std::sync::Mutex::new(None),
+                condvar: std::sync::Condvar::new(),
+            });
+            state
+                .in_flight
+                .insert(in_flight_key.clone(), created.clone());
+            (in_flight_key, created, true)
         }
     };
 
     if !owner {
-        let (mutex, condvar) = &*in_flight;
-        let mut completed = mutex
+        let mut completed = in_flight
+            .completed
             .lock()
             .map_err(|_| "pull request lookup cache lock failed".to_string())?;
         while completed.is_none() {
-            completed = condvar
+            completed = in_flight
+                .condvar
                 .wait(completed)
                 .map_err(|_| "pull request lookup cache lock failed".to_string())?;
         }
@@ -2394,23 +2448,31 @@ fn list_status_pull_requests(cwd: &str, head_selector: &str) -> Result<Vec<Value
             .cloned()
             .ok_or_else(|| "GitHub CLI returned invalid PR list JSON.".to_string())
     });
-    if let Ok(values) = &result {
-        insert_cached_status_pr_list(&key, values.clone());
-    }
     {
-        let (mutex, condvar) = &*in_flight;
-        if let Ok(mut completed) = mutex.lock() {
-            *completed = Some(result.clone());
-            condvar.notify_all();
-        }
-    }
-    if let Ok(mut flights) = STATUS_PR_LIST_IN_FLIGHT.lock() {
-        if flights
-            .get(&key)
+        let mut state = STATUS_PR_LIST_LOOKUP_STATE
+            .lock()
+            .map_err(|_| "pull request lookup cache lock failed".to_string())?;
+        if state
+            .in_flight
+            .get(&in_flight_key)
             .is_some_and(|existing| std::sync::Arc::ptr_eq(existing, &in_flight))
         {
-            flights.remove(&key);
+            state.in_flight.remove(&in_flight_key);
         }
+        let publish = result.is_ok() && state.generations.get(&key) == Some(&in_flight.generation);
+        if let (true, Ok(values)) = (publish, &result) {
+            state.insert_cached(&key, in_flight.generation, values.clone());
+        } else {
+            state.release_generation_if_unused(&key, in_flight.generation);
+        }
+    }
+    {
+        let mut completed = in_flight
+            .completed
+            .lock()
+            .map_err(|_| "pull request lookup cache lock failed".to_string())?;
+        *completed = Some(result.clone());
+        in_flight.condvar.notify_all();
     }
     result
 }
