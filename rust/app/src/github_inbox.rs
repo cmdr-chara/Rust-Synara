@@ -3,7 +3,7 @@
 //! project's git remotes; pins come from `project_pull_request_pins`.
 
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -12,17 +12,13 @@ use crate::todo::WsErr;
 
 const PAGE_SIZE: usize = 50;
 const GITHUB_HOST: &str = "github.com";
-const GITHUB_INBOX_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+const GITHUB_INBOX_SNAPSHOT_TTL_MS: u64 = 4 * 60_000;
 const GITHUB_INBOX_SNAPSHOT_CAPACITY: usize = 512;
 const GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS: u64 = 10_000;
-
-static INBOX_SNAPSHOT_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
-    std::sync::LazyLock::new(|| {
-        crate::pull_requests::KeyedSingleFlightCache::new(
-            GITHUB_INBOX_SNAPSHOT_TTL,
-            GITHUB_INBOX_SNAPSHOT_CAPACITY,
-        )
-    });
+const GITHUB_INBOX_FAILURE_BACKOFF_BASE_MS: u64 = 30_000;
+const GITHUB_INBOX_FAILURE_BACKOFF_MAX_MS: u64 = 10 * 60_000;
+const GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS: u64 = 60_000;
+const GITHUB_INBOX_RATE_LIMIT_FLOOR: i64 = 200;
 
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("GITHUB_INBOX"))
@@ -312,6 +308,12 @@ pub(crate) fn summarize_error(stderr: &str) -> String {
 fn summarize_inbox_error(message: &str) -> String {
     if rate_limited(message) {
         return "GitHub rate limit reached.".to_string();
+    }
+    if is_global_github_cli_error_message(message) {
+        return message
+            .strip_prefix("GitHub CLI failed in execute: ")
+            .unwrap_or(message)
+            .to_string();
     }
     let mut text = message.trim();
     if let Some(position) = text.find("failed (code=") {
@@ -1017,13 +1019,99 @@ fn inbox_snapshot_key(repository: &str, state: &str, sort: &str) -> String {
     format!("{}\0{}\0{}", repository.trim().to_lowercase(), state, sort)
 }
 
-pub(crate) fn invalidate_inbox_repository(repository: &str) {
-    for state in ["open", "closed"] {
-        for sort in ["created", "updated"] {
-            INBOX_SNAPSHOT_CACHE.invalidate(&inbox_snapshot_key(repository, state, sort));
+#[derive(Clone)]
+struct InboxError {
+    message: String,
+    reason: &'static str,
+}
+
+#[derive(Clone)]
+struct InboxEntry {
+    response: Value,
+    fetched_at_ms: u64,
+    validated_at_ms: u64,
+    involvement_error: Option<InboxError>,
+}
+
+#[derive(Clone)]
+struct InboxFailure {
+    count: u32,
+    retry_at_ms: u64,
+    error: InboxError,
+}
+
+struct InboxLoad {
+    entry: Option<InboxEntry>,
+    error: Option<InboxError>,
+    retry_at_ms: Option<u64>,
+}
+
+fn cache_value_from_inbox_entry(entry: &InboxEntry) -> Value {
+    json!({
+        "response": entry.response,
+        "fetchedAtMs": entry.fetched_at_ms,
+        "validatedAtMs": entry.validated_at_ms,
+        "involvementError": entry.involvement_error.as_ref().map(|error| json!({
+            "message": error.message,
+            "reason": error.reason,
+        })),
+    })
+}
+
+fn inbox_entry_from_cache_value(value: Value) -> InboxEntry {
+    let involvement_error = value
+        .get("involvementError")
+        .filter(|error| !error.is_null())
+        .map(|error| InboxError {
+            message: str_at(error, "message").to_string(),
+            reason: if str_at(error, "reason") == "rate-limited" {
+                "rate-limited"
+            } else {
+                "unavailable"
+            },
+        });
+    InboxEntry {
+        response: value.get("response").cloned().unwrap_or(Value::Null),
+        fetched_at_ms: value.get("fetchedAtMs").and_then(Value::as_u64).unwrap_or(0),
+        validated_at_ms: value.get("validatedAtMs").and_then(Value::as_u64).unwrap_or(0),
+        involvement_error,
+    }
+}
+
+struct InboxSnapshotState {
+    entries: HashMap<String, InboxEntry>,
+    order: VecDeque<String>,
+    generations: HashMap<String, u64>,
+    full_read_required: HashSet<String>,
+    failures: HashMap<String, InboxFailure>,
+    latest_rate_limit: Option<(i64, u64)>,
+    paused_until_ms: u64,
+}
+
+impl Default for InboxSnapshotState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            generations: HashMap::new(),
+            full_read_required: HashSet::new(),
+            failures: HashMap::new(),
+            latest_rate_limit: None,
+            paused_until_ms: 0,
         }
     }
 }
+
+static INBOX_SNAPSHOT_STATE: std::sync::LazyLock<std::sync::Mutex<InboxSnapshotState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(InboxSnapshotState::default()));
+static INBOX_SNAPSHOT_IN_FLIGHT: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            std::time::Duration::ZERO,
+            GITHUB_INBOX_SNAPSHOT_CAPACITY,
+        )
+    });
+
 fn unix_time_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1037,7 +1125,143 @@ fn iso_from_unix_ms(ms: u64) -> String {
         .unwrap_or_else(now_iso)
 }
 
-fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> Result<Value, WsErr> {
+fn parse_iso_unix_ms(text: &str) -> Option<u64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .and_then(|time| u64::try_from(time.timestamp_millis()).ok())
+}
+
+fn github_inbox_failure_backoff_ms(consecutive_failures: u32) -> u64 {
+    let exponent = consecutive_failures.saturating_sub(1).min(16);
+    GITHUB_INBOX_FAILURE_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << exponent)
+        .min(GITHUB_INBOX_FAILURE_BACKOFF_MAX_MS)
+}
+
+fn inbox_error_from_command(message: &str) -> InboxError {
+    let rate_limited = rate_limited(message);
+    InboxError {
+        message: summarize_inbox_error(message),
+        reason: if rate_limited { "rate-limited" } else { "unavailable" },
+    }
+}
+
+fn involvement_error_from_command(message: &str) -> InboxError {
+    let rate_limited = rate_limited(message);
+    InboxError {
+        message: if rate_limited {
+            "GitHub rate limit reached.".to_string()
+        } else {
+            format!(
+                "Older items involving you could not be loaded: {}",
+                summarize_inbox_error(message)
+            )
+        },
+        reason: if rate_limited { "rate-limited" } else { "unavailable" },
+    }
+}
+
+fn is_current_generation(state: &InboxSnapshotState, key: &str, generation: u64) -> bool {
+    state.generations.get(key).copied().unwrap_or(0) == generation
+}
+
+fn store_inbox_entry(key: &str, generation: u64, entry: &InboxEntry) {
+    let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+    if !is_current_generation(&state, key, generation) {
+        return;
+    }
+    state.entries.remove(key);
+    state.order.retain(|existing| existing != key);
+    state.entries.insert(key.to_string(), entry.clone());
+    state.order.push_back(key.to_string());
+    state.full_read_required.remove(key);
+    while state.entries.len() > GITHUB_INBOX_SNAPSHOT_CAPACITY {
+        let Some(oldest) = state.order.pop_front() else {
+            break;
+        };
+        state.entries.remove(&oldest);
+    }
+}
+
+fn rate_limit_parts(entry: &InboxEntry) -> Vec<(i64, u64)> {
+    let mut parts = Vec::new();
+    for key in ["rateLimit", "mineRateLimit"] {
+        if let Some(rate_limit) = entry.response.pointer(&format!("/data/{key}")) {
+            let remaining = non_negative(rate_limit.get("remaining").unwrap_or(&Value::Null));
+            let reset_at = rate_limit
+                .get("resetAt")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_unix_ms);
+            if let Some(reset_at) = reset_at {
+                parts.push((remaining, reset_at));
+            }
+        }
+    }
+    parts
+}
+
+fn record_inbox_rate_limit(entry: &InboxEntry) {
+    let parts = rate_limit_parts(entry);
+    let Some((remaining, reset_at)) = parts.into_iter().min_by_key(|(remaining, _)| *remaining) else {
+        return;
+    };
+    let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+    state.latest_rate_limit = Some((remaining, reset_at));
+    if remaining < GITHUB_INBOX_RATE_LIMIT_FLOOR {
+        state.paused_until_ms = state.paused_until_ms.max(reset_at);
+    }
+}
+
+fn pause_after_rate_limit_error(failed_at: u64) -> u64 {
+    let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+    let known_reset = state.latest_rate_limit.and_then(|(remaining, reset_at)| {
+        (reset_at > failed_at && remaining < GITHUB_INBOX_RATE_LIMIT_FLOOR).then_some(reset_at)
+    });
+    let paused_until = known_reset.unwrap_or(failed_at + GITHUB_INBOX_RATE_LIMIT_FALLBACK_PAUSE_MS);
+    state.paused_until_ms = state.paused_until_ms.max(paused_until);
+    state.paused_until_ms
+}
+
+fn stale_after_inbox_failure(
+    key: &str,
+    generation: u64,
+    entry: Option<InboxEntry>,
+    error: InboxError,
+) -> InboxLoad {
+    let failed_at = unix_time_ms();
+    if error.reason == "rate-limited" {
+        return InboxLoad {
+            entry,
+            error: Some(error),
+            retry_at_ms: Some(pause_after_rate_limit_error(failed_at)),
+        };
+    }
+    let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+    if !is_current_generation(&state, key, generation) {
+        return InboxLoad {
+            entry,
+            error: Some(error),
+            retry_at_ms: None,
+        };
+    }
+    let count = state.failures.get(key).map_or(0, |failure| failure.count) + 1;
+    let retry_at_ms = failed_at + github_inbox_failure_backoff_ms(count);
+    state.failures.insert(
+        key.to_string(),
+        InboxFailure {
+            count,
+            retry_at_ms,
+            error: error.clone(),
+        },
+    );
+    InboxLoad {
+        entry,
+        error: Some(error),
+        retry_at_ms: Some(retry_at_ms),
+    }
+}
+
+fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> Result<InboxEntry, WsErr> {
     let (resp, inv_resp) = std::thread::scope(|scope| {
         let inbox_read = scope.spawn(|| {
             with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repository, state), cwd))
@@ -1063,7 +1287,7 @@ fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> 
         Ok(response) => response,
         Err(error) => return Err(err(error)),
     };
-    let mut involvement_error = Value::Null;
+    let mut involvement_error = None;
     match inv_resp {
         Ok(involvement) => {
             if let Some(data) = response.get_mut("data").and_then(Value::as_object_mut) {
@@ -1081,21 +1305,16 @@ fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> 
             if is_global_github_cli_error_message(&error) {
                 return Err(err(error));
             }
-            involvement_error = json!({
-                "message": if rate_limited(&error) {
-                    "GitHub rate limit reached.".to_string()
-                } else {
-                    format!("Older items involving you could not be loaded: {}", summarize_inbox_error(&error))
-                },
-                "reason": if rate_limited(&error) { "rate-limited" } else { "unavailable" },
-            });
+            involvement_error = Some(involvement_error_from_command(&error));
         }
     }
-    Ok(json!({
-        "fetchedAtMs": unix_time_ms(),
-        "response": response,
-        "involvementError": involvement_error,
-    }))
+    let read_at = unix_time_ms();
+    Ok(InboxEntry {
+        response,
+        fetched_at_ms: read_at,
+        validated_at_ms: read_at,
+        involvement_error,
+    })
 }
 
 fn load_inbox_snapshot(
@@ -1103,20 +1322,126 @@ fn load_inbox_snapshot(
     state: &str,
     sort: &str,
     cwd: &str,
-    force_refresh: bool,
-) -> Result<Value, WsErr> {
+    requested_force_refresh: bool,
+) -> InboxLoad {
     let key = inbox_snapshot_key(repository, state, sort);
-    let now = unix_time_ms();
-    let within_force_cooldown = INBOX_SNAPSHOT_CACHE
-        .peek(&key)
-        .filter(|entry| entry.get("involvementError").is_none_or(Value::is_null))
-        .and_then(|entry| entry.get("fetchedAtMs").and_then(Value::as_u64))
-        .is_some_and(|fetched_at| now.saturating_sub(fetched_at) < GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS);
-    let force_refresh = force_refresh && !within_force_cooldown;
+    let started_at = unix_time_ms();
+    let (existing, force_refresh, generation) = {
+        let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+        let existing = state.entries.get(&key).cloned();
+        let force_refresh = requested_force_refresh
+            && !(
+                existing.as_ref().is_some_and(|entry| entry.involvement_error.is_none())
+                    && !state.full_read_required.contains(&key)
+                    && existing.as_ref().is_some_and(|entry| {
+                        started_at.saturating_sub(entry.fetched_at_ms) < GITHUB_INBOX_FORCE_REFRESH_COOLDOWN_MS
+                    })
+            );
+        let generation = state.generations.get(&key).copied().unwrap_or(0) + u64::from(force_refresh);
+        if force_refresh {
+            state.generations.insert(key.clone(), generation);
+            state.failures.remove(&key);
+        }
+        (existing, force_refresh, generation)
+    };
     if force_refresh {
-        INBOX_SNAPSHOT_CACHE.invalidate(&key);
+        INBOX_SNAPSHOT_IN_FLIGHT.invalidate(&key);
     }
-    INBOX_SNAPSHOT_CACHE.get(&key, || read_inbox_snapshot(repository, state, sort, cwd))
+
+    if !force_refresh
+        && let Some(entry) = &existing
+        && entry.involvement_error.is_none()
+    {
+        let fresh = {
+            let state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+            !state.full_read_required.contains(&key)
+                && started_at.saturating_sub(entry.validated_at_ms) < GITHUB_INBOX_SNAPSHOT_TTL_MS
+        };
+        if fresh {
+            return InboxLoad {
+                entry: Some(entry.clone()),
+                error: None,
+                retry_at_ms: None,
+            };
+        }
+    }
+
+    let failure = {
+        let state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+        state.failures.get(&key).cloned()
+    };
+    if !force_refresh
+        && let Some(failure) = failure
+        && failure.retry_at_ms > started_at
+    {
+        return InboxLoad {
+            entry: existing,
+            error: Some(failure.error),
+            retry_at_ms: Some(failure.retry_at_ms),
+        };
+    }
+
+    let paused_until = {
+        let state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+        state.paused_until_ms
+    };
+    if paused_until > started_at {
+        return InboxLoad {
+            entry: existing,
+            error: Some(InboxError {
+                message: "GitHub rate limit is nearly exhausted; waiting for it to reset.".into(),
+                reason: "rate-limited",
+            }),
+            retry_at_ms: Some(paused_until),
+        };
+    }
+
+    let result = INBOX_SNAPSHOT_IN_FLIGHT.get(&key, || {
+        read_inbox_snapshot(repository, state, sort, cwd).map(|entry| cache_value_from_inbox_entry(&entry))
+    });
+    match result {
+        Ok(entry) => {
+            let entry = inbox_entry_from_cache_value(entry);
+            record_inbox_rate_limit(&entry);
+            store_inbox_entry(&key, generation, &entry);
+            if let Some(error) = entry.involvement_error.clone() {
+                return stale_after_inbox_failure(&key, generation, Some(entry), error);
+            }
+            {
+                let mut state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+                if is_current_generation(&state, &key, generation) {
+                    state.failures.remove(&key);
+                }
+            }
+            InboxLoad {
+                entry: Some(entry),
+                error: None,
+                retry_at_ms: None,
+            }
+        }
+        Err(error) => {
+            let existing = {
+                let state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+                state.entries.get(&key).cloned()
+            };
+            stale_after_inbox_failure(&key, generation, existing, inbox_error_from_command(&error.0))
+        }
+    }
+}
+
+pub(crate) fn invalidate_inbox_repository(repository: &str) {
+    for state in ["open", "closed"] {
+        for sort in ["created", "updated"] {
+            let key = inbox_snapshot_key(repository, state, sort);
+            {
+                let mut snapshot_state = INBOX_SNAPSHOT_STATE.lock().unwrap();
+                let generation = snapshot_state.generations.get(&key).copied().unwrap_or(0) + 1;
+                snapshot_state.generations.insert(key.clone(), generation);
+                snapshot_state.full_read_required.insert(key.clone());
+            }
+            INBOX_SNAPSHOT_IN_FLIGHT.invalidate(&key);
+        }
+    }
 }
 
 fn list_error(
@@ -1238,53 +1563,30 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             }
             continue;
         }
-        let snapshot = match load_inbox_snapshot(repo, state, sort, cwd, force_refresh) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let message = error.0;
-                let (reason, retry_at) = if rate_limited(&message) {
-                    ("rate-limited", Value::Null)
-                } else {
-                    ("unavailable", Value::Null)
-                };
-                for p in owners {
-                    errors.push(list_error(
-                        p,
-                        json!(repo),
-                        message.clone(),
-                        reason,
-                        retry_at.clone(),
-                        false,
-                    ));
-                }
-                if state == "open" {
-                    review_incomplete = true;
-                }
-                continue;
-            }
-        };
-        if let Some(involvement_error) = snapshot
-            .get("involvementError")
-            .filter(|error| !error.is_null())
-        {
-            let message = str_at(involvement_error, "message").to_string();
-            let reason = if str_at(involvement_error, "reason") == "rate-limited" {
-                "rate-limited"
-            } else {
-                "unavailable"
-            };
+        let load = load_inbox_snapshot(repo, state, sort, cwd, force_refresh);
+        if let Some(error) = &load.error {
+            let retry_at = load
+                .retry_at_ms
+                .map(iso_from_unix_ms)
+                .map_or(Value::Null, |iso| json!(iso));
             for p in owners {
                 errors.push(list_error(
                     p,
                     json!(repo),
-                    message.clone(),
-                    reason,
-                    Value::Null,
-                    true,
+                    error.message.clone(),
+                    error.reason,
+                    retry_at.clone(),
+                    load.entry.is_some(),
                 ));
             }
+            if load.entry.is_none() && state == "open" {
+                review_incomplete = true;
+            }
         }
-        let resp = snapshot.get("response").cloned().unwrap_or(Value::Null);
+        let Some(entry) = load.entry else {
+            continue;
+        };
+        let resp = entry.response.clone();
 
         let data = get(&resp, "data");
         if viewer.is_none() {
@@ -1334,11 +1636,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             "truncatedIssues": issue_total > PAGE_SIZE as i64,
             "totalPullRequests": pr_total,
             "totalIssues": issue_total,
-            "fetchedAt": snapshot
-                .get("fetchedAtMs")
-                .and_then(Value::as_u64)
-                .map(iso_from_unix_ms)
-                .unwrap_or_else(now_iso),
+            "fetchedAt": iso_from_unix_ms(entry.fetched_at_ms),
         }));
 
         let mut involved: HashSet<i64> = HashSet::new();
@@ -1574,6 +1872,16 @@ fn issue_comment(payload: &Value) -> Result<Value, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_failure_backoff_doubles_and_caps_upstream() {
+        assert_eq!(github_inbox_failure_backoff_ms(1), 30_000);
+        assert_eq!(github_inbox_failure_backoff_ms(2), 60_000);
+        assert_eq!(github_inbox_failure_backoff_ms(3), 120_000);
+        assert_eq!(github_inbox_failure_backoff_ms(5), 480_000);
+        assert_eq!(github_inbox_failure_backoff_ms(6), 600_000);
+        assert_eq!(github_inbox_failure_backoff_ms(20), 600_000);
+    }
 
     #[test]
     fn gitlab_issue_normalizes_to_inbox_node() {
