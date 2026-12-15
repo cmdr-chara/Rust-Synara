@@ -4828,7 +4828,7 @@ fn probe_claude_auth_status(
 
 
 #[derive(Debug)]
-enum ClaudeVersionProbeOutcome {
+enum CliVersionProbeOutcome {
     Missing,
     Failure(String),
     Timeout,
@@ -4876,43 +4876,177 @@ fn is_missing_command_spawn_error(error: &str) -> bool {
         || lower.contains("(os error 2)")
 }
 
+fn classify_version_command(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+) -> CliVersionProbeOutcome {
+    match run_command_with_timeout(command, timeout) {
+        Ok(Some(result)) if result.code == 0 => CliVersionProbeOutcome::Success(result),
+        Ok(Some(result)) if cfg!(windows) && (result.code == 9009
+            || result.stderr.to_lowercase().contains("is not recognized as an internal or external command")) => {
+            CliVersionProbeOutcome::Missing
+        }
+        Ok(Some(result)) => CliVersionProbeOutcome::Nonzero(result),
+        Ok(None) => CliVersionProbeOutcome::Timeout,
+        Err(error) => {
+            if is_missing_command_spawn_error(&error) {
+                CliVersionProbeOutcome::Missing
+            } else {
+                CliVersionProbeOutcome::Failure(error)
+            }
+        }
+    }
+}
+
+fn precheck_path_version_probe(binary: &str) -> Option<CliVersionProbeOutcome> {
+    if !binary.contains('/') && !binary.contains(char::from(92)) {
+        return None;
+    }
+    let path = std::path::Path::new(binary);
+    if !path.is_file() {
+        return Some(CliVersionProbeOutcome::Missing);
+    }
+    #[cfg(windows)]
+    if invalid_windows_pe_image(path) {
+        return Some(CliVersionProbeOutcome::Failure(
+            "executable is not a valid Windows PE image".to_string(),
+        ));
+    }
+    None
+}
+
 fn probe_claude_version(
     binary: &str,
     instance: &crate::provider_instances::ResolvedInstance,
-) -> ClaudeVersionProbeOutcome {
+) -> CliVersionProbeOutcome {
     // Path-like executables can be classified before shell wrapping. Bare
     // commands must still be spawned with the instance environment: upstream
     // resolves them in that child environment and maps cmd-shim 9009 output
     // back to ENOENT.
-    if binary.contains('/') || binary.contains(char::from(92)) {
-        let path = std::path::Path::new(binary);
-        if !path.is_file() {
-            return ClaudeVersionProbeOutcome::Missing;
-        }
-        #[cfg(windows)]
-        if invalid_windows_pe_image(path) {
-            return ClaudeVersionProbeOutcome::Failure(
-                "executable is not a valid Windows PE image".to_string(),
-            );
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    classify_version_command(
+        crate::claude_runner::claude_version_command(binary, Some(&instance.instance_id)),
+        std::time::Duration::from_secs(20),
+    )
+}
+
+fn probe_droid_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> CliVersionProbeOutcome {
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    let mut command = crate::acp_runner::provider_process_command(binary);
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in crate::provider_instances::instance_start_environment(instance) {
+        command.env(key, value);
+    }
+    classify_version_command(command, std::time::Duration::from_secs(4))
+}
+
+fn droid_probe_has_api_key(instance: &crate::provider_instances::ResolvedInstance) -> bool {
+    let mut value = std::env::var("FACTORY_API_KEY").ok();
+    for (key, override_value) in crate::provider_instances::instance_start_environment(instance) {
+        if key.eq_ignore_ascii_case("FACTORY_API_KEY") {
+            value = Some(override_value);
         }
     }
-    let command = crate::claude_runner::claude_version_command(binary, Some(&instance.instance_id));
-    match run_command_with_timeout(command, std::time::Duration::from_secs(20)) {
-        Ok(Some(result)) if result.code == 0 => ClaudeVersionProbeOutcome::Success(result),
-        Ok(Some(result)) if cfg!(windows) && (result.code == 9009
-            || result.stderr.to_lowercase().contains("is not recognized as an internal or external command")) => {
-            ClaudeVersionProbeOutcome::Missing
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
+fn apply_droid_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "Droid CLI (`droid`) is not installed or not on PATH.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            format!("Failed to execute Droid CLI health check: {error}."),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "Droid CLI is installed but failed to run. Timed out while running command.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some((
+                match detail {
+                    Some(detail) => format!("Droid CLI is installed but failed to run. {detail}"),
+                    None => "Droid CLI is installed but failed to run.".to_string(),
+                },
+                false,
+            ))
         }
-        Ok(Some(result)) => ClaudeVersionProbeOutcome::Nonzero(result),
-        Ok(None) => ClaudeVersionProbeOutcome::Timeout,
-        Err(error) => {
-            if is_missing_command_spawn_error(&error) {
-                ClaudeVersionProbeOutcome::Missing
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((message, explicit_missing)) = failure {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            if explicit_missing {
+                object.insert("installed".to_string(), json!(false));
             } else {
-                ClaudeVersionProbeOutcome::Failure(error)
+                object.remove("installed");
             }
         }
+        clear_provider_probe_metadata(snap);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
     }
+
+    snap["installed"] = json!(true);
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    let version = match probe {
+        CliVersionProbeOutcome::Success(result) => {
+            parse_generic_cli_version_output(&format!("{}\n{}", result.stdout, result.stderr))
+        }
+        _ => None,
+    };
+    if let Some(version) = version.as_deref() {
+        snap["version"] = json!(version);
+        snap["installedVersion"] = json!(version);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+    if droid_probe_has_api_key(instance) {
+        snap["authStatus"] = json!("authenticated");
+        snap["authType"] = json!("apiKey");
+        snap["authLabel"] = json!("Factory API Key");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("message");
+        }
+    } else {
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("authType");
+            object.remove("authLabel");
+        }
+        snap["message"] = json!(
+            "Droid CLI is installed. Synara can use the CLI's cached device-pairing login; run `droid` to authenticate locally if needed, or set FACTORY_API_KEY."
+        );
+    }
+    apply_provider_version_advisory(snap, "droid", binary, version.as_deref(), settings);
 }
 
 fn parse_generic_cli_version_output(text: &str) -> Option<String> {
@@ -5181,7 +5315,7 @@ fn migrate_legacy_claude_status_cache(dir: &std::path::Path) {
     let _ = std::fs::remove_file(legacy);
 }
 
-fn clear_claude_probe_metadata(snap: &mut Value) {
+fn clear_provider_probe_metadata(snap: &mut Value) {
     if let Some(object) = snap.as_object_mut() {
         object.remove("supportsAutoRuntimeMode");
         object.remove("autoRuntimeModeBinaryPath");
@@ -5248,6 +5382,18 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 .filter(|binary| !binary.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| default_binary.to_string());
+            if provider == "droid" {
+                let probe = probe_droid_version(&binary, instance);
+                apply_droid_probe_result(&mut snap, &probe, &binary, instance, &settings);
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
             let claude_version_probe = if provider == "claudeAgent" {
                 Some(probe_claude_version(&binary, instance))
             } else {
@@ -5255,20 +5401,20 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
             };
             let claude_version_failure = claude_version_probe.as_ref().and_then(|probe| {
                 match probe {
-                    ClaudeVersionProbeOutcome::Missing => Some((
+                    CliVersionProbeOutcome::Missing => Some((
                         "Claude Agent CLI (`claude`) is not installed or not on PATH.".to_string(),
                         true,
                     )),
-                    ClaudeVersionProbeOutcome::Failure(error) => Some((
+                    CliVersionProbeOutcome::Failure(error) => Some((
                         format!("Failed to execute Claude Agent CLI health check: {error}."),
                         false,
                     )),
-                    ClaudeVersionProbeOutcome::Timeout => Some((
+                    CliVersionProbeOutcome::Timeout => Some((
                         "Claude Agent CLI is installed but failed to run. Timed out while running command."
                             .to_string(),
                         false,
                     )),
-                    ClaudeVersionProbeOutcome::Nonzero(result) => {
+                    CliVersionProbeOutcome::Nonzero(result) => {
                         let detail = detail_from_command_result(result);
                         Some((
                             match detail {
@@ -5280,12 +5426,12 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                             false,
                         ))
                     }
-                    ClaudeVersionProbeOutcome::Success(_) => None,
+                    CliVersionProbeOutcome::Success(_) => None,
                 }
             });
             let missing_binary = matches!(
                 claude_version_probe.as_ref(),
-                Some(ClaudeVersionProbeOutcome::Missing)
+                Some(CliVersionProbeOutcome::Missing)
             );
             let installed = if provider == "claudeAgent" {
                 !missing_binary
@@ -5310,7 +5456,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                         object.remove("installed");
                     }
                 }
-                clear_claude_probe_metadata(&mut snap);
+                clear_provider_probe_metadata(&mut snap);
                 // Upstream still reports the executable selected for auto
                 // runtime mode even when the health probe itself failed.
                 snap["autoRuntimeModeBinaryPath"] = json!(binary);
@@ -5324,7 +5470,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 }
                 let version = if provider == "claudeAgent" {
                     match claude_version_probe.as_ref() {
-                        Some(ClaudeVersionProbeOutcome::Success(result)) => {
+                        Some(CliVersionProbeOutcome::Success(result)) => {
                             parse_generic_cli_version_output(&format!(
                                 "{}\n{}",
                                 result.stdout, result.stderr
@@ -5354,7 +5500,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 } else {
                     let successful_unparseable_claude = matches!(
                         claude_version_probe.as_ref(),
-                        Some(ClaudeVersionProbeOutcome::Success(_))
+                        Some(CliVersionProbeOutcome::Success(_))
                     );
                     if provider == "claudeAgent" && successful_unparseable_claude {
                         // A zero-exit `--version` whose output has no x.y.z
@@ -5370,7 +5516,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                     } else {
                         snap["version"] = Value::Null;
                         snap["installedVersion"] = Value::Null;
-                        clear_claude_probe_metadata(&mut snap);
+                        clear_provider_probe_metadata(&mut snap);
                         snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                     }
                 }
@@ -5380,7 +5526,7 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
                 snap["authStatus"] = json!("unknown");
                 snap["version"] = Value::Null;
                 snap["installedVersion"] = Value::Null;
-                clear_claude_probe_metadata(&mut snap);
+                clear_provider_probe_metadata(&mut snap);
                 snap["versionAdvisory"] = make_suppressed_provider_version_advisory(&snap, None);
                 snap["message"] = json!(format!(
                     "{} CLI (`{}`) is not installed or not on PATH.",
@@ -5930,7 +6076,7 @@ v2.4.9"),
         };
         let outcome = probe_claude_version(&path.to_string_lossy(), &instance);
         let _ = std::fs::remove_file(&path);
-        assert!(matches!(outcome, ClaudeVersionProbeOutcome::Failure(_)), "{outcome:?}");
+        assert!(matches!(outcome, CliVersionProbeOutcome::Failure(_)), "{outcome:?}");
     }
 
     #[test]
@@ -6209,6 +6355,101 @@ v2.4.9"),
                 .collect::<Vec<_>>(),
             vec!["design", "slides"]
         );
+    }
+
+    #[test]
+    fn droid_probe_result_maps_api_key_and_login_hint() {
+        fn instance(environment: Vec<(&str, &str)>) -> crate::provider_instances::ResolvedInstance {
+            crate::provider_instances::ResolvedInstance {
+                instance_id: "droid-test".to_string(),
+                driver: "droid".to_string(),
+                display_name: "Droid".to_string(),
+                enabled: true,
+                is_default: false,
+                config: json!({}),
+                environment: environment
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                has_environment: true,
+            }
+        }
+        let settings = json!({"enableProviderUpdateChecks": false});
+        let success = CliVersionProbeOutcome::Success(CliCommandResult {
+            code: 0,
+            stdout: "droid 0.35.1\n".to_string(),
+            stderr: String::new(),
+        });
+        let mut keyed = json!({});
+        apply_droid_probe_result(
+            &mut keyed,
+            &success,
+            "droid",
+            &instance(vec![("FACTORY_API_KEY", "secret")]),
+            &settings,
+        );
+        assert_eq!(keyed["status"], json!("ready"));
+        assert_eq!(keyed["authStatus"], json!("authenticated"));
+        assert_eq!(keyed["authType"], json!("apiKey"));
+        assert_eq!(keyed["authLabel"], json!("Factory API Key"));
+        assert_eq!(keyed["version"], json!("0.35.1"));
+        assert!(keyed.get("message").is_none());
+
+        let mut unsigned = json!({});
+        apply_droid_probe_result(
+            &mut unsigned,
+            &success,
+            "droid",
+            &instance(vec![("FACTORY_API_KEY", "")]),
+            &settings,
+        );
+        assert_eq!(unsigned["authStatus"], json!("unknown"));
+        assert_eq!(
+            unsigned["message"],
+            json!("Droid CLI is installed. Synara can use the CLI's cached device-pairing login; run `droid` to authenticate locally if needed, or set FACTORY_API_KEY.")
+        );
+        assert!(unsigned.get("authType").is_none());
+    }
+
+    #[test]
+    fn droid_probe_result_maps_failure_and_unparseable_success() {
+        let instance = crate::provider_instances::ResolvedInstance {
+            instance_id: "droid-test".to_string(),
+            driver: "droid".to_string(),
+            display_name: "Droid".to_string(),
+            enabled: true,
+            is_default: false,
+            config: json!({}),
+            environment: vec![],
+            has_environment: false,
+        };
+        let settings = json!({"enableProviderUpdateChecks": false});
+        let mut failure = json!({});
+        apply_droid_probe_result(
+            &mut failure,
+            &CliVersionProbeOutcome::Failure("spawn failed".to_string()),
+            "droid",
+            &instance,
+            &settings,
+        );
+        assert_eq!(
+            failure["message"],
+            json!("Failed to execute Droid CLI health check: spawn failed.")
+        );
+        assert_eq!(failure["status"], json!("error"));
+        assert_eq!(failure["authStatus"], json!("unknown"));
+        assert!(failure.get("installed").is_none());
+
+        let success = CliVersionProbeOutcome::Success(CliCommandResult {
+            code: 0,
+            stdout: "droid development\n".to_string(),
+            stderr: String::new(),
+        });
+        let mut unparseable = json!({"version": "old", "installedVersion": "old"});
+        apply_droid_probe_result(&mut unparseable, &success, "droid", &instance, &settings);
+        assert_eq!(unparseable["status"], json!("ready"));
+        assert!(unparseable.get("version").is_none());
+        assert!(unparseable.get("installedVersion").is_none());
     }
 
     #[test]
