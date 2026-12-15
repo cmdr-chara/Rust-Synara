@@ -4996,14 +4996,513 @@ fn probe_droid_version(
     )
 }
 
-fn droid_probe_has_api_key(instance: &crate::provider_instances::ResolvedInstance) -> bool {
-    let mut value = std::env::var("FACTORY_API_KEY").ok();
-    for (key, override_value) in crate::provider_instances::instance_start_environment(instance) {
-        if key.eq_ignore_ascii_case("FACTORY_API_KEY") {
+fn provider_instance_environment_value(
+    instance: &crate::provider_instances::ResolvedInstance,
+    key: &str,
+) -> Option<String> {
+    let mut value = std::env::var(key).ok();
+    for (name, override_value) in crate::provider_instances::instance_start_environment(instance) {
+        if name.eq_ignore_ascii_case(key) {
             value = Some(override_value);
         }
     }
-    value.is_some_and(|value| !value.trim().is_empty())
+    value.filter(|value| !value.trim().is_empty())
+}
+
+fn droid_probe_has_api_key(instance: &crate::provider_instances::ResolvedInstance) -> bool {
+    provider_instance_environment_value(instance, "FACTORY_API_KEY").is_some()
+}
+
+fn grok_probe_has_api_key(instance: &crate::provider_instances::ResolvedInstance) -> bool {
+    provider_instance_environment_value(instance, "XAI_API_KEY").is_some()
+        || provider_instance_environment_value(instance, "GROK_CODE_XAI_API_KEY").is_some()
+}
+
+fn grok_home_path(instance: &crate::provider_instances::ResolvedInstance) -> Option<std::path::PathBuf> {
+    if let Some(home) = provider_instance_environment_value(instance, "GROK_HOME") {
+        return Some(std::path::PathBuf::from(home));
+    }
+    std::env::var("USERPROFILE")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|home| !home.trim().is_empty())
+        })
+        .or_else(|| {
+            let drive = std::env::var("HOMEDRIVE").ok()?;
+            let path = std::env::var("HOMEPATH").ok()?;
+            if drive.trim().is_empty() || path.trim().is_empty() {
+                None
+            } else {
+                Some(format!("{drive}{path}"))
+            }
+        })
+        .map(|home| std::path::PathBuf::from(home).join(".grok"))
+}
+
+fn grok_jwt_expires_ms(token: &str) -> Option<i64> {
+    decode_jwt_claims(token)?
+        .get("exp")
+        .and_then(Value::as_i64)
+        .map(|seconds| seconds.saturating_mul(1000))
+}
+
+fn grok_session_expires_ms(session: &serde_json::Map<String, Value>, access_token: &str) -> Option<i64> {
+    grok_jwt_expires_ms(access_token).or_else(|| {
+        json_string(session.get("expires_at")).and_then(|value| {
+            chrono::DateTime::parse_from_rfc3339(&value)
+                .ok()
+                .map(|date| date.timestamp_millis())
+        })
+    })
+}
+
+fn pick_grok_auth_session(auth: &Value) -> Option<serde_json::Map<String, Value>> {
+    let record = auth.as_object()?;
+    let mut keys = Vec::new();
+    if let Some(key) = record.keys().find(|key| key.starts_with("https://auth.x.ai")) {
+        keys.push(key.clone());
+    } else if let Some(key) = record.keys().find(|key| key.as_str() == "https://accounts.x.ai/sign-in") {
+        keys.push(key.clone());
+    }
+    for key in record.keys() {
+        if !keys.iter().any(|existing| existing == key) {
+            keys.push(key.clone());
+        }
+    }
+    for key in keys {
+        if let Some(session) = record.get(&key).and_then(Value::as_object) {
+            if json_string(session.get("key")).is_some() {
+                return Some(session.clone());
+            }
+        }
+    }
+    None
+}
+
+fn grok_cached_login_valid(instance: &crate::provider_instances::ResolvedInstance) -> bool {
+    let path = grok_home_path(instance).map(|home| home.join("auth.json"));
+    let Some(auth) = path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+    else {
+        return false;
+    };
+    let Some(session) = pick_grok_auth_session(&auth) else {
+        return false;
+    };
+    let Some(access_token) = json_string(session.get("key")) else {
+        return false;
+    };
+    let expired = grok_session_expires_ms(&session, &access_token).is_some_and(|expires_at| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0);
+        expires_at <= now
+    });
+    !expired || json_string(session.get("refresh_token")).is_some()
+}
+
+fn cursor_probe_command(
+    binary: &str,
+    args: &[&str],
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> std::process::Command {
+    provider_probe_command(
+        binary,
+        args,
+        instance,
+        &[
+            ("NO_BROWSER", "true"),
+            ("BROWSER", "www-browser"),
+            ("CI", "true"),
+            ("DEBIAN_FRONTEND", "noninteractive"),
+        ],
+    )
+}
+
+fn probe_cursor_version(
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> CliVersionProbeOutcome {
+    if let Some(outcome) = precheck_path_version_probe(binary) {
+        return outcome;
+    }
+    classify_version_command(
+        cursor_probe_command(binary, &["--version"], instance),
+        std::time::Duration::from_secs(4),
+    )
+}
+
+fn probe_cursor_command(
+    binary: &str,
+    args: &[&str],
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Result<Option<CliCommandResult>, String> {
+    run_command_with_timeout(
+        cursor_probe_command(binary, args, instance),
+        std::time::Duration::from_secs(4),
+    )
+}
+
+struct CursorAuthParse {
+    status: &'static str,
+    auth_status: &'static str,
+    message: Option<String>,
+}
+
+fn parse_cursor_auth_status(result: &CliCommandResult) -> CursorAuthParse {
+    let output = format!("{}\n{}", result.stdout, result.stderr);
+    let lower = output.to_lowercase();
+    if lower.contains("unknown command")
+        || lower.contains("unrecognized command")
+        || lower.contains("unexpected argument")
+    {
+        return CursorAuthParse {
+            status: "warning",
+            auth_status: "unknown",
+            message: Some(
+                "Cursor Agent authentication status command is unavailable in this Cursor Agent version."
+                    .to_string(),
+            ),
+        };
+    }
+    if lower.contains("authentication required")
+        || lower.contains("not logged in")
+        || lower.contains("not authenticated")
+        || lower.contains("unauthenticated")
+        || lower.contains("login required")
+        || lower.contains("run 'agent login'")
+        || lower.contains("run `agent login`")
+        || lower.contains("run cursor-agent login")
+    {
+        return CursorAuthParse {
+            status: "error",
+            auth_status: "unauthenticated",
+            message: Some(
+                "Cursor Agent is not authenticated. Run `cursor-agent login` and try again.".to_string(),
+            ),
+        };
+    }
+    if lower.contains("logged in")
+        || lower.contains("login successful")
+        || lower.contains("authenticated")
+    {
+        return CursorAuthParse {
+            status: "ready",
+            auth_status: "authenticated",
+            message: None,
+        };
+    }
+    if result.code == 0 {
+        return CursorAuthParse {
+            status: "warning",
+            auth_status: "unknown",
+            message: Some(
+                "Cursor Agent is installed, but Synara could not verify authentication status.".to_string(),
+            ),
+        };
+    }
+    let detail = detail_from_command_result(result);
+    CursorAuthParse {
+        status: "warning",
+        auth_status: "unknown",
+        message: Some(match detail {
+            Some(detail) => format!("Could not verify Cursor Agent authentication status. {detail}"),
+            None => "Could not verify Cursor Agent authentication status.".to_string(),
+        }),
+    }
+}
+
+fn cursor_models_output_has_models(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| !line.trim().is_empty() && line.contains(" - "))
+}
+
+fn clear_cursor_probe_metadata(snap: &mut Value) {
+    clear_provider_probe_metadata(snap);
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("voiceTranscriptionAvailable");
+    }
+}
+
+fn apply_cursor_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "Cursor Agent CLI (`cursor-agent`) is not installed or not on PATH.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            format!("Failed to execute Cursor Agent CLI health check: {error}."),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "Cursor Agent CLI is installed but failed to run. Timed out while running command.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some((
+                match detail {
+                    Some(detail) => format!("Cursor Agent CLI is installed but failed to run. {detail}"),
+                    None => "Cursor Agent CLI is installed but failed to run.".to_string(),
+                },
+                false,
+            ))
+        }
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((message, explicit_missing)) = failure {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            if explicit_missing {
+                object.insert("installed".to_string(), json!(false));
+            } else {
+                object.remove("installed");
+            }
+        }
+        clear_cursor_probe_metadata(snap);
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+
+    let version = probed_cli_version(probe);
+    snap["installed"] = json!(true);
+    if let Some(version) = version.as_deref() {
+        snap["version"] = json!(version);
+        snap["installedVersion"] = json!(version);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+    clear_cursor_probe_metadata(snap);
+
+    let auth_result = match probe_cursor_command(binary, &["status"], instance) {
+        Err(error) => {
+            snap["status"] = json!("warning");
+            snap["available"] = json!(true);
+            snap["authStatus"] = json!("unknown");
+            snap["message"] = json!(format!(
+                "Could not verify Cursor Agent authentication status: {error}."
+            ));
+            apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+            return;
+        }
+        Ok(None) => {
+            snap["status"] = json!("warning");
+            snap["available"] = json!(true);
+            snap["authStatus"] = json!("unknown");
+            snap["message"] = json!(
+                "Could not verify Cursor Agent authentication status. Timed out while running command."
+            );
+            apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+            return;
+        }
+        Ok(Some(result)) => result,
+    };
+    let auth = parse_cursor_auth_status(&auth_result);
+    if auth.auth_status != "authenticated" {
+        snap["status"] = json!(auth.status);
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!(auth.auth_status);
+        if let Some(message) = auth.message {
+            snap["message"] = json!(message);
+        } else if let Some(object) = snap.as_object_mut() {
+            object.remove("message");
+        }
+        apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+        return;
+    }
+
+    let models_result = match probe_cursor_command(binary, &["models"], instance) {
+        Err(error) => {
+            snap["status"] = json!("warning");
+            snap["available"] = json!(true);
+            snap["authStatus"] = json!("authenticated");
+            snap["message"] = json!(format!(
+                "Cursor Agent is authenticated, but model discovery failed: {error}."
+            ));
+            apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+            return;
+        }
+        Ok(None) => {
+            snap["status"] = json!("warning");
+            snap["available"] = json!(true);
+            snap["authStatus"] = json!("authenticated");
+            snap["message"] = json!(
+                "Cursor Agent is authenticated, but model discovery timed out before Synara could verify available models."
+            );
+            apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+            return;
+        }
+        Ok(Some(result)) => result,
+    };
+    let models_output = format!("{}\n{}", models_result.stdout, models_result.stderr);
+    let model_auth = parse_cursor_auth_status(&models_result);
+    if model_auth.auth_status == "unauthenticated" {
+        snap["status"] = json!(model_auth.status);
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!(model_auth.auth_status);
+        if let Some(message) = model_auth.message {
+            snap["message"] = json!(message);
+        } else if let Some(object) = snap.as_object_mut() {
+            object.remove("message");
+        }
+        apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+        return;
+    }
+    if models_output.to_lowercase().contains("no models available") {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("authenticated");
+        snap["message"] = json!(
+            "Cursor Agent is authenticated, but it reports no models available for this account."
+        );
+        apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+        return;
+    }
+    if models_result.code != 0 {
+        let detail = detail_from_command_result(&models_result);
+        snap["status"] = json!("warning");
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!("authenticated");
+        snap["message"] = json!(match detail {
+            Some(detail) => format!(
+                "Cursor Agent is authenticated, but model discovery failed. {detail}"
+            ),
+            None => "Cursor Agent is authenticated, but model discovery failed.".to_string(),
+        });
+        apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+        return;
+    }
+    if !cursor_models_output_has_models(&models_output) {
+        snap["status"] = json!("warning");
+        snap["available"] = json!(true);
+        snap["authStatus"] = json!("authenticated");
+        snap["message"] = json!(
+            "Cursor Agent is authenticated, but model discovery returned no recognizable model rows."
+        );
+        apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+        return;
+    }
+
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    snap["authStatus"] = json!("authenticated");
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("message");
+    }
+    apply_provider_version_advisory(snap, "cursor", binary, version.as_deref(), settings);
+}
+
+fn apply_grok_probe_result(
+    snap: &mut Value,
+    probe: &CliVersionProbeOutcome,
+    binary: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    settings: &Value,
+) {
+    snap["checkedAt"] = json!(iso_now());
+    let failure = match probe {
+        CliVersionProbeOutcome::Missing => Some((
+            "Grok CLI (`grok`) is not installed or not on PATH.".to_string(),
+            true,
+        )),
+        CliVersionProbeOutcome::Failure(error) => Some((
+            format!("Failed to execute Grok CLI health check: {error}."),
+            false,
+        )),
+        CliVersionProbeOutcome::Timeout => Some((
+            "Grok CLI is installed but failed to run. Timed out while running command.".to_string(),
+            false,
+        )),
+        CliVersionProbeOutcome::Nonzero(result) => {
+            let detail = detail_from_command_result(result);
+            Some((
+                match detail {
+                    Some(detail) => format!("Grok CLI is installed but failed to run. {detail}"),
+                    None => "Grok CLI is installed but failed to run.".to_string(),
+                },
+                false,
+            ))
+        }
+        CliVersionProbeOutcome::Success(_) => None,
+    };
+    if let Some((message, explicit_missing)) = failure {
+        snap["status"] = json!("error");
+        snap["available"] = json!(false);
+        snap["authStatus"] = json!("unknown");
+        clear_provider_probe_metadata(snap);
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("version");
+            object.remove("installedVersion");
+            object.remove("voiceTranscriptionAvailable");
+            if explicit_missing {
+                object.insert("installed".to_string(), json!(false));
+            } else {
+                object.remove("installed");
+            }
+        }
+        snap["versionAdvisory"] = make_suppressed_provider_version_advisory(snap, None);
+        snap["message"] = json!(message);
+        return;
+    }
+    clear_provider_probe_metadata(snap);
+    if let Some(object) = snap.as_object_mut() {
+        object.remove("voiceTranscriptionAvailable");
+    }
+    let version = probed_cli_version(probe);
+    snap["installed"] = json!(true);
+    if let Some(version) = version.as_deref() {
+        snap["version"] = json!(version);
+        snap["installedVersion"] = json!(version);
+    } else if let Some(object) = snap.as_object_mut() {
+        object.remove("version");
+        object.remove("installedVersion");
+    }
+    snap["status"] = json!("ready");
+    snap["available"] = json!(true);
+    if grok_probe_has_api_key(instance) {
+        snap["authStatus"] = json!("authenticated");
+        snap["authType"] = json!("apiKey");
+        snap["authLabel"] = json!("xAI API Key");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("message");
+        }
+    } else if grok_cached_login_valid(instance) {
+        snap["authStatus"] = json!("authenticated");
+        snap["authType"] = json!("grokLogin");
+        snap["authLabel"] = json!("Grok Account");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("message");
+        }
+    } else {
+        snap["authStatus"] = json!("unknown");
+        if let Some(object) = snap.as_object_mut() {
+            object.remove("authType");
+            object.remove("authLabel");
+        }
+        snap["message"] = json!(
+            "Grok CLI is installed. Run `grok` to authenticate locally, or set XAI_API_KEY before starting a session."
+        );
+    }
+    apply_provider_version_advisory(snap, "grok", binary, version.as_deref(), settings);
 }
 
 fn apply_droid_probe_result(
@@ -5948,13 +6447,7 @@ fn codex_account_auth_label(account_type: Option<&str>, plan_type: Option<&str>)
 }
 
 fn codex_environment_value(instance: &crate::provider_instances::ResolvedInstance, key: &str) -> Option<String> {
-    let mut value = std::env::var(key).ok();
-    for (name, override_value) in crate::provider_instances::instance_start_environment(instance) {
-        if name.eq_ignore_ascii_case(key) {
-            value = Some(override_value);
-        }
-    }
-    value.filter(|value| !value.trim().is_empty())
+    provider_instance_environment_value(instance, key)
 }
 
 fn codex_probe_home(instance: &crate::provider_instances::ResolvedInstance) -> Option<std::path::PathBuf> {
@@ -6491,7 +6984,9 @@ fn cli_provider_seeds() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         ("codex", "Codex", "codex"),
         ("claudeAgent", "Claude", "claude"),
+        ("cursor", "Cursor", "cursor-agent"),
         ("antigravity", "Antigravity", "agy"),
+        ("grok", "Grok", "grok"),
         ("droid", "Droid", "droid"),
         ("opencode", "OpenCode", "opencode"),
         ("pi", "Pi", "pi"),
@@ -6629,6 +7124,34 @@ fn refresh_providers_now() -> Result<Value, WsErr> {
             if provider == "codex" {
                 let probe = probe_codex_version(&binary, instance);
                 apply_codex_probe_result(&mut snap, &probe, &binary, instance, &settings);
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
+            if provider == "cursor" {
+                let probe = probe_cursor_version(&binary, instance);
+                apply_cursor_probe_result(&mut snap, &probe, &binary, instance, &settings);
+                set_provider_account_identity(
+                    provider,
+                    &instance.instance_id,
+                    snap.get("accountEmail").and_then(Value::as_str),
+                    snap.get("accountOrganization").and_then(Value::as_str),
+                );
+                write_provider_status_file(&path, &snap);
+                continue;
+            }
+            if provider == "grok" {
+                let probe = probe_provider_cli_version(
+                    &binary,
+                    instance,
+                    std::time::Duration::from_secs(4),
+                );
+                apply_grok_probe_result(&mut snap, &probe, &binary, instance, &settings);
                 set_provider_account_identity(
                     provider,
                     &instance.instance_id,
@@ -8047,6 +8570,114 @@ v2.4.9"),
             codex_account_auth_label(Some("chatgpt"), Some("custom_plan")).as_deref(),
             Some("Custom Plan")
         );
+    }
+
+    #[test]
+    fn cursor_auth_and_model_parsers_match_upstream() {
+        let signed_out = CliCommandResult {
+            code: 1,
+            stdout: String::new(),
+            stderr: "Not logged in\n".to_string(),
+        };
+        let parsed = parse_cursor_auth_status(&signed_out);
+        assert_eq!(parsed.status, "error");
+        assert_eq!(parsed.auth_status, "unauthenticated");
+        assert_eq!(
+            parsed.message.as_deref(),
+            Some("Cursor Agent is not authenticated. Run `cursor-agent login` and try again.")
+        );
+
+        let logged_in = CliCommandResult {
+            code: 0,
+            stdout: "Logged in\n".to_string(),
+            stderr: String::new(),
+        };
+        assert_eq!(parse_cursor_auth_status(&logged_in).auth_status, "authenticated");
+
+        let unknown = CliCommandResult {
+            code: 0,
+            stdout: "OK\n".to_string(),
+            stderr: String::new(),
+        };
+        let parsed = parse_cursor_auth_status(&unknown);
+        assert_eq!(parsed.status, "warning");
+        assert_eq!(
+            parsed.message.as_deref(),
+            Some("Cursor Agent is installed, but Synara could not verify authentication status.")
+        );
+
+        assert!(cursor_models_output_has_models("header\nclaude-4.5-opus - Claude Opus\n"));
+        assert!(!cursor_models_output_has_models("claude-4.5-opus\n"));
+    }
+
+    #[test]
+    fn grok_auth_state_matches_upstream() {
+        fn instance(environment: Vec<(&str, &str)>) -> crate::provider_instances::ResolvedInstance {
+            crate::provider_instances::ResolvedInstance {
+                instance_id: "grok-test".to_string(),
+                driver: "grok".to_string(),
+                display_name: "Grok".to_string(),
+                enabled: true,
+                is_default: false,
+                config: json!({}),
+                environment: environment
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                has_environment: true,
+            }
+        }
+        let settings = json!({"enableProviderUpdateChecks": false});
+        let success = CliVersionProbeOutcome::Success(CliCommandResult {
+            code: 0,
+            stdout: "grok 1.0.0\n".to_string(),
+            stderr: String::new(),
+        });
+
+        let api_instance = instance(vec![("XAI_API_KEY", "xai-test")]);
+        let mut api_key = json!({});
+        apply_grok_probe_result(&mut api_key, &success, "grok", &api_instance, &settings);
+        assert_eq!(api_key["authStatus"], json!("authenticated"));
+        assert_eq!(api_key["authType"], json!("apiKey"));
+        assert_eq!(api_key["authLabel"], json!("xAI API Key"));
+
+        let root = std::env::temp_dir().join(format!(
+            "synara-grok-health-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("auth.json"),
+            r#"{"https://auth.x.ai/v1":{"key":"cached-token","expires_at":"2999-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let cached_instance = instance(vec![
+            ("XAI_API_KEY", ""),
+            ("GROK_CODE_XAI_API_KEY", ""),
+            ("GROK_HOME", root.to_str().unwrap()),
+        ]);
+        let mut cached = json!({});
+        apply_grok_probe_result(&mut cached, &success, "grok", &cached_instance, &settings);
+        assert_eq!(cached["authStatus"], json!("authenticated"));
+        assert_eq!(cached["authType"], json!("grokLogin"));
+        assert_eq!(cached["authLabel"], json!("Grok Account"));
+
+        std::fs::write(
+            root.join("auth.json"),
+            r#"{"https://auth.x.ai/v1":{"key":"cached-token","expires_at":"2000-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let mut signed_out = json!({});
+        apply_grok_probe_result(&mut signed_out, &success, "grok", &cached_instance, &settings);
+        assert_eq!(signed_out["authStatus"], json!("unknown"));
+        assert_eq!(
+            signed_out["message"],
+            json!("Grok CLI is installed. Run `grok` to authenticate locally, or set XAI_API_KEY before starting a session.")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
