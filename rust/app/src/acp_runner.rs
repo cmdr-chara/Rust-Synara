@@ -887,9 +887,8 @@ fn executable_override(keys: &[&str]) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn windows_path_extensions() -> Vec<String> {
+fn parse_windows_path_extensions(configured: &str) -> Vec<String> {
     let fallback = [".COM", ".EXE", ".BAT", ".CMD"];
-    let configured = std::env::var("PATHEXT").unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
     let source: Vec<String> = if configured.trim().is_empty() {
         fallback.iter().map(|ext| ext.to_string()).collect()
@@ -916,6 +915,16 @@ fn windows_path_extensions() -> Vec<String> {
 }
 
 #[cfg(windows)]
+fn windows_path_extensions() -> Vec<String> {
+    parse_windows_path_extensions(&std::env::var("PATHEXT").unwrap_or_default())
+}
+
+#[cfg(windows)]
+pub(crate) fn parse_provider_windows_path_extensions(configured: &str) -> Vec<String> {
+    parse_windows_path_extensions(configured)
+}
+
+#[cfg(windows)]
 fn windows_executable_names(binary: &str) -> Vec<String> {
     let mut names = vec![binary.to_string()];
     let lower = binary.to_ascii_lowercase();
@@ -927,7 +936,10 @@ fn windows_executable_names(binary: &str) -> Vec<String> {
     names
 }
 
-fn is_executable_file(path: &std::path::Path) -> bool {
+fn executable_file_with_windows_extensions(
+    path: &std::path::Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] windows_extensions: &[String],
+) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -945,12 +957,35 @@ fn is_executable_file(path: &std::path::Path) -> bool {
             return false;
         };
         let ext = format!(".{}", ext.to_ascii_uppercase());
-        windows_path_extensions().iter().any(|candidate| candidate == &ext)
+        windows_extensions.iter().any(|candidate| candidate == &ext)
     }
     #[cfg(not(any(unix, windows)))]
     {
         true
     }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        executable_file_with_windows_extensions(path, &windows_path_extensions())
+    }
+    #[cfg(not(windows))]
+    {
+        executable_file_with_windows_extensions(path, &[])
+    }
+}
+
+pub(crate) fn provider_executable_file(path: &std::path::Path) -> bool {
+    is_executable_file(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn provider_executable_file_with_extensions(
+    path: &std::path::Path,
+    extensions: &[String],
+) -> bool {
+    executable_file_with_windows_extensions(path, extensions)
 }
 
 fn executable_on_path(binary: &str) -> bool {

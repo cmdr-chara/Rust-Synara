@@ -198,6 +198,312 @@ fn opencode_launch_key(cwd: &str, instance_id: Option<&str>) -> String {
     )
 }
 
+type EnvironmentPairs = Vec<(String, String)>;
+
+fn environment_key_eq(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn environment_value<'a>(environment: &'a EnvironmentPairs, key: &str) -> Option<&'a str> {
+    environment
+        .iter()
+        .find(|(name, _)| environment_key_eq(name, key))
+        .map(|(_, value)| value.as_str())
+}
+
+fn push_unique_directory(directories: &mut Vec<std::path::PathBuf>, directory: std::path::PathBuf) {
+    if !directories.iter().any(|existing| existing == &directory) {
+        directories.push(directory);
+    }
+}
+
+fn windows_opencode_package_directories(environment: &EnvironmentPairs) -> Vec<std::path::PathBuf> {
+    let mut directories = Vec::new();
+    let user_profile = environment_value(environment, "USERPROFILE")
+        .or_else(|| environment_value(environment, "HOME"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let local_app_data = environment_value(environment, "LOCALAPPDATA")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            user_profile
+                .as_ref()
+                .map(|home| home.join("AppData").join("Local"))
+        });
+    let roaming_app_data = environment_value(environment, "APPDATA")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            user_profile
+                .as_ref()
+                .map(|home| home.join("AppData").join("Roaming"))
+        });
+
+    if let Some(home) = &user_profile {
+        push_unique_directory(&mut directories, home.join(".opencode").join("bin"));
+    }
+    if let Some(local) = &local_app_data {
+        push_unique_directory(&mut directories, local.join("Programs").join("opencode"));
+    }
+    if let Some(home) = &user_profile {
+        for relative in [".bun/bin", "scoop/shims", ".local/bin", ".volta/bin"] {
+            let mut path = home.clone();
+            for segment in relative.split('/') {
+                path.push(segment);
+            }
+            push_unique_directory(&mut directories, path);
+        }
+    }
+    if let Some(local) = &local_app_data {
+        push_unique_directory(&mut directories, local.join("pnpm"));
+        push_unique_directory(&mut directories, local.join("mise").join("shims"));
+        push_unique_directory(&mut directories, local.join("Yarn").join("bin"));
+    }
+    if let Some(pnpm_home) = environment_value(environment, "PNPM_HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_unique_directory(&mut directories, std::path::PathBuf::from(pnpm_home));
+    }
+    if let Some(roaming) = &roaming_app_data {
+        push_unique_directory(&mut directories, roaming.join("npm"));
+    }
+    if let Some(chocolatey) = environment_value(environment, "ChocolateyInstall")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_unique_directory(&mut directories, std::path::PathBuf::from(chocolatey).join("bin"));
+    } else {
+        push_unique_directory(
+            &mut directories,
+            std::path::PathBuf::from(r"C:\ProgramData\chocolatey\bin"),
+        );
+    }
+    directories
+}
+
+fn posix_opencode_package_directories(environment: &EnvironmentPairs) -> Vec<std::path::PathBuf> {
+    let mut directories = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/opt/local/bin",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .collect::<Vec<_>>();
+    if let Some(home) = environment_value(environment, "HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        push_unique_directory(&mut directories, home.join(".opencode").join("bin"));
+        for relative in [
+            ".bun/bin",
+            ".local/bin",
+            "bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".proto/shims",
+            ".deno/bin",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            ".yarn/bin",
+        ] {
+            let mut path = home.clone();
+            for segment in relative.split('/') {
+                path.push(segment);
+            }
+            push_unique_directory(&mut directories, path);
+        }
+        if let Ok(entries) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    push_unique_directory(&mut directories, entry.path().join("bin"));
+                }
+            }
+        }
+        for root in [
+            home.join("Library").join("Application Support").join("fnm").join("node-versions"),
+            home.join(".local").join("share").join("fnm").join("node-versions"),
+        ] {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        push_unique_directory(
+                            &mut directories,
+                            entry.path().join("installation").join("bin"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pnpm_home) = environment_value(environment, "PNPM_HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_unique_directory(&mut directories, std::path::PathBuf::from(pnpm_home));
+    }
+    if let Some(prefix) = environment_value(environment, "npm_config_prefix")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_unique_directory(&mut directories, std::path::PathBuf::from(prefix).join("bin"));
+    }
+    directories
+}
+
+fn opencode_binary_search_directories(environment: &EnvironmentPairs) -> Vec<std::path::PathBuf> {
+    if cfg!(windows) {
+        windows_opencode_package_directories(environment)
+    } else {
+        posix_opencode_package_directories(environment)
+    }
+}
+
+fn opencode_path_extensions(environment: &EnvironmentPairs) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        crate::acp_runner::parse_provider_windows_path_extensions(
+            environment_value(environment, "PATHEXT").unwrap_or(""),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = environment;
+        Vec::new()
+    }
+}
+
+fn opencode_executable_names(environment: &EnvironmentPairs) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec!["opencode".to_string()];
+    }
+    opencode_path_extensions(environment)
+        .into_iter()
+        .map(|extension| format!("opencode{}", extension.to_ascii_lowercase()))
+        .collect()
+}
+
+fn directory_contains_opencode(
+    directory: &std::path::Path,
+    executable_names: &[String],
+    path_extensions: &[String],
+) -> bool {
+    executable_names.iter().any(|name| {
+        let candidate = directory.join(name);
+        #[cfg(windows)]
+        {
+            crate::acp_runner::provider_executable_file_with_extensions(
+                &candidate,
+                path_extensions,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path_extensions;
+            crate::acp_runner::provider_executable_file(&candidate)
+        }
+    })
+}
+
+fn normalized_path_entry(path: &std::path::Path) -> String {
+    let value = path.to_string_lossy().trim().trim_matches('"').to_string();
+    if cfg!(windows) {
+        value.to_ascii_lowercase()
+    } else {
+        value
+    }
+}
+
+fn append_opencode_path_fallbacks(mut environment: EnvironmentPairs) -> EnvironmentPairs {
+    let executable_names = opencode_executable_names(&environment);
+    let path_extensions = opencode_path_extensions(&environment);
+    let supplemental = opencode_binary_search_directories(&environment)
+        .into_iter()
+        .filter(|directory| {
+            directory_contains_opencode(directory, &executable_names, &path_extensions)
+        })
+        .collect::<Vec<_>>();
+    if supplemental.is_empty() {
+        return environment;
+    }
+
+    let path_index = if cfg!(windows) {
+        environment
+            .iter()
+            .position(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+    } else {
+        environment.iter().position(|(key, _)| key == "PATH")
+    };
+    let existing_value = path_index
+        .and_then(|index| environment.get(index))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let mut entries = if existing_value.is_empty() {
+        Vec::new()
+    } else {
+        std::env::split_paths(&existing_value).collect::<Vec<_>>()
+    };
+    let mut seen = entries
+        .iter()
+        .map(|entry| normalized_path_entry(entry))
+        .collect::<std::collections::BTreeSet<_>>();
+    for directory in supplemental {
+        if seen.insert(normalized_path_entry(&directory)) {
+            entries.push(directory);
+        }
+    }
+    let Ok(joined) = std::env::join_paths(entries) else {
+        return environment;
+    };
+    let joined = joined.to_string_lossy().into_owned();
+    if let Some(index) = path_index {
+        environment[index].1 = joined;
+    } else {
+        environment.push(("PATH".to_string(), joined));
+    }
+    environment
+}
+
+fn apply_opencode_server_process_environment(
+    command: &mut Command,
+    instance_id: Option<&str>,
+) -> Result<(), WsErr> {
+    let settings = crate::server_settings::current();
+    let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("opencode"))
+    else {
+        return crate::acp_runner::apply_provider_instance_process_environment(
+            command,
+            "opencode",
+            instance_id,
+        );
+    };
+    let environment = crate::provider_cache::provider_process_environment(&instance)
+        .map_err(|cause| {
+            err(format!(
+                "Failed to prepare the private provider account home. {cause}"
+            ))
+        })?;
+    command.env_clear();
+    for (key, value) in append_opencode_path_fallbacks(environment) {
+        command.env(key, value);
+    }
+    Ok(())
+}
+
 pub fn supports_provider(provider: &str) -> bool {
     provider == "opencode"
 }
@@ -1645,11 +1951,7 @@ pub fn read_external_history(
     let password = random_token();
     let mut command =
         crate::acp_runner::provider_process_command(&opencode_binary_for_instance(instance_id));
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
-        "opencode",
-        instance_id,
-    )?;
+    apply_opencode_server_process_environment(&mut command, instance_id)?;
     command
         .args([
             "serve",
@@ -1770,11 +2072,7 @@ fn spawn_opencode_discovery_server(
     let password = random_token();
     let mut command =
         crate::acp_runner::provider_process_command(&opencode_binary_for_instance(instance_id));
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
-        "opencode",
-        instance_id,
-    )?;
+    apply_opencode_server_process_environment(&mut command, instance_id)?;
     command
         .args([
             "serve",
@@ -1960,11 +2258,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let mut command = crate::acp_runner::provider_process_command(
         &opencode_binary_for_instance(opencode_instance_id),
     );
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut command,
-        "opencode",
-        opencode_instance_id,
-    )?;
+    apply_opencode_server_process_environment(&mut command, opencode_instance_id)?;
     command
         .args([
             "serve",
@@ -2277,11 +2571,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             let mut command = crate::acp_runner::provider_process_command(
                 &opencode_binary_for_instance(opencode_instance_id),
             );
-            if let Err(error) = crate::acp_runner::apply_provider_instance_process_environment(
-                &mut command,
-                "opencode",
-                opencode_instance_id,
-            ) {
+            if let Err(error) =
+                apply_opencode_server_process_environment(&mut command, opencode_instance_id)
+            {
                 let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
                 let _ = set_session(&conn, thread_id, "error", Some(""), Some(&error.0), None);
                 return Err(error);
@@ -3359,5 +3651,59 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         assert_eq!(agents[1]["name"], serde_json::json!("plan"));
         assert_eq!(agents[1]["description"], serde_json::json!("Plan first"));
         assert_eq!(agents[1]["model"], serde_json::json!("openai/gpt-5"));
+    }
+
+    #[test]
+    fn opencode_path_fallbacks_append_only_directories_containing_cli() {
+        let unique = format!(
+            "synara-opencode-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(unique);
+        let bun_bin = home.join(".bun").join("bin");
+        let empty_installer = home.join(".opencode").join("bin");
+        std::fs::create_dir_all(&bun_bin).unwrap();
+        std::fs::create_dir_all(&empty_installer).unwrap();
+        #[cfg(windows)]
+        let binary = bun_bin.join("opencode.cmd");
+        #[cfg(not(windows))]
+        let binary = bun_bin.join("opencode");
+        std::fs::write(&binary, "fake opencode\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&binary, permissions).unwrap();
+        }
+
+        let original_path = if cfg!(windows) { r"C:\Windows" } else { "/usr/bin" };
+        let home_value = home.to_string_lossy().into_owned();
+        let base_environment = vec![
+            ("PATH".to_string(), original_path.to_string()),
+            ("HOME".to_string(), home_value.clone()),
+            ("USERPROFILE".to_string(), home_value),
+        ];
+        let appended = super::append_opencode_path_fallbacks(base_environment.clone());
+        let path = super::environment_value(&appended, "PATH").unwrap();
+        let entries = std::env::split_paths(path).collect::<Vec<_>>();
+        assert_eq!(entries.first(), Some(&std::path::PathBuf::from(original_path)));
+        assert!(entries.iter().any(|entry| entry == &bun_bin));
+        assert!(!entries.iter().any(|entry| entry == &empty_installer));
+        assert_eq!(entries.iter().filter(|entry| *entry == &bun_bin).count(), 1);
+
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let mut environment = base_environment;
+        environment[0].1 = format!("{original_path}{separator}{}", bun_bin.display());
+        let deduplicated = super::append_opencode_path_fallbacks(environment);
+        let path = super::environment_value(&deduplicated, "PATH").unwrap();
+        let entries = std::env::split_paths(path).collect::<Vec<_>>();
+        assert_eq!(entries.iter().filter(|entry| *entry == &bun_bin).count(), 1);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
