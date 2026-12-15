@@ -1438,6 +1438,16 @@ pub(crate) fn provider_instance_binary_path(
         .map(str::to_string)
 }
 
+pub(crate) fn provider_instance_launch_options_fingerprint(
+    driver: &str,
+    instance_id: Option<&str>,
+) -> String {
+    let settings = crate::server_settings::current();
+    crate::provider_instances::resolve_instance(&settings, instance_id, Some(driver))
+        .map(|instance| crate::provider_instances::instance_launch_options_fingerprint(&instance))
+        .unwrap_or_default()
+}
+
 fn apply_provider_instance_binary_path(
     launch: &mut AcpLaunchProfile,
     driver: &str,
@@ -1691,8 +1701,9 @@ fn acp_launch_key(
         .unwrap_or("native")
         .to_string();
     let binary_key = provider_instance_binary_path(provider, instance_id).unwrap_or_default();
+    let launch_options_key = provider_instance_launch_options_fingerprint(provider, instance_id);
     format!(
-        "{provider}|{launch_instance_id}|{launch_model_key}|{runtime_mode}|{auto_engine}|{binary_key}|{cwd}"
+        "{provider}|{launch_instance_id}|{launch_model_key}|{runtime_mode}|{auto_engine}|{binary_key}|{launch_options_key}|{cwd}"
     )
 }
 

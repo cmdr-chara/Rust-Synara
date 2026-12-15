@@ -541,6 +541,101 @@ pub(crate) fn instance_start_environment(instance: &ResolvedInstance) -> Vec<(St
     env
 }
 
+/// Stable fingerprint of the environment portion of the instance start
+/// options. Keys collide case-insensitively on Windows just like the child
+/// environment does, and explicitly empty boundaries remain distinct from an
+/// absent boundary. The digest lets launch reuse notice credential edits
+/// without storing those values in process keys.
+pub(crate) fn instance_start_environment_fingerprint(instance: &ResolvedInstance) -> String {
+    let mut entries = std::collections::BTreeMap::new();
+    for (key, value) in instance_start_environment(instance) {
+        let key = if cfg!(windows) {
+            key.to_uppercase()
+        } else {
+            key
+        };
+        entries.insert(key, value);
+    }
+    stable_digest(
+        &json!({
+            "boundary": instance.has_environment,
+            "entries": entries,
+        })
+        .to_string(),
+    )
+}
+
+fn stable_digest(text: &str) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn copy_config_string(fields: &mut serde_json::Map<String, Value>, config: &Value, key: &str) {
+    if let Some(value) = trim_config(config, key) {
+        fields.insert(key.to_string(), json!(value));
+    }
+}
+
+/// Fingerprint of the resolved start options that own a native account or
+/// process boundary. This mirrors the upstream continuation-input shape rather
+/// than the whole settings row: behavior/display settings stay out, while
+/// profile directories take the driver-specific form they have in start
+/// options. Secret values contribute only as digests.
+pub(crate) fn instance_launch_options_fingerprint(instance: &ResolvedInstance) -> String {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "environment".to_string(),
+        json!(instance_start_environment_fingerprint(instance)),
+    );
+    match instance.driver.as_str() {
+        "cursor" => {
+            copy_config_string(&mut fields, &instance.config, "apiEndpoint");
+        }
+        "opencode" => {
+            copy_config_string(&mut fields, &instance.config, "serverUrl");
+            if let Some(password) = trim_config(&instance.config, "serverPassword") {
+                fields.insert("serverPassword".to_string(), json!(stable_digest(&password)));
+            }
+            if instance.config.get("experimentalWebSockets").and_then(Value::as_bool) == Some(true)
+            {
+                fields.insert("experimentalWebSockets".to_string(), json!(true));
+            }
+        }
+        "pi" | "omp" => {
+            let agent_dir = trim_config(&instance.config, "agentDir")
+                .or_else(|| trim_config(&instance.config, "profileDir"));
+            if let Some(agent_dir) = agent_dir {
+                fields.insert("agentDir".to_string(), json!(agent_dir));
+            }
+        }
+        "codex" => {
+            let home_path = trim_config(&instance.config, "homePath")
+                .or_else(|| trim_config(&instance.config, "profileDir"));
+            if let Some(home_path) = home_path {
+                fields.insert("homePath".to_string(), json!(home_path));
+            }
+            copy_config_string(&mut fields, &instance.config, "shadowHomePath");
+            let account_id = trim_config(&instance.config, "accountId").or_else(|| {
+                if instance.is_default
+                    || trim_config(&instance.config, "shadowHomePath").is_some()
+                {
+                    None
+                } else {
+                    Some(instance.instance_id.clone())
+                }
+            });
+            if let Some(account_id) = account_id {
+                fields.insert("accountId".to_string(), json!(account_id));
+            }
+        }
+        "claudeAgent" => {
+            copy_config_string(&mut fields, &instance.config, "homePath");
+        }
+        _ => {}
+    }
+    stable_digest(&Value::Object(fields).to_string())
+}
+
 /// Home path override for drivers that carry one (codex `homePath` falling
 /// back to `profileDir`, claude `homePath`). When a non-default instance has
 /// no explicit home, the caller must force the isolated instance home so
@@ -784,5 +879,94 @@ mod tests {
         assert!(profile_directory_environment("pi", "/p").is_empty());
         assert!(profile_directory_environment("omp", "/p").is_empty());
         assert!(profile_directory_environment("codex", "").is_empty());
+    }
+
+    fn fingerprint_fixture(
+        environment: Vec<(&str, &str)>,
+        has_environment: bool,
+    ) -> ResolvedInstance {
+        ResolvedInstance {
+            instance_id: "cursor-work".to_string(),
+            driver: "cursor".to_string(),
+            display_name: "Cursor Work".to_string(),
+            enabled: true,
+            is_default: false,
+            config: json!({}),
+            environment: environment
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            has_environment,
+        }
+    }
+
+    #[test]
+    fn environment_fingerprint_is_order_independent_but_value_sensitive() {
+        let first = fingerprint_fixture(vec![("A_KEY", "one"), ("B_KEY", "two")], true);
+        let reordered = fingerprint_fixture(vec![("B_KEY", "two"), ("A_KEY", "one")], true);
+        let changed = fingerprint_fixture(vec![("A_KEY", "changed"), ("B_KEY", "two")], true);
+        assert_eq!(
+            instance_start_environment_fingerprint(&first),
+            instance_start_environment_fingerprint(&reordered)
+        );
+        assert_ne!(
+            instance_start_environment_fingerprint(&first),
+            instance_start_environment_fingerprint(&changed)
+        );
+    }
+
+    #[test]
+    fn environment_fingerprint_distinguishes_explicit_empty_boundary() {
+        let absent = fingerprint_fixture(Vec::new(), false);
+        let empty = fingerprint_fixture(Vec::new(), true);
+        assert_ne!(
+            instance_start_environment_fingerprint(&absent),
+            instance_start_environment_fingerprint(&empty)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn environment_fingerprint_collides_windows_keys_case_insensitively() {
+        let lower = fingerprint_fixture(vec![("path", "one")], true);
+        let upper = fingerprint_fixture(vec![("PATH", "one")], true);
+        assert_eq!(
+            instance_start_environment_fingerprint(&lower),
+            instance_start_environment_fingerprint(&upper)
+        );
+    }
+
+    #[test]
+    fn launch_options_fingerprint_tracks_account_boundaries() {
+        let mut pi_a = fingerprint_fixture(Vec::new(), false);
+        pi_a.driver = "pi".to_string();
+        pi_a.config = json!({"profileDir": "/profiles/a", "binaryPath": "pi-alpha"});
+        let mut pi_b = pi_a.clone();
+        pi_b.config = json!({"profileDir": "/profiles/b", "binaryPath": "pi-alpha"});
+        assert_ne!(
+            instance_launch_options_fingerprint(&pi_a),
+            instance_launch_options_fingerprint(&pi_b)
+        );
+
+        let mut opencode_a = fingerprint_fixture(Vec::new(), false);
+        opencode_a.driver = "opencode".to_string();
+        opencode_a.config = json!({"serverUrl": "http://localhost:1", "serverPassword": "one"});
+        let mut opencode_b = opencode_a.clone();
+        opencode_b.config = json!({"serverUrl": "http://localhost:1", "serverPassword": "two"});
+        assert_ne!(
+            instance_launch_options_fingerprint(&opencode_a),
+            instance_launch_options_fingerprint(&opencode_b)
+        );
+
+        let mut display_changed = opencode_a.clone();
+        display_changed.config = json!({
+            "serverUrl": "http://localhost:1",
+            "serverPassword": "one",
+            "customModels": [{"slug": "display-only"}]
+        });
+        assert_eq!(
+            instance_launch_options_fingerprint(&opencode_a),
+            instance_launch_options_fingerprint(&display_changed)
+        );
     }
 }

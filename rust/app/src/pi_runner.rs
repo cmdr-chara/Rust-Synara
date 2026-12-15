@@ -121,12 +121,13 @@ fn pi_launch_key(
     instance_id: Option<&str>,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         cwd,
         runtime_mode,
         model.unwrap_or(""),
         instance_id.unwrap_or(""),
-        pi_binary_for_instance(instance_id)
+        pi_binary_for_instance(instance_id),
+        crate::acp_runner::provider_instance_launch_options_fingerprint("pi", instance_id)
     )
 }
 

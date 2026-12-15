@@ -190,10 +190,11 @@ pub(crate) fn opencode_binary_for_instance(instance_id: Option<&str>) -> String 
 
 fn opencode_launch_key(cwd: &str, instance_id: Option<&str>) -> String {
     format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         cwd,
         instance_id.unwrap_or(""),
-        opencode_binary_for_instance(instance_id)
+        opencode_binary_for_instance(instance_id),
+        crate::acp_runner::provider_instance_launch_options_fingerprint("opencode", instance_id)
     )
 }
 
