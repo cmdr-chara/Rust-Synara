@@ -216,13 +216,14 @@ fn spawn_pi(
         args.push("--model".to_string());
         args.push(model.to_string());
     }
-    let mut __cmd = crate::acp_runner::provider_process_command(&pi_binary_for_instance(instance_id));
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut __cmd,
+    let binary = pi_binary_for_instance(instance_id);
+    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
         "pi",
+        &binary,
         instance_id,
+        Some(std::path::Path::new(cwd)),
     )?;
-    let mut child = __cmd
+    let mut child = command
         .args(&args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -238,17 +239,19 @@ fn spawn_pi(
 /// Run one discovery command against a temporary Pi RPC process. The process
 /// uses `--no-session`, so discovery cannot mutate the user's session store.
 fn rpc_query(cwd: &str, command: &str, instance_id: Option<&str>) -> Result<Value, WsErr> {
-    let mut cmd = crate::acp_runner::provider_process_command(&pi_binary_for_instance(instance_id));
-    crate::acp_runner::apply_provider_instance_process_environment(
-        &mut cmd,
+    let working_dir = if cwd.is_empty() { "/" } else { cwd };
+    let binary = pi_binary_for_instance(instance_id);
+    let mut cmd = crate::acp_runner::provider_process_command_for_provider_instance(
         "pi",
+        &binary,
         instance_id,
+        Some(std::path::Path::new(working_dir)),
     )?;
     cmd.arg("--mode")
         .arg("rpc")
         .arg("--no-session")
         .arg("--no-context-files")
-        .current_dir(if cwd.is_empty() { "/" } else { cwd })
+        .current_dir(working_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
