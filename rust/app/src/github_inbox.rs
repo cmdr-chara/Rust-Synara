@@ -70,10 +70,94 @@ pub(crate) fn gh_run(args: &[String], cwd: &str) -> Result<GhOutput, String> {
     gh_run_with_timeout(args, cwd, std::time::Duration::from_secs(30))
 }
 
+/// Opt-in escape hatch for upstream `allowNonZeroExit` flows such as async
+/// merge probes and duplicate-create recovery. Ordinary callers must use
+/// `gh_run`, which treats a nonzero exit as the normalized command error.
+pub(crate) fn gh_run_allow_nonzero(args: &[String], cwd: &str) -> Result<GhOutput, String> {
+    gh_run_with_timeout_inner(args, cwd, std::time::Duration::from_secs(30), true)
+}
+
+fn github_cli_error_message(detail: String) -> String {
+    format!("GitHub CLI failed in execute: {detail}")
+}
+
+pub(crate) fn normalize_gh_spawn_error(args: &[String], error: &str) -> String {
+    if error == "program not found" || error.contains("No such file or directory") {
+        return github_cli_error_message(
+            "GitHub CLI (`gh`) is required but not available on PATH.".to_string(),
+        );
+    }
+    github_cli_error_message(format!(
+        "GitHub CLI command failed: Failed to run gh {}: {}",
+        args.join(" "),
+        error
+    ))
+}
+
+pub(crate) fn normalize_gh_timeout_error(args: &[String]) -> String {
+    github_cli_error_message(format!(
+        "GitHub CLI command failed: gh {} timed out.",
+        args.join(" ")
+    ))
+}
+
+/// Port of `normalizeExitError` followed by `normalizeGitHubCliError` for a
+/// nonzero gh exit. `stdout` is intentionally not part of the process error,
+/// matching upstream.
+pub(crate) fn normalize_gh_exit_error(args: &[String], output: &GhOutput) -> String {
+    let stderr = output.stderr.trim();
+    let detail = if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(" {stderr}")
+    };
+    let process_error = format!(
+        "gh {} failed (code={}, signal=null).{}",
+        args.join(" "),
+        output.code,
+        detail
+    );
+    let lower = process_error.to_lowercase();
+    if lower.contains("authentication failed")
+        || lower.contains("not logged in")
+        || lower.contains("gh auth login")
+        || lower.contains("no oauth token")
+        || lower.contains("bad credentials")
+        || lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+    {
+        return github_cli_error_message(
+            "GitHub CLI is not authenticated. Run `gh auth login` and retry.".to_string(),
+        );
+    }
+    if is_github_rate_limit_message(&process_error) {
+        return github_cli_error_message(GITHUB_RATE_LIMIT_MESSAGE.to_string());
+    }
+    if lower.contains("could not resolve to a pullrequest")
+        || lower.contains("repository.pullrequest")
+        || lower.contains("no pull requests found for branch")
+        || lower.contains("pull request not found")
+    {
+        return github_cli_error_message(
+            "Pull request not found. Check the PR number or URL and try again.".to_string(),
+        );
+    }
+    github_cli_error_message(format!("GitHub CLI command failed: {process_error}"))
+}
+
 pub(crate) fn gh_run_with_timeout(
     args: &[String],
     cwd: &str,
     timeout: std::time::Duration,
+) -> Result<GhOutput, String> {
+    gh_run_with_timeout_inner(args, cwd, timeout, false)
+}
+
+fn gh_run_with_timeout_inner(
+    args: &[String],
+    cwd: &str,
+    timeout: std::time::Duration,
+    allow_nonzero_exit: bool,
 ) -> Result<GhOutput, String> {
     let mut command = Command::new("gh");
     command
@@ -84,13 +168,20 @@ pub(crate) fn gh_run_with_timeout(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let out = crate::process_command::run_command_with_timeout(command, timeout)
-    .map_err(|e| format!("gh CLI is not installed or failed to launch ({e})"))?
-    .ok_or_else(|| format!("GitHub CLI command failed: gh {} timed out.", args.join(" ")))?;
-    Ok(GhOutput {
+    .map_err(|e| normalize_gh_spawn_error(args, &e))?
+    .ok_or_else(|| normalize_gh_timeout_error(args))?;
+    let output = GhOutput {
         code: out.code,
         stdout: out.stdout,
         stderr: out.stderr,
-    })
+    };
+    if output.code != 0 {
+        note_github_command_failure(&output.stderr);
+        if !allow_nonzero_exit {
+            return Err(normalize_gh_exit_error(args, &output));
+        }
+    }
+    Ok(output)
 }
 
 /// Port of `summarizeGitHubInboxError`: first meaningful line of the failure, `gh:` stripped.
@@ -111,12 +202,6 @@ pub(crate) fn summarize_error(stderr: &str) -> String {
 
 pub(crate) fn gh_json(args: &[String], cwd: &str) -> Result<Value, String> {
     let out = gh_run(args, cwd)?;
-    if out.code != 0 {
-        if is_github_rate_limit_message(&out.stderr) {
-            return Err(GITHUB_RATE_LIMIT_MESSAGE.to_string());
-        }
-        return Err(summarize_error(&out.stderr));
-    }
     serde_json::from_str(&out.stdout).map_err(|e| format!("gh returned invalid JSON ({e})"))
 }
 
@@ -165,13 +250,24 @@ pub(crate) fn is_github_rate_limit_message(message: &str) -> bool {
 }
 
 fn note_github_read_failure(error: &str) {
-    if error != GITHUB_RATE_LIMIT_MESSAGE && !is_github_rate_limit_message(error) {
+    let detail = error
+        .strip_prefix("GitHub CLI failed in execute: ")
+        .unwrap_or(error);
+    if detail != GITHUB_RATE_LIMIT_MESSAGE && !is_github_rate_limit_message(detail) {
         return;
     }
     let (lock, _) = &*GITHUB_READ_GATE;
     if let Ok(mut state) = lock.lock() {
         let until = std::time::Instant::now() + GITHUB_RATE_LIMIT_FALLBACK_PAUSE;
         state.paused_until = Some(state.paused_until.map_or(until, |current| current.max(until)));
+    }
+}
+
+/// Nonzero gh mutations do not go through a read wrapper, but upstream still
+/// reports their rate-limit failures to the shared read gate.
+pub(crate) fn note_github_command_failure(stderr: &str) {
+    if is_github_rate_limit_message(stderr) {
+        note_github_read_failure(stderr);
     }
 }
 
@@ -1261,6 +1357,44 @@ mod tests {
             "query selects rateLimit but succeeded"
         ));
         assert!(!is_github_rate_limit_message("pull request not found"));
+    }
+
+    #[test]
+    fn github_cli_error_normalization_matches_upstream_shapes() {
+        let args = ["pr".to_string(), "view".to_string(), "7".to_string()];
+        let output = |stderr: &str| GhOutput {
+            code: 1,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+        };
+        assert_eq!(
+            normalize_gh_exit_error(&args, &output("gh: not logged in")),
+            "GitHub CLI failed in execute: GitHub CLI is not authenticated. Run `gh auth login` and retry."
+        );
+        assert_eq!(
+            normalize_gh_exit_error(&args, &output("API rate limit exceeded")),
+            format!("GitHub CLI failed in execute: {GITHUB_RATE_LIMIT_MESSAGE}")
+        );
+        assert_eq!(
+            normalize_gh_exit_error(&args, &output("pull request not found")),
+            "GitHub CLI failed in execute: Pull request not found. Check the PR number or URL and try again."
+        );
+        assert_eq!(
+            normalize_gh_exit_error(&args, &output("merge conflict")),
+            "GitHub CLI failed in execute: GitHub CLI command failed: gh pr view 7 failed (code=1, signal=null). merge conflict"
+        );
+        assert_eq!(
+            normalize_gh_spawn_error(&args, "program not found"),
+            "GitHub CLI failed in execute: GitHub CLI (`gh`) is required but not available on PATH."
+        );
+        assert_eq!(
+            normalize_gh_spawn_error(&args, "permission denied"),
+            "GitHub CLI failed in execute: GitHub CLI command failed: Failed to run gh pr view 7: permission denied"
+        );
+        assert_eq!(
+            normalize_gh_timeout_error(&args),
+            "GitHub CLI failed in execute: GitHub CLI command failed: gh pr view 7 timed out."
+        );
     }
 
     #[test]

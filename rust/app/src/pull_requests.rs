@@ -391,13 +391,18 @@ pub(crate) fn gh_stdin(args: &[String], stdin: &str, cwd: &str) -> Result<GhOutp
         std::time::Duration::from_secs(30),
         stdin.to_string(),
     )
-    .map_err(|e| format!("gh CLI is not installed or failed to launch ({e})"))?
-    .ok_or_else(|| format!("GitHub CLI command failed: gh {} timed out.", args.join(" ")))?;
-    Ok(GhOutput {
+    .map_err(|e| crate::github_inbox::normalize_gh_spawn_error(args, &e))?
+    .ok_or_else(|| crate::github_inbox::normalize_gh_timeout_error(args))?;
+    let output = GhOutput {
         code: out.code,
         stdout: out.stdout,
         stderr: out.stderr,
-    })
+    };
+    if output.code != 0 {
+        crate::github_inbox::note_github_command_failure(&output.stderr);
+        return Err(crate::github_inbox::normalize_gh_exit_error(args, &output));
+    }
+    Ok(output)
 }
 
 fn is_rate_limit(stderr: &str) -> bool {
@@ -423,23 +428,30 @@ fn gh_failed(out: &GhOutput, fallback: &str) -> WsErr {
 }
 
 fn gh_spawn(e: String) -> WsErr {
-    unavailable(
-        "gh-not-installed",
-        format!("GitHub CLI (`gh`) is required but not available on PATH. ({e})"),
-    )
+    let detail = e
+        .strip_prefix("GitHub CLI failed in execute: ")
+        .unwrap_or(&e)
+        .to_string();
+    if detail == "GitHub CLI (`gh`) is required but not available on PATH." {
+        return unavailable("gh-not-installed", detail);
+    }
+    if detail == "GitHub CLI is not authenticated. Run `gh auth login` and retry." {
+        return unavailable("gh-not-authenticated", detail);
+    }
+    if detail == "GitHub rate limit reached. Synara will retry after the limit resets." {
+        return unavailable("rate-limited", detail);
+    }
+    err(e)
 }
 
-/// Run `gh`; success → output, spawn error → gh-not-installed, exit → mapped error.
-fn gh(args: &[String], cwd: &str, fallback: &str) -> Result<GhOutput, WsErr> {
-    let out = gh_run(args, cwd).map_err(gh_spawn)?;
-    if out.code != 0 {
-        return Err(gh_failed(&out, fallback));
-    }
-    Ok(out)
+/// Run `gh`; the shared boundary owns nonzero-exit normalization, while this
+/// wrapper preserves the pull-request RPC's global unavailable reasons.
+fn gh(args: &[String], cwd: &str) -> Result<GhOutput, WsErr> {
+    gh_run(args, cwd).map_err(gh_spawn)
 }
 
 fn gh_json_v(args: &[String], cwd: &str, fallback: &str) -> Result<Value, WsErr> {
-    let out = gh(args, cwd, fallback)?;
+    let out = gh(args, cwd)?;
     serde_json::from_str(&out.stdout)
         .map_err(|e| err(format!("{fallback}: gh returned invalid JSON ({e})")))
 }
@@ -986,7 +998,6 @@ fn local_pr_diff(repo: &str, number: i64, cwd: &str) -> Result<String, WsErr> {
             "[.base.ref,.base.sha,.head.sha]|join(\" \")".into(),
         ],
         cwd,
-        "Failed to load pull request diff",
     )?;
     let text = refs.stdout.trim().to_string();
     let text = text.as_str();
@@ -1060,7 +1071,7 @@ fn diff(payload: &Value) -> Result<Value, WsErr> {
         "--color".into(),
         "never".into(),
     ];
-    let out = gh_run(&args, &cwd).map_err(gh_spawn)?;
+    let out = crate::github_inbox::gh_run_allow_nonzero(&args, &cwd).map_err(gh_spawn)?;
     let patch = if out.code == 0 {
         out.stdout
     } else {
@@ -1095,7 +1106,7 @@ fn merge_async(repo: &str, number: i64, method: &str, cwd: &str) -> Result<Strin
         "-f".into(),
         "merge_action=default".into(),
     ];
-    let out = gh_run(&args, cwd).map_err(gh_spawn)?;
+    let out = crate::github_inbox::gh_run_allow_nonzero(&args, cwd).map_err(gh_spawn)?;
     if out.code != 0 {
         let low = out.stderr.to_lowercase();
         if out.code == 4 || low.contains("404") || low.contains("not found") {
@@ -1110,7 +1121,6 @@ fn merge_async(repo: &str, number: i64, method: &str, cwd: &str) -> Result<Strin
                     format!("--{method}"),
                 ],
                 cwd,
-                "Pull request action failed",
             )?;
             let _ = sync;
             return Ok("merged".into());
@@ -1253,7 +1263,7 @@ fn action(payload: &Value) -> Result<Value, WsErr> {
             let mut argv: Vec<String> = args.into_iter().map(str::to_string).collect();
             argv.push(number.to_string());
             argv.extend(["--repo".into(), selector(&repo)]);
-            gh(&argv, &cwd, "Pull request action failed")?;
+            gh(&argv, &cwd)?;
             if action_kind == "reopen" {
                 if let Some(thread_id) = opt_str(get(payload, "threadId")) {
                     // Persist the reopened state on the thread's existing link.
@@ -1312,10 +1322,7 @@ fn comment(payload: &Value) -> Result<Value, WsErr> {
         "--body-file".into(),
         "-".into(),
     ];
-    let out = gh_stdin(&args, &body, &project.workspace_root).map_err(gh_spawn)?;
-    if out.code != 0 {
-        return Err(gh_failed(&out, "Could not post the comment"));
-    }
+    let _ = gh_stdin(&args, &body, &project.workspace_root).map_err(gh_spawn)?;
     Ok(json!({
         "projectId": project.id,
         "repository": repo,

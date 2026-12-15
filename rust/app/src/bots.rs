@@ -1860,7 +1860,7 @@ fn merge_rpc(payload: &Value) -> Result<Value, WsErr> {
     let number = proof.get("_number").and_then(Value::as_str).unwrap_or("");
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("squash");
     let flag = match method { "merge"=>"--merge", "rebase"=>"--rebase", _=>"--squash" };
-    let result = crate::github_inbox::gh_run(&["pr".into(),"merge".into(),number.into(),flag.into()], cwd);
+    let result = crate::github_inbox::gh_run_allow_nonzero(&["pr".into(),"merge".into(),number.into(),flag.into()], cwd);
     crate::git_pr::invalidate_status_pull_request_lookups();
     let result = result.map_err(|e| err(format!("GitHub refused the merge: {e}")))?;
     if result.code != 0 {
@@ -1936,7 +1936,7 @@ fn update_branch_rpc(payload: &Value) -> Result<Value, WsErr> {
     let before = compute_merge_proof(thread_id)?;
     let cwd = before.get("_cwd").and_then(Value::as_str).unwrap_or("");
     let number = before.get("_number").and_then(Value::as_str).unwrap_or("");
-    let result = crate::github_inbox::gh_run(&["pr".into(),"update-branch".into(),number.into()], cwd);
+    let result = crate::github_inbox::gh_run_allow_nonzero(&["pr".into(),"update-branch".into(),number.into()], cwd);
     crate::git_pr::invalidate_status_pull_request_lookups();
     let result = result.map_err(|e| err(format!("GitHub could not update the branch: {e}")))?;
     if result.code != 0 {

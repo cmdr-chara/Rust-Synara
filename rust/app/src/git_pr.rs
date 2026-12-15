@@ -828,7 +828,7 @@ fn prepare_pull_request_thread(cwd: &str, payload: &Value) -> Result<Value, WsEr
     }
 
     if mode == "local" {
-        let out = gh_run(
+        gh_run(
             &[
                 "pr".into(),
                 "checkout".into(),
@@ -838,9 +838,6 @@ fn prepare_pull_request_thread(cwd: &str, payload: &Value) -> Result<Value, WsEr
             cwd,
         )
         .map_err(gh_err)?;
-        if out.code != 0 {
-            return Err(err(summarize_error(&out.stderr)));
-        }
         let branch = crate::git_domain::current_branch(cwd).unwrap_or_else(|| head_branch.clone());
         configure_pr_head_upstream(cwd, &pr, &info, &branch);
         return Ok(json!({
@@ -1740,11 +1737,13 @@ fn recent_pull_request_titles(cwd: &str) -> Vec<String> {
         "--json".to_string(),
         "title".to_string(),
     ];
-    let Ok(output) = crate::github_inbox::gh_run_with_timeout(
-        &args,
-        cwd,
-        std::time::Duration::from_millis(2500),
-    ) else {
+    let Ok(output) = crate::github_inbox::with_github_read(|| {
+        crate::github_inbox::gh_run_with_timeout(
+            &args,
+            cwd,
+            std::time::Duration::from_millis(2500),
+        )
+    }) else {
         return Vec::new();
     };
     if output.code != 0 {
@@ -4093,7 +4092,7 @@ pub(crate) fn run_stacked_action_streaming(
             {
                 args.push("--draft".to_string());
             }
-            let create_result = gh_run(&args, cwd);
+            let create_result = crate::github_inbox::gh_run_allow_nonzero(&args, cwd);
             invalidate_status_pull_request_lookups();
             let _ = std::fs::remove_file(&body_file);
             let out = create_result.map_err(gh_err)?;
