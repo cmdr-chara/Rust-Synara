@@ -1016,15 +1016,25 @@ fn unix_time_ms() -> u64 {
 }
 
 fn read_inbox_snapshot(repository: &str, state: &str, sort: &str, cwd: &str) -> Result<Value, WsErr> {
-    let resp = with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repository, state), cwd));
-    let inv_resp = with_github_read(|| {
-        graphql(
-            &involvement_query(),
-            &[
-                "-f".into(),
-                format!("mineQuery=repo:{repository} is:{state} involves:@me sort:{sort}-desc"),
-            ],
-            cwd,
+    let (resp, inv_resp) = std::thread::scope(|scope| {
+        let inbox_read = scope.spawn(|| {
+            with_github_read(|| graphql(&inbox_query(sort), &inbox_vars(repository, state), cwd))
+        });
+        let involvement_read = scope.spawn(|| {
+            with_github_read(|| {
+                graphql(
+                    &involvement_query(),
+                    &[
+                        "-f".into(),
+                        format!("mineQuery=repo:{repository} is:{state} involves:@me sort:{sort}-desc"),
+                    ],
+                    cwd,
+                )
+            })
+        });
+        (
+            inbox_read.join().unwrap_or_else(|_| Err("GitHub inbox read worker panicked.".into())),
+            involvement_read.join().unwrap_or_else(|_| Err("GitHub involvement read worker panicked.".into())),
         )
     });
     match (resp, inv_resp) {
