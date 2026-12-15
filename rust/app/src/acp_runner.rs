@@ -988,7 +988,243 @@ pub(crate) fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
     })
 }
 
+#[cfg(not(windows))]
+fn resolve_executable_on_path(binary: &str) -> Option<PathBuf> {
+    if binary.contains('/') {
+        return is_executable_file(std::path::Path::new(binary)).then(|| PathBuf::from(binary));
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(binary))
+            .find(|candidate| is_executable_file(candidate))
+    })
+}
+
+pub(crate) struct CursorAgentInvocation {
+    pub(crate) binary: String,
+    pub(crate) argument_prefix: Vec<String>,
+}
+
+struct CursorCommandPathParts {
+    directory: String,
+    extension: String,
+    has_directory: bool,
+    stem: String,
+}
+
+fn split_cursor_command_path(command: &str) -> CursorCommandPathParts {
+    let trimmed = command.trim();
+    let separator = trimmed
+        .rfind('/')
+        .into_iter()
+        .chain(trimmed.rfind(char::from(92)))
+        .max();
+    let has_directory = separator.is_some();
+    let directory = separator
+        .map(|index| trimmed[..=index].to_string())
+        .unwrap_or_default();
+    let filename = separator
+        .map(|index| &trimmed[index + 1..])
+        .unwrap_or(trimmed);
+    let extension = std::path::Path::new(filename)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    let stem = if extension.is_empty() {
+        filename.to_ascii_lowercase()
+    } else {
+        filename[..filename.len() - extension.len()].to_ascii_lowercase()
+    };
+    CursorCommandPathParts {
+        directory,
+        extension,
+        has_directory,
+        stem,
+    }
+}
+
+fn cursor_realpath(command: &str) -> String {
+    std::fs::canonicalize(command)
+        .ok()
+        .map(|path| {
+            let text = path.to_string_lossy().into_owned();
+            text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+        })
+        .unwrap_or_else(|| command.to_string())
+}
+
+fn cursor_windows_sibling_extensions() -> [&'static str; 4] {
+    [".exe", ".cmd", ".bat", ".ps1"]
+}
+
+fn cursor_sibling_name_candidates(parts: &CursorCommandPathParts, binary: &str) -> Vec<String> {
+    let windows_style = cfg!(windows)
+        || parts.directory.contains(char::from(92))
+        || cursor_windows_sibling_extensions()
+            .iter()
+            .any(|extension| parts.extension.eq_ignore_ascii_case(extension));
+    if windows_style {
+        return cursor_windows_sibling_extensions()
+            .iter()
+            .map(|extension| format!("{binary}{extension}"))
+            .collect();
+    }
+    let mut names = Vec::new();
+    if !parts.extension.is_empty() {
+        names.push(format!("{binary}{}", parts.extension));
+    }
+    if !names.iter().any(|name| name == binary) {
+        names.push(binary.to_string());
+    }
+    names
+}
+
+fn resolve_cursor_sibling_command(
+    parts: &CursorCommandPathParts,
+    binary: &str,
+) -> Option<String> {
+    if parts.directory.is_empty() {
+        return None;
+    }
+    for name in cursor_sibling_name_candidates(parts, binary) {
+        let candidate = format!("{}{name}", parts.directory);
+        if std::path::Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn cursor_owned_launcher_directory(directory: &str) -> bool {
+    let normalized = directory.replace(char::from(92), "/").to_ascii_lowercase();
+    normalized.contains("/cursor.app/")
+        || normalized.contains("/programs/cursor/")
+        || normalized.contains("/cursor/resources/app/")
+        || normalized.contains("/cursor-agent/")
+}
+
+fn resolve_trusted_cursor_legacy_sibling(parts: &CursorCommandPathParts) -> Option<String> {
+    cursor_owned_launcher_directory(&parts.directory)
+        .then(|| resolve_cursor_sibling_command(parts, "agent"))
+        .flatten()
+}
+
+fn resolve_windows_localappdata_cursor_agent() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let local_app_data = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|profile| format!(r"{profile}\AppData\Local"))
+        })?;
+    for relative in [
+        r"cursor-agent\cursor-agent.exe",
+        r"cursor-agent\agent.exe",
+        r"cursor-agent\cursor-agent.cmd",
+        r"cursor-agent\agent.cmd",
+        r"cursor-agent\cursor-agent.ps1",
+        r"cursor-agent\agent.ps1",
+    ] {
+        let candidate = std::path::Path::new(&local_app_data).join(relative);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn resolve_cursor_agent_binary(binary_path: Option<&str>) -> String {
+    let configured = binary_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(configured) = configured {
+        if configured != "agent" && configured != "cursor-agent" {
+            return configured.to_string();
+        }
+    }
+    if resolve_executable_on_path("cursor-agent").is_some() {
+        return "cursor-agent".to_string();
+    }
+    resolve_windows_localappdata_cursor_agent().unwrap_or_else(|| "cursor-agent".to_string())
+}
+
+fn resolve_cursor_editor_invocation(command: &str) -> Option<CursorAgentInvocation> {
+    let parts = split_cursor_command_path(command);
+    if parts.stem != "cursor" {
+        return None;
+    }
+    if !parts.has_directory {
+        if resolve_executable_on_path("cursor-agent").is_some() {
+            return Some(CursorAgentInvocation {
+                binary: "cursor-agent".to_string(),
+                argument_prefix: Vec::new(),
+            });
+        }
+        if let Some(cursor_path) = resolve_executable_on_path(command) {
+            let cursor_path = cursor_realpath(&cursor_path.to_string_lossy());
+            let cursor_parts = split_cursor_command_path(&cursor_path);
+            if let Some(sibling) = resolve_cursor_sibling_command(&cursor_parts, "cursor-agent")
+                .or_else(|| resolve_trusted_cursor_legacy_sibling(&cursor_parts))
+            {
+                return Some(CursorAgentInvocation {
+                    binary: sibling,
+                    argument_prefix: Vec::new(),
+                });
+            }
+        }
+        return Some(CursorAgentInvocation {
+            binary: command.to_string(),
+            argument_prefix: vec!["agent".to_string()],
+        });
+    }
+
+    let real_command = cursor_realpath(command);
+    let real_parts = split_cursor_command_path(&real_command);
+    if let Some(sibling) = resolve_cursor_sibling_command(&real_parts, "cursor-agent") {
+        return Some(CursorAgentInvocation {
+            binary: sibling,
+            argument_prefix: Vec::new(),
+        });
+    }
+    if resolve_executable_on_path("cursor-agent").is_some() {
+        return Some(CursorAgentInvocation {
+            binary: "cursor-agent".to_string(),
+            argument_prefix: Vec::new(),
+        });
+    }
+    if let Some(sibling) = resolve_trusted_cursor_legacy_sibling(&real_parts) {
+        return Some(CursorAgentInvocation {
+            binary: sibling,
+            argument_prefix: Vec::new(),
+        });
+    }
+    Some(CursorAgentInvocation {
+        binary: command.to_string(),
+        argument_prefix: vec!["agent".to_string()],
+    })
+}
+
+/// Resolve Cursor's editor launcher/agent shim split before process creation.
+/// `provider_process_command` still owns shell wrapping for `.cmd`/`.ps1`.
+pub(crate) fn resolve_cursor_agent_invocation(binary_path: Option<&str>) -> CursorAgentInvocation {
+    let binary = resolve_cursor_agent_binary(binary_path);
+    resolve_cursor_editor_invocation(&binary).unwrap_or(CursorAgentInvocation {
+        binary,
+        argument_prefix: Vec::new(),
+    })
+}
+
 pub(crate) fn provider_process_command(binary: &str) -> Command {
+    provider_process_command_with_prefix(binary, &[])
+}
+
+fn provider_process_command_with_prefix(binary: &str, argument_prefix: &[String]) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1014,11 +1250,27 @@ pub(crate) fn provider_process_command(binary: &str) -> Command {
             Command::new(binary)
         };
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command.args(argument_prefix);
         command
     }
     #[cfg(not(windows))]
     {
-        Command::new(binary)
+        let mut command = Command::new(binary);
+        command.args(argument_prefix);
+        command
+    }
+}
+
+pub(crate) fn provider_cursor_process_command(binary: &str) -> Command {
+    let invocation = resolve_cursor_agent_invocation(Some(binary));
+    provider_process_command_with_prefix(&invocation.binary, &invocation.argument_prefix)
+}
+
+pub(crate) fn provider_process_command_for_provider(provider: &str, binary: &str) -> Command {
+    if provider == "cursor" {
+        provider_cursor_process_command(binary)
+    } else {
+        provider_process_command(binary)
     }
 }
 
@@ -1779,7 +2031,7 @@ fn discover_acp_config_models_for_instance(
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command(&launch_wrapped.0);
+    let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
@@ -2314,7 +2566,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command(&launch_wrapped.0);
+    let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(&cwd)
@@ -2904,7 +3156,7 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command(&launch_wrapped.0);
+    let mut command = provider_process_command_for_provider("cursor", &launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
@@ -3035,7 +3287,7 @@ pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Val
         let _ = crate::devcontainer::apply_to_launch(cwd, &mut b, &mut a);
         (b, a)
     };
-    let mut command = provider_process_command(&launch_wrapped.0);
+    let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
     command
         .args(&launch_wrapped.1)
         .current_dir(if cwd.is_empty() { "." } else { cwd })
@@ -4714,7 +4966,7 @@ fn run_turn(
                 let _ = crate::devcontainer::apply_to_launch(&cwd, &mut b, &mut a);
                 (b, a)
             };
-            let mut command = provider_process_command(&launch_wrapped.0);
+            let mut command = provider_process_command_for_provider(provider, &launch_wrapped.0);
             command
                 .args(&launch_wrapped.1)
                 .current_dir(&cwd)
@@ -5547,6 +5799,35 @@ fn run_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_editor_resolution_prefers_named_sibling() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-cursor-resolution-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let editor = root.join("cursor.cmd");
+        let sibling = root.join("cursor-agent.cmd");
+        std::fs::write(&editor, "@echo off\n").unwrap();
+        std::fs::write(&sibling, "@echo off\n").unwrap();
+        let invocation = resolve_cursor_agent_invocation(Some(&editor.to_string_lossy()));
+        assert_eq!(
+            std::path::Path::new(&invocation.binary)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("cursor-agent.cmd")
+        );
+        assert!(invocation.argument_prefix.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        let custom = resolve_cursor_agent_invocation(Some("custom-cursor-cli"));
+        assert_eq!(custom.binary, "custom-cursor-cli");
+        assert!(custom.argument_prefix.is_empty());
+    }
 
     #[test]
     fn acp_prompt_usage_normalizes_antigravity_token_fields() {

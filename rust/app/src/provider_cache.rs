@@ -4948,13 +4948,12 @@ fn probe_claude_version(
     )
 }
 
-fn provider_probe_command(
-    binary: &str,
+fn provider_probe_command_with_command(
+    mut command: std::process::Command,
     args: &[&str],
     instance: &crate::provider_instances::ResolvedInstance,
     extra_environment: &[(&str, &str)],
 ) -> std::process::Command {
-    let mut command = crate::acp_runner::provider_process_command(binary);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -4967,6 +4966,20 @@ fn provider_probe_command(
         command.env(key, value);
     }
     command
+}
+
+fn provider_probe_command(
+    binary: &str,
+    args: &[&str],
+    instance: &crate::provider_instances::ResolvedInstance,
+    extra_environment: &[(&str, &str)],
+) -> std::process::Command {
+    provider_probe_command_with_command(
+        crate::acp_runner::provider_process_command(binary),
+        args,
+        instance,
+        extra_environment,
+    )
 }
 
 fn probe_provider_cli_version(
@@ -5111,8 +5124,8 @@ fn cursor_probe_command(
     args: &[&str],
     instance: &crate::provider_instances::ResolvedInstance,
 ) -> std::process::Command {
-    provider_probe_command(
-        binary,
+    provider_probe_command_with_command(
+        crate::acp_runner::provider_cursor_process_command(binary),
         args,
         instance,
         &[
