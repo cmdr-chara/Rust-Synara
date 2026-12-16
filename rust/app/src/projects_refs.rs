@@ -1,6 +1,8 @@
 //! `projects.resolveWorkspaceFileReferences` — map chat file references onto
-//! real workspace-relative paths (exact hit first, then unique suffix match
-//! against the search index).
+//! real workspace-relative paths through the shared workspace index. Each
+//! reference is POSIX-normalized and validated as workspace-relative, then
+//! matched against indexed `file` entries by exact path or `/`-anchored suffix;
+//! ambiguous or absent references stay unresolved.
 //!
 //! `projects.resolveOutOfRootFileReference` — retry a workspace-relative
 //! reference against ancestors of the project root, bounded to the user's
@@ -31,21 +33,96 @@ fn home_dir() -> PathBuf {
     PathBuf::from(crate::server_lifecycle::user_home_dir())
 }
 
-/// Resolve one reference: exact `<cwd>/<rel>` exists → `rel`; otherwise the
-/// unique index entry ending with `/rel` wins; ambiguous or absent → null.
-fn resolve_reference(cwd: &Path, rel: &str) -> Option<String> {
-    if cwd.join(rel).exists() {
-        return Some(rel.to_string());
+/// `toPosixPath`: convert the platform separator to `/`. On Unix the separator
+/// is already `/`, so the call is an identity that leaves a literal backslash
+/// in a filename untouched (matching upstream).
+fn to_posix_path(input: &str) -> String {
+    input.replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+/// `path.posix.normalize`: collapse repeated/trailing separators and resolve
+/// `.`/`..` segments. The safety check rejects those segments before this runs,
+/// so the traversal branch is parity bookkeeping rather than a live path.
+fn posix_normalize(input: &str) -> String {
+    let absolute = input.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in input.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if matches!(parts.last(), Some(last) if *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
     }
-    let suffix = format!("/{rel}");
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+/// `path.posix.basename`: last segment, ignoring trailing separators.
+fn posix_basename(input: &str) -> &str {
+    let trimmed = input.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(index) => &trimmed[index + 1..],
+        None => trimmed,
+    }
+}
+
+/// Clean-room `normalizedWorkspaceFileReference`: a safe workspace-relative
+/// reference in POSIX form, or `None` when it is absolute, escapes with
+/// `.`/`..`, or normalizes away to nothing.
+fn normalized_workspace_file_reference(reference: &str) -> Option<String> {
+    let trimmed = reference.trim();
+    if !is_workspace_relative_path_safe(trimmed) {
+        return None;
+    }
+    let normalized = posix_normalize(&to_posix_path(trimmed));
+    let stripped = match normalized.strip_prefix("./") {
+        Some(rest) => rest.trim_start_matches('/').to_string(),
+        None => normalized,
+    };
+    if stripped.is_empty() || stripped == "." {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+/// Resolve one reference against the workspace index: match `file` entries
+/// whose basename equals the reference's basename and whose path is either the
+/// exact normalized reference or a `/`-anchored suffix of it. Exactly one match
+/// resolves; ambiguous or absent references return `null`. No filesystem probe
+/// is made, so an unindexed (ignored/deleted) file never resolves.
+fn resolve_reference(cwd: &Path, reference: &str) -> Option<String> {
+    let normalized = normalized_workspace_file_reference(reference)?;
+    let basename = posix_basename(&normalized);
+    let suffix = format!("/{normalized}");
     let mut hit: Option<String> = None;
     for entry in index_entries(cwd) {
-        if entry.rel.ends_with(&suffix) {
-            if hit.is_some() {
-                return None;
-            }
-            hit = Some(entry.rel.clone());
+        if entry.kind != "file" {
+            continue;
         }
+        let candidate = to_posix_path(&entry.rel);
+        if posix_basename(&candidate) != basename {
+            continue;
+        }
+        if candidate != normalized && !candidate.ends_with(&suffix) {
+            continue;
+        }
+        if hit.is_some() {
+            return None;
+        }
+        hit = Some(candidate);
     }
     hit
 }
@@ -295,5 +372,124 @@ mod tests {
             Some(expected.to_string_lossy().as_ref())
         );
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "synara-refs-{label}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    fn write_workspace_file(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, "contents").expect("write file");
+    }
+
+    #[test]
+    fn workspace_references_match_exact_and_unique_suffix() {
+        let dir = temp_workspace("batch");
+        write_workspace_file(&dir, "src/index.ts");
+        write_workspace_file(&dir, "apps/web/src/unique.ts");
+        write_workspace_file(&dir, "apps/server/src/shared.ts");
+        write_workspace_file(&dir, "apps/web/src/shared.ts");
+
+        let result = resolve_workspace_file_references(&json!({
+            "cwd": dir.to_string_lossy(),
+            "relativePaths": [
+                "src/index.ts",
+                "unique.ts",
+                "shared.ts",
+                "missing.ts",
+                "../outside.ts",
+            ],
+        }))
+        .expect("handler result");
+        let paths = result["relativePaths"].as_array().expect("array");
+        assert_eq!(paths[0], json!("src/index.ts"));
+        assert_eq!(paths[1], json!("apps/web/src/unique.ts"));
+        assert_eq!(paths[2], Value::Null);
+        assert_eq!(paths[3], Value::Null);
+        assert_eq!(paths[4], Value::Null);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_references_only_match_file_entries_in_posix_form() {
+        let dir = temp_workspace("kind");
+        std::fs::create_dir_all(dir.join("only")).expect("create dir");
+        write_workspace_file(&dir, "only/file.md");
+
+        let result = resolve_workspace_file_references(&json!({
+            "cwd": dir.to_string_lossy(),
+            "relativePaths": ["only", "only//file.md", "./only/file.md"],
+        }))
+        .expect("handler result");
+        let paths = result["relativePaths"].as_array().expect("array");
+        // A directory entry never resolves; duplicate separators normalize; a
+        // leading "./" is unsafe and stays unresolved.
+        assert_eq!(paths[0], Value::Null);
+        assert_eq!(paths[1], json!("only/file.md"));
+        assert_eq!(paths[2], Value::Null);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_references_normalize_windows_separators() {
+        let dir = temp_workspace("winsep");
+        write_workspace_file(&dir, "src/main.rs");
+
+        let result = resolve_workspace_file_references(&json!({
+            "cwd": dir.to_string_lossy(),
+            "relativePaths": ["src\\main.rs"],
+        }))
+        .expect("handler result");
+        assert_eq!(result["relativePaths"][0], json!("src/main.rs"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_references_drop_deleted_entries_after_rename() {
+        let dir = temp_workspace("rename");
+        let git_available = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        write_workspace_file(&dir, "src/helper.ts");
+        if git_available {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["init", "-q"])
+                .status();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["add", "src/helper.ts"])
+                .status();
+        }
+        std::fs::create_dir_all(dir.join("lib")).expect("create lib");
+        std::fs::rename(dir.join("src/helper.ts"), dir.join("lib/helper.ts"))
+            .expect("rename helper");
+
+        let result = resolve_workspace_file_references(&json!({
+            "cwd": dir.to_string_lossy(),
+            "relativePaths": ["src/helper.ts", "helper.ts"],
+        }))
+        .expect("handler result");
+        let paths = result["relativePaths"].as_array().expect("array");
+        assert_eq!(paths[0], Value::Null);
+        assert_eq!(paths[1], json!("lib/helper.ts"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

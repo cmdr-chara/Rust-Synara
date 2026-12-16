@@ -8,7 +8,7 @@
 //! entry path, best score first.
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -52,10 +52,30 @@ fn git_entry_list(root: &Path) -> Option<Vec<IndexEntry>> {
     if !out.status.success() {
         return None;
     }
+    // `--cached` still lists tracked files deleted from disk but not staged
+    // (an agent's plain `rm` or rename). Drop them so the index never surfaces
+    // a path that opens to ENOENT.
+    let deleted = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--deleted", "-z"])
+        .output()
+        .ok()?;
+    if !deleted.status.success() {
+        return None;
+    }
+    let deleted_stdout = String::from_utf8_lossy(&deleted.stdout);
+    let deleted_paths: HashSet<&str> = deleted_stdout
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
-    for file in stdout.split('\0').filter(|s| !s.is_empty()) {
+    for file in stdout
+        .split('\0')
+        .filter(|s| !s.is_empty() && !deleted_paths.contains(s))
+    {
         entries.push(IndexEntry {
             rel: file.to_string(),
             kind: "file",
