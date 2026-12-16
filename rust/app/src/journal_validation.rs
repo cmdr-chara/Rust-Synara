@@ -164,6 +164,20 @@ fn require_string(
     require_string_at(sequence, event_type, object, key, key)
 }
 
+fn require_contract_string(
+    sequence: i64,
+    event_type: &str,
+    object: &Value,
+    key: &str,
+) -> Result<(), String> {
+    let value = object.get(key);
+    if value.and_then(Value::as_str).is_some() {
+        Ok(())
+    } else {
+        Err(invalid(sequence, event_type, key, "string", value))
+    }
+}
+
 fn require_nullable_string_at(
     sequence: i64,
     event_type: &str,
@@ -434,8 +448,8 @@ fn validate_project_created(
     require_string(sequence, event_type, payload, "workspaceRoot")?;
     require_model_selection(sequence, event_type, payload, "defaultModelSelection", true)?;
     require_array(sequence, event_type, payload, "scripts")?;
-    require_string(sequence, event_type, payload, "createdAt")?;
-    require_string(sequence, event_type, payload, "updatedAt")
+    require_contract_string(sequence, event_type, payload, "createdAt")?;
+    require_contract_string(sequence, event_type, payload, "updatedAt")
 }
 
 fn validate_thread_meta_updated(
@@ -623,11 +637,11 @@ fn validate_event_envelope(
     stream_id: &str,
     occurred_at: &str,
 ) -> Result<(), String> {
-    for (path, value) in [
-        ("eventId", event_id),
-        ("aggregateId", stream_id),
-        ("occurredAt", occurred_at),
-    ] {
+    // `occurredAt` is the contract's plain IsoDateTime string rather than a
+    // trimmed entity id, so emptiness is schema-valid even though normal
+    // commands write timestamps.
+    let _ = occurred_at;
+    for (path, value) in [("eventId", event_id), ("aggregateId", stream_id)] {
         if value.trim().is_empty() {
             return Err(format!(
                 "journal sequence {sequence} ({event_type}): {path} expected non-empty string, got string"
@@ -936,6 +950,17 @@ mod tests {
                 .unwrap_err()
                 .contains("aggregateKind")
         );
+    }
+
+    #[test]
+    fn accepts_empty_occurred_at_as_plain_contract_string() {
+        let conn = fixture();
+        conn.execute(
+            "INSERT INTO orchestration_events (sequence, event_type, payload_json, metadata_json, event_id, aggregate_kind, stream_id, occurred_at) VALUES (32, 'project.created', ?1, '{}', 'event-test', 'project', 'stream-test', '')",
+            rusqlite::params![r#"{"projectId":"p1","kind":"project","title":"Project","workspaceRoot":"/tmp/project","defaultModelSelection":null,"scripts":[],"additionalFolders":[],"isPinned":false,"spaceId":null,"createdAt":"","updatedAt":""}"#],
+        )
+        .unwrap();
+        assert!(validate_journal(&conn).is_ok());
     }
 
     #[test]

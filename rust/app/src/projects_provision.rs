@@ -113,8 +113,23 @@ fn provision_and_register(
 }
 
 fn input_from_payload(payload: &Value) -> Result<ProvisionInput, WsErr> {
+    if !payload.is_object() {
+        return Err(WsErr(
+            "provisioning input must be an object".to_string(),
+            Some("VALIDATION"),
+        ));
+    }
+    if !payload
+        .as_object()
+        .is_some_and(|object| object.contains_key("newProjectSpaceId"))
+    {
+        return Err(WsErr(
+            "newProjectSpaceId is required".to_string(),
+            Some("VALIDATION"),
+        ));
+    }
     let new_project_space_id = match payload.get("newProjectSpaceId") {
-        None | Some(Value::Null) => None,
+        Some(Value::Null) => None,
         Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_string()),
         _ => {
             return Err(WsErr(
@@ -123,26 +138,26 @@ fn input_from_payload(payload: &Value) -> Result<ProvisionInput, WsErr> {
             ));
         }
     };
-    let default_model_selection =
+    let default_model_selection = normalize_model_selection(
         payload
             .get("defaultModelSelection")
-            .cloned()
             .ok_or_else(|| {
                 WsErr(
                     "defaultModelSelection is required".to_string(),
                     Some("VALIDATION"),
                 )
-            })?;
+            })?,
+    )?;
     Ok(ProvisionInput {
-        operation_id: str_req(payload, "operationId")?,
-        repository_input: str_req(payload, "repository")?,
-        destination_parent_input: str_req(payload, "destinationParent")?,
-        directory_name_input: str_req(payload, "directoryName")?,
+        operation_id: bounded_str_req(payload, "operationId", 128)?,
+        repository_input: bounded_str_req(payload, "repository", 512)?,
+        destination_parent_input: bounded_str_req(payload, "destinationParent", 4096)?,
+        directory_name_input: bounded_str_req(payload, "directoryName", 255)?,
         command_id: str_req(payload, "commandId")?,
         project_id: str_req(payload, "projectId")?,
         new_project_space_id,
         default_model_selection,
-        created_at: str_req(payload, "createdAt")?,
+        created_at: string_req(payload, "createdAt")?,
     })
 }
 
@@ -881,6 +896,335 @@ fn str_req(payload: &Value, k: &str) -> Result<String, WsErr> {
         .ok_or_else(|| WsErr(format!("{k} is required"), Some("VALIDATION")))
 }
 
+fn string_req(payload: &Value, k: &str) -> Result<String, WsErr> {
+    payload
+        .get(k)
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(|| WsErr(format!("{k} is required"), Some("VALIDATION")))
+}
+
+fn bounded_str_req(payload: &Value, k: &str, max_utf16_len: usize) -> Result<String, WsErr> {
+    let raw = payload
+        .get(k)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| WsErr(format!("{k} is required"), Some("VALIDATION")))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WsErr(format!("{k} is required"), Some("VALIDATION")));
+    }
+    if trimmed.encode_utf16().count() > max_utf16_len {
+        return Err(WsErr(
+            format!("{k} must be at most {max_utf16_len} characters"),
+            Some("VALIDATION"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn model_selection_error() -> WsErr {
+    WsErr(
+        "defaultModelSelection is invalid".to_string(),
+        Some("VALIDATION"),
+    )
+}
+
+fn infer_provider_from_instance_id(instance_id: &str) -> Option<&'static str> {
+    if matches!(
+        instance_id,
+        "codex" | "claudeAgent" | "cursor" | "antigravity" | "grok" | "droid" | "opencode"
+            | "pi" | "devin" | "omp"
+    ) {
+        return Some(match instance_id {
+            "codex" => "codex",
+            "claudeAgent" => "claudeAgent",
+            "cursor" => "cursor",
+            "antigravity" => "antigravity",
+            "grok" => "grok",
+            "droid" => "droid",
+            "opencode" => "opencode",
+            "pi" => "pi",
+            "devin" => "devin",
+            "omp" => "omp",
+            _ => unreachable!(),
+        });
+    }
+    let lower = instance_id.to_ascii_lowercase();
+    if lower.starts_with("claude") {
+        Some("claudeAgent")
+    } else if lower.starts_with("codex") {
+        Some("codex")
+    } else if lower.starts_with("cursor") {
+        Some("cursor")
+    } else if lower.starts_with("antigravity") || lower.starts_with("gemini") {
+        Some("antigravity")
+    } else if lower.starts_with("grok") {
+        Some("grok")
+    } else if lower.starts_with("droid") {
+        Some("droid")
+    } else if lower.starts_with("kilo")
+        || lower.starts_with("opencode")
+        || lower.starts_with("open_code")
+    {
+        Some("opencode")
+    } else if lower.starts_with("omp") {
+        Some("omp")
+    } else if lower.starts_with("pi") {
+        Some("pi")
+    } else if lower.starts_with("devin") {
+        Some("devin")
+    } else {
+        None
+    }
+}
+
+fn infer_provider_from_model(model: &str) -> &'static str {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude")
+        || lower.contains("sonnet")
+        || lower.contains("opus")
+        || lower.contains("haiku")
+    {
+        "claudeAgent"
+    } else if lower.contains("gemini") {
+        "antigravity"
+    } else if lower.contains("grok") {
+        "grok"
+    } else if lower.contains("devin") {
+        "devin"
+    } else if lower.contains("opencode") || lower.contains("open_code") || lower.contains("kilo") {
+        "opencode"
+    } else if lower.contains("cursor") {
+        "cursor"
+    } else if lower.starts_with("pi/") || lower.contains("/pi/") {
+        "pi"
+    } else {
+        "codex"
+    }
+}
+
+fn default_model_for_provider(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "gpt-6-astra",
+        "claudeAgent" => "claude-sonnet-5",
+        "cursor" => "auto",
+        "devin" => "adaptive",
+        "antigravity" => "Gemini 3.5 Flash",
+        "grok" => "grok-4.6",
+        "droid" => "claude-opus-4-8",
+        "opencode" => "openai/gpt-5",
+        "pi" => "openai/gpt-5.5",
+        _ => "",
+    }
+}
+
+fn valid_provider_instance_id(value: &str) -> bool {
+    value.chars().count() <= 64
+        && value.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn copy_trimmed_string_option(
+    source: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+) -> Result<(), WsErr> {
+    if let Some(value) = source.get(key) {
+        let Some(text) = value.as_str() else {
+            return Err(model_selection_error());
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(model_selection_error());
+        }
+        out.insert(key.to_string(), json!(text));
+    }
+    Ok(())
+}
+
+fn copy_string_option(
+    source: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+) -> Result<(), WsErr> {
+    if let Some(value) = source.get(key) {
+        let Some(text) = value.as_str() else {
+            return Err(model_selection_error());
+        };
+        out.insert(key.to_string(), json!(text));
+    }
+    Ok(())
+}
+
+fn copy_bool_option(
+    source: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+) -> Result<(), WsErr> {
+    if let Some(value) = source.get(key) {
+        let Some(flag) = value.as_bool() else {
+            return Err(model_selection_error());
+        };
+        out.insert(key.to_string(), json!(flag));
+    }
+    Ok(())
+}
+
+fn copy_enum_option(
+    source: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    key: &str,
+    allowed: &[&str],
+) -> Result<(), WsErr> {
+    if let Some(value) = source.get(key) {
+        let Some(text) = value.as_str() else {
+            return Err(model_selection_error());
+        };
+        if !allowed.contains(&text) {
+            return Err(model_selection_error());
+        }
+        out.insert(key.to_string(), json!(text));
+    }
+    Ok(())
+}
+
+fn normalized_model_options(provider: &str, raw: Option<&Value>) -> Result<Option<Value>, WsErr> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Some(source) = raw.as_object() else {
+        return Err(model_selection_error());
+    };
+    let mut out = Map::new();
+    match provider {
+        "codex" => {
+            copy_trimmed_string_option(source, &mut out, "reasoningEffort")?;
+            copy_bool_option(source, &mut out, "fastMode")?;
+            copy_enum_option(source, &mut out, "serviceTier", &["ultrafast"])?;
+        }
+        "claudeAgent" => {
+            copy_bool_option(source, &mut out, "thinking")?;
+            copy_enum_option(
+                source,
+                &mut out,
+                "effort",
+                &["low", "medium", "high", "xhigh", "max", "ultrathink", "ultracode"],
+            )?;
+            copy_bool_option(source, &mut out, "fastMode")?;
+            copy_string_option(source, &mut out, "autoCompactWindow")?;
+            copy_string_option(source, &mut out, "contextWindow")?;
+        }
+        "cursor" => {
+            copy_trimmed_string_option(source, &mut out, "reasoningEffort")?;
+            copy_bool_option(source, &mut out, "fastMode")?;
+            copy_bool_option(source, &mut out, "thinking")?;
+            copy_string_option(source, &mut out, "contextWindow")?;
+        }
+        "devin" => {
+            copy_trimmed_string_option(source, &mut out, "reasoningEffort")?;
+            copy_bool_option(source, &mut out, "fastMode")?;
+            copy_bool_option(source, &mut out, "thinking")?;
+            copy_trimmed_string_option(source, &mut out, "contextWindow")?;
+            copy_trimmed_string_option(source, &mut out, "modelVariant")?;
+        }
+        "antigravity" | "droid" => {
+            copy_trimmed_string_option(source, &mut out, "reasoningEffort")?;
+        }
+        "grok" => {
+            copy_enum_option(
+                source,
+                &mut out,
+                "reasoningEffort",
+                &["none", "low", "medium", "high", "xhigh"],
+            )?;
+        }
+        "opencode" => {
+            copy_trimmed_string_option(source, &mut out, "variant")?;
+            copy_trimmed_string_option(source, &mut out, "agent")?;
+        }
+        "pi" => {
+            copy_enum_option(
+                source,
+                &mut out,
+                "thinkingLevel",
+                &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            )?;
+        }
+        "omp" => {
+            copy_enum_option(
+                source,
+                &mut out,
+                "thinkingLevel",
+                &["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"],
+            )?;
+        }
+        _ => {}
+    }
+    Ok(Some(Value::Object(out)))
+}
+
+fn normalize_model_selection(raw: &Value) -> Result<Value, WsErr> {
+    let Some(source) = raw.as_object() else {
+        return Err(model_selection_error());
+    };
+    let provider_value = source.get("provider").and_then(Value::as_str);
+    let instance_value = source.get("instanceId").and_then(Value::as_str);
+    let model_value = source.get("model").and_then(Value::as_str);
+    let provider = if let Some(provider) = provider_value.filter(|provider| {
+        matches!(
+            *provider,
+            "codex" | "claudeAgent" | "cursor" | "antigravity" | "grok" | "droid"
+                | "opencode" | "pi" | "devin" | "omp"
+        )
+    }) {
+        provider
+    } else if let Some(migrated) = provider_value.and_then(|provider| match provider {
+        "gemini" => Some("antigravity"),
+        "kilo" => Some("opencode"),
+        _ => None,
+    }) {
+        migrated
+    } else if let Some(provider) = instance_value.and_then(infer_provider_from_instance_id) {
+        provider
+    } else if let Some(model) = model_value {
+        infer_provider_from_model(model)
+    } else {
+        "codex"
+    };
+    let model = model_value
+        .filter(|model| !model.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or_else(|| default_model_for_provider(provider));
+    if model.is_empty() {
+        return Err(model_selection_error());
+    }
+    let instance_id = instance_value
+        .filter(|instance| !instance.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or(provider);
+    if !valid_provider_instance_id(instance_id) {
+        return Err(model_selection_error());
+    }
+    let mut normalized = Map::new();
+    normalized.insert("provider".to_string(), json!(provider));
+    normalized.insert("instanceId".to_string(), json!(instance_id));
+    normalized.insert("model".to_string(), json!(model));
+    if let Some(options) = normalized_model_options(provider, source.get("options"))? {
+        normalized.insert("options".to_string(), options);
+    }
+    if provider == "claudeAgent" {
+        if let Some(value) = source.get("supportsAutoMode") {
+            let Some(flag) = value.as_bool() else {
+                return Err(model_selection_error());
+            };
+            normalized.insert("supportsAutoMode".to_string(), json!(flag));
+        }
+    }
+    Ok(Value::Object(normalized))
+}
+
 fn parse_github_repository_input(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if crate::pull_requests::valid_repo(trimmed) {
@@ -1068,5 +1412,98 @@ mod tests {
             Ok(_) => panic!("cancelled acquire should fail"),
         };
         assert_eq!(error.1, Some("INTERRUPTED"));
+    }
+
+    fn input_payload_with_model(default_model_selection: Value) -> Value {
+        json!({
+            "operationId": "operation",
+            "repository": "owner/repository",
+            "destinationParent": "C:/work",
+            "directoryName": "repository",
+            "commandId": "command",
+            "projectId": "project",
+            "newProjectSpaceId": null,
+            "defaultModelSelection": default_model_selection,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+        })
+    }
+
+    #[test]
+    fn model_selection_normalizes_inference_defaults_and_options() {
+        let normalized = normalize_model_selection(&json!({
+            "instanceId": " claude_work ",
+            "model": " sonnet-4 ",
+            "options": {
+                "effort": "max",
+                "fastMode": true,
+                "unknown": 12,
+                "nested": {"x": 1}
+            },
+            "supportsAutoMode": true,
+            "unknownTopLevel": "dropped"
+        }))
+        .expect("valid model selection");
+        assert_eq!(
+            normalized,
+            json!({
+                "provider": "claudeAgent",
+                "instanceId": "claude_work",
+                "model": "sonnet-4",
+                "options": {"effort": "max", "fastMode": true},
+                "supportsAutoMode": true
+            })
+        );
+    }
+
+    #[test]
+    fn model_selection_migrates_legacy_provider_and_defaults_model() {
+        let normalized = normalize_model_selection(&json!({
+            "provider": "gemini",
+            "instanceId": "work"
+        }))
+        .expect("legacy provider should migrate");
+        assert_eq!(
+            normalized,
+            json!({
+                "provider": "antigravity",
+                "instanceId": "work",
+                "model": "Gemini 3.5 Flash"
+            })
+        );
+    }
+
+    #[test]
+    fn model_selection_rejects_invalid_instance_enum_and_option_types() {
+        for raw in [
+            json!({"provider":"claudeAgent","instanceId":"1bad","model":"sonnet"}),
+            json!({"provider":"claudeAgent","model":"sonnet","options":{"effort":"extreme"}}),
+            json!({"provider":"claudeAgent","model":"sonnet","options":{"fastMode":"yes"}}),
+            json!({"provider":"omp"}),
+            json!({"provider":"claudeAgent","model":"sonnet","supportsAutoMode":"yes"}),
+        ] {
+            assert!(
+                normalize_model_selection(&raw).is_err(),
+                "unexpectedly accepted {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn provisioning_input_enforces_contract_bounds_but_accepts_empty_created_at() {
+        let mut payload = input_payload_with_model(json!({"provider":"codex","model":" gpt-6-astra "}));
+        payload["createdAt"] = json!("");
+        let input = input_from_payload(&payload).expect("empty createdAt is contract-valid");
+        assert_eq!(input.created_at, "");
+        assert_eq!(
+            input.default_model_selection,
+            json!({"provider":"codex","instanceId":"codex","model":"gpt-6-astra"})
+        );
+
+        payload["operationId"] = json!("x".repeat(129));
+        assert!(input_from_payload(&payload).is_err());
+        payload["operationId"] = json!("x".repeat(128));
+        assert!(input_from_payload(&payload).is_ok());
+        payload.as_object_mut().expect("object").remove("newProjectSpaceId");
+        assert!(input_from_payload(&payload).is_err());
     }
 }
