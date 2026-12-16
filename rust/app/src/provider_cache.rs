@@ -2211,26 +2211,20 @@ fn opencode_config_fingerprint(payload: &Value, instance: &crate::provider_insta
     let cwd = std::fs::canonicalize(&cwd)
         .map(|path| path.to_string_lossy().to_string())
         .unwrap_or(cwd);
-    let explicit = crate::provider_instances::instance_start_environment(instance);
+    let Ok(environment) = provider_fingerprint_environment(instance) else {
+        return Value::Null;
+    };
     let env_value = |name: &str| -> Option<String> {
-        explicit
+        environment
             .iter()
             .rev()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
-            .or_else(|| {
-                if instance.has_environment {
-                    None
-                } else {
-                    std::env::var(name).ok()
-                }
-            })
             .filter(|value| !value.trim().is_empty())
     };
     let home = env_value("HOME")
         .or_else(|| env_value("USERPROFILE"))
-        .or_else(|| std::env::var("HOME").ok())
-        .unwrap_or_else(|| "/".to_string());
+        .unwrap_or_else(crate::server_lifecycle::user_home_dir);
     let mut paths = Vec::new();
     let push_config_files = |paths: &mut Vec<String>, directory: String| {
         for file_name in ["opencode.json", "opencode.jsonc"] {
@@ -5118,7 +5112,7 @@ fn provider_account_env_key(driver: &str, raw_key: &str) -> bool {
     }
 }
 
-fn probe_path_is_absolute(value: &str) -> bool {
+pub(crate) fn probe_path_is_absolute(value: &str) -> bool {
     if std::path::Path::new(value).is_absolute() {
         return true;
     }
@@ -5179,7 +5173,7 @@ fn probe_instance_home_scope(instance_id: &str) -> String {
     )
 }
 
-fn provider_isolated_probe_home_path(driver: &str, instance_id: &str) -> String {
+pub(crate) fn provider_isolated_probe_home_path(driver: &str, instance_id: &str) -> String {
     let driver_dir = if driver == "antigravity" {
         "gemini"
     } else {
@@ -5308,6 +5302,15 @@ fn build_provider_probe_environment_with_child_filter(
     instance: &crate::provider_instances::ResolvedInstance,
     child_filter_provider: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    build_provider_probe_environment_internal(driver, instance, child_filter_provider, true)
+}
+
+fn build_provider_probe_environment_internal(
+    driver: &str,
+    instance: &crate::provider_instances::ResolvedInstance,
+    child_filter_provider: &str,
+    prepare_home: bool,
+) -> Result<Vec<(String, String)>, String> {
     let selected_pairs = crate::provider_instances::instance_start_environment(instance);
     let mut selected = probe_environment_from_pairs(&selected_pairs);
     if driver == "antigravity" {
@@ -5358,7 +5361,7 @@ fn build_provider_probe_environment_with_child_filter(
     let home_path = selected_home
         .clone()
         .unwrap_or_else(|| provider_isolated_probe_home_path(driver, &instance.instance_id));
-    if selected_home.is_none() {
+    if selected_home.is_none() && prepare_home {
         ensure_private_probe_home(&home_path)?;
     }
     for (key, value) in provider_probe_home_environment(&home_path) {
@@ -5433,6 +5436,24 @@ pub(crate) fn provider_process_environment(
         &instance.driver,
         instance,
         child_filter_provider,
+    )
+}
+
+/// Environment-only metadata probe matching upstream `buildProviderProcessEnv`
+/// with `skipHomePreparation: true`: the same isolated home and selected
+/// environment, without creating directories as a side effect.
+pub(crate) fn provider_fingerprint_environment(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Result<Vec<(String, String)>, String> {
+    let child_filter_provider = match instance.driver.as_str() {
+        "cursor" | "grok" => "acp",
+        driver => driver,
+    };
+    build_provider_probe_environment_internal(
+        &instance.driver,
+        instance,
+        child_filter_provider,
+        false,
     )
 }
 
@@ -8322,6 +8343,62 @@ mod tests {
         assert_eq!(fields[9], json!(hash_cache_component("secret")));
         assert_eq!(fields[10], json!(true));
         assert!(fields[13].is_string() || fields[13].is_null());
+    }
+
+    #[test]
+    fn fingerprint_environment_isolates_account_home_without_preparing_it() {
+        let instance_id = format!(
+            "opencode-fingerprint-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let config_path = std::env::temp_dir().join(format!(
+            "opencode-config-{}.jsonc",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let instance = crate::provider_instances::ResolvedInstance {
+            instance_id: instance_id.clone(),
+            driver: "opencode".to_string(),
+            display_name: "OpenCode".to_string(),
+            enabled: true,
+            is_default: false,
+            config: json!({}),
+            environment: vec![
+                (
+                    "OPENCODE_CONFIG".to_string(),
+                    config_path.to_string_lossy().to_string(),
+                ),
+                ("OPENCODE_API_KEY".to_string(), "secret".to_string()),
+            ],
+            has_environment: true,
+        };
+        let isolated = provider_isolated_probe_home_path("opencode", &instance_id);
+        let existed_before = std::path::Path::new(&isolated).exists();
+        let environment = provider_fingerprint_environment(&instance).unwrap();
+        if !existed_before {
+            assert!(!std::path::Path::new(&isolated).exists());
+        }
+        let value = |name: &str| {
+            environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("HOME"), Some(isolated.as_str()));
+        assert_eq!(
+            value("XDG_CONFIG_HOME"),
+            Some(
+                std::path::Path::new(&isolated)
+                    .join(".config")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            value("OPENCODE_CONFIG"),
+            Some(config_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(value("OPENCODE_API_KEY"), Some("secret"));
     }
 
     fn command_result(code: i32, stdout: &str, stderr: &str) -> CliCommandResult {

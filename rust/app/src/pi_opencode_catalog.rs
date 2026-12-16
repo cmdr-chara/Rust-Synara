@@ -226,14 +226,131 @@ fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), WsErr> {
     Ok(())
 }
 
+fn environment_key_matches(key: &str, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
+}
+
+fn environment_present(environment: &[(String, String)], name: &str) -> bool {
+    environment
+        .iter()
+        .any(|(key, _)| environment_key_matches(key, name))
+}
+
+fn environment_value(environment: &[(String, String)], name: &str) -> Option<String> {
+    environment
+        .iter()
+        .rev()
+        .find(|(key, _)| environment_key_matches(key, name))
+        .map(|(_, value)| value.clone())
+}
+
+fn selected_environment_value(environment: &[(String, String)], name: &str) -> Option<String> {
+    environment
+        .iter()
+        .find(|(key, _)| key.to_uppercase() == name)
+        .map(|(_, value)| value.clone())
+}
+
+fn trim_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn absolute_selected_path(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !crate::provider_cache::probe_path_is_absolute(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn expand_home_path(value: &str, home: &str) -> String {
+    if value == "~" {
+        return home.to_string();
+    }
+    match value.strip_prefix("~/") {
+        Some(rest) => std::path::Path::new(home)
+            .join(rest)
+            .to_string_lossy()
+            .to_string(),
+        None => value.to_string(),
+    }
+}
+
+/// Resolve the pi agent dir for the home a child process will inherit:
+/// `PI_CODING_AGENT_DIR` wins, else `<home>/.pi/agent` — the SDK default.
+pub fn agent_dir_for_home(home: &str) -> std::path::PathBuf {
+    match std::env::var("PI_CODING_AGENT_DIR")
+        .ok()
+        .and_then(|value| trim_non_empty(Some(value.as_str())))
+    {
+        Some(dir) => std::path::PathBuf::from(expand_home_path(&dir, home)),
+        None => std::path::Path::new(home).join(".pi").join("agent"),
+    }
+}
+
+fn pi_agent_dir_for_instance(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> std::path::PathBuf {
+    const PROVIDER: &str = "pi";
+    let selected_environment = crate::provider_instances::instance_start_environment(instance);
+    let boundary = instance.has_environment || instance.instance_id != PROVIDER;
+    let selected_home = match selected_environment_value(&selected_environment, "HOME") {
+        Some(value) => absolute_selected_path(Some(value)),
+        None => absolute_selected_path(selected_environment_value(
+            &selected_environment,
+            "USERPROFILE",
+        )),
+    };
+    let isolated_home =
+        crate::provider_cache::provider_isolated_probe_home_path(PROVIDER, &instance.instance_id);
+    let os_home = crate::server_lifecycle::user_home_dir();
+    let expansion_home = if boundary {
+        selected_home
+            .clone()
+            .unwrap_or_else(|| isolated_home.clone())
+    } else {
+        selected_home.clone().unwrap_or(os_home.clone())
+    };
+    let configured_agent_dir =
+        trim_non_empty(instance.config.get("agentDir").and_then(Value::as_str))
+            .or_else(|| trim_non_empty(instance.config.get("profileDir").and_then(Value::as_str)))
+            .and_then(|raw| {
+                if raw == "~" || raw.starts_with("~/") {
+                    Some(expand_home_path(&raw, &expansion_home))
+                } else if !boundary || crate::provider_cache::probe_path_is_absolute(&raw) {
+                    Some(raw)
+                } else {
+                    None
+                }
+            });
+    let selected_agent_dir = absolute_selected_path(selected_environment_value(
+        &selected_environment,
+        "PI_CODING_AGENT_DIR",
+    ));
+    if !boundary && configured_agent_dir.is_none() && selected_agent_dir.is_none() {
+        return agent_dir_for_home(&os_home);
+    }
+    match configured_agent_dir.or(selected_agent_dir) {
+        Some(agent_dir) => std::path::PathBuf::from(agent_dir),
+        None => std::path::Path::new(&selected_home.unwrap_or(isolated_home))
+            .join(".pi")
+            .join("agent"),
+    }
+}
+
 /// Refresh the OpenCode model catalog into `<agentDir>/models.json`.
 /// Failures are deliberately silent like upstream: offline, malformed, or
 /// unavailable public catalogs retain the SDK baseline.
-pub fn refresh_pi_opencode_catalog(agent_dir: &std::path::Path) {
-    if std::env::var_os("PI_OFFLINE").is_some() {
-        return;
-    }
-    if !opencode_auth_present(agent_dir) {
+fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_present: bool) {
+    if !auth_present {
         return;
     }
     let models_path = agent_dir.join("models.json");
@@ -333,30 +450,41 @@ pub fn refresh_pi_opencode_catalog(agent_dir: &std::path::Path) {
     let _ = write_atomic(&models_path, &serialized);
 }
 
-/// Resolve the pi agent dir for the home a child process will inherit:
-/// `PI_AGENT_DIR` wins, else `<home>/.pi/agent` — the SDK default.
-pub fn agent_dir_for_home(home: &str) -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("PI_AGENT_DIR") {
-        return std::path::PathBuf::from(dir);
+pub fn refresh_pi_opencode_catalog(agent_dir: &std::path::Path) {
+    if std::env::var_os("PI_OFFLINE").is_some() {
+        return;
     }
-    std::path::PathBuf::from(home).join(".pi").join("agent")
+    let auth_present = opencode_auth_present(agent_dir);
+    refresh_pi_opencode_catalog_with_auth(agent_dir, auth_present);
+}
+
+fn refresh_pi_opencode_catalog_for_environment(
+    agent_dir: &std::path::Path,
+    environment: &[(String, String)],
+) {
+    if environment_present(environment, "PI_OFFLINE") {
+        return;
+    }
+    let auth_present = opencode_auth_present(agent_dir)
+        || environment_value(environment, "OPENCODE_API_KEY")
+            .is_some_and(|value| !value.trim().is_empty());
+    refresh_pi_opencode_catalog_with_auth(agent_dir, auth_present);
 }
 
 /// Refresh for the pi child about to spawn with this instance: resolve the
-/// effective HOME exactly the way the spawn environment does.
+/// effective agent directory and environment exactly the way the spawn does.
 pub fn refresh_for_instance(instance_id: Option<&str>) {
     let settings = crate::server_settings::current();
-    let home = crate::provider_instances::resolve_instance(&settings, instance_id, Some("pi"))
-        .and_then(|instance| {
-            crate::provider_instances::instance_start_environment(&instance)
-                .into_iter()
-                .find(|(k, _)| k == "HOME")
-                .map(|(_, v)| v)
-        })
-        .or_else(|| std::env::var("HOME").ok());
-    if let Some(home) = home {
-        refresh_pi_opencode_catalog(&agent_dir_for_home(&home));
-    }
+    let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("pi"))
+    else {
+        return;
+    };
+    let Ok(environment) = crate::provider_cache::provider_process_environment(&instance) else {
+        return;
+    };
+    let agent_dir = pi_agent_dir_for_instance(&instance);
+    refresh_pi_opencode_catalog_for_environment(&agent_dir, &environment);
 }
 
 #[cfg(test)]
@@ -476,6 +604,162 @@ mod tests {
         refresh_pi_opencode_catalog(&dir);
         let after = std::fs::read_to_string(dir.join("models.json")).unwrap();
         assert_eq!(after, original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pi_instance(
+        instance_id: &str,
+        config: Value,
+        environment: Vec<(String, String)>,
+        has_environment: bool,
+    ) -> crate::provider_instances::ResolvedInstance {
+        crate::provider_instances::ResolvedInstance {
+            instance_id: instance_id.to_string(),
+            driver: "pi".to_string(),
+            display_name: "Pi".to_string(),
+            enabled: true,
+            is_default: instance_id == "pi",
+            config,
+            environment,
+            has_environment,
+        }
+    }
+
+    #[test]
+    fn pi_agent_dir_resolution_matches_instance_storage_paths() {
+        let configured = std::env::temp_dir().join(format!(
+            "pi-catalog-agent-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let default_instance = pi_instance(
+            "pi",
+            json!({"agentDir": configured.to_string_lossy()}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(pi_agent_dir_for_instance(&default_instance), configured);
+
+        let home_expanded = pi_instance(
+            "pi",
+            json!({"profileDir": "~/catalog-agent"}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            pi_agent_dir_for_instance(&home_expanded),
+            std::path::Path::new(&crate::server_lifecycle::user_home_dir()).join("catalog-agent")
+        );
+
+        let isolated = crate::provider_cache::provider_isolated_probe_home_path("pi", "pi_work");
+        let isolated_default = pi_instance("pi_work", json!({}), Vec::new(), false);
+        assert_eq!(
+            pi_agent_dir_for_instance(&isolated_default),
+            std::path::Path::new(&isolated).join(".pi").join("agent")
+        );
+        let relative_rejected = pi_instance(
+            "pi_work",
+            json!({"agentDir": "relative-agent"}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            pi_agent_dir_for_instance(&relative_rejected),
+            std::path::Path::new(&isolated).join(".pi").join("agent")
+        );
+        let isolated_home_expanded = pi_instance(
+            "pi_work",
+            json!({"agentDir": "~/catalog-agent"}),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(
+            pi_agent_dir_for_instance(&isolated_home_expanded),
+            std::path::Path::new(&isolated).join("catalog-agent")
+        );
+
+        let selected_dir = std::env::temp_dir().join(format!(
+            "pi-selected-agent-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let selected_agent = pi_instance(
+            "pi_work",
+            json!({}),
+            vec![(
+                "PI_CODING_AGENT_DIR".to_string(),
+                selected_dir.to_string_lossy().to_string(),
+            )],
+            true,
+        );
+        assert_eq!(pi_agent_dir_for_instance(&selected_agent), selected_dir);
+
+        let selected_home = std::env::temp_dir().join(format!(
+            "pi-selected-home-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let selected_home_instance = pi_instance(
+            "pi_work",
+            json!({"agentDir": "relative-agent"}),
+            vec![(
+                "HOME".to_string(),
+                selected_home.to_string_lossy().to_string(),
+            )],
+            true,
+        );
+        assert_eq!(
+            pi_agent_dir_for_instance(&selected_home_instance),
+            selected_home.join(".pi").join("agent")
+        );
+    }
+
+    #[test]
+    fn instance_environment_controls_offline_and_opencode_env_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-env-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = r#"{"providers":{"other":{"models":[]}}}"#;
+        std::fs::write(dir.join("models.json"), sentinel).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("env-catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[
+                ("PI_OFFLINE".to_string(), String::new()),
+                ("OPENCODE_API_KEY".to_string(), "synthetic".to_string()),
+            ],
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            sentinel
+        );
+
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "   ".to_string())],
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            sentinel
+        );
+
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "synthetic".to_string())],
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty()));
+        assert!(written.pointer("/providers/other/models").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
