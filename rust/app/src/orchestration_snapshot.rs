@@ -12,6 +12,10 @@ use serde_json::{Map, Value, json};
 
 use crate::todo::{WsErr, state_dir};
 
+/// Maximum persisted messages hydrated per thread, matching the upstream
+/// projection window (`MAX_THREAD_MESSAGES` in ProjectionSnapshotQuery).
+const MAX_THREAD_MESSAGES: usize = 2_000;
+
 fn err(msg: impl Into<String>) -> WsErr {
     WsErr(msg.into(), Some("ORCHESTRATION"))
 }
@@ -436,6 +440,7 @@ fn load_message_segments(
 }
 
 fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
+    let escaped = thread_id.replace('\'', "''");
     let mut messages = query_objects(
         conn,
         &format!(
@@ -443,10 +448,16 @@ fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
              updated_at, attachments_json, source, skills_json, mentions_json, \
              dispatch_mode, dispatch_origin, sequence, starts_new_turn, \
              async_user_input_json, text_json AS encoded_text \
-             FROM projection_thread_messages \
-             WHERE thread_id = '{}' ORDER BY CASE WHEN sequence IS NULL THEN 0 ELSE 1 END, \
+             FROM ( \
+               SELECT thread_id, message_id FROM projection_thread_messages \
+               WHERE thread_id = '{escaped}' \
+               ORDER BY sequence DESC, created_at DESC, message_id DESC \
+               LIMIT {MAX_THREAD_MESSAGES} \
+             ) AS tail \
+             JOIN projection_thread_messages USING (thread_id, message_id) \
+             WHERE thread_id = '{escaped}' \
+             ORDER BY CASE WHEN sequence IS NULL THEN 0 ELSE 1 END, \
              sequence, created_at, message_id",
-            thread_id.replace('\'', "''")
         ),
         &[("is_streaming", "streaming"), ("sequence", "")],
         &[],
@@ -1203,6 +1214,111 @@ pub fn search_threads(payload: &Value) -> Result<Value, WsErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn messages_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_messages (
+                message_id TEXT,
+                thread_id TEXT,
+                turn_id TEXT,
+                role TEXT,
+                text TEXT,
+                is_streaming INTEGER,
+                created_at TEXT,
+                updated_at TEXT,
+                attachments_json TEXT,
+                source TEXT,
+                skills_json TEXT,
+                mentions_json TEXT,
+                dispatch_mode TEXT,
+                dispatch_origin TEXT,
+                sequence INTEGER,
+                text_event_sequence INTEGER,
+                text_json TEXT,
+                starts_new_turn INTEGER,
+                async_user_input_json TEXT
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_message(
+        conn: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        created_at: &str,
+        sequence: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, role, text, created_at, sequence) \
+             VALUES (?1, ?2, 'user', ?1, ?3, ?4)",
+            rusqlite::params![message_id, thread_id, created_at, sequence],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn thread_messages_window_keeps_newest_2000_in_ascending_order() {
+        let conn = messages_fixture();
+        for index in 0..2_005 {
+            let created_at = format!("2026-02-24T00:{:02}:{:02}.000Z", index / 60, index % 60);
+            insert_message(
+                &conn,
+                "thread-1",
+                &format!("message-{index:04}"),
+                &created_at,
+                None,
+            );
+        }
+        insert_message(&conn, "thread-2", "other-thread-message", "2026-03-01T00:00:00.000Z", None);
+
+        let messages = load_thread_messages(&conn, "thread-1");
+        assert_eq!(messages.len(), 2_000);
+        let ids: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids.first().copied(), Some("message-0005"));
+        assert_eq!(ids.last().copied(), Some("message-2004"));
+    }
+
+    #[test]
+    fn thread_messages_window_ranks_by_sequence_and_drops_null_sequence_last() {
+        let conn = messages_fixture();
+        for index in 0..2_005 {
+            let created_at = format!("2026-02-24T00:{:02}:{:02}.000Z", index / 60, index % 60);
+            let sequence = 2_004 - index;
+            insert_message(
+                &conn,
+                "thread-1",
+                &format!("message-{index:04}"),
+                &created_at,
+                Some(sequence),
+            );
+        }
+        for index in 0..3 {
+            insert_message(
+                &conn,
+                "thread-1",
+                &format!("null-sequence-{index}"),
+                &format!("2026-12-31T00:00:0{index}.000Z"),
+                None,
+            );
+        }
+
+        let messages = load_thread_messages(&conn, "thread-1");
+        assert_eq!(messages.len(), 2_000);
+        let ids: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids.first().copied(), Some("message-1999"));
+        assert_eq!(ids.last().copied(), Some("message-0000"));
+        assert!(ids.iter().all(|id| !id.starts_with("null-sequence-")));
+    }
 
     #[test]
     fn latest_turn_uses_newest_bound_turn_and_contract_state() {
