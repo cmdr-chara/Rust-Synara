@@ -2,8 +2,7 @@
 //! `git` CLI (`git -C <cwd> ...`), matching the `packages/contracts/src/git.ts`
 //! result schemas. Methods needing `gh`, streams, or the orchestration store
 //! (resolvePullRequest, pullRequestSnapshot, preparePullRequestThread,
-//! handoffThread, runStackedAction, createDetachedWorktree, summarizeDiff)
-//! still relay upstream.
+//! handoffThread, runStackedAction, summarizeDiff) still relay upstream.
 
 use serde_json::{Value, json};
 use std::process::Command;
@@ -45,6 +44,7 @@ const HANDLED: &[&str] = &[
     "git.stashDrop",
     "git.removeIndexLock",
     "git.createWorktree",
+    "git.createDetachedWorktree",
     "git.removeWorktree",
 ];
 
@@ -2695,6 +2695,257 @@ pub(crate) fn worktrees_dir() -> String {
     }
 }
 
+const CREATE_DETACHED_WORKTREE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+fn optional_trimmed_nonempty(payload: &Value, key: &str) -> Result<Option<String>, WsErr> {
+    match payload.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(err(format!("`{key}` must be a non-empty string")))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(err(format!("`{key}` must be a string"))),
+    }
+}
+
+fn emit_worktree_event(
+    progress: &mut dyn FnMut(Value),
+    progress_id: &Option<String>,
+    kind: &str,
+    phase: Option<&str>,
+    result: Option<Value>,
+) {
+    let mut event = serde_json::Map::new();
+    event.insert(
+        "progressId".into(),
+        progress_id
+            .as_ref()
+            .map(|value| json!(value))
+            .unwrap_or(Value::Null),
+    );
+    event.insert("kind".into(), json!(kind));
+    if let Some(phase) = phase {
+        event.insert("phase".into(), json!(phase));
+    }
+    if let Some(result) = result {
+        event.insert("result".into(), result);
+    }
+    progress(Value::Object(event));
+}
+
+fn generated_detached_worktree_path(cwd: &str, ref_arg: &str) -> Result<String, WsErr> {
+    let generated_error = || {
+        crate::git_pr::git_command_error(
+            "GitCore.createDetachedWorktree",
+            cwd,
+            &["worktree", "add", "--detach", "<generated>", ref_arg],
+            "failed to prepare detached worktree path.",
+        )
+    };
+    let root = std::path::PathBuf::from(worktrees_dir());
+    for _ in 0..8 {
+        let uuid = crate::os_random::uuid_v4().replace('-', "");
+        let short_id: String = uuid.chars().take(4).collect();
+        let parent = root.join(&short_id);
+        let candidate = parent.join("synara");
+        if candidate.exists() {
+            continue;
+        }
+        std::fs::create_dir_all(&parent).map_err(|_| generated_error())?;
+        return Ok(candidate.to_string_lossy().to_string());
+    }
+    let fallback_id = crate::os_random::uuid_v4().replace('-', "");
+    let parent = root.join(fallback_id);
+    std::fs::create_dir_all(&parent).map_err(|_| generated_error())?;
+    Ok(parent.join("synara").to_string_lossy().to_string())
+}
+
+/// Upstream `GitCore.createDetachedWorktree`: resolve the ref to a commit,
+/// optionally validate and copy working-tree changes, create an optional
+/// branch, then add either a detached or branch-backed managed worktree.
+pub(crate) fn create_detached_worktree_core(
+    cwd: &str,
+    payload: &Value,
+    progress: &mut dyn FnMut(Value),
+) -> Result<Value, WsErr> {
+    let ref_arg = str_arg(payload, "ref")?.to_string();
+    let progress_id = optional_trimmed_nonempty(payload, "progressId")?;
+    let new_branch = optional_trimmed_nonempty(payload, "newBranch")?;
+    let explicit_path = optional_trimmed_nonempty(payload, "path")?;
+    let copy_from = optional_trimmed_nonempty(payload, "copyChangesFrom")?;
+
+    let resolve_object = format!("{ref_arg}^{{commit}}");
+    let resolve_args = [
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        resolve_object.as_str(),
+    ];
+    let resolved_ref = crate::git_pr::git_default_required(
+        "GitCore.createDetachedWorktree.resolveRef",
+        cwd,
+        &resolve_args,
+    )?
+    .stdout
+    .trim()
+    .to_string();
+
+    let use_parallel_checkout = match crate::git_pr::git_timed_output(
+        "GitCore.readConfigValue",
+        cwd,
+        &["config", "--get", "checkout.workers"],
+        CREATE_DETACHED_WORKTREE_TIMEOUT,
+    ) {
+        Ok(output) => output.stdout.trim().is_empty(),
+        Err(_) => false,
+    };
+
+    if let Some(copy_from) = copy_from.as_deref() {
+        let source_args = ["rev-parse", "--verify", "HEAD^{commit}"];
+        let source_head = crate::git_pr::git_default_required(
+            "GitCore.createDetachedWorktree.resolveCopySource",
+            copy_from,
+            &source_args,
+        )?
+        .stdout
+        .trim()
+        .to_string();
+        if source_head != resolved_ref {
+            return Err(crate::git_pr::git_command_error(
+                "GitCore.createDetachedWorktree",
+                cwd,
+                &["worktree", "add", "--detach", "<path>", ref_arg.as_str()],
+                "Cannot copy checkout changes because the selected ref is not that checkout's HEAD.",
+            ));
+        }
+    }
+
+    let worktree_path = match explicit_path {
+        Some(path) => path,
+        None => generated_detached_worktree_path(cwd, &ref_arg)?,
+    };
+
+    if let Some(new_branch) = new_branch.as_deref() {
+        emit_worktree_event(
+            progress,
+            &progress_id,
+            "phase_started",
+            Some("branch"),
+            None,
+        );
+        let branch_args = ["branch", new_branch, resolved_ref.as_str()];
+        crate::git_pr::git_default_required(
+            "GitCore.createDetachedWorktree.createBranch",
+            cwd,
+            &branch_args,
+        )?;
+    }
+
+    emit_worktree_event(
+        progress,
+        &progress_id,
+        "phase_started",
+        Some("worktree"),
+        None,
+    );
+    let mut add_args: Vec<&str> = Vec::new();
+    if use_parallel_checkout {
+        add_args.extend(["-c", "checkout.workers=0"]);
+    }
+    add_args.extend(["worktree", "add"]);
+    if let Some(new_branch) = new_branch.as_deref() {
+        add_args.push(worktree_path.as_str());
+        add_args.push(new_branch);
+    } else {
+        add_args.push("--detach");
+        add_args.push(worktree_path.as_str());
+        add_args.push(resolved_ref.as_str());
+    }
+    if let Err(error) = crate::git_pr::git_mutation_required(
+        "GitCore.createDetachedWorktree",
+        cwd,
+        &add_args,
+        None,
+    ) {
+        if let Some(new_branch) = new_branch.as_deref() {
+            let branch_args = ["branch", "-D", new_branch];
+            let _ = crate::git_pr::git_timed_output(
+                "GitCore.createDetachedWorktree.rollbackBranch",
+                cwd,
+                &branch_args,
+                CREATE_DETACHED_WORKTREE_TIMEOUT,
+            );
+        }
+        return Err(error);
+    }
+
+    if let Some(copy_from) = copy_from.as_deref() {
+        emit_worktree_event(
+            progress,
+            &progress_id,
+            "phase_started",
+            Some("copy-changes"),
+            None,
+        );
+        if let Err(error) = crate::git_pr::copy_checkout_changes(copy_from, &worktree_path) {
+            if crate::git_pr::detach_worktree_links(&worktree_path).is_ok() {
+                let remove_args = ["worktree", "remove", "--force", worktree_path.as_str()];
+                let _ = crate::git_pr::git_timed_output(
+                    "GitCore.createDetachedWorktree.rollback",
+                    cwd,
+                    &remove_args,
+                    CREATE_DETACHED_WORKTREE_TIMEOUT,
+                );
+            }
+            if let Some(new_branch) = new_branch.as_deref() {
+                let branch_args = ["branch", "-D", new_branch];
+                let _ = crate::git_pr::git_timed_output(
+                    "GitCore.createDetachedWorktree.rollbackBranch",
+                    cwd,
+                    &branch_args,
+                    CREATE_DETACHED_WORKTREE_TIMEOUT,
+                );
+            }
+            return Err(error);
+        }
+    }
+
+    let result = json!({
+        "worktree": {
+            "path": worktree_path,
+            "ref": resolved_ref,
+            "branch": new_branch,
+        }
+    });
+    emit_worktree_event(
+        progress,
+        &progress_id,
+        "completed",
+        None,
+        Some(result.clone()),
+    );
+    Ok(result)
+}
+
+fn create_detached_worktree(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
+    let _mutation_permit = acquire_repository_mutation(cwd)?;
+    create_detached_worktree_core(cwd, payload, &mut |_| {})
+}
+
+pub(crate) fn create_detached_worktree_streaming(
+    cwd: &str,
+    payload: &Value,
+    progress: &mut dyn FnMut(Value),
+) -> Result<Value, WsErr> {
+    let _mutation_permit = acquire_repository_mutation(cwd)?;
+    create_detached_worktree_core(cwd, payload, progress)
+}
+
 fn create_worktree(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     require_repo(cwd)?;
     let branch = str_arg(payload, "branch")?;
@@ -2860,6 +3111,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         "git.stashDrop" => stash_drop(&cwd_of(payload)?, payload),
         "git.removeIndexLock" => remove_index_lock(&cwd_of(payload)?),
         "git.createWorktree" => create_worktree(&cwd_of(payload)?, payload).map(Some),
+        "git.createDetachedWorktree" => {
+            create_detached_worktree(&cwd_of(payload)?, payload).map(Some)
+        }
         "git.removeWorktree" => remove_worktree(&cwd_of(payload)?, payload),
         _ => Err(err(format!("unhandled git tag {tag}"))),
     }
@@ -3873,5 +4127,382 @@ mod remove_index_lock_tests {
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&worktree);
+    }
+}
+
+#[cfg(test)]
+mod create_detached_worktree_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-cdw-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = temp_path(tag);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Create Detached Worktree Test"]);
+        git(&dir, &["config", "user.email", "cdw@example.test"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn remove_worktree(repo: &Path, worktree: &Path) {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(worktree)
+            .output();
+        let _ = std::fs::remove_dir_all(worktree);
+    }
+
+    #[test]
+    fn create_detached_worktree_checks_out_commit_without_branch() {
+        let repo = init_repo("detached");
+        let parent = temp_path("detached-parent");
+        let wt = parent.join("wt");
+        let cwd = repo.to_str().unwrap();
+        let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let result = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": "HEAD",
+                "path": wt.to_string_lossy(),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["worktree"]["path"], wt.to_string_lossy().as_ref());
+        assert_eq!(result["worktree"]["ref"], head);
+        assert_eq!(result["worktree"]["branch"], Value::Null);
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).trim(), head);
+        assert_eq!(git(&wt, &["branch", "--show-current"]).trim(), "");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "one\n"
+        );
+
+        remove_worktree(&repo, &wt);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn create_detached_worktree_validates_input_and_maps_ref_errors() {
+        let repo = init_repo("invalid-ref");
+        let parent = temp_path("invalid-ref-parent");
+        let wt = parent.join("wt");
+        let cwd = repo.to_str().unwrap();
+
+        let missing_ref = handle(
+            "git.createDetachedWorktree",
+            &json!({"cwd": cwd, "path": wt.to_string_lossy()}),
+        )
+        .unwrap_err();
+        assert_eq!(missing_ref.0, "`ref` is required");
+
+        let blank_path = handle(
+            "git.createDetachedWorktree",
+            &json!({"cwd": cwd, "ref": "HEAD", "path": "   "}),
+        )
+        .unwrap_err();
+        assert_eq!(blank_path.0, "`path` must be a non-empty string");
+
+        let error = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": "refs/heads/missing",
+                "path": wt.to_string_lossy(),
+                "newBranch": "synara/notstarted",
+            }),
+        )
+        .unwrap_err();
+        let expected_prefix = format!(
+            "Git command failed in GitCore.createDetachedWorktree.resolveRef: git rev-parse --verify --end-of-options refs/heads/missing^{{commit}} ({cwd}) - "
+        );
+        assert!(error.0.starts_with(&expected_prefix), "{}", error.0);
+        assert!(error.0.contains("failed:"), "{}", error.0);
+        assert!(!wt.exists());
+        assert!(git(&repo, &["branch", "--list", "synara/notstarted"])
+            .trim()
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn create_detached_worktree_maps_copy_source_mismatch_and_existing_path() {
+        let repo = init_repo("mismatch");
+        let parent = temp_path("mismatch-parent");
+        let wt = parent.join("wt");
+        let cwd = repo.to_str().unwrap();
+        let first = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "second"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let error = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": first,
+                "path": wt.to_string_lossy(),
+                "copyChangesFrom": cwd,
+            }),
+        )
+        .unwrap_err();
+        let expected = crate::git_pr::git_command_error(
+            "GitCore.createDetachedWorktree",
+            cwd,
+            &["worktree", "add", "--detach", "<path>", first.as_str()],
+            "Cannot copy checkout changes because the selected ref is not that checkout's HEAD.",
+        );
+        assert_eq!(error.0, expected.0);
+        assert!(!wt.exists());
+
+        let blocked = parent.join("blocked");
+        std::fs::write(&blocked, "occupied\n").unwrap();
+        let error = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": "HEAD",
+                "path": blocked.to_string_lossy(),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error.0.starts_with(&format!(
+                "Git command failed in GitCore.createDetachedWorktree: git -c checkout.workers=0 worktree add --detach {} {} ({cwd}) - ",
+                blocked.to_string_lossy(),
+                head
+            )),
+            "{}",
+            error.0
+        );
+
+        git(&repo, &["config", "checkout.workers", "2"]);
+        let error = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": "HEAD",
+                "path": blocked.to_string_lossy(),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error.0.starts_with(&format!(
+                "Git command failed in GitCore.createDetachedWorktree: git worktree add --detach {} {} ({cwd}) - ",
+                blocked.to_string_lossy(),
+                head
+            )),
+            "{}",
+            error.0
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn create_detached_worktree_branch_backed_and_rolls_back_on_add_failure() {
+        let repo = init_repo("branch");
+        let parent = temp_path("branch-parent");
+        let wt = parent.join("wt");
+        let cwd = repo.to_str().unwrap();
+        let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let result = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": "HEAD",
+                "path": wt.to_string_lossy(),
+                "newBranch": "synara/feature",
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["worktree"]["ref"], head);
+        assert_eq!(result["worktree"]["branch"], "synara/feature");
+        assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]).trim(), "synara/feature");
+        assert_eq!(
+            git(&repo, &["rev-parse", "refs/heads/synara/feature"]).trim(),
+            head
+        );
+        remove_worktree(&repo, &wt);
+
+        let blocked = parent.join("blocked");
+        std::fs::write(&blocked, "occupied\n").unwrap();
+        let error = handle(
+            "git.createDetachedWorktree",
+            &json!({
+                "cwd": cwd,
+                "ref": "HEAD",
+                "path": blocked.to_string_lossy(),
+                "newBranch": "synara/rollback",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .0
+                .starts_with("Git command failed in GitCore.createDetachedWorktree: git "),
+            "{}",
+            error.0
+        );
+        assert!(git(&repo, &["branch", "--list", "synara/rollback"])
+            .trim()
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn create_detached_worktree_copies_changes_and_reports_phases() {
+        let repo = init_repo("copy");
+        let parent = temp_path("copy-parent");
+        let wt = parent.join("wt");
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+        git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+        git(&repo, &["commit", "-q", "-m", "configure worktree files"]);
+        std::fs::write(repo.join("a.txt"), "locally edited\n").unwrap();
+        std::fs::write(repo.join("notes.txt"), "untracked note\n").unwrap();
+        std::fs::write(repo.join(".env"), "LOCAL_ONLY=yes\n").unwrap();
+        let cwd = repo.to_str().unwrap();
+        let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let mut events = Vec::new();
+        let result = create_detached_worktree_streaming(
+            cwd,
+            &json!({
+                "ref": "HEAD",
+                "path": wt.to_string_lossy(),
+                "newBranch": "synara/copy",
+                "copyChangesFrom": cwd,
+                "progressId": "progress-1",
+            }),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        assert_eq!(result["worktree"]["ref"], head);
+        assert_eq!(result["worktree"]["branch"], "synara/copy");
+        let phases: Vec<&str> = events
+            .iter()
+            .filter(|event| event["kind"] == "phase_started")
+            .filter_map(|event| event["phase"].as_str())
+            .collect();
+        assert_eq!(phases, vec!["branch", "worktree", "copy-changes"]);
+        assert!(events
+            .iter()
+            .all(|event| event["progressId"] == "progress-1"));
+        assert_eq!(events.last().unwrap()["kind"], "completed");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "locally edited\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("notes.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "untracked note\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".env"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "LOCAL_ONLY=yes\n"
+        );
+
+        remove_worktree(&repo, &wt);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn create_detached_worktree_waits_for_repository_mutation_permit() {
+        let repo = init_repo("mutation");
+        let parent = temp_path("mutation-parent");
+        let wt = parent.join("wt");
+        let cwd = repo.to_str().unwrap().to_string();
+        let key = resolve_repository_mutation_key(&cwd);
+        let permit = acquire_repository_mutation(&cwd).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_cwd = cwd.clone();
+        let thread_wt = wt.to_string_lossy().to_string();
+        let worker = std::thread::spawn(move || {
+            let result = handle(
+                "git.createDetachedWorktree",
+                &json!({
+                    "cwd": thread_cwd,
+                    "ref": "HEAD",
+                    "path": thread_wt,
+                }),
+            );
+            tx.send(result.map(|value| value.is_some())).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while repository_mutation_count_for_test(&key) != Some(2) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "createDetachedWorktree never queued behind the held permit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "createDetachedWorktree bypassed the held mutation permit"
+        );
+        drop(permit);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap());
+        worker.join().unwrap();
+        assert_eq!(repository_mutation_count_for_test(&key), None);
+        assert!(wt.join("a.txt").is_file());
+
+        remove_worktree(&repo, &wt);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

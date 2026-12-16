@@ -6,7 +6,6 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::git_domain::{cwd_of, err, ok, require_repo, run, stdout, str_arg};
 use crate::github_inbox::{gh_json, gh_run, graphql_host, summarize_error};
@@ -51,7 +50,6 @@ pub fn handles(tag: &str) -> bool {
         tag,
         "git.resolvePullRequest"
             | "git.pullRequestSnapshot"
-            | "git.createDetachedWorktree"
             | "git.preparePullRequestThread"
             | "git.runStackedAction"
     )
@@ -62,9 +60,6 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     match tag {
         "git.resolvePullRequest" => resolve_pull_request(&cwd_of(payload)?, payload).map(Some),
         "git.pullRequestSnapshot" => pull_request_snapshot(&cwd_of(payload)?, payload).map(Some),
-        "git.createDetachedWorktree" => {
-            create_detached_worktree(&cwd_of(payload)?, payload).map(Some)
-        }
         "git.preparePullRequestThread" => {
             prepare_pull_request_thread(&cwd_of(payload)?, payload).map(Some)
         }
@@ -919,31 +914,6 @@ fn prepare_pull_request_thread(cwd: &str, payload: &Value) -> Result<Value, WsEr
 // git.createDetachedWorktree
 // ---------------------------------------------------------------------------------------------
 
-static WORKTREE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn generated_detached_worktree_path() -> Result<String, WsErr> {
-    for _ in 0..8 {
-        let n = WORKTREE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as u64 ^ d.as_secs().wrapping_mul(2654435761) ^ n)
-            .unwrap_or(n);
-        let short = format!("{:04x}", seed & 0xffff);
-        let parent = worktrees_dir().join(&short);
-        let candidate = parent.join("synara");
-        if candidate.exists() {
-            continue;
-        }
-        std::fs::create_dir_all(&parent)
-            .map_err(|e| err(format!("failed to prepare detached worktree path: {e}")))?;
-        return Ok(candidate.to_string_lossy().to_string());
-    }
-    let fallback = worktrees_dir().join(format!("{:016x}", std::process::id()));
-    std::fs::create_dir_all(&fallback)
-        .map_err(|e| err(format!("failed to prepare detached worktree path: {e}")))?;
-    Ok(fallback.join("synara").to_string_lossy().to_string())
-}
-
 fn parse_transfer_ls_output(out: String) -> Vec<String> {
     out.split('\0')
         .filter(|e| !e.is_empty())
@@ -1018,6 +988,103 @@ fn ignored_paths_matching_with_timeout(
         .collect())
 }
 
+fn transfer_read_required(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    timeout: Option<std::time::Duration>,
+) -> Result<BoundedGitOutput, WsErr> {
+    let output = git_bounded_output_with_optional_timeout(
+        cwd,
+        args,
+        WORKTREE_TRANSFER_MAX_OUTPUT_BYTES,
+        timeout,
+    )
+    .map_err(|error| {
+        git_command_error(
+            operation,
+            cwd,
+            args,
+            &format!("{} - failed to spawn.", error.0),
+        )
+    })?;
+    finish_required_output(operation, cwd, args, output, None)
+}
+
+fn finish_required_output(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    output: BoundedGitOutput,
+    fallback: Option<&str>,
+) -> Result<BoundedGitOutput, WsErr> {
+    if output.succeeded() {
+        return Ok(output);
+    }
+    let command = format!("git {}", args.join(" "));
+    let stderr = output.stderr.trim();
+    let detail = if output.timed_out {
+        format!("{command} timed out.")
+    } else if !stderr.is_empty() {
+        format!("{command} failed: {stderr}")
+    } else if let Some(fallback) = fallback {
+        fallback.to_string()
+    } else {
+        format!("{command} failed with code {}.", output.code)
+    };
+    Err(git_command_error(operation, cwd, args, &detail))
+}
+
+fn list_untracked_transfer_paths(
+    source: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<String>, WsErr> {
+    let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let output = transfer_read_required(
+        "GitCore.listWorktreeTransferPaths.untracked",
+        source,
+        &args,
+        timeout,
+    )?;
+    Ok(parse_transfer_ls_output(output.stdout))
+}
+
+fn list_included_transfer_paths(
+    source: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<String>, WsErr> {
+    let include_path = Path::new(source).join(".worktreeinclude");
+    let is_file = match std::fs::metadata(&include_path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            return Err(git_command_error(
+                "GitCore.listWorktreeTransferPaths",
+                source,
+                &["worktree", "include", "read"],
+                "could not inspect .worktreeinclude.",
+            ));
+        }
+    };
+    if !is_file {
+        return Ok(Vec::new());
+    }
+    let args = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-from=.worktreeinclude",
+        "-z",
+    ];
+    let output = transfer_read_required(
+        "GitCore.listWorktreeTransferPaths.included",
+        source,
+        &args,
+        timeout,
+    )?;
+    Ok(parse_transfer_ls_output(output.stdout))
+}
+
 /// `WorktreeTransferPlan`: which local files a new worktree receives from its
 /// source checkout, and how. `.worktreelink` paths not also claimed by copy
 /// are linked, never copied; a path both files name is copied.
@@ -1025,22 +1092,8 @@ fn worktree_transfer_plan(
     source: &str,
     timeout: Option<std::time::Duration>,
 ) -> Result<(Vec<String>, Vec<String>), WsErr> {
-    let untracked = git_bounded_output_with_optional_timeout(
-        source,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        WORKTREE_TRANSFER_MAX_OUTPUT_BYTES,
-        timeout,
-    )?;
-    if !untracked.succeeded() {
-        return Err(bounded_transfer_read_error("git ls-files", &untracked));
-    }
-    let mut copy_paths = parse_transfer_ls_output(untracked.stdout);
-    copy_paths.extend(ignored_paths_matching_with_timeout(
-        source,
-        ".worktreeinclude",
-        false,
-        timeout,
-    )?);
+    let mut copy_paths = list_untracked_transfer_paths(source, timeout)?;
+    copy_paths.extend(list_included_transfer_paths(source, timeout)?);
     copy_paths.sort();
     copy_paths.dedup();
 
@@ -1232,58 +1285,58 @@ fn read_managed_worktree_links(worktree: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
-
-    let patch = git_bounded_output_with_optional_timeout(
+pub(crate) fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
+    let patch_args = [
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+    ];
+    let patch = transfer_read_required(
+        "GitCore.copyCheckoutChanges.patch",
         source,
-        &[
-            "diff",
-            "--binary",
-            "--full-index",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "HEAD",
-            "--",
-        ],
-        WORKTREE_TRANSFER_MAX_OUTPUT_BYTES,
+        &patch_args,
         None,
     )?;
-    if !patch.succeeded() {
-        return Err(bounded_transfer_read_error("git diff", &patch));
-    }
     let patch_bytes = patch.stdout.as_bytes();
     let (transfer_paths, link_paths) = worktree_transfer_plan(source, None)?;
 
     if !patch_bytes.is_empty() {
-        let tmp = std::env::temp_dir().join(format!("synara-wtp-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "synara-worktree-patch-{}-{}",
+            std::process::id(),
+            crate::os_random::random_hex(6)
+        ));
         let guard = scopeguard_tmp(&tmp);
-        std::fs::create_dir_all(&tmp)
-            .map_err(|e| err(format!("could not create a temporary patch directory: {e}")))?;
+        std::fs::create_dir_all(&tmp).map_err(|_| {
+            git_command_error(
+                "GitCore.copyCheckoutChanges",
+                source,
+                &["worktree", "copy", "changes"],
+                "could not create a temporary patch directory.",
+            )
+        })?;
         let patch_path = tmp.join("changes.patch");
-        std::fs::write(&patch_path, patch_bytes)
-            .map_err(|e| err(format!("could not write the temporary worktree patch: {e}")))?;
-        let out = git_mutation_output(
-            worktree,
-            &[
-                "apply",
-                "--whitespace=nowarn",
-                patch_path.to_string_lossy().as_ref(),
-            ],
-        )?;
+        std::fs::write(&patch_path, patch_bytes).map_err(|_| {
+            git_command_error(
+                "GitCore.copyCheckoutChanges",
+                source,
+                &["worktree", "copy", "changes"],
+                "could not write the temporary worktree patch.",
+            )
+        })?;
+        let patch_path_string = patch_path.to_string_lossy().to_string();
+        let apply_args = ["apply", "--whitespace=nowarn", patch_path_string.as_str()];
+        let apply_result =
+            git_mutation_required("GitCore.copyCheckoutChanges.apply", worktree, &apply_args, None);
         drop(guard);
-        if !out.succeeded() {
-            return Err(err(format!(
-                "git apply failed: {}",
-                out.stderr
-                    .trim()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-            )));
-        }
+        apply_result?;
     }
 
     let wt_root = Path::new(worktree);
@@ -1304,23 +1357,21 @@ fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
             continue;
         }
         let dst = wt_root.join(rel);
+        let copy_error = || {
+            git_command_error(
+                "GitCore.copyCheckoutChanges",
+                source,
+                &["worktree", "copy", rel],
+                &format!("could not copy {rel} into the detached worktree."),
+            )
+        };
         if dst.exists() || dst.symlink_metadata().is_ok() {
-            return Err(err(format!(
-                "could not copy {rel} into the detached worktree."
-            )));
+            return Err(copy_error());
         }
         if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                err(format!(
-                    "could not copy {rel} into the detached worktree: {e}"
-                ))
-            })?;
+            std::fs::create_dir_all(parent).map_err(|_| copy_error())?;
         }
-        copy_preserve(&src, &dst).map_err(|e| {
-            err(format!(
-                "could not copy {rel} into the detached worktree: {e}"
-            ))
-        })?;
+        copy_preserve(&src, &dst).map_err(|_| copy_error())?;
         created.push(dst);
     }
 
@@ -1428,7 +1479,13 @@ fn copy_preserve(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, dst)?;
         #[cfg(not(unix))]
-        std::os::windows::fs::symlink_file(&target, dst)?;
+        {
+            if std::fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
+                std::os::windows::fs::symlink_dir(&target, dst)?;
+            } else {
+                std::os::windows::fs::symlink_file(&target, dst)?;
+            }
+        }
         return Ok(());
     }
     if meta.is_dir() {
@@ -1446,7 +1503,7 @@ fn copy_preserve(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
 }
 
 fn create_detached_worktree(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
-    create_detached_worktree_streaming(cwd, payload, &mut |_| {})
+    crate::git_domain::create_detached_worktree_core(cwd, payload, &mut |_| {})
 }
 
 /// Detached worktree creation with upstream `GitWorktreeSetupProgressEvent`
@@ -1457,140 +1514,7 @@ pub(crate) fn create_detached_worktree_streaming(
     payload: &Value,
     progress: &mut dyn FnMut(Value),
 ) -> Result<Value, WsErr> {
-    let progress_id = payload
-        .get("progressId")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let mut emit = |kind: &str, phase: Option<&str>, result: Option<Value>| {
-        let mut m = serde_json::Map::new();
-        m.insert(
-            "progressId".into(),
-            match progress_id.clone() {
-                Some(v) => json!(v),
-                None => Value::Null,
-            },
-        );
-        m.insert("kind".into(), json!(kind));
-        if let Some(p) = phase {
-            m.insert("phase".into(), json!(p));
-        }
-        if let Some(r) = result {
-            m.insert("result".into(), r);
-        }
-        progress(Value::Object(m));
-    };
-    require_repo(cwd)?;
-    let reference = str_arg(payload, "ref")?;
-    let new_branch = payload
-        .get("newBranch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let explicit_path = payload
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let copy_from = payload
-        .get("copyChangesFrom")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    let resolved_ref = stdout(
-        cwd,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{reference}^{{commit}}"),
-        ],
-        "git rev-parse",
-    )?
-    .trim()
-    .to_string();
-
-    if let Some(src) = &copy_from {
-        let source_head = stdout(src, &["rev-parse", "--verify", "HEAD^{commit}"], "git")?
-            .trim()
-            .to_string();
-        if source_head != resolved_ref {
-            return Err(err(
-                "Cannot copy checkout changes because the selected ref is not that checkout's HEAD.",
-            ));
-        }
-    }
-
-    let worktree_path = match explicit_path {
-        Some(p) => p,
-        None => generated_detached_worktree_path()?,
-    };
-
-    if let Some(nb) = &new_branch {
-        emit("phase_started", Some("branch"), None);
-        let out = git_mutation_output(cwd, &["branch", nb.as_str(), &resolved_ref])
-            .map_err(|e| err(format!("git branch failed: {}", e.0)))?;
-        if !out.succeeded() {
-            return Err(err(format!(
-                "git branch failed: {}",
-                out.stderr.trim().lines().next().unwrap_or("")
-            )));
-        }
-    }
-
-    emit("phase_started", Some("worktree"), None);
-    let use_parallel = config_value(cwd, "checkout.workers").is_none();
-    let mut args: Vec<&str> = Vec::new();
-    if use_parallel {
-        args.extend(["-c", "checkout.workers=0"]);
-    }
-    args.push("worktree");
-    args.push("add");
-    if let Some(nb) = &new_branch {
-        args.push(worktree_path.as_str());
-        args.push(nb.as_str());
-    } else {
-        args.push("--detach");
-        args.push(worktree_path.as_str());
-        args.push(resolved_ref.as_str());
-    }
-    let out = git_mutation_output(cwd, &args)
-        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
-    if !out.succeeded() {
-        if let Some(nb) = &new_branch {
-            let _ = git_mutation_output(cwd, &["branch", "-D", nb]);
-        }
-        return Err(err(format!(
-            "git worktree add failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("")
-        )));
-    }
-
-    if let Some(src) = &copy_from {
-        emit("phase_started", Some("copy-changes"), None);
-        if let Err(e) = copy_checkout_changes(src, &worktree_path) {
-            if detach_worktree_links(&worktree_path).is_ok() {
-                let _ = git_mutation_output(cwd, &["worktree", "remove", "--force", &worktree_path]);
-            }
-            if let Some(nb) = &new_branch {
-                let _ = git_mutation_output(cwd, &["branch", "-D", nb]);
-            }
-            return Err(e);
-        }
-    }
-
-    let result = json!({
-        "worktree": {
-            "path": worktree_path,
-            "ref": resolved_ref,
-            "branch": new_branch,
-        }
-    });
-    emit("completed", None, Some(result.clone()));
-    Ok(result)
+    crate::git_domain::create_detached_worktree_streaming(cwd, payload, progress)
 }
 
 #[derive(Clone)]
@@ -2229,6 +2153,36 @@ pub(crate) fn git_timed_output_required(
         format!("git {} failed: code={}", args.join(" "), output.code)
     };
     Err(git_command_error(operation, cwd, args, &detail))
+}
+
+/// Run a default-timeout git command and require exit code 0 using upstream
+/// `executeGit`'s error detail (command label plus stderr or exit code).
+pub(crate) fn git_default_required(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+) -> Result<BoundedGitOutput, WsErr> {
+    let output = git_timed_output(operation, cwd, args, DEFAULT_GIT_TIMEOUT)?;
+    finish_required_output(operation, cwd, args, output, None)
+}
+
+/// Run a mutation git command (upstream `GIT_MUTATION_OPTIONS`: no timeout,
+/// truncating capture) and require exit code 0 with upstream error detail.
+pub(crate) fn git_mutation_required(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    fallback_error: Option<&str>,
+) -> Result<BoundedGitOutput, WsErr> {
+    let output = git_mutation_output(cwd, args).map_err(|error| {
+        git_command_error(
+            operation,
+            cwd,
+            args,
+            &format!("{} - failed to spawn.", error.0),
+        )
+    })?;
+    finish_required_output(operation, cwd, args, output, fallback_error)
 }
 
 fn resolve_pr_template_tree_id(cwd: &str, treeish: &str) -> Option<String> {
@@ -6076,7 +6030,13 @@ mod worktree_link_tests {
             std::env::temp_dir().join(format!("synara-wtp-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing);
         let error = worktree_transfer_plan(missing.to_str().unwrap(), None).unwrap_err();
-        assert!(error.0.contains("git ls-files failed"), "{}", error.0);
+        assert!(
+            error
+                .0
+                .starts_with("Git command failed in GitCore.listWorktreeTransferPaths.untracked: "),
+            "{}",
+            error.0
+        );
     }
 
     #[test]
@@ -6124,7 +6084,13 @@ mod worktree_link_tests {
         assert!(out.status.success(), "worktree add: {}", String::from_utf8_lossy(&out.stderr));
         std::fs::write(wt.join("a.txt"), "conflicting").unwrap();
         let error = copy_checkout_changes(dir.to_str().unwrap(), wt.to_str().unwrap()).unwrap_err();
-        assert!(error.0.contains("git apply failed"), "{}", error.0);
+        assert!(
+            error
+                .0
+                .starts_with("Git command failed in GitCore.copyCheckoutChanges.apply: git apply --whitespace=nowarn "),
+            "{}",
+            error.0
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&wt);
@@ -6392,7 +6358,14 @@ mod worktree_link_tests {
             &mut |_| {},
         )
         .unwrap_err();
-        assert!(error.0.contains("git worktree add failed"), "{}", error.0);
+        assert!(
+            error
+                .0
+                .starts_with("Git command failed in GitCore.createDetachedWorktree: git "),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("worktree add"), "{}", error.0);
         let branches =
             stdout(cwd, &["branch", "--list", "synara/rollback-detached"], "git").unwrap();
         assert!(branches.trim().is_empty(), "branch was not rolled back: {branches}");
