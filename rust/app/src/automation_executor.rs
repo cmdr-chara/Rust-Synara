@@ -8,6 +8,9 @@
 //! helpers, and succeeded heartbeat runs are evaluated by the background
 //! completion pass backed by `automation_pending_completion_evaluations`.
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -38,7 +41,37 @@ pub fn start() {
     if false {
         return;
     }
-    tokio::spawn(async {
+    let completion_queue = Arc::new(CompletionEvaluationQueue::new(
+        AUTOMATION_COMPLETION_EVALUATION_QUEUE_CAPACITY,
+    ));
+    for _ in 0..AUTOMATION_COMPLETION_EVALUATION_WORKERS {
+        spawn_completion_evaluation_worker(Arc::clone(&completion_queue));
+    }
+    let initial_queue = Arc::clone(&completion_queue);
+    tokio::spawn(async move {
+        enqueue_pending_completion_evaluations_pass(&initial_queue);
+    });
+    let settings_queue = Arc::clone(&completion_queue);
+    tokio::spawn(async move {
+        let (snapshot, mut changes) = crate::server_settings::subscribe();
+        let mut last = settings_without_new_thread_defaults(&snapshot);
+        loop {
+            let latest = match changes.recv().await {
+                Ok(settings) => settings,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    crate::server_settings::current()
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            let comparable = settings_without_new_thread_defaults(&latest);
+            if comparable == last {
+                continue;
+            }
+            last = comparable;
+            enqueue_pending_completion_evaluations_pass(&settings_queue);
+        }
+    });
+    tokio::spawn(async move {
         // First pass shortly after boot so due occurrences do not wait a full
         // interval; afterwards the upstream 60s cadence. The interval is a
         // test-only knob so the parity gate can exercise the full fire ->
@@ -49,7 +82,7 @@ pub fn start() {
             .unwrap_or(60_000);
         tokio::time::sleep(std::time::Duration::from_millis(interval_ms.min(5_000))).await;
         loop {
-            if let Err(e) = tick() {
+            if let Err(e) = tick(&completion_queue) {
                 eprintln!("automation scheduler tick failed: {}", e.0);
             }
             tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
@@ -57,12 +90,12 @@ pub fn start() {
     });
 }
 
-fn tick() -> Result<(), WsErr> {
+fn tick(completion_queue: &Arc<CompletionEvaluationQueue>) -> Result<(), WsErr> {
     due_pass()?;
     manual_pass()?;
     deferred_pass()?;
     reconcile_pass()?;
-    completion_pass()?;
+    enqueue_pending_completion_evaluations_pass(completion_queue);
     Ok(())
 }
 
@@ -901,6 +934,11 @@ fn same_ai_completion_policy(left: &Value, right: &Value) -> bool {
 
 const AUTOMATION_COMPLETION_EVALUATION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(30_000);
+/// Upstream `AUTOMATION_COMPLETION_EVALUATION_WORKERS` and
+/// `AUTOMATION_COMPLETION_EVALUATION_QUEUE_CAPACITY`.
+const AUTOMATION_COMPLETION_EVALUATION_WORKERS: usize = 2;
+const AUTOMATION_COMPLETION_EVALUATION_QUEUE_CAPACITY: usize = 100;
+const AUTOMATION_COMPLETION_EVALUATION_SCAN_LIMIT: i64 = 100;
 
 /// Upstream `GIT_TEXT_GENERATION_PROVIDERS`.
 const GIT_TEXT_GENERATION_PROVIDERS: &[&str] = &["codex", "claudeAgent", "cursor", "opencode", "droid"];
@@ -1479,6 +1517,7 @@ fn record_completion_evaluation(
     Ok(())
 }
 
+#[derive(Clone)]
 struct PendingCompletionRun {
     run_id: String,
     automation_id: String,
@@ -1494,11 +1533,274 @@ struct PendingCompletionRun {
 }
 
 #[derive(Debug, PartialEq)]
+enum CompletionEvaluationEnqueueOutcome {
+    Duplicate,
+    Full {
+        automation_id: String,
+        run_id: String,
+    },
+    Queued,
+}
+
+struct CompletionEvaluationQueueState {
+    capacity: usize,
+    queued_run_ids: HashSet<String>,
+    ready: VecDeque<PendingCompletionRun>,
+}
+
+/// Upstream `completionEvaluationQueue` + `queuedCompletionEvaluationRunIds`:
+/// bounded admission tracks both queued and in-flight run ids so duplicates
+/// are dropped and capacity overflow is rediscovered from the durable SQLite
+/// backlog once a worker frees a slot.
+struct CompletionEvaluationQueue {
+    state: Mutex<CompletionEvaluationQueueState>,
+    notify: tokio::sync::Notify,
+}
+
+impl CompletionEvaluationQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(CompletionEvaluationQueueState {
+                capacity,
+                queued_run_ids: HashSet::new(),
+                ready: VecDeque::new(),
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn admit(&self, run: PendingCompletionRun) -> CompletionEvaluationEnqueueOutcome {
+        let mut state = self.state.lock().unwrap();
+        if state.queued_run_ids.contains(&run.run_id) {
+            return CompletionEvaluationEnqueueOutcome::Duplicate;
+        }
+        if state.queued_run_ids.len() >= state.capacity {
+            return CompletionEvaluationEnqueueOutcome::Full {
+                automation_id: run.automation_id,
+                run_id: run.run_id,
+            };
+        }
+        state.queued_run_ids.insert(run.run_id.clone());
+        state.ready.push_back(run);
+        drop(state);
+        self.notify.notify_one();
+        CompletionEvaluationEnqueueOutcome::Queued
+    }
+
+    fn is_queued(&self, run_id: &str) -> bool {
+        self.state.lock().unwrap().queued_run_ids.contains(run_id)
+    }
+
+    fn finish(&self, run_id: &str) {
+        self.state.lock().unwrap().queued_run_ids.remove(run_id);
+    }
+
+    #[cfg(test)]
+    fn queued_count(&self) -> usize {
+        self.state.lock().unwrap().queued_run_ids.len()
+    }
+
+    fn take_ready(&self) -> Option<PendingCompletionRun> {
+        self.state.lock().unwrap().ready.pop_front()
+    }
+
+    async fn take(&self) -> PendingCompletionRun {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(run) = self.take_ready() {
+                return run;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
 enum CompletionEvaluationDisposition {
     Evaluated,
     Deferred,
 }
 
+fn list_pending_completion_runs(
+    conn: &rusqlite::Connection,
+    limit: i64,
+) -> Result<Vec<PendingCompletionRun>, WsErr> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT runs.run_id, runs.automation_id, runs.thread_id, runs.turn_id, \
+                    runs.message_id, definitions.name, definitions.prompt, \
+                    COALESCE(definitions.completion_policy_json, '{\"type\":\"none\"}'), \
+                    COALESCE(definitions.updated_at, definitions.created_at, ''), \
+                    definitions.model_selection_json, definitions.provider_options_json \
+             FROM automation_runs runs \
+             INNER JOIN automation_definitions definitions \
+               ON definitions.automation_id = runs.automation_id \
+             WHERE runs.status = 'succeeded' \
+               AND definitions.enabled = 1 \
+               AND definitions.archived_at IS NULL \
+               AND json_extract(COALESCE(definitions.completion_policy_json, '{\"type\":\"none\"}'), '$.type') = 'ai-evaluated' \
+               AND ( \
+                 EXISTS ( \
+                   SELECT 1 FROM automation_pending_completion_evaluations pending \
+                   WHERE pending.run_id = runs.run_id \
+                 ) \
+                 OR ( \
+                   runs.finished_at IS NOT NULL \
+                   AND ( \
+                     json_extract(runs.permission_snapshot_json, '$.completionPolicyVersion') = \
+                       definitions.completion_policy_version \
+                     OR ( \
+                       json_type(runs.permission_snapshot_json, '$.completionPolicyVersion') IS NULL \
+                       AND COALESCE(runs.started_at, runs.created_at) > \
+                         COALESCE( \
+                           definitions.completion_policy_updated_at, \
+                           definitions.updated_at, \
+                           definitions.created_at, \
+                           '1970-01-01T00:00:00.000Z' \
+                         ) \
+                     ) \
+                   ) \
+                 ) \
+               ) \
+               AND ( \
+                 runs.result_json IS NULL \
+                 OR json_type(runs.result_json, '$.completionEvaluation') IS NULL \
+               ) \
+             ORDER BY runs.finished_at ASC, runs.run_id ASC \
+             LIMIT ?1",
+        )
+        .map_err(|e| err(format!("Failed to list pending stop evaluations. {e}")))?;
+    let rows = stmt
+        .query_map(params![limit], |row| {
+            let policy_json: String = row.get(7)?;
+            let model_selection_json: Option<String> = row.get(9)?;
+            let provider_options_json: Option<String> = row.get(10)?;
+            Ok(PendingCompletionRun {
+                run_id: row.get(0)?,
+                automation_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                turn_id: row.get(3)?,
+                message_id: row.get(4)?,
+                name: row.get(5)?,
+                prompt: row.get(6)?,
+                policy: serde_json::from_str(&policy_json)
+                    .unwrap_or_else(|_| json!({"type": "none"})),
+                original_updated_at: row.get(8)?,
+                model_selection: model_selection_json
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter(|value| value.is_object()),
+                provider_options: provider_options_json
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter(|value| value.is_object()),
+            })
+        })
+        .map_err(|e| err(format!("Failed to list pending stop evaluations. {e}")))?;
+    Ok(rows.filter_map(|row| row.ok()).collect())
+}
+
+fn enqueue_pending_completion_evaluations_with(
+    conn: &rusqlite::Connection,
+    queue: &CompletionEvaluationQueue,
+    settings: &Value,
+) -> Result<(), WsErr> {
+    let pending = list_pending_completion_runs(conn, AUTOMATION_COMPLETION_EVALUATION_SCAN_LIMIT)?;
+    for run in pending {
+        if queue.is_queued(&run.run_id) {
+            continue;
+        }
+        if completion_evaluation_provider_disabled_reason(run.model_selection.as_ref(), settings)
+            .is_some()
+        {
+            continue;
+        }
+        match queue.admit(run) {
+            CompletionEvaluationEnqueueOutcome::Duplicate => {}
+            CompletionEvaluationEnqueueOutcome::Queued => {}
+            CompletionEvaluationEnqueueOutcome::Full {
+                automation_id,
+                run_id,
+            } => {
+                eprintln!(
+                    "automation completion evaluation queue at capacity ({}): automation={} run={}",
+                    AUTOMATION_COMPLETION_EVALUATION_QUEUE_CAPACITY,
+                    automation_id,
+                    run_id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_pending_completion_evaluations(
+    queue: &CompletionEvaluationQueue,
+) -> Result<(), WsErr> {
+    let settings = crate::server_settings::current();
+    let conn = open_state_rw()?;
+    enqueue_pending_completion_evaluations_with(&conn, queue, &settings)
+}
+
+fn enqueue_pending_completion_evaluations_pass(queue: &CompletionEvaluationQueue) {
+    if let Err(error) = enqueue_pending_completion_evaluations(queue) {
+        eprintln!(
+            "automation pending stop evaluations could not be queued: {}",
+            error.0
+        );
+    }
+}
+
+fn settings_without_new_thread_defaults(settings: &Value) -> Value {
+    let mut comparable = settings.clone();
+    if let Some(object) = comparable.as_object_mut() {
+        object.remove("newThreadDefaults");
+    }
+    comparable
+}
+
+fn process_completion_evaluation_job_with<F>(
+    conn: &rusqlite::Connection,
+    run: &PendingCompletionRun,
+    now: &str,
+    settings: &Value,
+    evaluate: &mut F,
+) -> Option<CompletionEvaluationDisposition>
+where
+    F: FnMut(&CompletionTextGenerationInput, &str, &Value) -> CompletionEvaluationAttempt,
+{
+    if run.policy.get("type").and_then(Value::as_str) != Some("ai-evaluated") {
+        return None;
+    }
+    let stop_when = run.policy.get("stopWhen").and_then(Value::as_str)?;
+    let threshold = run
+        .policy
+        .get("confidenceThreshold")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    Some(evaluate_pending_completion(
+        conn,
+        run,
+        stop_when,
+        threshold,
+        now,
+        settings,
+        evaluate,
+    ))
+}
+
+fn process_completion_evaluation_job(
+    conn: &rusqlite::Connection,
+    run: &PendingCompletionRun,
+    now: &str,
+    settings: &Value,
+) -> Option<CompletionEvaluationDisposition> {
+    process_completion_evaluation_job_with(conn, run, now, settings, &mut |input, prompt, schema| {
+        run_completion_evaluation_textgen(input, prompt, schema)
+    })
+}
+
+#[cfg(test)]
 fn process_pending_completion_evaluations_with<F>(
     conn: &rusqlite::Connection,
     now: &str,
@@ -1508,101 +1810,11 @@ fn process_pending_completion_evaluations_with<F>(
 where
     F: FnMut(&CompletionTextGenerationInput, &str, &Value) -> CompletionEvaluationAttempt,
 {
-    let pending: Vec<PendingCompletionRun> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT runs.run_id, runs.automation_id, runs.thread_id, runs.turn_id, \
-                        runs.message_id, definitions.name, definitions.prompt, \
-                        COALESCE(definitions.completion_policy_json, '{\"type\":\"none\"}'), \
-                        COALESCE(definitions.updated_at, definitions.created_at, ''), \
-                        definitions.model_selection_json, definitions.provider_options_json \
-                 FROM automation_runs runs \
-                 INNER JOIN automation_definitions definitions \
-                   ON definitions.automation_id = runs.automation_id \
-                 WHERE runs.status = 'succeeded' \
-                   AND definitions.enabled = 1 \
-                   AND definitions.archived_at IS NULL \
-                   AND json_extract(COALESCE(definitions.completion_policy_json, '{\"type\":\"none\"}'), '$.type') = 'ai-evaluated' \
-                   AND ( \
-                     EXISTS ( \
-                       SELECT 1 FROM automation_pending_completion_evaluations pending \
-                       WHERE pending.run_id = runs.run_id \
-                     ) \
-                     OR ( \
-                       runs.finished_at IS NOT NULL \
-                       AND ( \
-                         json_extract(runs.permission_snapshot_json, '$.completionPolicyVersion') = \
-                           definitions.completion_policy_version \
-                         OR ( \
-                           json_type(runs.permission_snapshot_json, '$.completionPolicyVersion') IS NULL \
-                           AND COALESCE(runs.started_at, runs.created_at) > \
-                             COALESCE( \
-                               definitions.completion_policy_updated_at, \
-                               definitions.updated_at, \
-                               definitions.created_at, \
-                               '1970-01-01T00:00:00.000Z' \
-                             ) \
-                         ) \
-                       ) \
-                     ) \
-                   ) \
-                   AND ( \
-                     runs.result_json IS NULL \
-                     OR json_type(runs.result_json, '$.completionEvaluation') IS NULL \
-                   ) \
-                 ORDER BY runs.finished_at ASC, runs.run_id ASC \
-                 LIMIT 100",
-            )
-            .map_err(|e| err(format!("Failed to list pending stop evaluations. {e}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let policy_json: String = row.get(7)?;
-                let model_selection_json: Option<String> = row.get(9)?;
-                let provider_options_json: Option<String> = row.get(10)?;
-                Ok(PendingCompletionRun {
-                    run_id: row.get(0)?,
-                    automation_id: row.get(1)?,
-                    thread_id: row.get(2)?,
-                    turn_id: row.get(3)?,
-                    message_id: row.get(4)?,
-                    name: row.get(5)?,
-                    prompt: row.get(6)?,
-                    policy: serde_json::from_str(&policy_json)
-                        .unwrap_or_else(|_| json!({"type": "none"})),
-                    original_updated_at: row.get(8)?,
-                    model_selection: model_selection_json
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .filter(|value| value.is_object()),
-                    provider_options: provider_options_json
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .filter(|value| value.is_object()),
-                })
-            })
-            .map_err(|e| err(format!("Failed to list pending stop evaluations. {e}")))?;
-        rows.filter_map(|row| row.ok()).collect()
-    };
+    let pending = list_pending_completion_runs(conn, AUTOMATION_COMPLETION_EVALUATION_SCAN_LIMIT)?;
     let mut completed = 0;
     for run in pending {
-        if run.policy.get("type").and_then(Value::as_str) != Some("ai-evaluated") {
-            continue;
-        }
-        let Some(stop_when) = run.policy.get("stopWhen").and_then(Value::as_str) else {
-            continue;
-        };
-        let threshold = run
-            .policy
-            .get("confidenceThreshold")
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0);
-        if evaluate_pending_completion(
-            conn,
-            &run,
-            stop_when,
-            threshold,
-            now,
-            settings,
-            evaluate,
-        ) == CompletionEvaluationDisposition::Evaluated
+        if process_completion_evaluation_job_with(conn, &run, now, settings, evaluate)
+            == Some(CompletionEvaluationDisposition::Evaluated)
         {
             completed += 1;
         }
@@ -1610,6 +1822,7 @@ where
     Ok(completed)
 }
 
+#[cfg(test)]
 fn process_pending_completion_evaluations(
     conn: &rusqlite::Connection,
     now: &str,
@@ -1620,13 +1833,42 @@ fn process_pending_completion_evaluations(
     })
 }
 
-fn completion_pass() -> Result<(), WsErr> {
-    let conn = open_state_rw()?;
-    let now = iso_now();
-    process_pending_completion_evaluations(&conn, &now)?;
-    Ok(())
+fn spawn_completion_evaluation_worker(queue: Arc<CompletionEvaluationQueue>) {
+    tokio::spawn(async move {
+        loop {
+            let run = queue.take().await;
+            let run_id = run.run_id.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let conn = open_state_rw()?;
+                let now = iso_now();
+                let settings = crate::server_settings::current();
+                Ok::<Option<CompletionEvaluationDisposition>, WsErr>(
+                    process_completion_evaluation_job(&conn, &run, &now, &settings),
+                )
+            })
+            .await;
+            queue.finish(&run_id);
+            match outcome {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "automation completion evaluation worker failed: {}",
+                        error.0
+                    );
+                }
+                Err(error) => {
+                    eprintln!("automation completion evaluation worker failed: {error}");
+                }
+            }
+            if let Err(error) = enqueue_pending_completion_evaluations(&queue) {
+                eprintln!(
+                    "automation pending stop evaluations could not be requeued: {}",
+                    error.0
+                );
+            }
+        }
+    });
 }
-
 fn completion_policy_still_current(
     conn: &rusqlite::Connection,
     automation_id: &str,
@@ -2766,5 +3008,305 @@ mod tests {
             .unwrap();
         assert_eq!(enabled, 0);
         assert_eq!(disabled_reason.as_deref(), Some("completion"));
+    }
+
+    fn pending_completion_run(run_id: &str, automation_id: &str) -> PendingCompletionRun {
+        PendingCompletionRun {
+            run_id: run_id.to_string(),
+            automation_id: automation_id.to_string(),
+            thread_id: Some("target-thread".to_string()),
+            turn_id: None,
+            message_id: Some(format!("{run_id}-message")),
+            name: "Test automation".to_string(),
+            prompt: "check status".to_string(),
+            policy: json!({
+                "type": "ai-evaluated",
+                "stopWhen": "done",
+                "confidenceThreshold": 0.8
+            }),
+            original_updated_at: "2026-06-16T09:00:00.000Z".to_string(),
+            model_selection: Some(json!({
+                "provider": "codex",
+                "instanceId": "codex",
+                "model": "gpt-5-codex"
+            })),
+            provider_options: None,
+        }
+    }
+
+    #[test]
+    fn completion_queue_tracks_queued_and_inflight_runs_with_capacity_backpressure() {
+        let queue = CompletionEvaluationQueue::new(2);
+        assert_eq!(
+            queue.admit(pending_completion_run("run-1", "auto-1")),
+            CompletionEvaluationEnqueueOutcome::Queued
+        );
+        assert!(queue.is_queued("run-1"));
+        assert_eq!(
+            queue.admit(pending_completion_run("run-1", "auto-1")),
+            CompletionEvaluationEnqueueOutcome::Duplicate
+        );
+        assert_eq!(queue.queued_count(), 1);
+
+        assert_eq!(
+            queue.admit(pending_completion_run("run-2", "auto-1")),
+            CompletionEvaluationEnqueueOutcome::Queued
+        );
+        assert_eq!(
+            queue.admit(pending_completion_run("run-3", "auto-2")),
+            CompletionEvaluationEnqueueOutcome::Full {
+                automation_id: "auto-2".to_string(),
+                run_id: "run-3".to_string(),
+            }
+        );
+        assert!(!queue.is_queued("run-3"));
+        assert_eq!(queue.queued_count(), 2);
+
+        let first = queue.take_ready().unwrap();
+        assert_eq!(first.run_id, "run-1");
+        assert!(queue.is_queued("run-1"));
+        assert_eq!(
+            queue.admit(pending_completion_run("run-3", "auto-2")),
+            CompletionEvaluationEnqueueOutcome::Full {
+                automation_id: "auto-2".to_string(),
+                run_id: "run-3".to_string(),
+            }
+        );
+
+        queue.finish("run-1");
+        assert!(!queue.is_queued("run-1"));
+        assert_eq!(queue.queued_count(), 1);
+        assert_eq!(
+            queue.admit(pending_completion_run("run-3", "auto-2")),
+            CompletionEvaluationEnqueueOutcome::Queued
+        );
+        assert_eq!(queue.take_ready().unwrap().run_id, "run-2");
+        assert_eq!(queue.take_ready().unwrap().run_id, "run-3");
+
+        // A finished/interrupted run is eligible for rediscovery admission again.
+        queue.finish("run-2");
+        assert_eq!(
+            queue.admit(pending_completion_run("run-2", "auto-1")),
+            CompletionEvaluationEnqueueOutcome::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn two_completion_workers_drain_queue_with_at_most_two_active_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let queue = Arc::new(CompletionEvaluationQueue::new(8));
+        for index in 0..6 {
+            assert_eq!(
+                queue.admit(pending_completion_run(&format!("run-{index}"), "auto-1")),
+                CompletionEvaluationEnqueueOutcome::Queued
+            );
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut handles = Vec::new();
+        for _ in 0..AUTOMATION_COMPLETION_EVALUATION_WORKERS {
+            let queue = Arc::clone(&queue);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let tx = tx.clone();
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let run = queue.take().await;
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    queue.finish(&run.run_id);
+                    let _ = tx.send(run.run_id);
+                }
+            }));
+        }
+        drop(tx);
+        let mut completed = Vec::new();
+        for _ in 0..6 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(run_id)) => completed.push(run_id),
+                other => panic!("timed out draining completion queue: {other:?}"),
+            }
+        }
+        for handle in handles {
+            handle.abort();
+        }
+        assert_eq!(completed.len(), 6);
+        assert_eq!(queue.queued_count(), 0);
+        assert!(
+            max_active.load(Ordering::SeqCst) <= AUTOMATION_COMPLETION_EVALUATION_WORKERS
+        );
+        assert!(max_active.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn completion_backlog_enqueue_respects_capacity_and_rediscovers_after_slot_frees() {
+        let conn = test_conn();
+        insert_definition(&conn, "auto-queue", "heartbeat", Some("target-thread"));
+        set_completion_policy(&conn, "auto-queue");
+        for (index, run_id) in ["run-1", "run-2", "run-3"].iter().enumerate() {
+            let finished_at = format!("2026-06-16T10:0{}:00.000Z", index + 1);
+            insert_completed_run_for_completion(
+                &conn,
+                run_id,
+                "auto-queue",
+                Some("target-thread"),
+                &finished_at,
+            );
+        }
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let queue = CompletionEvaluationQueue::new(2);
+        enqueue_pending_completion_evaluations_with(&conn, &queue, &settings).unwrap();
+        assert_eq!(queue.queued_count(), 2);
+        assert!(queue.is_queued("run-1"));
+        assert!(queue.is_queued("run-2"));
+        assert!(!queue.is_queued("run-3"));
+
+        let first = queue.take_ready().unwrap();
+        let second = queue.take_ready().unwrap();
+        assert_eq!(
+            (first.run_id.as_str(), second.run_id.as_str()),
+            ("run-1", "run-2")
+        );
+        enqueue_pending_completion_evaluations_with(&conn, &queue, &settings).unwrap();
+        assert!(!queue.is_queued("run-3"));
+        assert_eq!(queue.queued_count(), 2);
+
+        conn.execute(
+            "UPDATE automation_runs SET result_json = ?2 WHERE run_id = ?1",
+            params![
+                "run-1",
+                json!({
+                    "outcome": "unknown",
+                    "summary": null,
+                    "unread": true,
+                    "archivedAt": null,
+                    "completionEvaluation": {
+                        "stopMatched": false,
+                        "confidence": 0.0,
+                        "reason": "Stop condition was not met."
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        queue.finish("run-1");
+        enqueue_pending_completion_evaluations_with(&conn, &queue, &settings).unwrap();
+        assert!(!queue.is_queued("run-1"));
+        assert!(queue.is_queued("run-3"));
+        assert_eq!(queue.take_ready().unwrap().run_id, "run-3");
+    }
+
+    #[test]
+    fn completion_backlog_enqueue_skips_provider_disabled_runs_until_recovered() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-provider", "heartbeat", Some("target-thread"));
+        set_completion_policy(&conn, "auto-provider");
+        insert_completed_run_for_completion(
+            &conn,
+            "run-provider",
+            "auto-provider",
+            Some("target-thread"),
+            now,
+        );
+        let disabled_settings = json!({
+            "providers": {
+                "codex": {"enabled": false},
+                "claudeAgent": {"enabled": false},
+                "cursor": {"enabled": false},
+                "opencode": {"enabled": false},
+                "droid": {"enabled": false}
+            },
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": false},
+                "claudeAgent": {"driver": "claudeAgent", "enabled": false},
+                "cursor": {"driver": "cursor", "enabled": false},
+                "opencode": {"driver": "opencode", "enabled": false},
+                "droid": {"driver": "droid", "enabled": false}
+            },
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5.6-luna"}
+        });
+        let queue = CompletionEvaluationQueue::new(10);
+        enqueue_pending_completion_evaluations_with(&conn, &queue, &disabled_settings).unwrap();
+        assert_eq!(queue.queued_count(), 0);
+        assert!(!queue.is_queued("run-provider"));
+        assert_eq!(run_result(&conn, "run-provider"), None);
+
+        let enabled_settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": true}
+            },
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        enqueue_pending_completion_evaluations_with(&conn, &queue, &enabled_settings).unwrap();
+        assert_eq!(queue.queued_count(), 1);
+        assert!(queue.is_queued("run-provider"));
+        assert_eq!(run_result(&conn, "run-provider"), None);
+    }
+
+    #[test]
+    fn completion_job_evaluates_only_the_admitted_run_snapshot() {
+        let conn = test_conn();
+        insert_definition(&conn, "auto-job", "heartbeat", Some("target-thread"));
+        set_completion_policy(&conn, "auto-job");
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('target-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-job",
+            "auto-job",
+            Some("target-thread"),
+            "2026-06-16T10:00:00.000Z",
+        );
+        insert_completed_run_for_completion(
+            &conn,
+            "other-job",
+            "auto-job",
+            Some("target-thread"),
+            "2026-06-16T10:01:00.000Z",
+        );
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let pending = list_pending_completion_runs(&conn, 10).unwrap();
+        let job = pending
+            .iter()
+            .find(|run| run.run_id == "run-job")
+            .unwrap()
+            .clone();
+        let disposition = process_completion_evaluation_job_with(
+            &conn,
+            &job,
+            "2026-06-16T10:02:00.000Z",
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                CompletionEvaluationAttempt::Evaluated(json!({
+                    "stopMatched": true,
+                    "confidence": 0.95,
+                    "reason": "goal met"
+                }))
+            },
+        );
+        assert_eq!(
+            disposition,
+            Some(CompletionEvaluationDisposition::Evaluated)
+        );
+        let result = run_result(&conn, "run-job").unwrap();
+        assert!(result["completionEvaluation"].is_object());
+        assert_eq!(result["completionEvaluation"]["stopMatched"], json!(true));
+        assert_eq!(run_result(&conn, "other-job"), None);
     }
 }
