@@ -82,6 +82,44 @@ struct SettingsDoc {
     settings: Value,
 }
 
+fn normalize_usage_limit_settings(settings: &mut Value) {
+    let Some(obj) = settings.as_object_mut() else {
+        return;
+    };
+    let enabled = obj
+        .get("autoResumeAfterUsageLimits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    obj.insert("autoResumeAfterUsageLimits".into(), json!(enabled));
+    let epoch = obj
+        .get("usageLimitRecoveryEpoch")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .unwrap_or(0);
+    obj.insert("usageLimitRecoveryEpoch".into(), json!(epoch));
+}
+
+fn roll_usage_limit_recovery_epoch(current: &Value, next: &mut Value) {
+    let current_enabled = current
+        .get("autoResumeAfterUsageLimits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let current_epoch = current
+        .get("usageLimitRecoveryEpoch")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .unwrap_or(0);
+    let next_enabled = next
+        .get("autoResumeAfterUsageLimits")
+        .and_then(Value::as_bool)
+        .unwrap_or(current_enabled);
+    let epoch = current_epoch + i64::from(current_enabled && !next_enabled);
+    if let Some(obj) = next.as_object_mut() {
+        obj.insert("autoResumeAfterUsageLimits".into(), json!(next_enabled));
+        obj.insert("usageLimitRecoveryEpoch".into(), json!(epoch));
+    }
+}
+
 fn load_doc() -> SettingsDoc {
     let path = settings_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -97,10 +135,11 @@ fn load_doc() -> SettingsDoc {
         };
     };
     let revision = doc.get("revision").and_then(|v| v.as_u64()).unwrap_or(0);
-    let settings = doc
+    let mut settings = doc
         .get("settings")
         .cloned()
         .unwrap_or_else(default_settings);
+    normalize_usage_limit_settings(&mut settings);
     SettingsDoc { revision, settings }
 }
 
@@ -317,6 +356,21 @@ pub(crate) fn archive_deletes_orphaned_worktree() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn usage_limit_recovery_policy() -> (bool, i64) {
+    let settings = current();
+    (
+        settings
+            .get("autoResumeAfterUsageLimits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        settings
+            .get("usageLimitRecoveryEpoch")
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0)
+            .unwrap_or(0),
+    )
+}
+
 pub fn update_settings(payload: &Value) -> Result<Value, WsErr> {
     let legacy_ack = payload.get("legacyProviders").is_some()
         || payload.get("legacyProviderInstances").is_some();
@@ -346,6 +400,7 @@ pub fn update_settings(payload: &Value) -> Result<Value, WsErr> {
     }
     let settings = {
         let mut doc = STORE.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = doc.settings.clone();
         apply_patch(&mut doc.settings, &patch);
         // Legacy provider imports land as the authoritative provider config.
         if let Some(providers) = payload.get("legacyProviders") {
@@ -357,6 +412,7 @@ pub fn update_settings(payload: &Value) -> Result<Value, WsErr> {
                 &json!({ "providerInstances": instances }),
             );
         }
+        roll_usage_limit_recovery_epoch(&previous, &mut doc.settings);
         doc.revision += 1;
         persist(&doc);
         doc.settings.clone()
@@ -367,4 +423,80 @@ pub fn update_settings(payload: &Value) -> Result<Value, WsErr> {
         result["legacyProviderImportAcknowledged"] = json!(true);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_limit_recovery_epoch_rolls_only_when_disabling_auto_resume() {
+        let current = json!({
+            "autoResumeAfterUsageLimits": false,
+            "usageLimitRecoveryEpoch": 0
+        });
+        let mut next = json!({"autoResumeAfterUsageLimits": false});
+        roll_usage_limit_recovery_epoch(&current, &mut next);
+        assert_eq!(next["usageLimitRecoveryEpoch"], json!(0));
+
+        let mut next = json!({"autoResumeAfterUsageLimits": true});
+        roll_usage_limit_recovery_epoch(&current, &mut next);
+        assert_eq!(next["usageLimitRecoveryEpoch"], json!(0));
+
+        let enabled = json!({
+            "autoResumeAfterUsageLimits": true,
+            "usageLimitRecoveryEpoch": 1
+        });
+        let mut next = json!({"autoResumeAfterUsageLimits": true});
+        roll_usage_limit_recovery_epoch(&enabled, &mut next);
+        assert_eq!(next["usageLimitRecoveryEpoch"], json!(1));
+
+        let mut next = json!({"autoResumeAfterUsageLimits": false});
+        roll_usage_limit_recovery_epoch(&enabled, &mut next);
+        assert_eq!(next["usageLimitRecoveryEpoch"], json!(2));
+
+        let disabled = json!({
+            "autoResumeAfterUsageLimits": false,
+            "usageLimitRecoveryEpoch": 2
+        });
+        let mut next = json!({"autoResumeAfterUsageLimits": false});
+        roll_usage_limit_recovery_epoch(&disabled, &mut next);
+        assert_eq!(next["usageLimitRecoveryEpoch"], json!(2));
+    }
+
+    #[test]
+    fn settings_patch_cannot_restore_an_older_policy_epoch() {
+        let mut settings = json!({
+            "autoResumeAfterUsageLimits": true,
+            "usageLimitRecoveryEpoch": 4
+        });
+        let previous = settings.clone();
+        apply_patch(&mut settings, &json!({"usageLimitRecoveryEpoch": 0}));
+        roll_usage_limit_recovery_epoch(&previous, &mut settings);
+        assert_eq!(settings["usageLimitRecoveryEpoch"], json!(4));
+        assert_eq!(settings["autoResumeAfterUsageLimits"], json!(true));
+    }
+
+    #[test]
+    fn loaded_settings_normalize_usage_limit_policy_defaults() {
+        let mut settings = json!({"keepAwakeMode": "off"});
+        normalize_usage_limit_settings(&mut settings);
+        assert_eq!(settings["autoResumeAfterUsageLimits"], json!(false));
+        assert_eq!(settings["usageLimitRecoveryEpoch"], json!(0));
+
+        let mut legacy = json!({
+            "autoResumeAfterUsageLimits": true,
+            "usageLimitRecoveryEpoch": "legacy-string"
+        });
+        normalize_usage_limit_settings(&mut legacy);
+        assert_eq!(legacy["autoResumeAfterUsageLimits"], json!(true));
+        assert_eq!(legacy["usageLimitRecoveryEpoch"], json!(0));
+
+        let mut valid = json!({
+            "autoResumeAfterUsageLimits": true,
+            "usageLimitRecoveryEpoch": 3
+        });
+        normalize_usage_limit_settings(&mut valid);
+        assert_eq!(valid["usageLimitRecoveryEpoch"], json!(3));
+    }
 }

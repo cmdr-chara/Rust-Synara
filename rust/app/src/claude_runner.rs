@@ -7047,58 +7047,75 @@ fn run_turn(
                 // Usage-limit evidence: schedule automatic recovery while the
                 // session still carries the active turn (`source` requires it).
                 if !cancelled_flag {
+                    let (auto_resume, policy_epoch) =
+                        crate::server_settings::usage_limit_recovery_policy();
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
-                    if let Some(reset_at) =
-                        crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
-                    {
-                        let binding = json!({
-                            "turnId": turn_id,
-                            "bindingKey": "detection",
-                            "policyEpoch": 0,
-                        });
-                        let model_sel: Value = conn
-                            .query_row(
-                                "SELECT model_selection_json FROM projection_threads WHERE thread_id=?1",
-                                rusqlite::params![thread_id],
-                                |r| r.get::<_, Option<String>>(0),
-                            )
-                            .ok()
-                            .flatten()
-                            .and_then(|j| serde_json::from_str(&j).ok())
-                            .unwrap_or(Value::Null);
-                        let now = iso_now_ms();
-                        let mut src = serde_json::Map::new();
-                        src.insert("type".into(), json!("thread.usage-limit.source"));
-                        src.insert("commandId".into(), json!(format!("ul-source:{turn_id}")));
-                        src.insert("threadId".into(), json!(thread_id));
-                        src.insert("createdAt".into(), json!(now));
-                        src.insert("source".into(), binding.clone());
-                        let mut sched = serde_json::Map::new();
-                        sched.insert("type".into(), json!("thread.usage-limit.schedule"));
-                        sched.insert("commandId".into(), json!(format!("ul-schedule:{turn_id}")));
-                        sched.insert("threadId".into(), json!(thread_id));
-                        sched.insert("createdAt".into(), json!(now));
-                        sched.insert("recovery".into(), json!({
-                            "id": format!("ul-{turn_id}"),
-                            "turnId": turn_id,
-                            "bindingKey": "detection",
-                            "policyEpoch": 0,
-                            "resetAt": reset_at,
-                            "provider": model_sel.get("provider").cloned().unwrap_or(json!("claudeAgent")),
-                            "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),
-                            "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
-                        }));
-                        let _ = crate::orchestration_engine::handle(
-                            "orchestration.dispatchCommand",
-                            &Value::Object(src),
-                        );
-                        let _ = crate::orchestration_engine::handle(
-                            "orchestration.dispatchCommand",
-                            &Value::Object(sched),
-                        );
+                    if auto_resume {
+                        if let Some(reset_at) =
+                            crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
+                        {
+                            if let Some(expected_binding) =
+                                crate::orchestration_engine::usage_limit_detection_source_binding(
+                                    &conn,
+                                    thread_id,
+                                    &turn_id,
+                                    policy_epoch,
+                                )
+                            {
+                                let binding = json!({
+                                    "turnId": turn_id,
+                                    "bindingKey": "detection",
+                                    "policyEpoch": policy_epoch,
+                                });
+                                let model_sel: Value = conn
+                                    .query_row(
+                                        "SELECT model_selection_json FROM projection_threads WHERE thread_id=?1",
+                                        rusqlite::params![thread_id],
+                                        |r| r.get::<_, Option<String>>(0),
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|j| serde_json::from_str(&j).ok())
+                                    .unwrap_or(Value::Null);
+                                let now = iso_now_ms();
+                                let mut src = serde_json::Map::new();
+                                src.insert("type".into(), json!("thread.usage-limit.source"));
+                                src.insert("commandId".into(), json!(format!("ul-source:{turn_id}")));
+                                src.insert("threadId".into(), json!(thread_id));
+                                src.insert("createdAt".into(), json!(now));
+                                src.insert("expectedBindingKey".into(), json!(expected_binding));
+                                src.insert("source".into(), binding.clone());
+                                let mut sched = serde_json::Map::new();
+                                sched.insert("type".into(), json!("thread.usage-limit.schedule"));
+                                sched.insert("commandId".into(), json!(format!("ul-schedule:{turn_id}")));
+                                sched.insert("threadId".into(), json!(thread_id));
+                                sched.insert("createdAt".into(), json!(now));
+                                sched.insert("recovery".into(), json!({
+                                    "id": format!("ul-{turn_id}"),
+                                    "turnId": turn_id,
+                                    "bindingKey": "detection",
+                                    "policyEpoch": policy_epoch,
+                                    "resetAt": reset_at,
+                                    "provider": model_sel.get("provider").cloned().unwrap_or(json!("claudeAgent")),
+                                    "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),
+                                    "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
+                                }));
+                                if crate::orchestration_engine::handle(
+                                    "orchestration.dispatchCommand",
+                                    &Value::Object(src),
+                                )
+                                .is_ok()
+                                {
+                                    let _ = crate::orchestration_engine::handle(
+                                        "orchestration.dispatchCommand",
+                                        &Value::Object(sched),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 set_session(

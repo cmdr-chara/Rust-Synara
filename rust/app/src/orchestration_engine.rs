@@ -4851,8 +4851,40 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let should_queue = row.parent_thread_id.is_none()
         && (row.claude_cache_review.is_some() || (provider_turn_live && !native_steer));
     let starts_new_turn = !native_steer;
+    let direct_turn_start = dispatch_mode != "steer"
+        && !should_queue
+        && row.parent_thread_id.is_none();
+    let (usage_recovery_enabled, usage_recovery_epoch) = if direct_turn_start {
+        crate::server_settings::usage_limit_recovery_policy()
+    } else {
+        (false, 0)
+    };
 
     let mut events: Vec<OutEvent> = Vec::new();
+    if direct_turn_start && !usage_recovery_enabled {
+        let has_source = conn
+            .query_row(
+                "SELECT usage_limit_recovery_source_json FROM projection_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|raw| matches!(serde_json::from_str::<Value>(&raw), Ok(value) if !value.is_null()))
+            .unwrap_or(false);
+        if has_source {
+            events.push(out_event(
+                "thread.meta-updated",
+                &thread_id,
+                &created_at,
+                json!({
+                    "threadId": thread_id,
+                    "usageLimitRecoverySource": null,
+                    "updatedAt": created_at,
+                }),
+            ));
+        }
+    }
     if dispatch_origin == "user"
         && (row.snoozed_until.is_some() || row.snooze_reminder_at.is_some())
     {
@@ -5195,6 +5227,17 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         }
     }
 
+    if direct_turn_start && usage_recovery_enabled && !cache_review_created {
+        dispatch_usage_limit_admission(
+            &conn,
+            &thread_id,
+            &format!("ul-admit:{queued_turn_event_id}"),
+            seq,
+            usage_recovery_epoch,
+            None,
+        );
+    }
+
     if interrupt_after_queue {
         cancel_any_provider_turn(&thread_id);
     }
@@ -5367,6 +5410,55 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
             "Thread '{thread_id}' has a pending Claude cache review."
         )));
     }
+    let (recovery_raw, source_raw): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT usage_limit_recovery_json, usage_limit_recovery_source_json \
+             FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .ok()
+        .unwrap_or((None, None));
+    let recovery: Value = recovery_raw
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let recovery_resuming = recovery.get("state").and_then(Value::as_str) == Some("resuming");
+    let recovery_id = recovery
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let (usage_recovery_enabled, usage_recovery_epoch) =
+        crate::server_settings::usage_limit_recovery_policy();
+    if recovery_resuming
+        && (!usage_recovery_enabled
+            || !crate::usage_limit::policy_epoch_matches(
+                &recovery.get("policyEpoch").cloned().unwrap_or(Value::Null),
+                &json!(usage_recovery_epoch),
+            ))
+    {
+        let mut cancel = Map::new();
+        cancel.insert("type".into(), json!("thread.usage-limit.cancel"));
+        cancel.insert(
+            "commandId".into(),
+            json!(format!("ul-cancel-delivery:{command_id}")),
+        );
+        cancel.insert("threadId".into(), json!(thread_id));
+        if let Some(recovery_id) = recovery_id.clone() {
+            cancel.insert("recoveryId".into(), json!(recovery_id));
+        }
+        cancel.insert("createdAt".into(), json!(iso_now_ms()));
+        let _ = usage_limit_dispatch_with_conn(&conn, &cancel);
+        return Err(err("The automatic continuation was cancelled before delivery."));
+    }
+    let has_source = source_raw
+        .as_deref()
+        .map(|raw| matches!(serde_json::from_str::<Value>(raw), Ok(value) if !value.is_null()))
+        .unwrap_or(false);
     if thread_has_in_flight(&conn, &thread_id)? {
         return Err(err(format!(
             "Thread '{thread_id}' already has a turn in flight."
@@ -5482,13 +5574,41 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
         }),
     );
     turn_ev.causation_event_id = Some(starting_ev.event_id.clone());
-    let events = vec![starting_ev, turn_ev];
+    let mut events = Vec::new();
+    if !usage_recovery_enabled && has_source {
+        events.push(out_event(
+            "thread.meta-updated",
+            &thread_id,
+            &created_at,
+            json!({
+                "threadId": thread_id,
+                "usageLimitRecoverySource": null,
+                "updatedAt": created_at,
+            }),
+        ));
+    }
+    events.push(starting_ev);
+    events.push(turn_ev);
     let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions          (thread_id, status, provider_name, provider_session_id, provider_thread_id,           active_turn_id, last_error, updated_at, runtime_mode)          VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
         params![thread_id, provider, created_at, runtime_mode],
     )
     .map_err(|e| err(e.to_string()))?;
+    if row.parent_thread_id.is_none() && usage_recovery_enabled {
+        dispatch_usage_limit_admission(
+            &conn,
+            &thread_id,
+            &format!("ul-admit-resume:{command_id}"),
+            seq,
+            usage_recovery_epoch,
+            if recovery_resuming {
+                recovery_id.as_deref()
+            } else {
+                None
+            },
+        );
+    }
     if crate::codex_runner::supports_provider(&provider) {
         crate::codex_runner::start_turn(thread_id.clone(), message_id, continuation, cwd);
     } else if crate::claude_runner::supports_provider(&provider) {
@@ -5517,6 +5637,77 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
 /// minute. After the recovery transitions to `resuming`, the hidden
 /// continuation restart goes through `thread.turn.resume` so the provider
 /// turn actually starts again.
+///
+/// Settings gates apply before deadlines, mirroring upstream
+/// UsageLimitRecoveryReactor: waiting/resuming episodes are cancelled while
+/// `autoResumeAfterUsageLimits` is off or their policy epoch no longer matches
+/// the current server-owned epoch.
+#[derive(Debug, PartialEq, Eq)]
+enum UsageRecoveryAction {
+    Cancel {
+        thread_id: String,
+        recovery_id: Option<String>,
+    },
+    Resume {
+        thread_id: String,
+        recovery_id: String,
+        epoch: i64,
+    },
+}
+
+fn plan_usage_limit_recovery_pass(
+    rows: &[(String, String)],
+    auto_resume: bool,
+    policy_epoch: i64,
+    now_ms: i64,
+) -> Vec<UsageRecoveryAction> {
+    let epoch_value = json!(policy_epoch);
+    let mut actions = Vec::new();
+    for (thread_id, raw) in rows {
+        let Ok(recovery) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if recovery.is_null() {
+            continue;
+        }
+        let recovery_id = recovery
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let recovery_epoch = recovery.get("policyEpoch").cloned().unwrap_or(Value::Null);
+        if !auto_resume
+            || !crate::usage_limit::policy_epoch_matches(&recovery_epoch, &epoch_value)
+        {
+            actions.push(UsageRecoveryAction::Cancel {
+                thread_id: thread_id.clone(),
+                recovery_id,
+            });
+            continue;
+        }
+        if recovery.get("state").and_then(Value::as_str) != Some("waiting") {
+            continue;
+        }
+        let Some(reset_at) = recovery.get("resetAt").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(reset_ms) = iso_ms(reset_at) else {
+            continue;
+        };
+        if reset_ms > now_ms {
+            continue;
+        }
+        let Some(recovery_id) = recovery_id else {
+            continue;
+        };
+        actions.push(UsageRecoveryAction::Resume {
+            thread_id: thread_id.clone(),
+            recovery_id,
+            epoch: policy_epoch,
+        });
+    }
+    actions
+}
+
 pub fn fire_due_usage_limit_recoveries() -> usize {
     let Ok(conn) = open_state_rw() else { return 0 };
     let rows: Vec<(String, String)> = conn
@@ -5532,55 +5723,75 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let (auto_resume, policy_epoch) = crate::server_settings::usage_limit_recovery_policy();
+    let actions = plan_usage_limit_recovery_pass(&rows, auto_resume, policy_epoch, now_ms);
     let mut fired = 0usize;
-    for (thread_id, raw) in rows {
-        let Ok(recovery) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if recovery.get("state").and_then(Value::as_str) != Some("waiting") {
-            continue;
-        }
-        let Some(reset_at) = recovery.get("resetAt").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(reset_ms) = iso_ms(reset_at) else {
-            continue;
-        };
-        if reset_ms > now_ms {
-            continue;
-        }
-        let Some(recovery_id) = recovery.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let policy_epoch = recovery.get("policyEpoch").cloned().unwrap_or(Value::Null);
-        let now = iso_now_ms();
-        let mut resume_cmd = Map::new();
-        resume_cmd.insert("type".into(), json!("thread.usage-limit.resume"));
-        resume_cmd.insert(
-            "commandId".into(),
-            json!(format!("ul-resume:{recovery_id}")),
-        );
-        resume_cmd.insert("threadId".into(), json!(thread_id));
-        resume_cmd.insert("recoveryId".into(), json!(recovery_id));
-        resume_cmd.insert("policyEpoch".into(), policy_epoch);
-        resume_cmd.insert("createdAt".into(), json!(now));
-        if usage_limit_dispatch(&resume_cmd).is_err() {
-            continue;
-        }
-        let mut turn_cmd = Map::new();
-        turn_cmd.insert("type".into(), json!("thread.turn.resume"));
-        turn_cmd.insert("commandId".into(), json!(format!("ul-turn:{recovery_id}")));
-        turn_cmd.insert("threadId".into(), json!(thread_id));
-        turn_cmd.insert(
-            "continuationPrompt".into(),
-            json!("The usage limit reset. Continue where you left off."),
-        );
-        turn_cmd.insert("createdAt".into(), json!(now));
-        if thread_turn_resume(&turn_cmd).is_ok() {
-            fired += 1;
+    for action in actions {
+        match action {
+            UsageRecoveryAction::Cancel {
+                thread_id,
+                recovery_id,
+            } => {
+                let now = iso_now_ms();
+                let mut cancel_cmd = Map::new();
+                cancel_cmd.insert("type".into(), json!("thread.usage-limit.cancel"));
+                cancel_cmd.insert(
+                    "commandId".into(),
+                    json!(format!("ul-cancel:{}", uuid_v4())),
+                );
+                cancel_cmd.insert("threadId".into(), json!(thread_id));
+                if let Some(recovery_id) = recovery_id {
+                    cancel_cmd.insert("recoveryId".into(), json!(recovery_id));
+                }
+                cancel_cmd.insert("createdAt".into(), json!(now));
+                let _ = usage_limit_dispatch(&cancel_cmd);
+            }
+            UsageRecoveryAction::Resume {
+                thread_id,
+                recovery_id,
+                epoch,
+            } => {
+                let now = iso_now_ms();
+                let mut resume_cmd = Map::new();
+                resume_cmd.insert("type".into(), json!("thread.usage-limit.resume"));
+                resume_cmd.insert(
+                    "commandId".into(),
+                    json!(format!("ul-resume:{recovery_id}")),
+                );
+                resume_cmd.insert("threadId".into(), json!(thread_id));
+                resume_cmd.insert("recoveryId".into(), json!(recovery_id));
+                resume_cmd.insert("policyEpoch".into(), json!(epoch));
+                resume_cmd.insert("createdAt".into(), json!(now));
+                if usage_limit_dispatch(&resume_cmd).is_err() {
+                    continue;
+                }
+                let recovery_id = match action_recovery_id(&resume_cmd) {
+                    Some(value) => value,
+                    None => continue,
+                };
+                let mut turn_cmd = Map::new();
+                turn_cmd.insert("type".into(), json!("thread.turn.resume"));
+                turn_cmd.insert("commandId".into(), json!(format!("ul-turn:{recovery_id}")));
+                turn_cmd.insert("threadId".into(), json!(thread_id));
+                turn_cmd.insert(
+                    "continuationPrompt".into(),
+                    json!("The usage limit reset. Continue where you left off."),
+                );
+                turn_cmd.insert("createdAt".into(), json!(now));
+                if thread_turn_resume(&turn_cmd).is_ok() {
+                    fired += 1;
+                }
+            }
         }
     }
     fired
+}
+
+fn action_recovery_id(command: &Map<String, Value>) -> Option<String> {
+    command
+        .get("recoveryId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// crate-internal re-exports for the quota-failover reactor (kept narrow on
@@ -6475,6 +6686,37 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     let (Some(provider), Some(cwd)) = (provider, cwd) else {
         return;
     };
+    let (auto_resume, policy_epoch) = crate::server_settings::usage_limit_recovery_policy();
+    let parent_thread_id: Option<String> = conn
+        .query_row(
+            "SELECT parent_thread_id FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    if auto_resume && parent_thread_id.is_none() {
+        let admission_sequence: i64 = conn
+            .query_row(
+                "SELECT COALESCE((SELECT sequence FROM orchestration_events \
+                                  WHERE stream_id = ?1 AND event_type = 'thread.turn-queued' \
+                                    AND json_extract(payload_json, '$.messageId') = ?2 \
+                                  ORDER BY sequence DESC LIMIT 1), \
+                                 (SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events \
+                                  WHERE stream_id = ?1))",
+                params![thread_id, message_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        dispatch_usage_limit_admission(
+            &conn,
+            thread_id,
+            &format!("ul-admit-queued:{thread_id}:{message_id}"),
+            admission_sequence,
+            policy_epoch,
+            None,
+        );
+    }
     let tid = thread_id.to_string();
     if crate::codex_runner::supports_provider(&provider) {
         crate::codex_runner::start_turn(tid, message_id, text, cwd);
@@ -11758,6 +12000,76 @@ fn latest_turn(conn: &Connection, thread_id: &str) -> Option<(String, String, St
     .ok()
 }
 
+fn dispatch_usage_limit_admission(
+    conn: &Connection,
+    thread_id: &str,
+    command_id: &str,
+    admission_sequence: i64,
+    policy_epoch: i64,
+    recovery_id: Option<&str>,
+) {
+    let mut admit = Map::new();
+    admit.insert("type".into(), json!("thread.usage-limit.admit"));
+    admit.insert("commandId".into(), json!(command_id));
+    admit.insert("threadId".into(), json!(thread_id));
+    admit.insert("admissionSequence".into(), json!(admission_sequence));
+    admit.insert("policyEpoch".into(), json!(policy_epoch));
+    if let Some(recovery_id) = recovery_id {
+        admit.insert("recoveryId".into(), json!(recovery_id));
+    }
+    admit.insert("createdAt".into(), json!(iso_now_ms()));
+    let _ = usage_limit_dispatch_with_conn(conn, &admit);
+}
+
+/// Provider-runner detection may only arm a wait when the current turn was
+/// admitted under the current policy epoch. Returns the binding key the live
+/// source was frozen with so the runner can replace it with the terminal
+/// detection source without clobbering a concurrent source update.
+pub(crate) fn usage_limit_detection_source_binding(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    epoch: i64,
+) -> Option<String> {
+    let (source_raw, cancelled_turn_id): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT usage_limit_recovery_source_json, \
+                    usage_limit_recovery_cancelled_turn_id \
+             FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .ok()?;
+    if cancelled_turn_id.as_deref() == Some(turn_id) {
+        return None;
+    }
+    let source: Value = source_raw.and_then(|raw| serde_json::from_str(&raw).ok())?;
+    let source = source.as_object()?;
+    source
+        .get("admissionSequence")
+        .and_then(Value::as_i64)
+        .filter(|sequence| *sequence >= 0)?;
+    let source_turn_id = source.get("turnId").and_then(Value::as_str)?;
+    if source_turn_id != turn_id && !source_turn_id.starts_with("pending:") {
+        return None;
+    }
+    let binding = source
+        .get("bindingKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|binding| !binding.is_empty() && *binding != "pending")?;
+    let source_epoch = source.get("policyEpoch")?;
+    if !crate::usage_limit::policy_epoch_matches(source_epoch, &json!(epoch)) {
+        return None;
+    }
+    Some(binding.to_string())
+}
+
 fn usage_limit_meta_event(
     thread_id: &str,
     occurred_at: &str,
@@ -11985,8 +12297,10 @@ fn usage_limit_dispatch_with_conn(
             let stale_episode = recovery_id.as_deref().is_some_and(|rid| {
                 ctx.recovery.get("id").and_then(Value::as_str) != Some(rid)
                     || ctx.recovery.get("state").and_then(Value::as_str) != Some("resuming")
-                    || ctx.recovery.get("policyEpoch").and_then(Value::as_f64)
-                        != Some(policy_epoch as f64)
+                    || !crate::usage_limit::policy_epoch_matches(
+                        &gv(&ctx.recovery, "policyEpoch"),
+                        &json!(policy_epoch),
+                    )
             });
             if !stale_episode {
                 let current = ctx
@@ -12165,7 +12479,10 @@ fn usage_limit_dispatch_with_conn(
                 || gs(source, "bindingKey").as_deref() == Some("pending")
                 || gv(source, "turnId") != gv(&recovery, "turnId")
                 || gv(source, "bindingKey") != gv(&recovery, "bindingKey")
-                || gv(source, "policyEpoch") != gv(&recovery, "policyEpoch")
+                || !crate::usage_limit::policy_epoch_matches(
+                    &gv(source, "policyEpoch"),
+                    &gv(&recovery, "policyEpoch"),
+                )
                 || lt.is_none()
                 || lt.as_ref().map(|(id, ..)| id.as_str())
                     != recovery.get("turnId").and_then(Value::as_str)
@@ -12219,7 +12536,10 @@ fn usage_limit_dispatch_with_conn(
                 let goal_mismatch = rec_paused.is_some()
                     && (ctx.goal_paused_at.as_deref() != rec_paused
                         || ctx.goal_started_at != gs(&recovery, "goalStartedAt"));
-                let stale = gv(&recovery, "policyEpoch") != gc("policyEpoch")
+                let stale = !crate::usage_limit::policy_epoch_matches(
+                    &gv(&recovery, "policyEpoch"),
+                    &gc("policyEpoch"),
+                )
                     || ctx.archived_at.is_some()
                     || ctx.settled_at.is_some()
                     || ctx.parent_thread_id.is_some()
@@ -18301,5 +18621,320 @@ mod usage_limit_command_tests {
             .unwrap();
         assert_eq!(status, "accepted");
         assert_eq!(result_sequence, sequence);
+    }
+
+    #[test]
+    fn schedule_and_resume_enforce_numeric_epochs_with_legacy_row_compatibility() {
+        let conn = test_conn();
+        let source_value = json!({
+            "turnId": "turn-limit",
+            "bindingKey": "detection",
+            "policyEpoch": 1
+        });
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            None,
+            Some(&source_value),
+            None,
+            None,
+        );
+        insert_turn(&conn, Some("turn-limit"), "error", "2026-01-01T00:00:00.000Z");
+
+        let schedule = |epoch: Value, source_epoch: Value| {
+            conn.execute(
+                "UPDATE projection_threads SET usage_limit_recovery_source_json = ?1 \
+                 WHERE thread_id = 't'",
+                params![json!({
+                    "turnId": "turn-limit",
+                    "bindingKey": "detection",
+                    "policyEpoch": source_epoch,
+                })
+                .to_string()],
+            )
+            .unwrap();
+            let mut command = base_command("thread.usage-limit.schedule");
+            command.insert("createdAt".into(), json!("2026-01-01T00:00:00.000Z"));
+            command.insert(
+                "recovery".into(),
+                json!({
+                    "id": "r1",
+                    "turnId": "turn-limit",
+                    "bindingKey": "detection",
+                    "policyEpoch": epoch,
+                    "resetAt": "2026-06-01T00:00:00.000Z",
+                    "provider": "codex",
+                    "providerInstanceId": "codex",
+                    "model": "gpt-5-codex",
+                }),
+            );
+            command
+        };
+
+        dispatch(&conn, &schedule(json!(0), json!(1))).unwrap();
+        let (_, payload) = latest_event(&conn);
+        assert!(no_op_payload(&payload));
+        assert_eq!(recovery(&conn), Value::Null);
+
+        dispatch(&conn, &schedule(json!(0), json!(0))).unwrap();
+        assert_eq!(recovery(&conn).get("state"), Some(&json!("waiting")));
+
+        set_recovery(&conn, None);
+        dispatch(&conn, &schedule(json!("codex-turn-1"), json!("codex-turn-1"))).unwrap();
+        assert_eq!(recovery(&conn).get("state"), Some(&json!("waiting")));
+
+        set_recovery(&conn, None);
+        let resume_recovery = |policy_epoch: Value| {
+            set_recovery(
+                &conn,
+                Some(&json!({
+                    "id": "r1",
+                    "state": "waiting",
+                    "turnId": "turn-limit",
+                    "bindingKey": "detection",
+                    "policyEpoch": policy_epoch,
+                    "resetAt": "2020-01-01T00:00:00.000Z",
+                    "provider": "codex",
+                    "providerInstanceId": "codex",
+                    "model": "gpt-5-codex",
+                })),
+            );
+            let mut command = base_command("thread.usage-limit.resume");
+            command.insert("recoveryId".into(), json!("r1"));
+            command.insert("policyEpoch".into(), json!(0));
+            command
+        };
+
+        dispatch(&conn, &resume_recovery(json!(1))).unwrap();
+        assert_eq!(recovery(&conn), Value::Null);
+
+        dispatch(&conn, &resume_recovery(json!(0))).unwrap();
+        assert_eq!(recovery(&conn).get("state"), Some(&json!("resuming")));
+        let (_, continuation) = latest_event(&conn);
+        assert_eq!(
+            continuation["usageLimitRecovery"]["policyEpoch"],
+            json!(0)
+        );
+
+        set_recovery(&conn, None);
+        dispatch(&conn, &resume_recovery(json!("codex-turn-1"))).unwrap();
+        assert_eq!(recovery(&conn).get("state"), Some(&json!("resuming")));
+
+        set_recovery(
+            &conn,
+            Some(&json!({
+                "id": "r1",
+                "state": "resuming",
+                "turnId": "turn-limit",
+                "bindingKey": "detection",
+                "policyEpoch": "codex-turn-1"
+            })),
+        );
+        let mut admit = base_command("thread.usage-limit.admit");
+        admit.insert("recoveryId".into(), json!("r1"));
+        admit.insert("admissionSequence".into(), json!(9));
+        admit.insert("policyEpoch".into(), json!(0));
+        dispatch(&conn, &admit).unwrap();
+        assert_eq!(source(&conn).get("admissionSequence"), Some(&json!(9)));
+        assert_eq!(source(&conn).get("policyEpoch"), Some(&json!(0)));
+    }
+
+    #[test]
+    fn recovery_scheduler_cancels_disabled_and_stale_epoch_waits() {
+        let now_ms = iso_ms("2026-01-02T00:00:00.000Z").unwrap();
+        let due = json!({
+            "id": "due",
+            "state": "waiting",
+            "turnId": "turn-1",
+            "bindingKey": "detection",
+            "policyEpoch": 0,
+            "resetAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string();
+        let future = json!({
+            "id": "future",
+            "state": "waiting",
+            "turnId": "turn-2",
+            "bindingKey": "detection",
+            "policyEpoch": 0,
+            "resetAt": "2026-01-03T00:00:00.000Z"
+        })
+        .to_string();
+        let stale = json!({
+            "id": "stale",
+            "state": "waiting",
+            "turnId": "turn-3",
+            "bindingKey": "detection",
+            "policyEpoch": 1,
+            "resetAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string();
+        let legacy = json!({
+            "id": "legacy",
+            "state": "waiting",
+            "turnId": "turn-4",
+            "bindingKey": "detection",
+            "policyEpoch": "codex-turn-4",
+            "resetAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string();
+        let resuming = json!({
+            "id": "resuming",
+            "state": "resuming",
+            "turnId": "turn-5",
+            "bindingKey": "detection",
+            "policyEpoch": 0,
+            "resetAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string();
+        let rows = vec![
+            ("t-due".to_string(), due),
+            ("t-future".to_string(), future),
+            ("t-stale".to_string(), stale),
+            ("t-legacy".to_string(), legacy),
+            ("t-resuming".to_string(), resuming),
+            ("t-invalid".to_string(), "{broken".to_string()),
+        ];
+
+        let actions = plan_usage_limit_recovery_pass(&rows, true, 0, now_ms);
+        assert_eq!(
+            actions,
+            vec![
+                UsageRecoveryAction::Resume {
+                    thread_id: "t-due".into(),
+                    recovery_id: "due".into(),
+                    epoch: 0,
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-stale".into(),
+                    recovery_id: Some("stale".into()),
+                },
+                UsageRecoveryAction::Resume {
+                    thread_id: "t-legacy".into(),
+                    recovery_id: "legacy".into(),
+                    epoch: 0,
+                },
+            ]
+        );
+
+        let disabled = plan_usage_limit_recovery_pass(&rows, false, 0, now_ms);
+        assert_eq!(
+            disabled,
+            vec![
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-due".into(),
+                    recovery_id: Some("due".into()),
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-future".into(),
+                    recovery_id: Some("future".into()),
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-stale".into(),
+                    recovery_id: Some("stale".into()),
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-legacy".into(),
+                    recovery_id: Some("legacy".into()),
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-resuming".into(),
+                    recovery_id: Some("resuming".into()),
+                },
+            ]
+        );
+
+        let rolled = plan_usage_limit_recovery_pass(&rows, true, 1, now_ms);
+        assert_eq!(
+            rolled,
+            vec![
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-due".into(),
+                    recovery_id: Some("due".into()),
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-future".into(),
+                    recovery_id: Some("future".into()),
+                },
+                UsageRecoveryAction::Resume {
+                    thread_id: "t-stale".into(),
+                    recovery_id: "stale".into(),
+                    epoch: 1,
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-legacy".into(),
+                    recovery_id: Some("legacy".into()),
+                },
+                UsageRecoveryAction::Cancel {
+                    thread_id: "t-resuming".into(),
+                    recovery_id: Some("resuming".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn detection_source_binding_requires_admitted_epoch_and_live_turn() {
+        let conn = test_conn();
+        seed_thread(
+            &conn,
+            "2026-01-01T00:00:00.000Z",
+            None,
+            Some(&json!({
+                "turnId": "pending:7",
+                "bindingKey": "admission",
+                "admissionSequence": 7,
+                "policyEpoch": 0
+            })),
+            None,
+            None,
+        );
+        assert_eq!(
+            usage_limit_detection_source_binding(&conn, "t", "turn-1", 0).as_deref(),
+            Some("admission")
+        );
+        assert_eq!(
+            usage_limit_detection_source_binding(&conn, "t", "turn-1", 1),
+            None
+        );
+        assert_eq!(
+            usage_limit_detection_source_binding(&conn, "t", "turn-1", 0),
+            Some("admission".to_string())
+        );
+
+        conn.execute(
+            "UPDATE projection_threads SET usage_limit_recovery_source_json = ?1 \
+             WHERE thread_id = 't'",
+            params![json!({
+                "turnId": "turn-1",
+                "bindingKey": "pending",
+                "admissionSequence": 7,
+                "policyEpoch": 0
+            })
+            .to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            usage_limit_detection_source_binding(&conn, "t", "turn-1", 0),
+            None
+        );
+
+        conn.execute(
+            "UPDATE projection_threads SET usage_limit_recovery_source_json = ?1, \
+                    usage_limit_recovery_cancelled_turn_id = 'turn-1' \
+             WHERE thread_id = 't'",
+            params![json!({
+                "turnId": "turn-1",
+                "bindingKey": "detection",
+                "admissionSequence": 7,
+                "policyEpoch": 0
+            })
+            .to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            usage_limit_detection_source_binding(&conn, "t", "turn-1", 0),
+            None
+        );
     }
 }

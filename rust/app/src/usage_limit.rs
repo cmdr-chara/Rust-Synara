@@ -253,6 +253,33 @@ pub fn is_codex_usage_limit_error(code: Option<&str>, value: &Value) -> bool {
         == Some(429)
 }
 
+fn numeric_policy_epoch(value: &Value) -> Option<i64> {
+    value.as_i64().filter(|epoch| *epoch >= 0)
+}
+
+fn legacy_policy_epoch(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|epoch| !epoch.is_empty())
+}
+
+/// Policy epochs are non-negative integers. Rune rows persisted before the
+/// numeric epoch migration may still carry the old opaque string epoch
+/// (`codex-<turnId>` / `claude-<turnId>`); treat such a legacy row as epoch 0
+/// so it remains readable and resumes only while the policy epoch is still 0.
+pub fn policy_epoch_matches(left: &Value, right: &Value) -> bool {
+    match (numeric_policy_epoch(left), numeric_policy_epoch(right)) {
+        (Some(a), Some(b)) => a == b,
+        (Some(a), None) => a == 0 && legacy_policy_epoch(right).is_some(),
+        (None, Some(b)) => b == 0 && legacy_policy_epoch(left).is_some(),
+        (None, None) => match (legacy_policy_epoch(left), legacy_policy_epoch(right)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +376,27 @@ mod tests {
         assert!(!is_codex_usage_limit_error(
             Some("responseTooManyFailedAttempts"),
             &other
+        ));
+    }
+
+    #[test]
+    fn policy_epoch_matches_numeric_and_legacy_rows() {
+        assert!(policy_epoch_matches(&json!(0), &json!(0)));
+        assert!(policy_epoch_matches(&json!(2), &json!(2)));
+        assert!(!policy_epoch_matches(&json!(0), &json!(1)));
+        assert!(!policy_epoch_matches(&json!(-1), &json!(0)));
+        assert!(!policy_epoch_matches(&Value::Null, &json!(0)));
+        // Legacy string epochs remain compatible with the initial numeric epoch.
+        assert!(policy_epoch_matches(&json!("codex-turn-1"), &json!(0)));
+        assert!(policy_epoch_matches(&json!(0), &json!("codex-turn-1")));
+        assert!(!policy_epoch_matches(&json!("codex-turn-1"), &json!(1)));
+        assert!(policy_epoch_matches(
+            &json!("codex-turn-1"),
+            &json!("codex-turn-1")
+        ));
+        assert!(!policy_epoch_matches(
+            &json!("codex-turn-1"),
+            &json!("codex-turn-2")
         ));
     }
 }
