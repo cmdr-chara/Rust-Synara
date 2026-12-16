@@ -1539,6 +1539,13 @@ mod state {
         pub plugin_capabilities: Vec<ProviderCapabilityRow>,
         pub plugin_library_cache: std::collections::HashMap<String, PluginLibraryCacheEntry>,
         pub plugin_library_active_cache_key: String,
+        /// Server workspace cwd from `server.getConfig`; composer discovery falls
+        /// back to this when no active thread/project supplies a cwd.
+        pub server_cwd: String,
+        pub pi_agent_dir: String,
+        pub omp_agent_dir: String,
+        /// Upstream resolveProviderDiscoveryCwd only uses configured Pi/OMP agent
+        /// dirs, not a cwd-derived directory, when discovering skills.
         pub plugin_server_cwd: String,
         pub plugin_rows: Vec<PluginCatalogRow>,
         pub plugin_logo_cache: std::collections::HashMap<String, Option<rune::Pixels>>,
@@ -1743,12 +1750,14 @@ mod state {
         /// Native slash commands discovered with each provider-instance model catalog.
         pub model_native_commands:
             std::collections::BTreeMap<(String, String), Vec<String>>,
-        /// Runtime-discovered provider skills keyed by `(instance, provider, cwd)`.
+        /// Runtime-discovered provider skills keyed by
+        /// `(instance, provider, cwd, agentDir)`.
         pub model_skills:
-            std::collections::BTreeMap<(String, String, String), Vec<ProviderSkillOption>>,
+            std::collections::BTreeMap<(String, String, String, String), Vec<ProviderSkillOption>>,
         pub model_skills_fetched_at:
-            std::collections::BTreeMap<(String, String, String), std::time::Instant>,
-        pub model_skills_pending: std::collections::BTreeSet<(String, String, String)>,
+            std::collections::BTreeMap<(String, String, String, String), std::time::Instant>,
+        pub model_skills_pending:
+            std::collections::BTreeSet<(String, String, String, String)>,
         /// Runtime-discovered primary agents keyed by `(provider, instance)`.
         /// Only OpenCode exposes these as composer traits upstream.
         pub provider_agents:
@@ -2304,6 +2313,9 @@ mod state {
                 plugin_capabilities: Vec::new(),
                 plugin_library_cache: std::collections::HashMap::new(),
                 plugin_library_active_cache_key: String::new(),
+                server_cwd: String::new(),
+                pi_agent_dir: String::new(),
+                omp_agent_dir: String::new(),
                 plugin_server_cwd: String::new(),
                 plugin_rows: Vec::new(),
                 plugin_logo_cache: std::collections::HashMap::new(),

@@ -7905,7 +7905,7 @@ fn composer_provider_skill_slash_sections_keyboard_select_and_prefix() {
 
     let mut state = composer_provider_menu_test_state("claudeAgent", "claudeAgent", &["compact"]);
     state.model_skills.insert(
-        ("claudeAgent".into(), "claudeAgent".into(), String::new()),
+        ("claudeAgent".into(), "claudeAgent".into(), String::new(), String::new()),
         vec![provider_skill_fixture(
             "check-code",
             Some("Review recent code changes."),
@@ -7943,7 +7943,7 @@ fn composer_provider_skill_slash_sections_keyboard_select_and_prefix() {
 
     let mut pi_state = composer_provider_menu_test_state("pi", "pi", &[]);
     pi_state.model_skills.insert(
-        ("pi".into(), "pi".into(), String::new()),
+        ("pi".into(), "pi".into(), String::new(), String::new()),
         vec![provider_skill_fixture(
             "planner",
             None,
@@ -7965,7 +7965,7 @@ fn composer_provider_skill_slash_sections_keyboard_select_and_prefix() {
 fn composer_slash_overlay_renders_and_selects_provider_skill_rows() {
     let mut state = composer_provider_menu_test_state("claudeAgent", "claudeAgent", &[]);
     state.model_skills.insert(
-        ("claudeAgent".into(), "claudeAgent".into(), String::new()),
+        ("claudeAgent".into(), "claudeAgent".into(), String::new(), String::new()),
         vec![provider_skill_fixture(
             "check-code",
             None,
@@ -8032,7 +8032,8 @@ fn provider_skill_bridge_parses_descriptors_and_gates_refresh() {
     let key = (
         "claudeAgent".to_string(),
         "claudeAgent".to_string(),
-        crate::bridge::provider_skill_discovery_cwd(&state),
+        crate::bridge::provider_skill_discovery_cwd(&state).unwrap_or_default(),
+        crate::bridge::provider_skill_agent_dir(&state, "claudeAgent").unwrap_or_default(),
     );
     state.model_skills_pending.insert(key.clone());
     assert!(!crate::bridge::provider_skills_need_fetch(
@@ -8049,4 +8050,277 @@ fn provider_skill_bridge_parses_descriptors_and_gates_refresh() {
         "claudeAgent",
         "claudeAgent"
     ));
+}
+
+#[test]
+fn provider_skill_discovery_cwd_uses_thread_project_then_server_cwd_only() {
+    let mut state = composer_menu_test_state();
+    state.projects = vec![
+        crate::state::ProjectRow {
+            id: "p1".into(),
+            root: "/project-one".into(),
+            kind: "project".into(),
+            ..Default::default()
+        },
+        crate::state::ProjectRow {
+            id: "p2".into(),
+            root: "/project-two".into(),
+            kind: "project".into(),
+            ..Default::default()
+        },
+    ];
+    state.plugin_server_cwd = "/plugin-cwd".into();
+    state.server_cwd = "/server-cwd".into();
+
+    assert_eq!(
+        crate::bridge::provider_skill_discovery_cwd(&state),
+        Some("/server-cwd".into()),
+        "no active thread project must fall through to server cwd, not arbitrary projects"
+    );
+
+    state.selected_thread = Some("t1".into());
+    state.threads.push(crate::state::ThreadRow {
+        id: "t1".into(),
+        project_id: "p2".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        crate::bridge::provider_skill_discovery_cwd(&state),
+        Some("/project-two".into())
+    );
+
+    state.threads[0].worktree_path = "/worktree".into();
+    assert_eq!(
+        crate::bridge::provider_skill_discovery_cwd(&state),
+        Some("/worktree".into())
+    );
+
+    state.selected_thread = Some("missing".into());
+    assert_eq!(
+        crate::bridge::provider_skill_discovery_cwd(&state),
+        Some("/server-cwd".into())
+    );
+
+    state.server_cwd.clear();
+    assert_eq!(crate::bridge::provider_skill_discovery_cwd(&state), None);
+}
+
+#[test]
+fn provider_skill_discovery_gates_triggers_capabilities_and_pi_omp() {
+    let key_for = |provider: &str, instance: &str, cwd: &str, agent_dir: &str| {
+        (
+            instance.to_string(),
+            provider.to_string(),
+            cwd.to_string(),
+            agent_dir.to_string(),
+        )
+    };
+
+    let mut idle = composer_provider_menu_test_state("codex", "codex", &[]);
+    idle.server_cwd = "/repo".into();
+    crate::bridge::queue_provider_skills_fetch(&mut idle, "codex", "codex");
+    assert!(idle
+        .model_skills_pending
+        .is_empty(), "plain prompt without a slash/skill trigger must not fetch");
+
+    let mut slash = composer_provider_menu_test_state("codex", "codex", &[]);
+    slash.server_cwd = "/repo".into();
+    slash.prompt = rune::TextEdit::new("/co");
+    crate::bridge::queue_provider_skills_fetch(&mut slash, "codex", "codex");
+    assert!(slash
+        .model_skills_pending
+        .contains(&key_for("codex", "codex", "/repo", "")));
+
+    let mut skill_trigger = composer_provider_menu_test_state("codex", "codex", &[]);
+    skill_trigger.server_cwd = "/repo".into();
+    skill_trigger.prompt = rune::TextEdit::new("Use $check");
+    crate::bridge::queue_provider_skills_fetch(&mut skill_trigger, "codex", "codex");
+    assert!(skill_trigger
+        .model_skills_pending
+        .contains(&key_for("codex", "codex", "/repo", "")));
+
+    let mut slash_model = composer_provider_menu_test_state("codex", "codex", &[]);
+    slash_model.server_cwd = "/repo".into();
+    slash_model.prompt = rune::TextEdit::new("/model");
+    crate::bridge::queue_provider_skills_fetch(&mut slash_model, "codex", "codex");
+    assert!(
+        slash_model.model_skills_pending.is_empty(),
+        "upstream `/model` is slash-model, not slash-command"
+    );
+
+    let mut disabled = composer_provider_menu_test_state("codex", "codex", &[]);
+    disabled.server_cwd = "/repo".into();
+    disabled.prompt = rune::TextEdit::new("/co");
+    if let Some(account) = disabled
+        .provider_account_options
+        .iter_mut()
+        .find(|account| account.provider == "codex" && account.instance_id == "codex")
+    {
+        account.enabled = false;
+    }
+    crate::bridge::queue_provider_skills_fetch(&mut disabled, "codex", "codex");
+    assert!(
+        disabled.model_skills_pending.is_empty(),
+        "disabled provider instance reports supportsSkillDiscovery=false"
+    );
+
+    let mut pi = composer_provider_menu_test_state("pi", "pi", &[]);
+    pi.server_cwd = "/repo".into();
+    crate::bridge::queue_provider_skills_fetch(&mut pi, "pi", "pi");
+    assert!(
+        pi.model_skills_pending
+            .contains(&key_for("pi", "pi", "/repo", "")),
+        "Pi fetches eagerly without a composer trigger"
+    );
+
+    let mut omp = composer_provider_menu_test_state("omp", "omp", &[]);
+    omp.server_cwd = "/repo".into();
+    crate::bridge::queue_provider_skills_fetch(&mut omp, "omp", "omp");
+    assert!(
+        omp.model_skills_pending
+            .contains(&key_for("omp", "omp", "/repo", "")),
+        "OMP fetches eagerly without a composer trigger"
+    );
+
+    let mut pi_disabled = composer_provider_menu_test_state("pi", "pi", &[]);
+    pi_disabled.server_cwd = "/repo".into();
+    if let Some(account) = pi_disabled
+        .provider_account_options
+        .iter_mut()
+        .find(|account| account.provider == "pi" && account.instance_id == "pi")
+    {
+        account.enabled = false;
+    }
+    crate::bridge::queue_provider_skills_fetch(&mut pi_disabled, "pi", "pi");
+    assert!(
+        pi_disabled
+            .model_skills_pending
+            .contains(&key_for("pi", "pi", "/repo", "")),
+        "Pi/OMP bypass the capabilities gate upstream"
+    );
+
+    let mut no_cwd = composer_provider_menu_test_state("pi", "pi", &[]);
+    crate::bridge::queue_provider_skills_fetch(&mut no_cwd, "pi", "pi");
+    assert!(
+        no_cwd.model_skills_pending.is_empty(),
+        "discovery is disabled when no cwd resolves"
+    );
+}
+
+#[test]
+fn provider_skill_discovery_refreshes_after_30s_and_keys_agent_dir() {
+    let mut state = composer_provider_menu_test_state("pi", "pi", &[]);
+    state.server_cwd = "/repo".into();
+    state.pi_agent_dir = " /profiles/pi ".into();
+    let key = (
+        "pi".to_string(),
+        "pi".to_string(),
+        "/repo".to_string(),
+        "/profiles/pi".to_string(),
+    );
+
+    crate::bridge::queue_provider_skills_fetch(&mut state, "pi", "pi");
+    assert!(state.model_skills_pending.contains(&key));
+
+    state.model_skills_pending.remove(&key);
+    state
+        .model_skills_fetched_at
+        .insert(key.clone(), std::time::Instant::now());
+    crate::bridge::queue_provider_skills_fetch(&mut state, "pi", "pi");
+    assert!(!state.model_skills_pending.contains(&key));
+
+    state.model_skills_fetched_at.insert(
+        key.clone(),
+        std::time::Instant::now() - std::time::Duration::from_secs(31),
+    );
+    crate::bridge::queue_provider_skills_fetch(&mut state, "pi", "pi");
+    assert!(state.model_skills_pending.contains(&key));
+}
+
+#[test]
+fn provider_skill_request_payload_carries_supported_context_fields() {
+    let codex = crate::bridge::provider_skills_request_payload(
+        "codex",
+        "codex",
+        "/repo",
+        Some("thread-1"),
+        None,
+    );
+    assert_eq!(
+        codex,
+        json!({
+            "provider": "codex",
+            "cwd": "/repo",
+            "instanceId": "codex",
+            "threadId": "thread-1",
+        })
+    );
+    assert!(codex.get("agentDir").is_none());
+
+    let pi = crate::bridge::provider_skills_request_payload(
+        "pi",
+        "pi_work",
+        "/repo",
+        Some("   "),
+        Some(" /profiles/pi "),
+    );
+    assert_eq!(
+        pi,
+        json!({
+            "provider": "pi",
+            "cwd": "/repo",
+            "instanceId": "pi_work",
+            "agentDir": "/profiles/pi",
+        })
+    );
+    assert!(pi.get("threadId").is_none());
+
+    let mut state = composer_menu_test_state();
+    state.pi_agent_dir = " /profiles/pi ".into();
+    state.omp_agent_dir = "/profiles/omp".into();
+    assert_eq!(
+        crate::bridge::provider_skill_agent_dir(&state, "pi").as_deref(),
+        Some("/profiles/pi")
+    );
+    assert_eq!(
+        crate::bridge::provider_skill_agent_dir(&state, "omp").as_deref(),
+        Some("/profiles/omp")
+    );
+    assert_eq!(
+        crate::bridge::provider_skill_agent_dir(&state, "codex"),
+        None
+    );
+}
+
+#[test]
+fn composer_skill_discovery_trigger_matches_upstream_lanes() {
+    use crate::composer::{active_skill_query, composer_skill_discovery_triggered};
+
+    assert_eq!(active_skill_query("Use $che"), Some("che"));
+    assert_eq!(active_skill_query("$"), Some(""));
+    assert_eq!(active_skill_query("Use $che "), None);
+    assert_eq!(active_skill_query("foo$bar"), None);
+
+    for prompt in ["/", "/co", "Use /co", "/refactor-code /ui", "/modelx"] {
+        assert!(
+            composer_skill_discovery_triggered(prompt),
+            "{prompt:?} is a slash-command trigger"
+        );
+    }
+    for prompt in [
+        "",
+        "hello",
+        "/model",
+        "/model ",
+        "/model\n",
+        "/foo/bar",
+        "foo/bar",
+        "Use $che ",
+    ] {
+        assert!(
+            !composer_skill_discovery_triggered(prompt),
+            "{prompt:?} must not enable skill discovery"
+        );
+    }
+    assert!(composer_skill_discovery_triggered("Use $che"));
 }

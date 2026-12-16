@@ -103,7 +103,13 @@ pub enum ShellCommand {
     FetchProviderUsage,
     FetchPluginLibrary,
     FetchProviderAgents(String, String, Option<String>),
-    FetchProviderSkills(String, String, Option<String>, Option<String>),
+    FetchProviderSkills(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
     RefreshKeybindings,
     EditKeybindings(Vec<Value>),
     ModsRefresh,
@@ -1461,7 +1467,13 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         cwd.as_deref(),
                     );
                 }
-                ShellCommand::FetchProviderSkills(provider, instance_id, cwd, thread_id) => {
+                ShellCommand::FetchProviderSkills(
+                    provider,
+                    instance_id,
+                    cwd,
+                    thread_id,
+                    agent_dir,
+                ) => {
                     crate::bridge::fetch_provider_skills(
                         &client,
                         &handle,
@@ -1469,6 +1481,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         &instance_id,
                         cwd.as_deref(),
                         thread_id.as_deref(),
+                        agent_dir.as_deref(),
                     );
                 }
             }
@@ -3318,11 +3331,18 @@ fn refresh_keybindings(client: &Client, handle: &AppHandle<ShellState>) {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let server_cwd = config
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         handle.update(move |s, _tx| {
             s.keybindings = keybindings;
             s.default_keybindings = default_keybindings;
             s.keybindings_loaded = true;
             s.keybindings_config_path = keybindings_config_path;
+            s.server_cwd = server_cwd;
         });
     }
 }

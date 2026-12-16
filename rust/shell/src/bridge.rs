@@ -95,6 +95,18 @@ pub(crate) fn apply_server_provider_settings(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_string();
+    let pi_agent_dir = settings
+        .pointer("/providers/pi/agentDir")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let omp_agent_dir = settings
+        .pointer("/providers/omp/agentDir")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let changed = crate::load_disabled_providers() != disabled;
     crate::save_disabled_providers(&disabled);
     handle.update(move |s, _tx| {
@@ -104,6 +116,8 @@ pub(crate) fn apply_server_provider_settings(
         s.codex_selected_account_id = codex_selected_account_id;
         s.claude_confirm_cold_cache_resume = claude_confirm_cold_cache_resume;
         s.claude_enable_artifacts = claude_enable_artifacts;
+        s.pi_agent_dir = pi_agent_dir;
+        s.omp_agent_dir = omp_agent_dir;
         sync_claude_text_setting(
             &mut s.claude_binary_path_input,
             &mut s.claude_binary_path_committed,
@@ -1081,36 +1095,78 @@ pub(crate) fn parse_provider_skills(
     skills
 }
 
-/// Upstream `resolveProviderDiscoveryCwd` for composer skill discovery: active
-/// thread worktree, then active project root, then the server workspace fallback.
-pub(crate) fn provider_skill_discovery_cwd(s: &ShellState) -> String {
+/// Upstream `resolveProviderDiscoveryCwd` for composer skill discovery: the
+/// active thread's worktree, then the active thread's project root, then the
+/// server workspace cwd. Other projects are never used as a guess.
+pub(crate) fn provider_skill_discovery_cwd(s: &ShellState) -> Option<String> {
     if let Some(thread_id) = s.selected_thread.as_deref() {
         if let Some(thread) = s.threads.iter().find(|thread| thread.id == thread_id) {
             let worktree = thread.worktree_path.trim();
             if !worktree.is_empty() {
-                return worktree.to_string();
+                return Some(worktree.to_string());
             }
             if let Some(project) = s.projects.iter().find(|project| project.id == thread.project_id) {
                 let root = project.root.trim();
                 if !root.is_empty() {
-                    return root.to_string();
+                    return Some(root.to_string());
                 }
             }
         }
     }
-    s.projects
-        .iter()
-        .find(|project| project.kind == "project")
-        .map(|project| project.root.trim())
-        .filter(|root| !root.is_empty())
-        .or_else(|| {
-            s.projects
-                .iter()
-                .map(|project| project.root.trim())
-                .find(|root| !root.is_empty())
-        })
-        .map(str::to_string)
-        .unwrap_or_else(|| s.plugin_server_cwd.trim().to_string())
+    let server_cwd = s.server_cwd.trim();
+    if !server_cwd.is_empty() {
+        return Some(server_cwd.to_string());
+    }
+    None
+}
+
+/// Upstream passes settings-level `agentDir` only for Pi and OMP skill
+/// discovery; other providers always send no agent directory.
+pub(crate) fn provider_skill_agent_dir(s: &ShellState, provider: &str) -> Option<String> {
+    let raw = match provider {
+        "pi" => &s.pi_agent_dir,
+        "omp" => &s.omp_agent_dir,
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Upstream `useComposerDiscovery` skill query gate: discovery runs only on a
+/// `slash-command`/`skill` composer trigger (or eagerly for Pi/OMP), only while
+/// the resolved provider supports the merged skill catalog, and only when a
+/// discovery cwd is available.
+pub(crate) fn provider_skills_discovery_enabled(
+    s: &ShellState,
+    provider: &str,
+    instance_id: &str,
+) -> bool {
+    let provider_always_enabled = provider == "pi" || provider == "omp";
+    if !provider_always_enabled
+        && !crate::composer::composer_skill_discovery_triggered(&s.prompt.text)
+    {
+        return false;
+    }
+    if !provider_always_enabled {
+        let globally_enabled = !s
+            .disabled_providers
+            .iter()
+            .any(|disabled| disabled == provider);
+        let instance_enabled = s
+            .provider_account_options
+            .iter()
+            .find(|account| account.provider == provider && account.instance_id == instance_id)
+            .map(|account| account.enabled)
+            .unwrap_or(true);
+        if !globally_enabled || !instance_enabled {
+            return false;
+        }
+    }
+    provider_skill_discovery_cwd(s).is_some()
 }
 
 const PROVIDER_SKILL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1119,12 +1175,25 @@ fn provider_skill_key(
     s: &ShellState,
     provider: &str,
     instance_id: &str,
-) -> (String, String, String) {
+) -> (String, String, String, String) {
     (
         instance_id.to_string(),
         provider.to_string(),
-        provider_skill_discovery_cwd(s),
+        provider_skill_discovery_cwd(s).unwrap_or_default(),
+        provider_skill_agent_dir(s, provider).unwrap_or_default(),
     )
+}
+
+fn provider_skills_need_fetch_for_key(
+    s: &ShellState,
+    key: &(String, String, String, String),
+) -> bool {
+    if s.model_skills_pending.contains(key) {
+        return false;
+    }
+    s.model_skills_fetched_at
+        .get(key)
+        .is_none_or(|fetched_at| fetched_at.elapsed() >= PROVIDER_SKILL_STALE_AFTER)
 }
 
 pub(crate) fn provider_skills_need_fetch(
@@ -1133,12 +1202,28 @@ pub(crate) fn provider_skills_need_fetch(
     instance_id: &str,
 ) -> bool {
     let key = provider_skill_key(s, provider, instance_id);
-    if s.model_skills_pending.contains(&key) {
-        return false;
+    provider_skills_need_fetch_for_key(s, &key)
+}
+
+pub(crate) fn provider_skills_request_payload(
+    provider: &str,
+    instance_id: &str,
+    cwd: &str,
+    thread_id: Option<&str>,
+    agent_dir: Option<&str>,
+) -> serde_json::Value {
+    let mut payload = json!({"provider": provider, "cwd": cwd});
+    let instance_id = instance_id.trim();
+    if !instance_id.is_empty() {
+        payload["instanceId"] = json!(instance_id);
     }
-    s.model_skills_fetched_at
-        .get(&key)
-        .is_none_or(|fetched_at| fetched_at.elapsed() >= PROVIDER_SKILL_STALE_AFTER)
+    if let Some(thread_id) = thread_id.map(str::trim).filter(|value| !value.is_empty()) {
+        payload["threadId"] = json!(thread_id);
+    }
+    if let Some(agent_dir) = agent_dir.map(str::trim).filter(|value| !value.is_empty()) {
+        payload["agentDir"] = json!(agent_dir);
+    }
+    payload
 }
 
 pub(crate) fn queue_provider_skills_fetch(
@@ -1146,17 +1231,29 @@ pub(crate) fn queue_provider_skills_fetch(
     provider: &str,
     instance_id: &str,
 ) {
-    if !provider_skills_need_fetch(s, provider, instance_id) {
+    if !provider_skills_discovery_enabled(s, provider, instance_id) {
         return;
     }
-    let key = provider_skill_key(s, provider, instance_id);
-    let cwd = key.2.clone();
+    let Some(cwd) = provider_skill_discovery_cwd(s) else {
+        return;
+    };
+    let agent_dir = provider_skill_agent_dir(s, provider);
+    let key = (
+        instance_id.to_string(),
+        provider.to_string(),
+        cwd.clone(),
+        agent_dir.clone().unwrap_or_default(),
+    );
+    if !provider_skills_need_fetch_for_key(s, &key) {
+        return;
+    }
     s.model_skills_pending.insert(key);
     crate::commands::send(crate::commands::ShellCommand::FetchProviderSkills(
         provider.to_string(),
         instance_id.to_string(),
-        if cwd.is_empty() { None } else { Some(cwd) },
+        Some(cwd),
         s.selected_thread.clone(),
+        agent_dir,
     ));
 }
 
@@ -1167,21 +1264,26 @@ pub(crate) fn fetch_provider_skills(
     instance_id: &str,
     cwd: Option<&str>,
     thread_id: Option<&str>,
+    agent_dir: Option<&str>,
 ) {
+    let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let agent_dir = agent_dir.map(str::trim).filter(|value| !value.is_empty());
+    let payload = provider_skills_request_payload(provider, instance_id, cwd, thread_id, agent_dir);
     let skills = client
-        .call(
-            "provider.listSkills",
-            json!({"provider": provider, "instanceId": instance_id, "cwd": cwd, "threadId": thread_id}),
-        )
+        .call("provider.listSkills", payload)
         .map(|result| parse_provider_skills(&result));
     let provider_key = provider.to_string();
     let instance_key = instance_id.to_string();
-    let cwd_key = cwd.unwrap_or_default().to_string();
+    let cwd_key = cwd.to_string();
+    let agent_key = agent_dir.unwrap_or("").to_string();
     handle.update(move |s, _tx| {
         let key = (
             instance_key.clone(),
             provider_key.clone(),
             cwd_key.clone(),
+            agent_key.clone(),
         );
         s.model_skills_pending.remove(&key);
         if let Some(skills) = skills.clone() {
@@ -1360,11 +1462,18 @@ pub fn start(handle: AppHandle<ShellState>) {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let server_cwd = config
+                    .get("cwd")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 handle.update(move |s, _tx| {
                     s.keybindings = keybindings;
                     s.default_keybindings = default_keybindings;
                     s.keybindings_loaded = true;
                     s.keybindings_config_path = keybindings_config_path;
+                    s.server_cwd = server_cwd;
                 });
             }
             {

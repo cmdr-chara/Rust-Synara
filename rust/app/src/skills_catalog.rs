@@ -742,7 +742,28 @@ fn list_skills_catalog(payload: &Value) -> Result<Value, WsErr> {
     }))
 }
 
+fn required_skills_cwd(payload: &Value) -> Result<String, WsErr> {
+    // Upstream `ProviderListSkillsInput.cwd` is a required trimmed non-empty string.
+    payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| err("cwd is required"))
+}
+
 fn list_skills(payload: &Value) -> Result<Value, WsErr> {
+    if payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .is_none()
+    {
+        return Err(err("provider is required"));
+    }
+    let cwd = required_skills_cwd(payload)?;
     if !provider_enabled(payload)? {
         return Ok(json!({
             "skills": [],
@@ -750,7 +771,8 @@ fn list_skills(payload: &Value) -> Result<Value, WsErr> {
             "cached": false,
         }));
     }
-    let input = catalog_input(payload);
+    let mut input = catalog_input(payload);
+    input.cwd = Some(cwd);
     let _ = fs::create_dir_all(synara_skills_dir());
     let ordered = ordered_origins(input.provider.as_deref(), true, true);
     let mut roots = roots_for(&input, &ordered, &base_dir());
@@ -1237,5 +1259,63 @@ mod tests {
         assert_eq!(resolve_plugin_path(&root, &format!("../{outside_name}")), None);
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_skills_requires_trimmed_nonempty_cwd() {
+        for payload in [
+            json!({"provider": "codex"}),
+            json!({"provider": "codex", "cwd": ""}),
+            json!({"provider": "codex", "cwd": "   "}),
+            json!({"provider": "codex", "cwd": null}),
+        ] {
+            let error = handle("provider.listSkills", &payload)
+                .expect_err("provider.listSkills must require cwd");
+            assert_eq!(error.0, "cwd is required");
+        }
+        let error = handle("provider.listSkills", &json!({}))
+            .expect_err("provider.listSkills must require provider");
+        assert_eq!(error.0, "provider is required");
+    }
+
+    #[test]
+    fn catalog_input_trims_and_ignores_blank_agent_dir() {
+        let input = catalog_input(&json!({
+            "provider": "pi",
+            "cwd": " /repo ",
+            "agentDir": " /profiles/pi ",
+        }));
+        assert_eq!(input.agent_dir.as_deref(), Some("/profiles/pi"));
+
+        let blank = catalog_input(&json!({
+            "provider": "omp",
+            "cwd": "/repo",
+            "agentDir": "   ",
+        }));
+        assert_eq!(blank.agent_dir, None);
+    }
+
+    #[test]
+    fn pi_and_omp_home_roots_use_the_configured_agent_dir() {
+        let home = Path::new("/home/tester");
+        let claude = Path::new("/home/tester/.claude");
+        let base = Path::new("/home/tester/.synara");
+
+        assert_eq!(
+            home_roots_for_origin("pi", home, claude, base, Some("/profiles/pi")),
+            vec![PathBuf::from("/profiles/pi").join("skills")]
+        );
+        assert_eq!(
+            home_roots_for_origin("omp", home, claude, base, Some("/profiles/omp")),
+            vec![PathBuf::from("/profiles/omp").join("skills")]
+        );
+        assert_eq!(
+            home_roots_for_origin("pi", home, claude, base, None),
+            vec![home.join(".pi/agent").join("skills")]
+        );
+        assert_eq!(
+            home_roots_for_origin("omp", home, claude, base, None),
+            vec![home.join(".omp/agent").join("skills")]
+        );
     }
 }

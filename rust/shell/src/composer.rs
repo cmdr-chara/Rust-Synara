@@ -1330,6 +1330,38 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     ("Automation", "Create a scheduled automation from this prompt", "/automation"),
 ];
 
+fn trailing_composer_token(prompt: &str) -> &str {
+    let token_start = prompt
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(0);
+    &prompt[token_start..]
+}
+
+/// Upstream composer `skill` trigger: the token at the cursor starts with `$`.
+pub(crate) fn active_skill_query(prompt: &str) -> Option<&str> {
+    trailing_composer_token(prompt).strip_prefix('$')
+}
+
+fn active_slash_command_query(prompt: &str) -> Option<&str> {
+    let token = trailing_composer_token(prompt);
+    let query = token.strip_prefix('/')?;
+    // Upstream treats a slash-containing query as plain text, and `/model` as
+    // the separate slash-model trigger rather than slash-command.
+    if query.contains('/') || query.eq_ignore_ascii_case("model") {
+        return None;
+    }
+    Some(query)
+}
+
+/// Mirrors the raw composer trigger kinds that enable provider skill discovery
+/// upstream: `slash-command` and `skill`.
+pub(crate) fn composer_skill_discovery_triggered(prompt: &str) -> bool {
+    active_slash_command_query(prompt).is_some() || active_skill_query(prompt).is_some()
+}
+
 fn slash_menu_query(prompt: &str) -> Option<&str> {
     let trimmed = prompt.trim_start();
     if !trimmed.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
@@ -1728,7 +1760,8 @@ fn provider_skill_slash_menu_items_for_state(s: &ShellState, query: &str) -> Vec
     let key = (
         instance_id,
         provider.clone(),
-        crate::bridge::provider_skill_discovery_cwd(s),
+        crate::bridge::provider_skill_discovery_cwd(s).unwrap_or_default(),
+        crate::bridge::provider_skill_agent_dir(s, &provider).unwrap_or_default(),
     );
     let Some(skills) = s.model_skills.get(&key) else {
         return Vec::new();
@@ -1873,10 +1906,8 @@ pub(crate) fn select_composer_menu_item(
 }
 
 pub(crate) fn sync_composer_menu_highlight(s: &mut ShellState) {
-    if slash_menu_query(&s.prompt.text).is_some() {
-        if let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) {
-            crate::bridge::queue_provider_skills_fetch(s, &provider, &instance_id);
-        }
+    if let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) {
+        crate::bridge::queue_provider_skills_fetch(s, &provider, &instance_id);
     }
     let Some(menu) = active_composer_menu(s) else {
         s.composer_menu_highlighted_id = None;
