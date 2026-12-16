@@ -8,11 +8,150 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 use crate::todo::{WsErr, iso_from_ms, iso_now_ms, state_dir};
+
+pub(crate) const ORCHESTRATION_COMMAND_FINGERPRINT_VERSION: i64 = 1;
+
+fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                value.to_string()
+            } else if let Some(value) = value.as_u64() {
+                value.to_string()
+            } else if let Some(value) = value.as_f64() {
+                if value == 0.0 {
+                    "0".to_string()
+                } else if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+                    format!("{value:.0}")
+                } else {
+                    value.to_string()
+                }
+            } else {
+                value.to_string()
+            }
+        }
+        Value::String(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".into()),
+        Value::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(canonical_json_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(object) => {
+            let mut keys: Vec<&String> = object.keys().collect();
+            keys.sort();
+            let entries = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).unwrap_or_else(|_| "null".into()),
+                        canonical_json_string(&object[key])
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{entries}}}")
+        }
+    }
+}
+
+fn command_fingerprint_intent(command: &Map<String, Value>) -> Map<String, Value> {
+    let mut intent = command.clone();
+    intent.remove("commandId");
+    if intent.get("type").and_then(Value::as_str) != Some("thread.turn.start") {
+        return intent;
+    }
+    let Some(message) = intent.get("message").and_then(Value::as_object).cloned() else {
+        return intent;
+    };
+    let Some(attachments) = message.get("attachments").and_then(Value::as_array) else {
+        return intent;
+    };
+    let normalized_attachments = attachments
+        .iter()
+        .map(|attachment| {
+            let Some(object) = attachment.as_object() else {
+                return Value::Null;
+            };
+            match object.get("type").and_then(Value::as_str) {
+                Some("assistant-selection") => json!({
+                    "type": "assistant-selection",
+                    "assistantMessageId": object.get("assistantMessageId").cloned().unwrap_or(Value::Null),
+                    "text": object.get("text").cloned().unwrap_or(Value::Null),
+                }),
+                Some("image") | Some("file") => json!({
+                    "type": object.get("type").cloned().unwrap_or(Value::Null),
+                    "id": object.get("id").cloned().unwrap_or(Value::Null),
+                }),
+                _ => Value::Null,
+            }
+        })
+        .collect();
+    let mut normalized_message = message;
+    normalized_message.insert(
+        "attachments".to_string(),
+        Value::Array(normalized_attachments),
+    );
+    intent.insert("message".to_string(), Value::Object(normalized_message));
+    intent
+}
+
+fn fingerprint_orchestration_command(command: &Map<String, Value>) -> (i64, String) {
+    let canonical = canonical_json_string(&json!({
+        "version": ORCHESTRATION_COMMAND_FINGERPRINT_VERSION,
+        "command": Value::Object(command_fingerprint_intent(command)),
+    }));
+    (
+        ORCHESTRATION_COMMAND_FINGERPRINT_VERSION,
+        format!("{:x}", Sha256::digest(canonical.as_bytes())),
+    )
+}
+
+fn command_receipt_verdict(command: &Map<String, Value>) -> Result<Option<Value>, WsErr> {
+    let Some(command_id) = s(command, "commandId") else {
+        return Ok(None);
+    };
+    let conn = open_state_rw()?;
+    let receipt: Option<(String, i64, Option<String>, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, result_sequence, error, fingerprint_version, command_fingerprint \
+             FROM orchestration_command_receipts WHERE command_id = ?1",
+            params![command_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("read command receipt: {e}")))?;
+    let Some((status, result_sequence, error, fingerprint_version, stored_fingerprint)) = receipt
+    else {
+        return Ok(None);
+    };
+    let (expected_version, expected_fingerprint) = fingerprint_orchestration_command(command);
+    if fingerprint_version != Some(expected_version)
+        || stored_fingerprint.as_deref() != Some(expected_fingerprint.as_str())
+    {
+        let detail = if fingerprint_version.is_none() || stored_fingerprint.is_none() {
+            "The stored receipt predates verifiable command fingerprints; retry with a new command ID."
+        } else {
+            "The command ID is already bound to different command content."
+        };
+        return Err(err(detail));
+    }
+    if status == "accepted" {
+        return Ok(Some(json!({ "sequence": result_sequence })));
+    }
+    Err(err(error.unwrap_or_else(|| "Previously rejected.".into())))
+}
 
 fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
@@ -112,7 +251,7 @@ mod persisted_metadata_tests {
             CREATE TABLE orchestration_command_receipts (
                 command_id TEXT, aggregate_kind TEXT, aggregate_id TEXT, accepted_at TEXT,
                 result_sequence INTEGER, status TEXT, error TEXT,
-                fingerprint_version TEXT, command_fingerprint TEXT
+                fingerprint_version INTEGER, command_fingerprint TEXT
             );
             CREATE TABLE projection_state (
                 projector TEXT PRIMARY KEY, last_applied_sequence INTEGER, updated_at TEXT
@@ -125,7 +264,21 @@ mod persisted_metadata_tests {
             "2026-01-01T00:00:00.000Z",
             json!({"threadId":"thread-1"}),
         );
-        commit_events(&conn, &[event], "command-1").unwrap();
+        let command = json!({
+            "type": "thread.session.set",
+            "commandId": "command-1",
+            "threadId": "thread-1"
+        });
+        commit_events(&conn, &[event], command.as_object().unwrap()).unwrap();
+        let receipt: (i64, String) = conn
+            .query_row(
+                "SELECT fingerprint_version, command_fingerprint FROM orchestration_command_receipts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(receipt.0, ORCHESTRATION_COMMAND_FINGERPRINT_VERSION);
+        assert_eq!(receipt.1.len(), 64);
         let metadata: String = conn
             .query_row(
                 "SELECT metadata_json FROM orchestration_events",
@@ -531,6 +684,91 @@ fn build_thread_title_conversation_context(
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+#[cfg(test)]
+mod command_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_is_canonical_and_ignores_command_id() {
+        let command = json!({
+            "type": "project.create",
+            "commandId": "command-a",
+            "projectId": "p",
+            "title": "T",
+            "createdAt": "time"
+        });
+        let (version, fingerprint) =
+            fingerprint_orchestration_command(command.as_object().unwrap());
+        assert_eq!(version, 1);
+        assert_eq!(
+            fingerprint,
+            "8e26609d5d32a749ce2e39167de8d511eb07c7c04cb72210fe87221c03595e91"
+        );
+
+        let mut changed_id = command.as_object().unwrap().clone();
+        changed_id.insert("commandId".into(), json!("command-b"));
+        assert_eq!(
+            fingerprint_orchestration_command(&changed_id).1,
+            fingerprint
+        );
+
+        let mut changed_content = changed_id.clone();
+        changed_content.insert("title".into(), json!("other"));
+        assert_ne!(
+            fingerprint_orchestration_command(&changed_content).1,
+            fingerprint
+        );
+    }
+
+    #[test]
+    fn turn_start_fingerprint_ignores_generated_ids_and_upload_metadata() {
+        let with_attachments = |assistant_id: &str, upload_name: &str| {
+            json!({
+                "type": "thread.turn.start",
+                "commandId": "command-a",
+                "threadId": "thread-a",
+                "message": {
+                    "messageId": "message-a",
+                    "role": "user",
+                    "text": "hello",
+                    "attachments": [
+                        {
+                            "type": "assistant-selection",
+                            "id": assistant_id,
+                            "assistantMessageId": "assistant-a",
+                            "text": "selection"
+                        },
+                        {
+                            "type": "image",
+                            "id": "att_v2_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "name": upload_name,
+                            "mimeType": "image/png",
+                            "sizeBytes": upload_name.len()
+                        }
+                    ]
+                },
+                "runtimeMode": "approval-required",
+                "interactionMode": "default",
+                "createdAt": "2026-07-14T00:00:00.000Z"
+            })
+        };
+        let first = fingerprint_orchestration_command(
+            with_attachments("generated-a", "one.png").as_object().unwrap(),
+        );
+        let second = fingerprint_orchestration_command(
+            with_attachments("generated-b", "spoofed.png").as_object().unwrap(),
+        );
+        assert_eq!(first, second);
+
+        let mut changed = with_attachments("generated-a", "one.png");
+        changed["message"]["text"] = json!("goodbye");
+        assert_ne!(
+            fingerprint_orchestration_command(changed.as_object().unwrap()),
+            first
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1431,6 +1669,9 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         .ok_or_else(|| err("orchestration.dispatchCommand payload is missing type"))?;
     let normalized_command = normalize_dispatch_command(command)?;
     let command = normalized_command.as_ref().unwrap_or(command);
+    if let Some(replay) = command_receipt_verdict(command)? {
+        return Ok(replay);
+    }
     let result = match command_type {
         "thread.create" => thread_create(command),
         "thread.handoff.create" => lineage_create(command, true),
@@ -1779,7 +2020,13 @@ fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr
 
 /// Appends every event (incrementing stream_version per stream), writes the
 /// command receipt against the final event's sequence, returns that sequence.
-fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Result<i64, WsErr> {
+fn commit_events(
+    conn: &Connection,
+    events: &[OutEvent],
+    command: &Map<String, Value>,
+) -> Result<i64, WsErr> {
+    let command_id = s(command, "commandId").unwrap_or_default();
+    let (fingerprint_version, command_fingerprint) = fingerprint_orchestration_command(command);
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| err(e.to_string()))?;
@@ -1831,13 +2078,15 @@ fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Re
         "INSERT INTO orchestration_command_receipts \
          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
           fingerprint_version, command_fingerprint) \
-         VALUES (?1, ?5, ?2, ?3, ?4, 'accepted', NULL, NULL, NULL)",
+         VALUES (?1, ?5, ?2, ?3, ?4, 'accepted', NULL, ?6, ?7)",
         params![
             command_id,
             last.thread_id,
             iso_now_ms(),
             sequence,
-            last.agg_kind
+            last.agg_kind,
+            fingerprint_version,
+            command_fingerprint
         ],
     )
     .map_err(|e| err(format!("write command receipt: {e}")))?;
@@ -1970,7 +2219,7 @@ fn thread_archive(command: &Map<String, Value>, archive: bool) -> Result<Value, 
             },
         ));
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     for (id, row) in &ids {
         let mut sets: Vec<(&str, Value)> = Vec::new();
         if row.claude_cache_review.is_some() {
@@ -2032,7 +2281,7 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         )
         .ok()
         .and_then(|(w, r)| w.zip(r));
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     let mut sets: Vec<(&str, Value)> = vec![("deleted_at", json!(occurred_at))];
     if row.claude_cache_review.is_some() {
         sets.push(("claude_cache_review_json", Value::Null));
@@ -2118,7 +2367,7 @@ fn thread_mode_set(
         &occurred_at,
         Value::Object(payload),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -2572,7 +2821,7 @@ pub(crate) fn thread_meta_update(command: &Map<String, Value>) -> Result<Value, 
             json!({"threadId": thread_id, "activity": activity}),
         ));
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(&conn, &thread_id, &sets)?;
     if let (Some(activity), Some((_, target, stop_background, target_instance))) =
         (handoff_activity.as_ref(), provider_handoff.as_ref())
@@ -2986,12 +3235,21 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     .map_err(|e| err(format!("append thread.created event: {e}")))?;
     let sequence = tx.last_insert_rowid();
 
+    let (fingerprint_version, command_fingerprint) =
+        fingerprint_orchestration_command(command);
     tx.execute(
         "INSERT INTO orchestration_command_receipts \
          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
           fingerprint_version, command_fingerprint) \
-         VALUES (?1, 'thread', ?2, ?3, ?4, 'accepted', NULL, NULL, NULL)",
-        params![command_id, thread_id, iso_now_ms(), sequence],
+         VALUES (?1, 'thread', ?2, ?3, ?4, 'accepted', NULL, ?5, ?6)",
+        params![
+            command_id,
+            thread_id,
+            iso_now_ms(),
+            sequence,
+            fingerprint_version,
+            command_fingerprint
+        ],
     )
     .map_err(|e| err(format!("write command receipt: {e}")))?;
 
@@ -3627,7 +3885,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         }
     }
 
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     if let (Some(resp), Some(index)) = (
         async_response.as_ref().and_then(Value::as_object),
         async_answer_index,
@@ -4067,7 +4325,7 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     );
     turn_ev.causation_event_id = Some(starting_ev.event_id.clone());
     let events = vec![starting_ev, turn_ev];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions          (thread_id, status, provider_name, provider_session_id, provider_thread_id,           active_turn_id, last_error, updated_at, runtime_mode)          VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
         params![thread_id, provider, created_at, runtime_mode],
@@ -4898,7 +5156,7 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
         }
     }
     events.push(ev);
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -4961,7 +5219,7 @@ fn thread_activity_append(command: &Map<String, Value>) -> Result<Value, WsErr> 
         ev.metadata = Some(json!({ "requestId": request_id }));
     }
     let events = vec![ev];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     append_activity_projection(&conn, &thread_id, &activity, seq)?;
     update_projection(&conn, &thread_id, &[("updated_at", json!(created_at))])?;
     Ok(json!({ "sequence": seq }))
@@ -5060,7 +5318,7 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
         _ => unreachable!(),
     };
     let events = vec![out_event(event_type, &thread_id, &occurred_at, payload)];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -5784,7 +6042,7 @@ pub(crate) fn project_create(command: &Map<String, Value>) -> Result<Value, WsEr
         }),
     ));
 
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
 
     // Projection writes: retire stale shells, insert the new row.
     for stale_id in &stale_ids {
@@ -6173,7 +6431,7 @@ fn project_meta_update(command: &Map<String, Value>) -> Result<Value, WsErr> {
         }
     }
 
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
 
     // Projection write: apply the changed fields.
     let mut sets: Vec<(&str, Value)> = Vec::new();
@@ -6282,7 +6540,7 @@ fn project_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &occurred_at,
         json!({"projectId": project_id, "deletedAt": occurred_at}),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "UPDATE projection_projects SET deleted_at = ?2, updated_at = ?2 \
          WHERE project_id = ?1",
@@ -6345,7 +6603,7 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
     );
     requested.causation_event_id = Some(started.event_id.clone());
     let events = vec![started, requested];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     // Projection: append the started activity with the thread's next sequence.
     let next_seq: i64 = conn
         .query_row(
@@ -6446,7 +6704,7 @@ fn conversation_rollback(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
         json!({"threadId": thread_id, "messageId": message_id, "numTurns": num_turns, "createdAt": created_at}),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -6558,7 +6816,7 @@ fn space_create(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
         json!({"spaceId": space_id, "name": name, "icon": icon, "sortOrder": sort_order, "createdAt": created_at, "updatedAt": created_at}),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "INSERT INTO projection_spaces \
          (space_id, name, icon, sort_order, created_at, updated_at, deleted_at) \
@@ -6607,7 +6865,7 @@ fn space_meta_update(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &occurred_at,
         Value::Object(payload),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     let mut sets: Vec<(&str, Value)> = vec![("updated_at", json!(occurred_at))];
     if let Some(n) = next_name {
         sets.push(("name", json!(n)));
@@ -6676,7 +6934,7 @@ fn space_reorder(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &occurred_at,
         json!({"spaceId": space_id, "orderedSpaceIds": ordered, "updatedAt": occurred_at}),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     for (i, sid) in ordered.iter().enumerate() {
         conn.execute(
             "UPDATE projection_spaces SET sort_order = ?2, updated_at = ?3 \
@@ -6702,7 +6960,7 @@ fn space_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &occurred_at,
         json!({"spaceId": space_id, "deletedAt": occurred_at}),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "UPDATE projection_spaces SET deleted_at = ?2, updated_at = ?2 WHERE space_id = ?1",
         params![space_id, occurred_at],
@@ -6784,7 +7042,7 @@ fn space_projects_assign(command: &Map<String, Value>) -> Result<Value, WsErr> {
         ));
     }
     let assigned: Vec<String> = events.iter().map(|e| e.thread_id.clone()).collect();
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     for pid in assigned {
         conn.execute(
             "UPDATE projection_projects SET space_id = ?2, updated_at = ?3 WHERE project_id = ?1",
@@ -7090,7 +7348,7 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
         events.push(starting.clone_shallow());
         events.push(requested);
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     // Session projection when we wrote the starting event.
     if events.len() == 2 {
         let provider = events[0]
@@ -7151,7 +7409,7 @@ fn session_stop(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     events.push(stop_ev);
     let had_review = events.len() == 2;
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     if had_review {
         update_projection(
             &conn,
@@ -7212,7 +7470,7 @@ fn session_set(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
         Value::Object(payload),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     // Projection: upsert the session row.
     let g = |k: &str| session.get(k).cloned().unwrap_or(Value::Null);
     conn.execute(
@@ -7273,7 +7531,7 @@ fn goal_continue(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
         Value::Object(payload),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -7387,7 +7645,7 @@ fn turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
         Value::Object(payload),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -7794,7 +8052,7 @@ fn pull_request_command(command: &Map<String, Value>) -> Result<Value, WsErr> {
     if events.is_empty() {
         return Err(err("Command produced no events."));
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -7934,7 +8192,7 @@ fn claude_cache_set(command: &Map<String, Value>) -> Result<Value, WsErr> {
         sess_ev.causation_event_id = Some(events[0].event_id.clone());
         events.push(sess_ev);
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -8996,7 +9254,7 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
     );
     respond_ev.causation_event_id = Some(set_ev.event_id.clone());
     let events = vec![set_ev, respond_ev];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -9418,7 +9676,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
     );
     requested.causation_event_id = Some(starting.event_id.clone());
     let events = vec![starting, requested];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
          (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
@@ -9590,7 +9848,7 @@ fn proposed_plan_upsert(command: &Map<String, Value>) -> Result<Value, WsErr> {
             "proposedPlan": proposed_plan,
         }),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     upsert_proposed_plan_projection(&thread_id, &proposed_plan)?;
     Ok(json!({ "sequence": seq }))
 }
@@ -9648,7 +9906,7 @@ fn turn_diff_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         );
         events.push(succ);
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     if events.len() == 2 {
         let activity = events[1]
             .payload
@@ -9686,7 +9944,7 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &reverted.event_id,
     );
     let events = vec![reverted, succ];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     let activity = events[1]
         .payload
         .get("activity")
@@ -9828,7 +10086,7 @@ fn conversation_rollback_complete(command: &Map<String, Value>) -> Result<Value,
         &created_at,
         Value::Object(payload),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     let removed_turn_ids: Vec<String> = rollback_payload
         .get("removedTurnIds")
         .and_then(Value::as_array)
@@ -10377,7 +10635,7 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     let mut events = vec![meta];
     events.extend(extra_events);
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     // Projection: apply patched columns.
     for (key, col) in USAGE_PATCH_COLS {
         if let Some(v) = patch.get(*key) {
@@ -10459,7 +10717,7 @@ fn sidechat_activity(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &last,
         json!({"threadId": thread_id, "lastActivityAt": last}),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -10540,7 +10798,7 @@ fn sidechat_expire(command: &Map<String, Value>) -> Result<Value, WsErr> {
             "expiredAt": expired_at,
         }),
     )];
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     update_projection(
         &conn,
         &thread_id,
@@ -10710,7 +10968,7 @@ fn messages_import(command: &Map<String, Value>) -> Result<Value, WsErr> {
     for ev in &events {
         project_message_sent(&conn, &thread_id, &ev.payload)?;
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -10810,7 +11068,7 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
     for ev in &events {
         project_message_sent(&conn, &thread_id, &ev.payload)?;
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -10918,7 +11176,7 @@ fn user_bind_or_boundary(command: &Map<String, Value>, bind: bool) -> Result<Val
     for ev in &events {
         project_message_sent(&conn, &thread_id, &ev.payload)?;
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -11431,7 +11689,7 @@ fn lineage_create(command: &Map<String, Value>, is_handoff: bool) -> Result<Valu
     for ev in events.iter().skip(1) {
         project_message_sent(&conn, &thread_id, &ev.payload)?;
     }
-    let seq = commit_events(&conn, &events, &command_id)?;
+    let seq = commit_events(&conn, &events, command)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -11441,21 +11699,33 @@ fn settle_turn_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
 
-    let receipt: Option<(String, i64, Option<String>)> = conn
+    let receipt: Option<(String, i64, Option<String>, Option<i64>, Option<String>)> = conn
         .query_row(
-            "SELECT status, result_sequence, error FROM orchestration_command_receipts \
-             WHERE command_id = ?1",
+            "SELECT status, result_sequence, error, fingerprint_version, command_fingerprint \
+             FROM orchestration_command_receipts WHERE command_id = ?1",
             params![command_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| err(e.to_string()))?;
 
-    if let Some((status, result_sequence, error)) = receipt {
+    if let Some((status, result_sequence, error, fingerprint_version, stored_fingerprint)) = receipt {
+        let (expected_version, expected_fingerprint) = fingerprint_orchestration_command(command);
+        if fingerprint_version != Some(expected_version)
+            || stored_fingerprint.as_deref() != Some(expected_fingerprint.as_str())
+        {
+            let detail = if fingerprint_version.is_none() || stored_fingerprint.is_none() {
+                "The stored receipt predates verifiable command fingerprints; retry with a new command ID."
+            } else {
+                "The command ID is already bound to different command content."
+            };
+            return Err(err(detail));
+        }
         if status == "accepted" {
             return Ok(json!({ "status": "accepted", "sequence": result_sequence }));
         }
-        return Err(err(error.unwrap_or_else(|| "Previously rejected.".into())));
+        let detail = error.unwrap_or_else(|| "Previously rejected.".into());
+        return Ok(json!({ "status": "rejected", "message": detail }));
     }
 
     let detail =
@@ -11475,22 +11745,25 @@ fn settle_turn_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
             |r| r.get(0),
         )
         .map_err(|e| err(e.to_string()))?;
+    let (fingerprint_version, command_fingerprint) = fingerprint_orchestration_command(command);
     conn.execute(
         "INSERT INTO orchestration_command_receipts \
          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
           fingerprint_version, command_fingerprint) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'rejected', ?6, NULL, NULL)",
+         VALUES (?1, ?2, ?3, ?4, ?5, 'rejected', ?6, ?7, ?8)",
         params![
             command_id,
             agg_kind,
             agg_id,
             iso_now_ms(),
             snapshot_sequence,
-            detail
+            detail,
+            fingerprint_version,
+            command_fingerprint
         ],
     )
     .map_err(|_| err("Failed to settle the original message."))?;
-    Err(err(detail))
+    Ok(json!({ "status": "rejected", "message": detail }))
 }
 
 fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
