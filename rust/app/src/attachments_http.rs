@@ -30,9 +30,12 @@ pub(crate) const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 pub(crate) const MAX_ATTACHMENT_UPLOAD_BYTES: usize = MAX_FILE_BYTES;
 pub(crate) const ATTACHMENT_THUMBNAIL_MAX_BYTES: usize = 256 * 1024;
 // Upstream DEFAULT_MANAGED_ATTACHMENT_LIMITS: 5 GiB home storage and
-// max(256 MiB, 20 * 25 MiB) principal staging storage.
+// max(256 MiB, 20 * 25 MiB) principal staging storage, with 20k home blobs
+// and 2 * 20 principal staging blobs.
 const HOME_QUOTA_BYTES: i64 = 5 * 1024 * 1024 * 1024;
+const HOME_QUOTA_COUNT: i64 = 20_000;
 const PRINCIPAL_STAGING_QUOTA_BYTES: i64 = 500 * 1024 * 1024;
+const PRINCIPAL_STAGING_QUOTA_COUNT: i64 = 40;
 
 // Exact upstream attachmentStore.ts ATTACHMENT_FILENAME_EXTENSIONS order:
 // SAFE_IMAGE_FILE_EXTENSIONS followed by ".bin".
@@ -1011,6 +1014,106 @@ pub async fn cancel(headers: axum::http::HeaderMap, body: Bytes) -> Response {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReserveOutcome {
+    Reserved,
+    Conflict,
+    QuotaExceeded,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_managed_upload(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    owner_thread_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
+    kind: &str,
+    original_name: &str,
+    mime_type: &str,
+    reserved_bytes: i64,
+    relative_path: &str,
+    now: &str,
+) -> rusqlite::Result<ReserveOutcome> {
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let inserted = tx.execute(
+        r#"INSERT INTO managed_attachment_blobs (
+             attachment_id, owner_thread_id, owner_kind, owner_id,
+             kind, original_name, mime_type, reserved_bytes, relative_path,
+             state, created_at, updated_at
+           )
+           SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,'uploading',?10,?10
+           WHERE ?8 >= 0
+             AND (
+               SELECT COALESCE(SUM(
+                 (CASE WHEN state = 'uploading' THEN reserved_bytes ELSE COALESCE(size_bytes, reserved_bytes) END) + thumbnail_bytes
+               ), 0)
+               FROM managed_attachment_blobs
+               WHERE state <> 'deleted'
+             ) + ?8 <= ?11
+             AND (
+               SELECT COUNT(*)
+               FROM managed_attachment_blobs
+               WHERE state <> 'deleted'
+             ) + 1 <= ?12
+             AND (
+               SELECT COALESCE(SUM(
+                 (CASE WHEN state = 'uploading' THEN reserved_bytes ELSE COALESCE(size_bytes, reserved_bytes) END) + thumbnail_bytes
+               ), 0)
+               FROM managed_attachment_blobs
+               WHERE owner_kind = ?3
+                 AND owner_id = ?4
+                 AND state IN ('uploading', 'staged')
+             ) + ?8 <= ?13
+             AND (
+               SELECT COUNT(*)
+               FROM managed_attachment_blobs
+               WHERE owner_kind = ?3
+                 AND owner_id = ?4
+                 AND state IN ('uploading', 'staged')
+             ) + 1 <= ?14
+           ON CONFLICT DO NOTHING"#,
+        params![
+            attachment_id,
+            owner_thread_id,
+            owner_kind,
+            owner_id,
+            kind,
+            original_name,
+            mime_type,
+            reserved_bytes,
+            relative_path,
+            now,
+            HOME_QUOTA_BYTES,
+            HOME_QUOTA_COUNT,
+            PRINCIPAL_STAGING_QUOTA_BYTES,
+            PRINCIPAL_STAGING_QUOTA_COUNT,
+        ],
+    )?;
+    if inserted == 1 {
+        tx.commit()?;
+        return Ok(ReserveOutcome::Reserved);
+    }
+    let conflict: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM managed_attachment_blobs WHERE attachment_id=?1 OR relative_path=?2 LIMIT 1",
+            params![attachment_id, relative_path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let outcome = if conflict.is_some() {
+        ReserveOutcome::Conflict
+    } else {
+        ReserveOutcome::QuotaExceeded
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
 pub async fn upload(
     headers: axum::http::HeaderMap,
     RawQuery(query): RawQuery,
@@ -1084,28 +1187,38 @@ pub async fn upload(
     };
     ensure_managed_schema(&conn);
     let created_at = now_iso();
-    let reserved = conn
-        .execute(
-            "INSERT OR IGNORE INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'uploading',?10,?10)",
-            params![
-                id,
-                thread_id,
-                owner_kind,
-                owner_id,
-                kind,
-                name,
-                mime,
-                reserved_bytes,
-                relative,
-                created_at,
-            ],
-        )
-        .unwrap_or(0);
-    if reserved != 1 {
-        return json_error(
-            StatusCode::CONFLICT,
-            "Could not reserve attachment storage.",
-        );
+    match reserve_managed_upload(
+        &conn,
+        &id,
+        &thread_id,
+        &owner_kind,
+        &owner_id,
+        &kind,
+        &name,
+        &mime,
+        reserved_bytes,
+        &relative,
+        &created_at,
+    ) {
+        Ok(ReserveOutcome::Reserved) => {}
+        Ok(ReserveOutcome::Conflict) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "Could not reserve attachment storage.",
+            );
+        }
+        Ok(ReserveOutcome::QuotaExceeded) => {
+            return json_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "Managed attachment storage quota exceeded.",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attachment store unavailable",
+            );
+        }
     }
     if body.len() > limit {
         cancel_reserved(&conn, &id, &owner_kind, &owner_id, "upload-body-failed");
@@ -1524,6 +1637,178 @@ mod tests {
         assert!(!valid_attachment_cancel_id("att_v2 abc"));
         assert!(valid_attachment_cancel_id("att_v2_abcd-123"));
         assert!(!valid_attachment_cancel_id("att/../x"));
+    }
+
+    fn reserve_upload(
+        conn: &rusqlite::Connection,
+        id: &str,
+        owner_id: &str,
+        reserved_bytes: i64,
+    ) -> ReserveOutcome {
+        reserve_managed_upload(
+            conn,
+            id,
+            "thread-1",
+            "local-loopback",
+            owner_id,
+            "file",
+            "report.txt",
+            "text/plain",
+            reserved_bytes,
+            &format!("objects/aa/{id}.txt"),
+            "2026-01-01T00:00:00.000Z",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reservation_enforces_home_bytes_including_thumbnail_charge() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, relative_path, state, thumbnail_bytes, created_at, updated_at) VALUES ('existing','thread-0','local-loopback','other','file','a.txt','text/plain',?1,?1,'objects/00/existing.txt','claimed',?2,'now','now')",
+            params![HOME_QUOTA_BYTES - 5, 5],
+        )
+        .unwrap();
+        assert_eq!(
+            reserve_upload(&conn, "att-new", "local-loopback", 1),
+            ReserveOutcome::QuotaExceeded
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM managed_attachment_blobs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn reservation_enforces_home_count() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE rows(n) AS (
+               SELECT 0
+               UNION ALL SELECT n + 1 FROM rows WHERE n + 1 < {HOME_QUOTA_COUNT}
+             )
+             INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at)
+             SELECT 'bulk-' || n, 'thread-0', 'local-loopback', 'other', 'file', 'a.txt', 'text/plain', 0, 'objects/00/bulk-' || n || '.txt', 'claimed', 'now', 'now'
+             FROM rows"
+        ))
+        .unwrap();
+        assert_eq!(
+            reserve_upload(&conn, "att-over-home-count", "local-loopback", 0),
+            ReserveOutcome::QuotaExceeded
+        );
+    }
+
+    #[test]
+    fn reservation_enforces_principal_staging_bytes_and_count() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        for index in 0..PRINCIPAL_STAGING_QUOTA_COUNT {
+            let id = format!("att-{index}");
+            assert_eq!(
+                reserve_upload(&conn, &id, "principal-1", 0),
+                ReserveOutcome::Reserved
+            );
+        }
+        assert_eq!(
+            reserve_upload(&conn, "att-over-count", "principal-1", 0),
+            ReserveOutcome::QuotaExceeded
+        );
+        assert_eq!(
+            reserve_upload(&conn, "att-other-principal", "principal-2", 0),
+            ReserveOutcome::Reserved
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, relative_path, state, staging_expires_at, created_at, updated_at) VALUES ('existing','thread-0','local-loopback','principal-1','file','a.txt','text/plain',?1,?1,'objects/00/existing.txt','staged','2999-01-01T00:00:00.000Z','now','now')",
+            params![PRINCIPAL_STAGING_QUOTA_BYTES],
+        )
+        .unwrap();
+        assert_eq!(
+            reserve_upload(&conn, "att-over-bytes", "principal-1", 1),
+            ReserveOutcome::QuotaExceeded
+        );
+        assert_eq!(
+            reserve_upload(&conn, "att-other-bytes", "principal-2", 1),
+            ReserveOutcome::Reserved
+        );
+    }
+
+    #[test]
+    fn reservation_counts_deleting_in_home_but_releases_deleted() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES ('home','thread-0','local-loopback','principal-1','file','a.txt','text/plain',?1,'objects/00/home.txt','deleting','now','now')",
+            params![HOME_QUOTA_BYTES],
+        )
+        .unwrap();
+        assert_eq!(
+            reserve_upload(&conn, "att-home", "principal-1", 1),
+            ReserveOutcome::QuotaExceeded
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES ('staging','thread-0','local-loopback','principal-1','file','a.txt','text/plain',?1,'objects/00/staging.txt','deleting','now','now')",
+            params![PRINCIPAL_STAGING_QUOTA_BYTES],
+        )
+        .unwrap();
+        assert_eq!(
+            reserve_upload(&conn, "att-staging", "principal-1", 1),
+            ReserveOutcome::Reserved
+        );
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES ('gone','thread-0','local-loopback','principal-1','file','a.txt','text/plain',?1,'objects/00/gone.txt','deleted','now','now')",
+            params![HOME_QUOTA_BYTES],
+        )
+        .unwrap();
+        assert_eq!(
+            reserve_upload(&conn, "att-gone", "principal-1", 1),
+            ReserveOutcome::Reserved
+        );
+    }
+
+    #[test]
+    fn reservation_reports_conflict_separately_from_quota() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES ('taken','thread-0','local-loopback','principal-1','file','a.txt','text/plain',0,'objects/aa/taken.txt','uploading','now','now')",
+            [],
+        )
+        .unwrap();
+        let conflict = |id: &str, relative: &str| {
+            reserve_managed_upload(
+                &conn,
+                id,
+                "thread-1",
+                "local-loopback",
+                "principal-1",
+                "file",
+                "report.txt",
+                "text/plain",
+                0,
+                relative,
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap()
+        };
+        assert_eq!(conflict("taken", "objects/bb/other.txt"), ReserveOutcome::Conflict);
+        assert_eq!(conflict("att-new", "objects/aa/taken.txt"), ReserveOutcome::Conflict);
+        assert_eq!(
+            conflict("att-new", "objects/aa/att-new.txt"),
+            ReserveOutcome::Reserved
+        );
     }
 
     fn sample_png(width: u32, height: u32) -> Vec<u8> {
