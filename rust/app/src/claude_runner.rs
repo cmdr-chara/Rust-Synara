@@ -664,6 +664,22 @@ fn claude_assistant_error_message(error: &str) -> &'static str {
     }
 }
 
+/// Upstream `claudeAssistantErrorRequiresProcessRestart`: Claude Code caches
+/// account credentials in the live SDK process, so these failures cannot
+/// recover by reusing that query after the user logs in or resolves the
+/// account issue. Edge blocks and other non-auth failures keep the session.
+fn claude_assistant_error_requires_process_restart(code: &str) -> bool {
+    matches!(
+        code,
+        "authentication_failed"
+            | "oauth_org_not_allowed"
+            | "account_on_hold"
+            | "verification_required"
+            | "billing_error"
+            | "cloud_credential_error"
+    )
+}
+
 fn claude_edge_blocked_message(retries: usize) -> String {
     let retried = if retries > 0 {
         format!(
@@ -805,6 +821,26 @@ fn claude_turn_completed_payload(
         object.insert("usageLimit".to_string(), json!({ "resetAt": reset_at }));
     }
     payload
+}
+
+/// Whether the live Claude process survives this turn, matching upstream
+/// `handleResultMessage`. Only assistant errors listed by
+/// `claudeAssistantErrorRequiresProcessRestart` retire the query; completed,
+/// interrupted, edge-blocked, and other non-auth failed-result turns leave it
+/// reusable. A runtime failure that ends the stream without a result keeps the
+/// existing retire behavior.
+fn claude_turn_keeps_live_process(
+    clean: bool,
+    cancelled: bool,
+    result_received: bool,
+    assistant_error: Option<&ClaudeAssistantError>,
+) -> bool {
+    if assistant_error.is_some_and(|error| {
+        claude_assistant_error_requires_process_restart(&error.code)
+    }) {
+        return false;
+    }
+    clean || cancelled || result_received
 }
 
 /// A live Claude CLI parked after a clean result. The process owns the SDK
@@ -6233,7 +6269,157 @@ fn run_turn(
             now_ms: completion_now_ms,
         },
     ));
-    if clean {
+    let outcome: Result<(), WsErr> = (|| -> Result<(), WsErr> {
+        let conn = open_state_rw()?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| err(e.to_string()))?;
+        match result {
+            Ok(_) => {
+                let interrupted = cancelled_flag;
+                let state = if interrupted {
+                    "interrupted"
+                } else {
+                    "completed"
+                };
+                let status = if interrupted { "interrupted" } else { "ready" };
+                write_turn_completed_activity(
+                    &conn,
+                    thread_id,
+                    &turn_id,
+                    state,
+                    "claudeAgent",
+                    final_usage.as_ref(),
+                    None,
+                );
+                set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+                if state == "completed" {
+                    crate::checkpointing::capture_turn_checkpoint(
+                        thread_id,
+                        &turn_id,
+                        std::path::PathBuf::from(&cwd),
+                    );
+                }
+                set_session(
+                    &conn,
+                    thread_id,
+                    status,
+                    Some(""),
+                    None,
+                    session_id.as_deref(),
+                )?;
+                session_set_event(
+                    &conn,
+                    thread_id,
+                    &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": null, "updatedAt": iso_now_ms()}),
+                )?;
+                Ok(())
+            }
+            Err(e) => {
+                let (state, status) = if cancelled_flag {
+                    ("interrupted", "interrupted")
+                } else {
+                    ("error", "error")
+                };
+                let reported_error = turn_error_message
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", e));
+                let session_error = turn_error_message.clone().unwrap_or_else(|| e.0.clone());
+                write_turn_completed_activity(
+                    &conn,
+                    thread_id,
+                    &turn_id,
+                    state,
+                    "claudeAgent",
+                    final_usage.as_ref(),
+                    Some(&reported_error),
+                );
+                set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+                // Usage-limit evidence: schedule automatic recovery while the
+                // session still carries the active turn (`source` requires it).
+                if !cancelled_flag {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    if let Some(reset_at) =
+                        crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
+                    {
+                        let epoch = format!("claude-{turn_id}");
+                        let binding = json!({
+                            "turnId": turn_id,
+                            "bindingKey": "detection",
+                            "policyEpoch": epoch,
+                        });
+                        let model_sel: Value = conn
+                            .query_row(
+                                "SELECT model_selection_json FROM projection_threads WHERE thread_id=?1",
+                                rusqlite::params![thread_id],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .ok()
+                            .flatten()
+                            .and_then(|j| serde_json::from_str(&j).ok())
+                            .unwrap_or(Value::Null);
+                        let now = iso_now_ms();
+                        let mut src = serde_json::Map::new();
+                        src.insert("type".into(), json!("thread.usage-limit.source"));
+                        src.insert("commandId".into(), json!(format!("ul-source:{turn_id}")));
+                        src.insert("threadId".into(), json!(thread_id));
+                        src.insert("createdAt".into(), json!(now));
+                        src.insert("source".into(), binding.clone());
+                        let mut sched = serde_json::Map::new();
+                        sched.insert("type".into(), json!("thread.usage-limit.schedule"));
+                        sched.insert("commandId".into(), json!(format!("ul-schedule:{turn_id}")));
+                        sched.insert("threadId".into(), json!(thread_id));
+                        sched.insert("createdAt".into(), json!(now));
+                        sched.insert("recovery".into(), json!({
+                            "id": format!("ul-{turn_id}"),
+                            "turnId": turn_id,
+                            "bindingKey": "detection",
+                            "policyEpoch": epoch,
+                            "resetAt": reset_at,
+                            "provider": model_sel.get("provider").cloned().unwrap_or(json!("claudeAgent")),
+                            "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),
+                            "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
+                        }));
+                        let _ = crate::orchestration_engine::handle(
+                            "orchestration.dispatchCommand",
+                            &Value::Object(src),
+                        );
+                        let _ = crate::orchestration_engine::handle(
+                            "orchestration.dispatchCommand",
+                            &Value::Object(sched),
+                        );
+                    }
+                }
+                set_session(
+                    &conn,
+                    thread_id,
+                    status,
+                    Some(""),
+                    Some(&session_error),
+                    session_id.as_deref(),
+                )?;
+                session_set_event(
+                    &conn,
+                    thread_id,
+                    &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": session_error, "updatedAt": iso_now_ms()}),
+                )?;
+                Err(e)
+            }
+        }
+    })();
+
+    // Upstream retires the live query after publishing a failed turn only for
+    // assistant errors that require a fresh process. Edge blocks and non-auth
+    // failures keep the reusable session parked for the next message.
+    let keep_live_process = claude_turn_keeps_live_process(
+        clean,
+        cancelled_flag,
+        final_result_frame.is_some(),
+        assistant_error.as_ref(),
+    );
+    if keep_live_process {
         if child.try_wait().ok().flatten().is_none() {
             let parked = ParkedClaude {
                 child,
@@ -6273,149 +6459,10 @@ fn run_turn(
         let _ = child.kill();
         let _ = child.wait();
     }
-
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| err(e.to_string()))?;
-    match result {
-        Ok(_) => {
-            let interrupted = cancelled_flag;
-            let state = if interrupted {
-                "interrupted"
-            } else {
-                "completed"
-            };
-            let status = if interrupted { "interrupted" } else { "ready" };
-            write_turn_completed_activity(
-                &conn,
-                thread_id,
-                &turn_id,
-                state,
-                "claudeAgent",
-                final_usage.as_ref(),
-                None,
-            );
-            set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            if state == "completed" {
-                crate::checkpointing::capture_turn_checkpoint(
-                    thread_id,
-                    &turn_id,
-                    std::path::PathBuf::from(&cwd),
-                );
-            }
-            set_session(
-                &conn,
-                thread_id,
-                status,
-                Some(""),
-                None,
-                session_id.as_deref(),
-            )?;
-            session_set_event(
-                &conn,
-                thread_id,
-                &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": null, "updatedAt": iso_now_ms()}),
-            )?;
-            crate::orchestration_engine::continue_queued_turn(thread_id);
-            Ok(())
-        }
-        Err(e) => {
-            let (state, status) = if cancelled_flag {
-                ("interrupted", "interrupted")
-            } else {
-                ("error", "error")
-            };
-            let reported_error = turn_error_message
-                .clone()
-                .unwrap_or_else(|| format!("{:?}", e));
-            let session_error = turn_error_message.clone().unwrap_or_else(|| e.0.clone());
-            write_turn_completed_activity(
-                &conn,
-                thread_id,
-                &turn_id,
-                state,
-                "claudeAgent",
-                final_usage.as_ref(),
-                Some(&reported_error),
-            );
-            set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            // Usage-limit evidence: schedule automatic recovery while the
-            // session still carries the active turn (`source` requires it).
-            if !cancelled_flag {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                if let Some(reset_at) =
-                    crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
-                {
-                    let epoch = format!("claude-{turn_id}");
-                    let binding = json!({
-                        "turnId": turn_id,
-                        "bindingKey": "detection",
-                        "policyEpoch": epoch,
-                    });
-                    let model_sel: Value = conn
-                        .query_row(
-                            "SELECT model_selection_json FROM projection_threads WHERE thread_id=?1",
-                            rusqlite::params![thread_id],
-                            |r| r.get::<_, Option<String>>(0),
-                        )
-                        .ok()
-                        .flatten()
-                        .and_then(|j| serde_json::from_str(&j).ok())
-                        .unwrap_or(Value::Null);
-                    let now = iso_now_ms();
-                    let mut src = serde_json::Map::new();
-                    src.insert("type".into(), json!("thread.usage-limit.source"));
-                    src.insert("commandId".into(), json!(format!("ul-source:{turn_id}")));
-                    src.insert("threadId".into(), json!(thread_id));
-                    src.insert("createdAt".into(), json!(now));
-                    src.insert("source".into(), binding.clone());
-                    let mut sched = serde_json::Map::new();
-                    sched.insert("type".into(), json!("thread.usage-limit.schedule"));
-                    sched.insert("commandId".into(), json!(format!("ul-schedule:{turn_id}")));
-                    sched.insert("threadId".into(), json!(thread_id));
-                    sched.insert("createdAt".into(), json!(now));
-                    sched.insert("recovery".into(), json!({
-                        "id": format!("ul-{turn_id}"),
-                        "turnId": turn_id,
-                        "bindingKey": "detection",
-                        "policyEpoch": epoch,
-                        "resetAt": reset_at,
-                        "provider": model_sel.get("provider").cloned().unwrap_or(json!("claudeAgent")),
-                        "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),
-                        "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
-                    }));
-                    let _ = crate::orchestration_engine::handle(
-                        "orchestration.dispatchCommand",
-                        &Value::Object(src),
-                    );
-                    let _ = crate::orchestration_engine::handle(
-                        "orchestration.dispatchCommand",
-                        &Value::Object(sched),
-                    );
-                }
-            }
-            set_session(
-                &conn,
-                thread_id,
-                status,
-                Some(""),
-                Some(&session_error),
-                session_id.as_deref(),
-            )?;
-            session_set_event(
-                &conn,
-                thread_id,
-                &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": session_error, "updatedAt": iso_now_ms()}),
-            )?;
-            if cancelled_flag {
-                crate::orchestration_engine::continue_queued_turn(thread_id);
-            }
-            Err(e)
-        }
+    if outcome.is_ok() || cancelled_flag {
+        crate::orchestration_engine::continue_queued_turn(thread_id);
     }
+    outcome
 }
 
 #[cfg(test)]
@@ -8942,5 +8989,537 @@ for line in sys.stdin:
         );
         assert_eq!(auth_payload["httpStatus"], serde_json::json!(401));
         assert!(auth_payload.get("usageLimit").is_none());
+    }
+
+    #[test]
+    fn claude_assistant_error_restart_codes_match_upstream() {
+        for code in [
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "verification_required",
+            "billing_error",
+            "cloud_credential_error",
+        ] {
+            assert!(
+                super::claude_assistant_error_requires_process_restart(code),
+                "{code} must retire the live Claude process"
+            );
+        }
+        for code in [
+            "edge_blocked",
+            "rate_limit",
+            "overloaded",
+            "invalid_request",
+            "model_not_found",
+            "server_error",
+            "max_output_tokens",
+            "unknown",
+            "",
+        ] {
+            assert!(
+                !super::claude_assistant_error_requires_process_restart(code),
+                "{code} must keep the reusable Claude session"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_turn_process_disposition_keeps_non_auth_sessions() {
+        for code in [
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "verification_required",
+            "billing_error",
+            "cloud_credential_error",
+        ] {
+            let error = super::ClaudeAssistantError {
+                code: code.to_string(),
+                message: "account error".to_string(),
+                http_status: Some(401),
+            };
+            assert!(
+                !super::claude_turn_keeps_live_process(false, false, true, Some(&error)),
+                "{code} must retire after a failed result"
+            );
+            assert!(
+                !super::claude_turn_keeps_live_process(false, true, false, Some(&error)),
+                "{code} must retire after an interrupted leg"
+            );
+        }
+
+        let edge_blocked = super::ClaudeAssistantError {
+            code: "edge_blocked".to_string(),
+            message: "edge".to_string(),
+            http_status: Some(403),
+        };
+        let rate_limit = super::ClaudeAssistantError {
+            code: "rate_limit".to_string(),
+            message: "rate limit".to_string(),
+            http_status: Some(429),
+        };
+        assert!(super::claude_turn_keeps_live_process(
+            false,
+            false,
+            true,
+            Some(&edge_blocked)
+        ));
+        assert!(super::claude_turn_keeps_live_process(
+            false,
+            false,
+            true,
+            Some(&rate_limit)
+        ));
+        assert!(super::claude_turn_keeps_live_process(
+            false,
+            true,
+            true,
+            Some(&rate_limit)
+        ));
+        assert!(super::claude_turn_keeps_live_process(true, false, true, None));
+        assert!(super::claude_turn_keeps_live_process(false, true, false, None));
+        assert!(super::claude_turn_keeps_live_process(false, false, true, None));
+        assert!(!super::claude_turn_keeps_live_process(false, false, false, None));
+    }
+
+    fn claude_test_python() -> Option<String> {
+        for name in ["python3", "python"] {
+            let Ok(output) = std::process::Command::new(name)
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()
+            else {
+                continue;
+            };
+            if output.status.success() {
+                let executable = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !executable.is_empty() {
+                    return Some(executable);
+                }
+            }
+        }
+        None
+    }
+
+    fn claude_test_log_lines(path: &std::path::Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    struct FakeClaudeHarness {
+        home: std::path::PathBuf,
+        start_log: std::path::PathBuf,
+        exit_log: std::path::PathBuf,
+        threads: Vec<String>,
+        saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl FakeClaudeHarness {
+        fn new(label: &str) -> Option<Self> {
+            let python = claude_test_python()?;
+            let unique = format!(
+                "synara-claude-process-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+            );
+            let home = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(home.join("userdata")).ok()?;
+            let start_log = home.join("starts.log");
+            let exit_log = home.join("exits.log");
+            let script_path = home.join("fake_claude.py");
+            let start_lit = format!("{:?}", start_log.to_string_lossy().as_ref());
+            let exit_lit = format!("{:?}", exit_log.to_string_lossy().as_ref());
+            let script = r#"import json, os, sys
+START_LOG = __START_LOG__
+EXIT_LOG = __EXIT_LOG__
+with open(START_LOG, "a", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()) + "\n")
+out = sys.stdout
+
+def emit(value):
+    out.write(json.dumps(value) + "\n")
+    out.flush()
+
+def user_text(message):
+    for block in message.get("message", {}).get("content", []):
+        if isinstance(block, dict) and block.get("type") == "text":
+            return block.get("text", "")
+    return ""
+
+try:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except Exception:
+            continue
+        kind = message.get("type")
+        if kind == "control_request":
+            request = message.get("request", {})
+            if request.get("subtype") == "get_context_usage":
+                response = {}
+            else:
+                response = {"commands": [], "models": [], "agents": []}
+            emit({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": message.get("request_id"),
+                    "response": response,
+                },
+            })
+            continue
+        if kind != "user":
+            continue
+        text = user_text(message)
+        emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session", "tools": []})
+        if "authfail" in text:
+            emit({
+                "type": "assistant",
+                "error": "authentication_failed",
+                "message": {"id": "msg-err", "content": [
+                    {"type": "text", "text": "API Error: 401 Unauthorized"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "result": "authentication failed",
+                "session_id": "fake-claude-session",
+            })
+        elif "ratefail" in text:
+            emit({
+                "type": "assistant",
+                "error": "rate_limit",
+                "message": {"id": "msg-err", "content": [
+                    {"type": "text", "text": "API Error: 429 rate limited"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "result": "rate limited",
+                "session_id": "fake-claude-session",
+            })
+        elif "edgeblock" in text:
+            emit({
+                "type": "assistant",
+                "error": "authentication_failed",
+                "message": {"id": "msg-err", "content": [
+                    {"type": "text", "text": "Attention Required! | Cloudflare (HTTP 403)"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "result": "edge blocked",
+                "session_id": "fake-claude-session",
+            })
+        else:
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-ok", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "result": "done",
+                "session_id": "fake-claude-session",
+            })
+finally:
+    with open(EXIT_LOG, "a", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()) + "\n")
+"#
+            .replace("__START_LOG__", &start_lit)
+            .replace("__EXIT_LOG__", &exit_lit);
+            std::fs::write(&script_path, script).ok()?;
+            let (wrapper_path, wrapper) = if cfg!(windows) {
+                (
+                    home.join("claude.cmd"),
+                    format!(
+                        "@echo off\r\n\"{python}\" \"{}\" %*\r\n",
+                        script_path.display()
+                    ),
+                )
+            } else {
+                (
+                    home.join("claude"),
+                    format!(
+                        "#!/bin/sh\n\"{python}\" \"{}\" \"$@\"\n",
+                        script_path.display()
+                    ),
+                )
+            };
+            std::fs::write(&wrapper_path, wrapper).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    &wrapper_path,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .ok()?;
+            }
+            let saved_env = ["SYNARA_HOME", "SYNARA_CLAUDE_CLI", "SYNARA_CLAUDE_EDGE_RETRY_DELAYS_MS"]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect::<Vec<_>>();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &home);
+                std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper_path);
+                std::env::set_var("SYNARA_CLAUDE_EDGE_RETRY_DELAYS_MS", "0");
+            }
+            Some(Self {
+                home,
+                start_log,
+                exit_log,
+                threads: Vec::new(),
+                saved_env,
+            })
+        }
+
+        fn create_thread(&mut self, thread_id: &str) {
+            let conn = crate::orchestration_engine::open_state_rw().expect("open state");
+            crate::migrations::run_pending(&conn).expect("migrations");
+            let project_id = format!("project-{thread_id}");
+            conn.execute(
+                "INSERT OR REPLACE INTO projection_projects \
+                 (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+                 VALUES (?1, 'project', 'Claude process test', ?2, '[]', \
+                         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                rusqlite::params![project_id, self.home.to_string_lossy().to_string()],
+            )
+            .expect("insert project");
+            drop(conn);
+            let mut command = serde_json::Map::new();
+            command.insert("type".into(), serde_json::json!("thread.create"));
+            command.insert(
+                "commandId".into(),
+                serde_json::json!(crate::orchestration_engine::uuid_v4()),
+            );
+            command.insert("threadId".into(), serde_json::json!(thread_id));
+            command.insert("projectId".into(), serde_json::json!(project_id));
+            command.insert("title".into(), serde_json::json!("Claude process test"));
+            command.insert(
+                "createdAt".into(),
+                serde_json::json!("2026-01-01T00:00:01.000Z"),
+            );
+            crate::orchestration_engine::thread_create(&command).expect("thread.create");
+            self.threads.push(thread_id.to_string());
+        }
+
+        fn start_turn(&self, thread_id: &str, turn_id: &str, text: &str) {
+            super::start_turn_with_id(
+                thread_id.to_string(),
+                crate::orchestration_engine::uuid_v4(),
+                text.to_string(),
+                self.home.to_string_lossy().to_string(),
+                Some(turn_id.to_string()),
+            );
+        }
+
+        fn wait_turn_state(&self, thread_id: &str, turn_id: &str) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
+                    let state: Option<String> = conn
+                        .query_row(
+                            "SELECT state FROM projection_turns WHERE thread_id=?1 AND turn_id=?2",
+                            rusqlite::params![thread_id, turn_id],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    if let Some(state) = state {
+                        if state != "running" {
+                            return state;
+                        }
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "turn {turn_id} did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+
+        fn wait_parked(&self, thread_id: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let parked = super::PARKED
+                    .lock()
+                    .map(|map| map.contains_key(thread_id))
+                    .unwrap_or(false);
+                if parked {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "thread {thread_id} was not parked"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+
+        fn wait_exit_log_lines(&self, expected: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if claude_test_log_lines(&self.exit_log) >= expected {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected {expected} exited fake Claude processes"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+
+    impl Drop for FakeClaudeHarness {
+        fn drop(&mut self) {
+            for thread_id in &self.threads {
+                super::drop_thread_resources(thread_id);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if claude_test_log_lines(&self.exit_log) >= claude_test_log_lines(&self.start_log) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            for (key, value) in self.saved_env.drain(..) {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn claude_turn_completed_activity(thread_id: &str, turn_id: &str) -> Option<serde_json::Value> {
+        let conn = crate::orchestration_engine::open_state_rw().ok()?;
+        let raw: String = conn
+            .query_row(
+                "SELECT payload_json FROM projection_thread_activities \
+                 WHERE thread_id=?1 AND turn_id=?2 AND kind='turn.completed' \
+                 ORDER BY sequence DESC LIMIT 1",
+                rusqlite::params![thread_id, turn_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    #[test]
+    fn claude_restart_errors_retire_process_while_edge_and_non_auth_failures_keep_session() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-process") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+
+        // Auth/account failures publish the failed turn, retire the process,
+        // and the next message starts a fresh CLI process.
+        harness.create_thread("thread-auth");
+        let auth_start = claude_test_log_lines(&harness.start_log);
+        harness.start_turn("thread-auth", "turn-auth-fail", "authfail");
+        assert_eq!(
+            harness.wait_turn_state("thread-auth", "turn-auth-fail"),
+            "error"
+        );
+        let auth_payload = claude_turn_completed_activity("thread-auth", "turn-auth-fail")
+            .expect("auth turn.completed");
+        assert_eq!(
+            auth_payload["errorCode"],
+            serde_json::json!("authentication_failed")
+        );
+        assert_eq!(auth_payload["httpStatus"], serde_json::json!(401));
+        assert_eq!(claude_test_log_lines(&harness.start_log), auth_start + 1);
+        harness.wait_exit_log_lines(1);
+        assert!(
+            !super::PARKED
+                .lock()
+                .unwrap()
+                .contains_key("thread-auth"),
+            "auth failure must not park the retired process"
+        );
+        harness.start_turn("thread-auth", "turn-auth-ok", "ok");
+        assert_eq!(
+            harness.wait_turn_state("thread-auth", "turn-auth-ok"),
+            "completed"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.start_log),
+            auth_start + 2,
+            "next message after auth failure must spawn a fresh Claude process"
+        );
+        harness.wait_parked("thread-auth");
+
+        // Non-auth failures keep the reusable live process parked and the next
+        // message reuses it without spawning another process.
+        harness.create_thread("thread-rate");
+        let rate_start = claude_test_log_lines(&harness.start_log);
+        harness.start_turn("thread-rate", "turn-rate-fail", "ratefail");
+        assert_eq!(
+            harness.wait_turn_state("thread-rate", "turn-rate-fail"),
+            "error"
+        );
+        let rate_payload = claude_turn_completed_activity("thread-rate", "turn-rate-fail")
+            .expect("rate turn.completed");
+        assert_eq!(rate_payload["errorCode"], serde_json::json!("rate_limit"));
+        harness.wait_parked("thread-rate");
+        assert_eq!(claude_test_log_lines(&harness.start_log), rate_start + 1);
+        harness.start_turn("thread-rate", "turn-rate-ok", "ok");
+        assert_eq!(
+            harness.wait_turn_state("thread-rate", "turn-rate-ok"),
+            "completed"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.start_log),
+            rate_start + 1,
+            "non-auth failure must reuse the parked Claude process"
+        );
+        harness.wait_parked("thread-rate");
+
+        // An exhausted edge block also keeps the reusable live session.
+        harness.create_thread("thread-edge");
+        let edge_start = claude_test_log_lines(&harness.start_log);
+        harness.start_turn("thread-edge", "turn-edge-fail", "edgeblock");
+        assert_eq!(
+            harness.wait_turn_state("thread-edge", "turn-edge-fail"),
+            "error"
+        );
+        let edge_payload = claude_turn_completed_activity("thread-edge", "turn-edge-fail")
+            .expect("edge turn.completed");
+        assert_eq!(
+            edge_payload["errorCode"],
+            serde_json::json!("edge_blocked")
+        );
+        harness.wait_parked("thread-edge");
+        assert_eq!(claude_test_log_lines(&harness.start_log), edge_start + 1);
+        harness.start_turn("thread-edge", "turn-edge-ok", "ok");
+        assert_eq!(
+            harness.wait_turn_state("thread-edge", "turn-edge-ok"),
+            "completed"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.start_log),
+            edge_start + 1,
+            "edge block must reuse the parked Claude process"
+        );
+        harness.wait_parked("thread-edge");
     }
 }
