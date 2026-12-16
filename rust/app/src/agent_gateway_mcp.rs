@@ -160,15 +160,19 @@ async fn handle_mcp(
                     let target_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
                     match call_tool(target, &target_args, caller_thread.as_deref()).await {
                         Ok(value) => Ok(tool_json(value)),
-                        Err(message) => Ok(tool_error_result(&format!(
-                            "{message} Call {FIND_TOOLS_TOOL_NAME} to list tool names."
-                        ))),
+                        Err(error) => match error.gateway() {
+                            Some(gateway) => Ok(gateway_tool_error_result(gateway)),
+                            None => Ok(tool_error_result(&format!(
+                                "{} Call {FIND_TOOLS_TOOL_NAME} to list tool names.",
+                                error.message()
+                            ))),
+                        },
                     }
                 }
             } else {
                 match call_tool(name, &args, caller_thread.as_deref()).await {
                     Ok(value) => Ok(tool_json(value)),
-                    Err(message) => Ok(tool_error_result(&message)),
+                    Err(error) => Ok(tool_call_error_result(&error)),
                 }
             }
         }
@@ -307,6 +311,19 @@ fn tool_error_result(message: &str) -> Value {
         "content": [{"type": "text", "text": message}],
         "isError": true,
     })
+}
+
+fn gateway_tool_error_result(error: &crate::automation_target::GatewayTargetError) -> Value {
+    let mut result = tool_json(error.envelope());
+    result["isError"] = json!(true);
+    result
+}
+
+fn tool_call_error_result(error: &crate::agent_gateway_synara::SynaraToolError) -> Value {
+    match error.gateway() {
+        Some(gateway) => gateway_tool_error_result(gateway),
+        None => tool_error_result(&error.message()),
+    }
 }
 
 fn caller_provider(thread: Option<&str>) -> String {
@@ -836,14 +853,15 @@ pub async fn handle_ws_call(payload: &Value) -> Result<Value, crate::todo::WsErr
         .map(str::to_string);
     match call_tool(tool, &args, thread.as_deref()).await {
         Ok(value) => Ok(tool_json(value)),
-        Err(message) => Ok(json!({
-            "content": [{"type": "text", "text": message}],
-            "isError": true,
-        })),
+        Err(error) => Ok(tool_call_error_result(&error)),
     }
 }
 
-async fn call_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Value, String> {
+async fn call_tool(
+    name: &str,
+    args: &Value,
+    thread: Option<&str>,
+) -> Result<Value, crate::agent_gateway_synara::SynaraToolError> {
     let rewritten_args;
     let args = match crate::mods::evaluate_tool_call(name, args) {
         crate::mods::ToolDecision::Allow => args,
@@ -854,7 +872,8 @@ async fn call_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Val
         } => {
             return Err(format!(
                 "Blocked by mod `{mod_id}` ({rule_id}): {reason}"
-            ));
+            )
+            .into());
         }
         crate::mods::ToolDecision::AskUser {
             mod_id,
@@ -865,7 +884,8 @@ async fn call_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Val
         } => {
             return Err(format!(
                 "Held by mod `{mod_id}` [{risk}] ({title}): {reason} — explicit user confirmation required."
-            ));
+            )
+            .into());
         }
         crate::mods::ToolDecision::Rewrite { args: next, .. } => {
             rewritten_args = next;
@@ -879,13 +899,17 @@ async fn call_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Val
         let Some(turn_id) = active_turn_id(thread_id) else {
             return Err("Secrets can only be requested during an active turn.".into());
         };
-        return crate::secret_requests::request_secret_tool(args, thread_id, &turn_id).await;
+        return crate::secret_requests::request_secret_tool(args, thread_id, &turn_id)
+            .await
+            .map_err(crate::agent_gateway_synara::SynaraToolError::from);
     }
     if name.starts_with("synara_") {
-        return crate::agent_gateway_synara::call_synara_tool(name, args, thread);
+        return crate::agent_gateway_synara::call_synara_tool_structured(name, args, thread);
     }
     if name.starts_with("browser_") {
-        return crate::browser_automation::call_browser_tool(name, args, thread).await;
+        return crate::browser_automation::call_browser_tool(name, args, thread)
+            .await
+            .map_err(crate::agent_gateway_synara::SynaraToolError::from);
     }
     let approval_name = if name == "computer_batch" {
         "computer_run"
@@ -913,9 +937,13 @@ async fn call_tool(name: &str, args: &Value, thread: Option<&str>) -> Result<Val
         }
     }
     if name == "computer_run" || name == "computer_batch" {
-        return computer_batch(args, thread).await;
+        return computer_batch(args, thread)
+            .await
+            .map_err(crate::agent_gateway_synara::SynaraToolError::from);
     }
-    call_simple_tool(name, args, thread).await
+    call_simple_tool(name, args, thread)
+        .await
+        .map_err(crate::agent_gateway_synara::SynaraToolError::from)
 }
 
 fn active_turn_id(thread_id: &str) -> Option<String> {
@@ -2419,6 +2447,40 @@ mod tests {
             .get("structuredContent")
             .and_then(|v| v.get("truncated"))
             .is_none());
+    }
+
+    #[test]
+    fn gateway_target_errors_render_structured_mcp_results() {
+        let error = crate::agent_gateway_synara::SynaraToolError::Gateway(
+            crate::automation_target::GatewayTargetError {
+                code: "provider_unavailable",
+                message: "Provider \"codex\" is disabled in Synara settings.".into(),
+                details: json!({
+                    "provider": "codex",
+                    "enabled": false
+                }),
+            },
+        );
+        let result = tool_call_error_result(&error);
+        assert_eq!(result["isError"], json!(true));
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            json!("provider_unavailable")
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["error"]["code"], json!("provider_unavailable"));
+        assert_eq!(
+            parsed["error"]["details"],
+            json!({ "provider": "codex", "enabled": false })
+        );
+
+        let plain =
+            crate::agent_gateway_synara::SynaraToolError::Message("plain failure".into());
+        let plain_result = tool_call_error_result(&plain);
+        assert_eq!(plain_result["isError"], json!(true));
+        assert_eq!(plain_result["content"][0]["text"], json!("plain failure"));
+        assert!(plain_result.get("structuredContent").is_none());
     }
 
     #[test]

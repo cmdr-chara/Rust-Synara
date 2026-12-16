@@ -14,6 +14,7 @@ mod auto_gate;
 mod automation;
 mod automation_executor;
 mod automation_schedule;
+mod automation_target;
 mod beta_import;
 mod beta_operational_issue;
 mod bots;

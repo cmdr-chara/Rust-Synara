@@ -1650,6 +1650,70 @@ const AUTOMATION_PROVIDER_KINDS: &[&str] = &[
     "omp",
 ];
 
+#[derive(Clone, Debug)]
+pub(crate) enum SynaraToolError {
+    Message(String),
+    Gateway(crate::automation_target::GatewayTargetError),
+}
+
+impl SynaraToolError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Message(message) => message.clone(),
+            Self::Gateway(error) => error.message.clone(),
+        }
+    }
+
+    pub(crate) fn gateway(&self) -> Option<&crate::automation_target::GatewayTargetError> {
+        match self {
+            Self::Message(_) => None,
+            Self::Gateway(error) => Some(error),
+        }
+    }
+}
+
+impl From<String> for SynaraToolError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for SynaraToolError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_string())
+    }
+}
+
+impl From<crate::automation_target::GatewayTargetError> for SynaraToolError {
+    fn from(error: crate::automation_target::GatewayTargetError) -> Self {
+        Self::Gateway(error)
+    }
+}
+
+impl PartialEq<str> for SynaraToolError {
+    fn eq(&self, other: &str) -> bool {
+        self.message() == other
+    }
+}
+
+impl PartialEq<&str> for SynaraToolError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message() == *other
+    }
+}
+
+impl PartialEq<String> for SynaraToolError {
+    fn eq(&self, other: &String) -> bool {
+        &self.message() == other
+    }
+}
+
+impl PartialEq<&String> for SynaraToolError {
+    fn eq(&self, other: &&String) -> bool {
+        &self.message() == *other
+    }
+}
+
 fn missing_arg(name: &str) -> String {
     format!("Missing required argument \"{name}\".")
 }
@@ -1818,6 +1882,21 @@ fn load_automation_thread_shell(
         },
     )
     .map_err(|_| format!("Thread \"{thread_id}\" was not found."))
+}
+
+fn automation_project_workspace_root(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<String, String> {
+    conn.query_row(
+        "SELECT workspace_root FROM projection_projects \
+         WHERE project_id = ?1 AND deleted_at IS NULL",
+        [project_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| format!("Project \"{project_id}\" was not found."))
 }
 
 fn read_notification_policy(args: &Value, required: bool) -> Result<Option<String>, String> {
@@ -2090,7 +2169,7 @@ fn caller_project_id(conn: &rusqlite::Connection, thread_id: &str) -> Option<Str
     .ok()
 }
 
-fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
@@ -2200,7 +2279,8 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
             if requested != caller.project_id {
                 return Err(format!(
                     "Automations with mode \"{mode}\" must belong to the caller's project."
-                ));
+                )
+                .into());
             }
         }
         project_id = match requested_project_id {
@@ -2245,8 +2325,13 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         env_mode: None,
         model_selection: Value::Null,
     });
-    let model_selection =
-        explicit_target.unwrap_or_else(|| execution_shell.model_selection.clone());
+    let model_selection = match explicit_target {
+        None => execution_shell.model_selection.clone(),
+        Some(target) => {
+            let workspace_root = automation_project_workspace_root(&conn, &project_id)?;
+            crate::automation_target::resolve_automation_target(&target, &workspace_root)?
+        }
+    };
     let runtime_mode = execution_shell.runtime_mode.clone();
     let interaction_mode = if execution_shell.interaction_mode == "plan" {
         "plan"
@@ -2302,10 +2387,11 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         payload.insert("sourceThreadId".into(), json!(t));
     }
     drop(conn);
-    crate::automation::handle("automation.create", &Value::Object(payload)).map_err(|e| e.0)
+    crate::automation::handle("automation.create", &Value::Object(payload))
+        .map_err(|error| SynaraToolError::Message(error.0))
 }
 
-fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
     let automation_id = read_string_arg(args, "automationId", true)?.unwrap_or_default();
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -2366,8 +2452,20 @@ fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     if explicit_target.is_some() && definition.mode == "heartbeat" {
         return Err(format!(
             "Automation \"{automation_id}\" is a heartbeat that continues its target thread and cannot switch providers or models."
-        ));
+        )
+        .into());
     }
+    let resolved_target = match explicit_target {
+        None => None,
+        Some(target) => {
+            let workspace_root =
+                automation_project_workspace_root(&conn, &definition.project_id)?;
+            Some(crate::automation_target::resolve_automation_target(
+                &target,
+                &workspace_root,
+            )?)
+        }
+    };
     let name = read_string_arg(args, "name", true)?.unwrap_or_default();
     let prompt = read_string_arg(args, "prompt", true)?.unwrap_or_default();
     let mut payload = serde_json::Map::new();
@@ -2387,12 +2485,12 @@ fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     payload.insert("notificationPolicy".into(), json!(notification_policy));
     payload.insert("completionPolicy".into(), completion_policy);
     payload.insert("acknowledgedRisks".into(), json!(acknowledged_risks));
-    if let Some(target) = explicit_target {
+    if let Some(target) = resolved_target {
         payload.insert("modelSelection".into(), target);
     }
     drop(conn);
     let updated = crate::automation::handle("automation.update", &Value::Object(payload))
-        .map_err(|e| e.0)?;
+        .map_err(|error| SynaraToolError::Message(error.0))?;
     Ok(json!({ "definition": updated }))
 }
 
@@ -5673,11 +5771,11 @@ fn checkpoint_verify_tool(args: &Value, caller_thread: Option<&str>) -> Result<V
     }))
 }
 
-pub(crate) fn call_synara_tool(
+fn enforce_synara_tool_scope(
     name: &str,
     args: &Value,
     caller_thread: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<(), String> {
     if matches!(
         name,
         "synara_project_library_add"
@@ -5698,6 +5796,35 @@ pub(crate) fn call_synara_tool(
     } else {
         enforce_thread_scope(args, caller_thread, name)?;
     }
+    Ok(())
+}
+
+pub(crate) fn call_synara_tool_structured(
+    name: &str,
+    args: &Value,
+    caller_thread: Option<&str>,
+) -> Result<Value, SynaraToolError> {
+    enforce_synara_tool_scope(name, args, caller_thread)?;
+    match name {
+        "synara_create_automation" => create_automation(args, caller_thread),
+        "synara_update_automation" => update_automation(args, caller_thread),
+        _ => dispatch_synara_tool(name, args, caller_thread).map_err(SynaraToolError::Message),
+    }
+}
+
+pub(crate) fn call_synara_tool(
+    name: &str,
+    args: &Value,
+    caller_thread: Option<&str>,
+) -> Result<Value, String> {
+    call_synara_tool_structured(name, args, caller_thread).map_err(|error| error.message())
+}
+
+fn dispatch_synara_tool(
+    name: &str,
+    args: &Value,
+    caller_thread: Option<&str>,
+) -> Result<Value, String> {
     match name {
         name if name.starts_with("synara_canvas_") => {
             crate::agent_canvas_tools::call_canvas_tool(name, args, caller_thread)
@@ -5759,8 +5886,12 @@ pub(crate) fn call_synara_tool(
         "synara_context" => synara_context_tool(caller_thread),
         "synara_e2e_review" => Ok(json!({"guidance": E2E_REVIEW_GUIDANCE})),
         "synara_view_automation" => view_automation(args, caller_thread),
-        "synara_create_automation" => create_automation(args, caller_thread),
-        "synara_update_automation" => update_automation(args, caller_thread),
+        "synara_create_automation" => {
+            create_automation(args, caller_thread).map_err(|error| error.message())
+        }
+        "synara_update_automation" => {
+            update_automation(args, caller_thread).map_err(|error| error.message())
+        }
         "synara_cancel_automation" => cancel_automation(args, caller_thread),
         "synara_create_kanban_task" => create_kanban_card(args, true, caller_thread),
         "synara_create_kanban_draft" => create_kanban_card(args, false, caller_thread),
@@ -5898,6 +6029,106 @@ mod gateway_command_parity_tests {
     use std::path::PathBuf;
     use std::sync::MutexGuard;
 
+    fn default_test_target_harness() -> crate::automation_target::TestTargetHarness {
+        let mut models = std::collections::HashMap::new();
+        models.insert(
+            "codex".to_string(),
+            Ok(json!({
+                "source": "test",
+                "models": [
+                    { "slug": "gpt-6-astra", "name": "GPT-6 Astra" },
+                    { "slug": "gpt-5-codex", "name": "GPT-5 Codex" },
+                    { "slug": "gpt-5.5", "name": "GPT-5.5" },
+                    {
+                        "slug": "gpt-5.6-terra",
+                        "name": "GPT-5.6 Terra",
+                        "supportedReasoningEfforts": [
+                            { "value": "low", "label": "Low" },
+                            { "value": "high", "label": "High" }
+                        ]
+                    },
+                    {
+                        "slug": "gpt-5.6-sol",
+                        "name": "GPT-5.6 Sol",
+                        "supportedReasoningEfforts": [
+                            { "value": "low", "label": "Low" },
+                            { "value": "medium", "label": "Medium" },
+                            { "value": "high", "label": "High" }
+                        ]
+                    }
+                ]
+            })),
+        );
+        models.insert(
+            "claudeAgent".to_string(),
+            Ok(json!({
+                "source": "test",
+                "models": [
+                    { "slug": "claude-sonnet-5", "name": "Claude Sonnet 5" },
+                    {
+                        "slug": "sonnet",
+                        "name": "Claude Sonnet alias",
+                        "resolvedModel": "claude-sonnet-5",
+                        "optionDescriptors": [{
+                            "id": "autoCompactWindow",
+                            "label": "Context window",
+                            "type": "select",
+                            "options": [
+                                { "id": "auto", "label": "Auto" },
+                                { "id": "200k", "label": "200k" }
+                            ]
+                        }]
+                    }
+                ]
+            })),
+        );
+        for (provider, model) in [
+            ("cursor", "auto"),
+            ("grok", "grok-4.6"),
+            ("droid", "claude-opus-4-8"),
+            ("opencode", "openai/gpt-5"),
+            ("pi", "test-pi"),
+            ("devin", "swe-2-1"),
+        ] {
+            models.insert(
+                provider.to_string(),
+                Ok(json!({
+                    "source": "test",
+                    "models": [{ "slug": model, "name": model }]
+                })),
+            );
+        }
+        models.insert(
+            "antigravity".to_string(),
+            Ok(json!({
+                "source": "test",
+                "models": [
+                    {
+                        "slug": "Gemini 3.5 Flash",
+                        "name": "Gemini 3.5 Flash",
+                        "supportedReasoningEfforts": [
+                            { "value": "low", "label": "Low" },
+                            { "value": "high", "label": "High" }
+                        ]
+                    },
+                    {
+                        "slug": "Gemini 3.8 Flash",
+                        "name": "Gemini 3.8 Flash",
+                        "supportedReasoningEfforts": [
+                            { "value": "low", "label": "Low" },
+                            { "value": "high", "label": "High" }
+                        ]
+                    }
+                ]
+            })),
+        );
+        crate::automation_target::TestTargetHarness {
+            settings: json!({ "providers": {}, "providerInstances": {} }),
+            statuses: Vec::new(),
+            models,
+        }
+    }
+
     struct TestState {
         _guard: MutexGuard<'static, ()>,
         home: PathBuf,
@@ -5920,6 +6151,7 @@ mod gateway_command_parity_tests {
                 std::env::set_var("SYNARA_HOME", &home);
             }
             crate::migrations::run_state_migrations().map_err(|e| e.0).unwrap();
+            crate::automation_target::set_test_target_harness(default_test_target_harness());
             Self {
                 _guard: guard,
                 home,
@@ -5936,6 +6168,7 @@ mod gateway_command_parity_tests {
 
     impl Drop for TestState {
         fn drop(&mut self) {
+            crate::automation_target::clear_test_target_harness();
             match &self.previous_home {
                 Some(value) => unsafe {
                     std::env::set_var("SYNARA_HOME", value);
@@ -8896,6 +9129,261 @@ mod gateway_command_parity_tests {
             json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})
         );
         assert_eq!(fresh_dedicated["definition"]["targetThreadId"], Value::Null);
+    }
+
+    #[test]
+    fn automation_target_resolution_returns_structured_errors_before_mutation() {
+        let state = TestState::new("automation-target-structured-errors");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "auto-target",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        drop(conn);
+
+        let mut harness = default_test_target_harness();
+        harness.statuses = vec![json!({
+            "provider": "claudeAgent",
+            "driver": "claudeAgent",
+            "instanceId": "claudeAgent",
+            "status": "error",
+            "available": false,
+            "authStatus": "unauthenticated",
+            "checkedAt": "2026-12-16T00:00:00.000Z",
+            "message": "Claude is not authenticated."
+        })];
+        crate::automation_target::set_test_target_harness(harness);
+
+        let create = |target: Value| {
+            call_synara_tool_structured(
+                "synara_create_automation",
+                &json!({
+                    "name": "Rejected target",
+                    "prompt": "This must not be created.",
+                    "mode": "standalone",
+                    "schedule": { "type": "interval", "everySeconds": 300 },
+                    "target": target,
+                }),
+                Some("caller"),
+            )
+        };
+
+        let missing_model = create(json!({ "provider": "codex", "model": "gpt-5.6-sol-low" }))
+            .unwrap_err()
+            .gateway()
+            .cloned()
+            .expect("model unavailable is structured");
+        assert_eq!(missing_model.code, "model_unavailable");
+        assert_eq!(
+            missing_model.message,
+            "Model \"gpt-5.6-sol-low\" is not available for codex. Use an exact slug from synara_capabilities."
+        );
+        assert!(missing_model
+            .details["availableModels"]
+            .as_array()
+            .is_some_and(|models| models.iter().any(|model| model == "gpt-5.6-sol")));
+
+        let unavailable_provider =
+            create(json!({ "provider": "claudeAgent", "model": "claude-sonnet-5" }))
+                .unwrap_err()
+                .gateway()
+                .cloned()
+                .expect("provider unavailable is structured");
+        assert_eq!(unavailable_provider.code, "provider_unavailable");
+        assert_eq!(
+            unavailable_provider.message,
+            "Claude is not authenticated."
+        );
+        assert_eq!(
+            unavailable_provider.details,
+            json!({
+                "provider": "claudeAgent",
+                "enabled": true,
+                "authStatus": "unauthenticated"
+            })
+        );
+
+        let invalid_option = create(json!({
+            "provider": "codex",
+            "model": "gpt-5.6-sol",
+            "options": { "reasoningEffort": "ultra" }
+        }))
+        .unwrap_err()
+        .gateway()
+        .cloned()
+        .expect("invalid option is structured");
+        assert_eq!(invalid_option.code, "model_option_unavailable");
+        assert_eq!(
+            invalid_option.details["available"],
+            json!(["low", "medium", "high"])
+        );
+
+        let invented_option = create(json!({
+            "provider": "codex",
+            "model": "gpt-5.6-sol",
+            "options": { "inventedOption": "invented-value" }
+        }))
+        .unwrap_err()
+        .gateway()
+        .cloned()
+        .expect("invented option is structured");
+        assert_eq!(invented_option.code, "model_option_unavailable");
+        assert_eq!(invented_option.details["option"], json!("inventedOption"));
+
+        let update_args = json!({
+            "automationId": "auto-target",
+            "name": "Changed",
+            "prompt": "Check",
+            "schedule": { "type": "interval", "everySeconds": 300 },
+            "enabled": true,
+            "maxIterations": null,
+            "stopAfterConsecutiveFailures": 3,
+            "notificationPolicy": "all",
+            "completionPolicy": { "type": "none" },
+            "target": {
+                "provider": "antigravity",
+                "model": "Gemini 3.8 Flash",
+                "options": { "reasoningEffort": "ultra" }
+            }
+        });
+        let update_error =
+            call_synara_tool_structured("synara_update_automation", &update_args, Some("caller"))
+                .unwrap_err()
+                .gateway()
+                .cloned()
+                .expect("update target error is structured");
+        assert_eq!(update_error.code, "model_option_unavailable");
+
+        let conn = state.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_definitions WHERE project_id = 'p'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let (name, model_selection): (String, String) = conn
+            .query_row(
+                "SELECT name, model_selection_json FROM automation_definitions \
+                 WHERE automation_id = 'auto-target'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Automation auto-target");
+        assert_eq!(
+            serde_json::from_str::<Value>(&model_selection).unwrap(),
+            json!({ "provider": "codex", "model": "fixture-model" })
+        );
+    }
+
+    #[test]
+    fn automation_target_resolution_stores_resolved_claude_alias_and_instance() {
+        let state = TestState::new("automation-target-resolve-store");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        drop(conn);
+
+        let mut harness = default_test_target_harness();
+        harness.settings = json!({
+            "providers": {},
+            "providerInstances": {
+                "claude_work": { "driver": "claudeAgent", "enabled": true }
+            }
+        });
+        harness.models.insert(
+            "claudeAgent".to_string(),
+            Ok(json!({
+                "source": "test",
+                "models": [
+                    {
+                        "slug": "default",
+                        "name": "Default",
+                        "resolvedModel": "claude-opus-5-5[1m]"
+                    },
+                    {
+                        "slug": "fable",
+                        "name": "Fable",
+                        "resolvedModel": "claude-fable-5-2",
+                        "supportsAutoMode": true,
+                        "optionDescriptors": [{
+                            "id": "autoCompactWindow",
+                            "label": "Context",
+                            "type": "select",
+                            "options": [{ "id": "200k", "label": "200k" }]
+                        }]
+                    }
+                ]
+            })),
+        );
+        crate::automation_target::set_test_target_harness(harness);
+
+        let created = call_synara_tool_structured(
+            "synara_create_automation",
+            &json!({
+                "name": "Resolved alias",
+                "prompt": "Check",
+                "mode": "standalone",
+                "schedule": { "type": "interval", "everySeconds": 300 },
+                "target": {
+                    "provider": "claudeAgent",
+                    "instanceId": "claude_work",
+                    "model": "fable",
+                    "options": { "autoCompactWindow": "200k" }
+                }
+            }),
+            Some("caller"),
+        )
+        .expect("resolved alias target creates");
+        assert_eq!(
+            created["modelSelection"],
+            json!({
+                "provider": "claudeAgent",
+                "instanceId": "claude_work",
+                "model": "claude-fable-5-2",
+                "options": { "autoCompactWindow": "200k" },
+                "supportsAutoMode": true
+            })
+        );
+
+        let automation_id = created["id"].as_str().expect("automation id");
+        let updated = call_synara_tool_structured(
+            "synara_update_automation",
+            &json!({
+                "automationId": automation_id,
+                "name": "Resolved alias updated",
+                "prompt": "Check",
+                "schedule": { "type": "interval", "everySeconds": 300 },
+                "enabled": true,
+                "maxIterations": null,
+                "stopAfterConsecutiveFailures": 3,
+                "notificationPolicy": "all",
+                "completionPolicy": { "type": "none" },
+                "target": {
+                    "provider": "claudeAgent",
+                    "model": "fable"
+                }
+            }),
+            Some("caller"),
+        )
+        .expect("resolved alias target updates");
+        assert_eq!(
+            updated["definition"]["modelSelection"],
+            json!({
+                "provider": "claudeAgent",
+                "model": "claude-fable-5-2",
+                "supportsAutoMode": true
+            })
+        );
     }
 
 }
