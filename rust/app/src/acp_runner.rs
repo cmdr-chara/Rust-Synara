@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -479,14 +479,27 @@ fn assistant_message_exists(
     .map_err(|e| err(format!("assistant message lookup: {e}")))
 }
 
-fn next_thread_stream_sequence(conn: &Connection, thread_id: &str) -> i64 {
-    conn.query_row(
-        "SELECT COALESCE(MAX(stream_version), 0) + 1 \
-         FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?1",
-        params![thread_id],
-        |row| row.get(0),
-    )
-    .unwrap_or(1)
+/// Monotonic provider-runtime sequence for ACP runtime events. Mirrors the
+/// upstream `provider_runtime_events.sequence` journal ordering: one strictly
+/// increasing value per provider event, independent of the message or thread
+/// stream it belongs to. Seeded once from the persisted journal so it never
+/// falls behind forensics rows written by other providers.
+static ACP_RUNTIME_SEQUENCE: AtomicI64 = AtomicI64::new(0);
+
+fn next_acp_provider_sequence() -> i64 {
+    static SEEDED: AtomicBool = AtomicBool::new(false);
+    if !SEEDED.swap(true, Ordering::SeqCst) {
+        if let Ok(conn) = open_state_rw() {
+            if let Ok(max) = conn.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM provider_runtime_events",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) {
+                ACP_RUNTIME_SEQUENCE.fetch_max(max, Ordering::SeqCst);
+            }
+        }
+    }
+    ACP_RUNTIME_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// Append one streaming assistant delta with optional segment boundaries. The
@@ -825,12 +838,14 @@ struct AcpAssistantTextState {
     buffered_delivery: bool,
     pending: String,
     pending_started_at: Option<String>,
+    pending_sequence: Option<i64>,
     buffered_text: String,
     segments: Vec<AssistantTextSegment>,
     segments_spilled: bool,
     has_text: bool,
     split_pending: bool,
-    next_segment_sequence: i64,
+    last_sequence: Option<i64>,
+    last_started_new_segment: bool,
 }
 
 impl AcpAssistantTextState {
@@ -839,21 +854,27 @@ impl AcpAssistantTextState {
             buffered_delivery,
             pending: String::new(),
             pending_started_at: None,
+            pending_sequence: None,
             buffered_text: String::new(),
             segments: Vec::new(),
             segments_spilled: false,
             has_text: false,
             split_pending: false,
-            next_segment_sequence: 0,
+            last_sequence: None,
+            last_started_new_segment: false,
         }
     }
 
-    fn push_chunk(&mut self, delta: &str, now: &str) {
+    /// Queue a text delta carried by the provider event with `sequence`. The
+    /// first chunk of a pending run owns the segment's boundary time and
+    /// provider-runtime sequence until it is flushed or split.
+    fn push_chunk(&mut self, delta: &str, now: &str, sequence: i64) {
         if delta.is_empty() {
             return;
         }
         if self.pending.is_empty() {
             self.pending_started_at = Some(now.to_string());
+            self.pending_sequence = Some(sequence);
         }
         self.pending.push_str(delta);
     }
@@ -873,12 +894,23 @@ impl AcpAssistantTextState {
     ) -> Result<(), WsErr> {
         if self.pending.is_empty() {
             self.pending_started_at = None;
+            self.pending_sequence = None;
             return Ok(());
         }
         let delta = std::mem::take(&mut self.pending);
         let started_at = self.pending_started_at.take().unwrap_or_else(iso_now_ms);
+        let sequence = self
+            .pending_sequence
+            .take()
+            .unwrap_or_else(next_acp_provider_sequence);
         let now = iso_now_ms();
-        let starts_new_segment = !self.has_text || self.split_pending;
+        // Mirrors upstream segmentState: a repeated runtime sequence keeps
+        // the first decision, otherwise text after a row-making event or the
+        // first text of the message opens a new segment.
+        let starts_new_segment = match self.last_sequence {
+            Some(last) if last == sequence => self.last_started_new_segment,
+            _ => !self.has_text || self.split_pending,
+        };
         if self.buffered_delivery {
             let next_text = format!("{}{}", self.buffered_text, delta);
             if next_text.encode_utf16().count() > 24_000 {
@@ -901,11 +933,10 @@ impl AcpAssistantTextState {
                 self.buffered_text = next_text;
                 if !self.segments_spilled {
                     if starts_new_segment || self.segments.is_empty() {
-                        self.next_segment_sequence += 1;
                         self.segments.push(AssistantTextSegment {
                             text: delta,
                             started_at: Some(started_at),
-                            sequence: Some(self.next_segment_sequence),
+                            sequence: Some(sequence),
                         });
                     } else if let Some(tail) = self.segments.last_mut() {
                         tail.text.push_str(&delta);
@@ -914,12 +945,7 @@ impl AcpAssistantTextState {
             }
         } else {
             let segment_started_at = starts_new_segment.then_some(started_at.as_str());
-            let segment_sequence = if starts_new_segment {
-                self.next_segment_sequence += 1;
-                Some(self.next_segment_sequence)
-            } else {
-                None
-            };
+            let segment_sequence = starts_new_segment.then_some(sequence);
             append_assistant_streaming_delta(
                 conn,
                 thread_id,
@@ -933,6 +959,8 @@ impl AcpAssistantTextState {
         }
         self.has_text = true;
         self.split_pending = false;
+        self.last_sequence = Some(sequence);
+        self.last_started_new_segment = starts_new_segment;
         Ok(())
     }
 
@@ -976,6 +1004,112 @@ impl AcpAssistantTextState {
                 },
             )
         }
+    }
+}
+
+/// Thread-safe owner of one turn's assistant text state. The streaming reader
+/// and server-request handlers (`session/request_permission`,
+/// `cursor/ask_question`) both need to delimit the same message, so the state
+/// lives behind this handle instead of a closure-local value.
+struct AcpAssistantTextTracker {
+    state: Mutex<AcpAssistantTextState>,
+    thread_id: String,
+    message_id: String,
+    turn_id: String,
+}
+
+impl AcpAssistantTextTracker {
+    fn new(buffered_delivery: bool, thread_id: &str, message_id: &str, turn_id: &str) -> Self {
+        Self {
+            state: Mutex::new(AcpAssistantTextState::new(buffered_delivery)),
+            thread_id: thread_id.to_string(),
+            message_id: message_id.to_string(),
+            turn_id: turn_id.to_string(),
+        }
+    }
+
+    fn push_chunk(&self, delta: &str, now: &str, sequence: i64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.push_chunk(delta, now, sequence);
+        }
+    }
+
+    fn mark_row_boundary(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.mark_row_boundary();
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| !state.pending.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn flush_pending(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Ok(conn) = open_state_rw() {
+            if let Err(e) = state.flush_pending(
+                &conn,
+                &self.thread_id,
+                &self.message_id,
+                &self.turn_id,
+            ) {
+                eprintln!("acp_runner: assistant flush failed: {}", e.0);
+            }
+        }
+    }
+
+    fn flush_as_row_boundary_with_conn(&self, conn: &Connection) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Err(e) = state.flush_pending(
+            conn,
+            &self.thread_id,
+            &self.message_id,
+            &self.turn_id,
+        ) {
+            eprintln!("acp_runner: assistant flush failed: {}", e.0);
+        }
+        state.mark_row_boundary();
+    }
+
+    /// A server-request UI row (approval card / user-input question) renders
+    /// in the timeline like an upstream row-making event: flush the text that
+    /// preceded it and open a new segment for text that follows.
+    fn flush_as_row_boundary(&self) {
+        // The server request itself is a provider-runtime event upstream; let
+        // it consume a sequence so following deltas stay strictly ordered.
+        let _ = next_acp_provider_sequence();
+        if let Ok(conn) = open_state_rw() {
+            self.flush_as_row_boundary_with_conn(&conn);
+        } else {
+            self.mark_row_boundary();
+        }
+    }
+
+    fn finish_with_conn(
+        &self,
+        conn: &Connection,
+        attachments_dir: &std::path::Path,
+    ) -> Result<bool, WsErr> {
+        let mut state = self.state.lock().map_err(|_| err("assistant text lock"))?;
+        state.finish(
+            conn,
+            &self.thread_id,
+            &self.message_id,
+            &self.turn_id,
+            attachments_dir,
+        )
+    }
+
+    fn finish(&self) -> Result<bool, WsErr> {
+        let conn = open_state_rw()?;
+        self.finish_with_conn(&conn, &crate::provider_attachments::attachments_dir())
     }
 }
 
@@ -1035,10 +1169,7 @@ pub(crate) fn append_assistant_text(
     {
         None
     } else {
-        Some((
-            now.clone(),
-            next_thread_stream_sequence(conn, thread_id),
-        ))
+        Some((now.clone(), next_acp_provider_sequence()))
     };
     append_assistant_streaming_delta(
         conn,
@@ -4656,6 +4787,9 @@ struct ApprovalCtx {
     user_request: String,
     tool_calls: Arc<Mutex<HashMap<String, Value>>>,
     history: Arc<Mutex<Vec<String>>>,
+    /// Shared assistant text state for the active turn, so server-request UI
+    /// rows can flush and split text like upstream row-making events.
+    assistant_text: Option<Arc<AcpAssistantTextTracker>>,
 }
 
 fn approval_request_kind(acp_kind: &str) -> &'static str {
@@ -5193,6 +5327,11 @@ impl Rpc {
             }));
             return;
         }
+        // The question card is a timeline row (upstream user-input.requested
+        // is row-making): close the current assistant segment before it.
+        if let Some(assistant_text) = ctx.assistant_text.as_deref() {
+            assistant_text.flush_as_row_boundary();
+        }
         let request_id = uuid_v4();
         let now = iso_now_ms();
         if let Ok(c) = open_state_rw() {
@@ -5365,6 +5504,11 @@ impl Rpc {
                 }));
             }
             return;
+        }
+        // The approval card is a timeline row: flush text emitted before the
+        // request and split any text the agent streams afterward.
+        if let Some(assistant_text) = ctx.assistant_text.as_deref() {
+            assistant_text.flush_as_row_boundary();
         }
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
@@ -5807,6 +5951,12 @@ fn run_turn(
         &now,
     )?;
     let assistant_delivery_mode = turn_start_delivery_mode(&conn, thread_id, message_id);
+    let text_tracker = Arc::new(AcpAssistantTextTracker::new(
+        assistant_delivery_mode == "buffered",
+        thread_id,
+        &assistant_msg_id,
+        &turn_id,
+    ));
     // The turn-start event already persisted the command's runtimeMode on
     // the session row; reuse it for every session-set event this turn
     // emits so replay_session_projection keeps the value (an event
@@ -5986,6 +6136,7 @@ fn run_turn(
                 user_request: text.to_string(),
                 tool_calls: Arc::new(Mutex::new(HashMap::new())),
                 history,
+                assistant_text: Some(text_tracker.clone()),
             });
             let session_id = p.session_id.clone();
             (p.child, p.rpc, stdin, Some(session_id))
@@ -6048,6 +6199,7 @@ fn run_turn(
                     user_request: text.to_string(),
                     tool_calls: Arc::new(Mutex::new(HashMap::new())),
                     history: Arc::new(Mutex::new(Vec::new())),
+                    assistant_text: Some(text_tracker.clone()),
                 }),
             };
             (child, rpc, stdin, None)
@@ -6378,14 +6530,11 @@ fn run_turn(
             Some(&session_id),
         )?;
 
-        let mut text_state =
-            AcpAssistantTextState::new(assistant_delivery_mode == "buffered");
         let mut reasoning_buf = String::new();
         let mut reasoning_segment = 0usize;
         let mut reasoning_open = false;
         let mut last_flush = std::time::Instant::now();
         let tid = thread_id.to_string();
-        let amsg = assistant_msg_id.clone();
         let t_id = turn_id.clone();
         let approval_tool_calls = rpc.approval_ctx.as_ref().map(|ctx| ctx.tool_calls.clone());
         let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
@@ -6419,14 +6568,14 @@ fn run_turn(
                     .get("sessionUpdate")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                // Every ACP runtime event consumes one monotonic provider
+                // sequence; text chunks carry their event's sequence so segment
+                // boundaries are ordered across messages and turns.
+                let runtime_sequence = next_acp_provider_sequence();
                 let row_making_update = matches!(kind, "tool_call" | "tool_call_update");
                 if row_making_update {
-                    if let Ok(c) = open_state_rw() {
-                        if let Err(e) = text_state.flush_pending(&c, &tid, &amsg, &t_id) {
-                            eprintln!("acp_runner: assistant flush failed: {}", e.0);
-                        }
-                    }
-                    text_state.mark_row_boundary();
+                    text_tracker.flush_pending();
+                    text_tracker.mark_row_boundary();
                 }
                 match kind {
                     "agent_message_chunk" => {
@@ -6445,7 +6594,7 @@ fn run_turn(
                             reasoning_open = false;
                         }
                         if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
-                            text_state.push_chunk(t, &iso_now_ms());
+                            text_tracker.push_chunk(t, &iso_now_ms(), runtime_sequence);
                             if interaction_mode == "plan" && plan_response_text.len() < 512 * 1024 {
                                 plan_response_text.push_str(t);
                             }
@@ -6644,12 +6793,8 @@ fn run_turn(
                     }
                     _ => {}
                 }
-                if !text_state.pending.is_empty() && last_flush.elapsed().as_millis() >= 200 {
-                    if let Ok(c) = open_state_rw() {
-                        if let Err(e) = text_state.flush_pending(&c, &tid, &amsg, &t_id) {
-                            eprintln!("acp_runner: assistant flush failed: {}", e.0);
-                        }
-                    }
+                if text_tracker.has_pending() && last_flush.elapsed().as_millis() >= 200 {
+                    text_tracker.flush_pending();
                     last_flush = std::time::Instant::now();
                 }
             },
@@ -6710,16 +6855,8 @@ fn run_turn(
                 );
             }
         }
-        if let Ok(c) = open_state_rw() {
-            if let Err(e) = text_state.finish(
-                &c,
-                &tid,
-                &amsg,
-                &t_id,
-                &crate::provider_attachments::attachments_dir(),
-            ) {
-                eprintln!("acp_runner: final settle failed: {}", e.0);
-            }
+        if let Err(e) = text_tracker.finish() {
+            eprintln!("acp_runner: final settle failed: {}", e.0);
         }
         prompt_response_usage = result.get("usage").cloned().unwrap_or(Value::Null);
         Ok(result
@@ -7272,6 +7409,7 @@ mod tests {
             user_request: "test".into(),
             tool_calls: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(Vec::new())),
+            assistant_text: None,
         };
         ctx.tool_calls.lock().unwrap().insert(
             "call-1".into(),
@@ -8366,15 +8504,15 @@ mod tests {
         let conn = assistant_completion_test_conn();
         let attachments_dir = std::env::temp_dir();
         let mut state = AcpAssistantTextState::new(true);
-        state.push_chunk("Plan: ", "2026-01-01T00:00:00.000Z");
-        state.push_chunk("scan files.", "2026-01-01T00:00:00.500Z");
+        state.push_chunk("Plan: ", "2026-01-01T00:00:00.000Z", 101);
+        state.push_chunk("scan files.", "2026-01-01T00:00:00.500Z", 102);
         state
             .flush_pending(&conn, "thread", "msg", "turn")
             .unwrap();
         assert!(message_row(&conn, "msg").is_none(), "buffered delivery holds text");
         assert!(message_sent_payloads(&conn).is_empty());
         state.mark_row_boundary();
-        state.push_chunk("Done.", "2026-01-01T00:00:10.000Z");
+        state.push_chunk("Done.", "2026-01-01T00:00:10.000Z", 103);
         state
             .flush_pending(&conn, "thread", "msg", "turn")
             .unwrap();
@@ -8389,10 +8527,10 @@ mod tests {
         assert_eq!(payloads.len(), 3);
         assert_eq!(payloads[0]["text"], "Plan: scan files.");
         assert_eq!(payloads[0]["segmentStartedAt"], "2026-01-01T00:00:00.000Z");
-        assert_eq!(payloads[0]["segmentSequence"], 1);
+        assert_eq!(payloads[0]["segmentSequence"], 101);
         assert_eq!(payloads[1]["text"], "Done.");
         assert_eq!(payloads[1]["segmentStartedAt"], "2026-01-01T00:00:10.000Z");
-        assert_eq!(payloads[1]["segmentSequence"], 2);
+        assert_eq!(payloads[1]["segmentSequence"], 103);
         assert_eq!(payloads[2]["text"], "Plan: scan files.Done.");
         assert_eq!(payloads[2]["streaming"], false);
         assert_eq!(
@@ -8416,7 +8554,7 @@ mod tests {
         let attachments_dir = std::env::temp_dir();
         let mut state = AcpAssistantTextState::new(true);
         let oversized = "x".repeat(24_001);
-        state.push_chunk(&oversized, "2026-01-01T00:00:00.000Z");
+        state.push_chunk(&oversized, "2026-01-01T00:00:00.000Z", 301);
         state
             .flush_pending(&conn, "thread", "spilled", "turn")
             .unwrap();
@@ -8440,16 +8578,16 @@ mod tests {
         let conn = assistant_completion_test_conn();
         let attachments_dir = std::env::temp_dir();
         let mut state = AcpAssistantTextState::new(false);
-        state.push_chunk("A", "2026-01-01T00:00:00.000Z");
+        state.push_chunk("A", "2026-01-01T00:00:00.000Z", 201);
         state
             .flush_pending(&conn, "thread", "msg", "turn")
             .unwrap();
-        state.push_chunk("B", "2026-01-01T00:00:01.000Z");
+        state.push_chunk("B", "2026-01-01T00:00:01.000Z", 202);
         state
             .flush_pending(&conn, "thread", "msg", "turn")
             .unwrap();
         state.mark_row_boundary();
-        state.push_chunk("C", "2026-01-01T00:00:02.000Z");
+        state.push_chunk("C", "2026-01-01T00:00:02.000Z", 203);
         assert!(
             state
                 .finish(&conn, "thread", "msg", "turn", &attachments_dir)
@@ -8459,14 +8597,44 @@ mod tests {
         assert_eq!(payloads.len(), 4);
         assert_eq!(payloads[0]["text"], "A");
         assert_eq!(payloads[0]["segmentStartedAt"], "2026-01-01T00:00:00.000Z");
-        assert_eq!(payloads[0]["segmentSequence"], 1);
+        assert_eq!(payloads[0]["segmentSequence"], 201);
         assert_eq!(payloads[1]["text"], "B");
         assert!(payloads[1].get("segmentStartedAt").is_none());
         assert_eq!(payloads[2]["text"], "C");
         assert_eq!(payloads[2]["segmentStartedAt"], "2026-01-01T00:00:02.000Z");
-        assert_eq!(payloads[2]["segmentSequence"], 2);
+        assert_eq!(payloads[2]["segmentSequence"], 203);
         assert_eq!(payloads[3]["streaming"], false);
         assert_eq!(payloads[3]["text"], "ABC");
     }
 
+    #[test]
+    fn acp_assistant_text_tracker_splits_at_server_request_row_boundary() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let tracker = AcpAssistantTextTracker::new(false, "thread", "msg", "turn");
+        tracker.push_chunk("Before ", "2026-01-01T00:00:00.000Z", 401);
+        tracker.flush_as_row_boundary_with_conn(&conn);
+        tracker.push_chunk("After", "2026-01-01T00:00:05.000Z", 403);
+        assert!(tracker.finish_with_conn(&conn, &attachments_dir).unwrap());
+        let payloads = message_sent_payloads(&conn);
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads[0]["text"], "Before ");
+        assert_eq!(payloads[0]["segmentSequence"], 401);
+        assert_eq!(payloads[1]["text"], "After");
+        assert_eq!(
+            payloads[1]["segmentStartedAt"],
+            "2026-01-01T00:00:05.000Z"
+        );
+        assert_eq!(payloads[1]["segmentSequence"], 403);
+        assert_eq!(payloads[2]["streaming"], false);
+        assert_eq!(payloads[2]["text"], "Before After");
+    }
+
+    #[test]
+    fn acp_provider_runtime_sequence_is_monotonic_across_events() {
+        let first = next_acp_provider_sequence();
+        let second = next_acp_provider_sequence();
+        assert!(first >= 1);
+        assert!(second > first);
+    }
 }
