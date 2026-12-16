@@ -409,6 +409,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
             "Save a note to the hub's shared memory (memory/<date>-<slug>.md) and update the MEMORY.md index every hub thread reads. Near-identical notes are deduplicated onto the existing memory file.",
             schema(
                 json!({
+                    "requestId": {"type": "string"},
                     "projectId": {"type": "string"},
                     "note": {"type": "string"},
                     "title": {"type": "string"},
@@ -421,6 +422,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
             "Remove a hub memory note file (memory/<date>-<slug>.md) and its index line in MEMORY.md.",
             schema(
                 json!({
+                    "requestId": {"type": "string"},
                     "projectId": {"type": "string"},
                     "path": {"type": "string"},
                 }),
@@ -2021,101 +2023,6 @@ fn delete_kanban_card(args: &Value) -> Result<Value, String> {
     Ok(json!({"threadId": thread_id, "deleted": true}))
 }
 
-fn normalize_memory_note(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut last_space = true;
-    for ch in value.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-            last_space = false;
-        } else if !last_space {
-            out.push(' ');
-            last_space = true;
-        }
-    }
-    out.trim().to_string()
-}
-
-fn memory_note_body(content: &str) -> String {
-    let stripped = if content.starts_with('#') {
-        content.splitn(2, '\n').nth(1).unwrap_or("")
-    } else {
-        content
-    };
-    normalize_memory_note(stripped)
-}
-
-fn memory_note_summary(note: &str) -> String {
-    note.lines()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().chars().take(140).collect())
-        .unwrap_or_else(|| note.chars().take(140).collect())
-}
-
-fn sanitize_memory_title(value: &str) -> String {
-    let cleaned: String = value
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let mut out = String::with_capacity(cleaned.len());
-    let mut last_space = true;
-    for c in cleaned.chars() {
-        if c == ' ' {
-            if !last_space {
-                out.push(c);
-            }
-            last_space = true;
-        } else {
-            out.push(c);
-            last_space = false;
-        }
-    }
-    out.trim().to_string()
-}
-
-fn slugify_memory_title(value: &str) -> String {
-    let mut slug = String::new();
-    let mut last_dash = true;
-    for ch in value.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            last_dash = false;
-        } else if !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let slug: String = slug
-        .trim_matches('-')
-        .chars()
-        .take(48)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_string();
-    if slug.is_empty() { "note".into() } else { slug }
-}
-
-fn project_context_root(project_id: &str) -> std::path::PathBuf {
-    std::path::Path::new(&crate::todo::state_dir())
-        .join("project-context")
-        .join(project_id)
-}
-
-fn mirror_document(project_id: &str, logical_path: &str, content: &str) {
-    let root = project_context_root(&project_id);
-    let target = root.join(logical_path);
-    if target.strip_prefix(&root).is_err() || logical_path.contains("..") {
-        return;
-    }
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = target.with_extension("tmp");
-    if std::fs::write(&tmp, content).is_ok() {
-        let _ = std::fs::rename(&tmp, &target);
-    }
-}
-
 fn doc_head(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -2130,184 +2037,14 @@ fn doc_head(
     .ok()
 }
 
-fn upsert_document(
-    conn: &rusqlite::Connection,
-    project_id: &str,
-    logical_path: &str,
-    content: &str,
-    author_thread: Option<&str>,
-) -> Result<(), String> {
-    let next_revision = conn
-        .query_row(
-            "SELECT COALESCE(MAX(revision), 0) + 1 FROM project_agent_documents \
-             WHERE project_id = ?1 AND logical_path = ?2",
-            rusqlite::params![project_id, logical_path],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(1);
-    let hash = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        content.hash(&mut h);
-        format!("{:x}", h.finish())
-    };
-    conn.execute(
-        "INSERT INTO project_agent_documents \
-         (revision_id, project_id, logical_path, revision, content, content_hash, \
-          author_kind, author_thread_id, sources_json, created_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,'thread',?7,'[]',?8)",
-        rusqlite::params![
-            crate::orchestration_engine::uuid_v4(),
-            project_id,
-            logical_path,
-            next_revision,
-            content,
-            hash,
-            author_thread,
-            crate::todo::iso_now_ms(),
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    mirror_document(&project_id, logical_path, &content);
-    Ok(())
-}
-
-fn update_memory_index(
-    conn: &rusqlite::Connection,
-    project_id: &str,
-    logical_path: &str,
-    title: &str,
-    summary: Option<&str>,
-) -> Result<(), String> {
-    crate::project_agent::update_memory_index(conn, project_id, logical_path, title, summary)
-        .map_err(|error| error.0)
-}
-
 fn project_remember(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let note = arg_str(args, "note").ok_or("Missing required argument: note")?;
-    let note = note.trim();
-    if note.is_empty() {
-        return Err("note must not be empty.".into());
-    }
-    let raw_title = arg_str(args, "title").unwrap_or_default();
-    let mut title = sanitize_memory_title(&raw_title);
-    if title.is_empty() {
-        title = memory_note_summary(note).chars().take(60).collect();
-    }
-    if title.is_empty() {
-        title = "Note".into();
-    }
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    let wanted = normalize_memory_note(note);
-    // Scan existing dated memory notes for a near-duplicate.
-    let mut stmt = conn
-        .prepare(
-            "SELECT logical_path, content FROM project_agent_documents d \
-             WHERE project_id = ?1 AND logical_path LIKE 'memory/%.md' \
-             AND revision = (SELECT MAX(revision) FROM project_agent_documents d2 \
-               WHERE d2.project_id = d.project_id AND d2.logical_path = d.logical_path)",
-        )
-        .map_err(|e| e.to_string())?;
-    let existing: Vec<(String, String)> = stmt
-        .query_map(rusqlite::params![project_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    let existing_paths: std::collections::HashSet<String> =
-        existing.iter().map(|(p, _)| p.clone()).collect();
-    if let Some((dup_path, dup_content)) = existing.iter().find(|(_, content)| {
-        let have = memory_note_body(content);
-        have == wanted
-            || (have.len() >= 40
-                && wanted.len() >= 40
-                && (have.contains(&wanted) || wanted.contains(&have)))
-    }) {
-        let have = memory_note_body(dup_content);
-        let extends_existing = wanted != have && wanted.contains(&have);
-        if extends_existing {
-            upsert_document(
-                &conn,
-                &project_id,
-                dup_path,
-                &format!("# {title}\n\n{note}\n"),
-                caller_thread,
-            )?;
-        }
-        update_memory_index(
-            &conn,
-            &project_id,
-            dup_path,
-            &title,
-            Some(&memory_note_summary(note)),
-        )?;
-        return Ok(json!({
-            "path": dup_path,
-            "updated": extends_existing,
-            "deduplicated": true,
-        }));
-    }
-    let today = crate::todo::iso_now_ms()
-        .get(..10)
-        .unwrap_or("1970-01-01")
-        .to_string();
-    let slug = slugify_memory_title(&title);
-    let mut logical_path = format!("memory/{today}-{slug}.md");
-    let mut counter = 2;
-    while existing_paths.contains(&logical_path) {
-        logical_path = format!("memory/{today}-{slug}-{counter}.md");
-        counter += 1;
-    }
-    upsert_document(
-        &conn,
-        &project_id,
-        &logical_path,
-        &format!("# {title}\n\n{note}\n"),
-        caller_thread,
-    )?;
-    update_memory_index(
-        &conn,
-        &project_id,
-        &logical_path,
-        &title,
-        Some(&memory_note_summary(note)),
-    )?;
-    Ok(json!({
-        "path": logical_path,
-        "updated": true,
-        "deduplicated": false,
-    }))
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::remember_for_thread(args, caller).map_err(|error| error.0)
 }
 
-fn project_forget(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let path = arg_str(args, "path").ok_or("Missing required argument: path")?;
-    static NOTE_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = NOTE_PATTERN.get_or_init(|| {
-        regex::Regex::new(r"^memory/\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]*\.md$").unwrap()
-    });
-    if !re.is_match(&path) {
-        return Err("Only hub memory notes (memory/<date>-<slug>.md) can be forgotten.".into());
-    }
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    if doc_head(&conn, &project_id, &path).is_none() {
-        return Ok(json!({"deleted": false}));
-    }
-    conn.execute(
-        "DELETE FROM project_agent_documents WHERE project_id = ?1 AND logical_path = ?2",
-        rusqlite::params![project_id, path],
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(project_context_root(&project_id).join(&path));
-    update_memory_index(&conn, &project_id, &path, "", None)?;
-    Ok(json!({"deleted": true}))
+fn project_forget(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::forget_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn hub_work_item_json(row: (&str, &str, i64, i64, &str, Option<String>, i64, i64, &str)) -> Value {
@@ -4847,7 +4584,11 @@ pub(crate) fn call_synara_tool(
 ) -> Result<Value, String> {
     if matches!(
         name,
-        "synara_project_library_add" | "synara_project_library_list" | "synara_project_write_document"
+        "synara_project_library_add"
+            | "synara_project_library_list"
+            | "synara_project_write_document"
+            | "synara_project_remember"
+            | "synara_project_forget"
     ) {
         // Linked-repository workers may use hub resources despite living in a
         // different project; the service resolves hub membership itself.
@@ -4880,7 +4621,7 @@ pub(crate) fn call_synara_tool(
         "synara_project_read_document" => project_read_document(args),
         "synara_project_write_document" => project_write_document(args, caller_thread),
         "synara_project_remember" => project_remember(args, caller_thread),
-        "synara_project_forget" => project_forget(args),
+        "synara_project_forget" => project_forget(args, caller_thread),
         "synara_hub_list_work" => hub_list_work(caller_thread),
         "synara_hub_update_progress" => hub_update_progress(args, caller_thread),
         "synara_hub_cancel_work" => hub_cancel_work(args),
@@ -4935,20 +4676,6 @@ pub(crate) fn call_synara_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn memory_note_helpers_match_upstream() {
-        assert_eq!(normalize_memory_note("Hello, World!"), "hello world");
-        assert_eq!(
-            memory_note_body("# Title\n\nSome note here"),
-            "some note here"
-        );
-        assert_eq!(
-            slugify_memory_title("Release Schedule!"),
-            "release-schedule"
-        );
-        assert_eq!(sanitize_memory_title("a\n\tb"), "a b");
-    }
 
     #[test]
     fn inline_visual_rejects_bad_spec() {

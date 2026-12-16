@@ -651,12 +651,32 @@ fn write_system_document_at_revision(
     content: &str,
     now: &str,
 ) -> Result<(), WsErr> {
+    write_system_document_at_revision_with_author(
+        conn,
+        project_id,
+        logical_path,
+        revision,
+        content,
+        now,
+        None,
+    )
+}
+
+fn write_system_document_at_revision_with_author(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+    revision: i64,
+    content: &str,
+    now: &str,
+    author_thread_id: Option<&str>,
+) -> Result<(), WsErr> {
     let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
     conn.execute(
         "INSERT INTO project_agent_documents \
          (revision_id, project_id, logical_path, revision, content, content_hash, \
           author_kind, author_thread_id, sources_json, created_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,'system',NULL,'[]',?7)",
+         VALUES (?1,?2,?3,?4,?5,?6,'system',?7,'[]',?8)",
         rusqlite::params![
             crate::orchestration_engine::uuid_v4(),
             project_id,
@@ -664,6 +684,7 @@ fn write_system_document_at_revision(
             revision,
             content,
             hash,
+            author_thread_id,
             now,
         ],
     )
@@ -3199,6 +3220,47 @@ fn memory_note_summary(note: &str) -> String {
     }
 }
 
+fn normalize_memory_note(value: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in value.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn memory_note_body(content: &str) -> String {
+    normalize_memory_note(memory_note_content_without_heading(content))
+}
+
+fn slugify_memory_title(value: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in value.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug: String = slug
+        .trim_matches('-')
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string();
+    if slug.is_empty() { "note".into() } else { slug }
+}
+
 fn memory_note_content_without_heading(content: &str) -> &str {
     if !content.starts_with('#') {
         return content;
@@ -3215,6 +3277,16 @@ fn upsert_system_document(
     logical_path: &str,
     content: &str,
 ) -> Result<(), WsErr> {
+    upsert_system_document_with_author(conn, project_id, logical_path, content, None)
+}
+
+fn upsert_system_document_with_author(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+    content: &str,
+    author_thread_id: Option<&str>,
+) -> Result<(), WsErr> {
     let content_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
     let head = conn
         .query_row(
@@ -3229,13 +3301,14 @@ fn upsert_system_document(
         return Ok(());
     }
     let revision = head.map(|(revision, _)| revision + 1).unwrap_or(1);
-    write_system_document_at_revision(
+    write_system_document_at_revision_with_author(
         conn,
         project_id,
         logical_path,
         revision,
         content,
         &crate::todo::iso_now_ms(),
+        author_thread_id,
     )
 }
 
@@ -3270,9 +3343,10 @@ pub(crate) fn update_memory_index(
         .position(|line| memory_index_line_targets_path(line, logical_path));
     match summary {
         None => {
-            if let Some(index) = index {
-                lines.remove(index);
-            }
+            let Some(index) = index else {
+                return Ok(());
+            };
+            lines.remove(index);
         }
         Some(summary) => {
             let entry = format!("- [{title}]({logical_path}) \u{2014} {summary}");
@@ -3548,6 +3622,302 @@ pub(crate) fn write_document_for_thread(args: &Value, caller_thread: &str) -> Re
         &principal.kind,
         Some(caller_thread),
     )
+}
+
+fn group_memory_note_path(logical_path: &str) -> bool {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            Regex::new(r"^memory/[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9-]*\.md$").unwrap()
+        })
+        .is_match(logical_path)
+}
+
+fn read_group_memory_note_revisions(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<Vec<(String, String)>, WsErr> {
+    let mut statement = conn
+        .prepare(
+            "SELECT logical_path FROM project_agent_document_heads \
+             WHERE project_id = ?1 ORDER BY logical_path ASC",
+        )
+        .map_err(|_| err("Failed to list hub memory."))?;
+    let rows = statement
+        .query_map([project_id], |row| row.get::<_, String>(0))
+        .map_err(|_| err("Failed to list hub memory."))?;
+    let mut paths = Vec::new();
+    for row in rows {
+        let path = row.map_err(|_| err("Failed to list hub memory."))?;
+        if group_memory_note_path(&path) {
+            paths.push(path);
+        }
+    }
+    let mut revisions = Vec::new();
+    for path in paths {
+        let content = conn
+            .query_row(
+                "SELECT content FROM project_agent_documents \
+                 WHERE project_id = ?1 AND logical_path = ?2 ORDER BY revision DESC LIMIT 1",
+                rusqlite::params![project_id, path],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| err("Failed to read hub memory."))?;
+        if let Some(content) = content {
+            revisions.push((path, content));
+        }
+    }
+    Ok(revisions)
+}
+
+fn memory_request_id(args: &Value) -> Result<String, WsErr> {
+    match args.get("requestId") {
+        None | Some(Value::Null) => Ok(crate::orchestration_engine::uuid_v4()),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 256 {
+                return Err(err("Invalid tool input: requestId"));
+            }
+            Ok(trimmed.to_string())
+        }
+        Some(_) => Err(err("Invalid tool input: requestId")),
+    }
+}
+
+fn required_memory_tool_string(
+    args: &Value,
+    key: &str,
+    max_chars: Option<usize>,
+) -> Result<String, WsErr> {
+    let Some(raw) = args.get(key).and_then(Value::as_str) else {
+        return Err(err(format!("Invalid tool input: {key}")));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_chars.is_some_and(|max| trimmed.chars().count() > max) {
+        return Err(err(format!("Invalid tool input: {key}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn remember_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let request_id = memory_request_id(args)?;
+    let project_id = required_memory_tool_string(args, "projectId", None)?;
+    let note = required_memory_tool_string(args, "note", Some(4_000))?;
+    let title_input = match args.get("title") {
+        None => None,
+        Some(value) => {
+            let Some(raw) = value.as_str() else {
+                return Err(err("Invalid tool input: title"));
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 160 {
+                return Err(err("Invalid tool input: title"));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to load project coordinator."))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| err(error.to_string()))?;
+    let principal = resolve_project_agent_thread_principal(&conn, caller_thread)?;
+    if principal.project_id != project_id {
+        return Err(err(
+            "This thread cannot access another project's coordinator.",
+        ));
+    }
+    require_hub_project(&conn, &project_id)?;
+    if principal.kind == "user" || principal.kind == "unmanaged" {
+        return Err(err("Only hub threads and the coordinator can save hub memory."));
+    }
+    if let Some(existing) = replay_receipt(&conn, &request_id, &project_id) {
+        return Ok(existing);
+    }
+
+    let mut title = sanitize_memory_title(title_input.as_deref().unwrap_or_default());
+    if title.is_empty() {
+        title = memory_note_summary(&note).chars().take(60).collect();
+    }
+    if title.is_empty() {
+        title = "Note".to_string();
+    }
+    let existing = read_group_memory_note_revisions(&conn, &project_id)?;
+    let wanted = normalize_memory_note(&note);
+    let duplicate = existing.iter().find(|(_, content)| {
+        let have = memory_note_body(content);
+        have == wanted
+            || (have.len() >= 40
+                && wanted.len() >= 40
+                && (have.contains(&wanted) || wanted.contains(&have)))
+    });
+    if let Some((duplicate_path, duplicate_content)) = duplicate {
+        let have = memory_note_body(duplicate_content);
+        let extends_existing = wanted != have && wanted.contains(&have);
+        if extends_existing {
+            upsert_system_document_with_author(
+                &conn,
+                &project_id,
+                duplicate_path,
+                &format!("# {title}\n\n{note}\n"),
+                Some(caller_thread),
+            )?;
+        }
+        let summary = memory_note_summary(&note);
+        update_memory_index(
+            &conn,
+            &project_id,
+            duplicate_path,
+            &title,
+            Some(&summary),
+        )?;
+        let result = json!({
+            "path": duplicate_path,
+            "updated": extends_existing,
+            "deduplicated": true,
+        });
+        store_receipt(&conn, &request_id, &project_id, "remember", &result);
+        return Ok(result);
+    }
+
+    let existing_paths: std::collections::HashSet<&str> = existing
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let today = crate::todo::iso_now_ms()
+        .get(..10)
+        .unwrap_or("1970-01-01")
+        .to_string();
+    let slug = slugify_memory_title(&title);
+    let mut logical_path = format!("memory/{today}-{slug}.md");
+    let mut counter = 2;
+    while existing_paths.contains(logical_path.as_str()) {
+        logical_path = format!("memory/{today}-{slug}-{counter}.md");
+        counter += 1;
+    }
+    upsert_system_document_with_author(
+        &conn,
+        &project_id,
+        &logical_path,
+        &format!("# {title}\n\n{note}\n"),
+        Some(caller_thread),
+    )?;
+    let summary = memory_note_summary(&note);
+    update_memory_index(&conn, &project_id, &logical_path, &title, Some(&summary))?;
+    append_activity(
+        &conn,
+        &project_id,
+        "document-written",
+        if principal.kind == "coordinator" { "coordinator" } else { "worker" },
+        Some(caller_thread),
+        None,
+        if principal.kind == "worker" {
+            principal.task_id.as_deref()
+        } else {
+            None
+        },
+        &format!("Remembered: {title}"),
+        &crate::todo::iso_now_ms(),
+    )?;
+    let result = json!({
+        "path": logical_path,
+        "updated": true,
+        "deduplicated": false,
+    });
+    store_receipt(&conn, &request_id, &project_id, "remember", &result);
+    Ok(result)
+}
+
+pub(crate) fn forget_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let request_id = memory_request_id(args)?;
+    let project_id = required_memory_tool_string(args, "projectId", None)?;
+    let raw_path = required_memory_tool_string(args, "path", None)?;
+
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to load project coordinator."))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| err(error.to_string()))?;
+    let principal = resolve_project_agent_thread_principal(&conn, caller_thread)?;
+    if principal.project_id != project_id {
+        return Err(err(
+            "This thread cannot access another project's coordinator.",
+        ));
+    }
+    require_hub_project(&conn, &project_id)?;
+    if principal.kind == "user" || principal.kind == "unmanaged" {
+        return Err(err("Only hub threads and the coordinator can remove hub memory."));
+    }
+    if let Some(existing) = replay_receipt(&conn, &request_id, &project_id) {
+        return Ok(existing);
+    }
+    let logical_path = normalize_doc_path(&raw_path).map_err(|_| {
+        err(format!(
+            "Memory path \"{raw_path}\" is not a valid document path."
+        ))
+    })?;
+    if !group_memory_note_path(&logical_path) {
+        return Err(err(
+            "Only hub memory notes (memory/<date>-<slug>.md) can be forgotten.",
+        ));
+    }
+    let head_exists = conn
+        .query_row(
+            "SELECT 1 FROM project_agent_document_heads WHERE project_id = ?1 AND logical_path = ?2",
+            rusqlite::params![project_id, logical_path],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| err("Failed to load hub memory."))?
+        .is_some();
+    if !head_exists {
+        let result = json!({"deleted": false});
+        store_receipt(&conn, &request_id, &project_id, "forget", &result);
+        return Ok(result);
+    }
+    let delete_tx = conn
+        .unchecked_transaction()
+        .map_err(|_| err("Failed to remove hub memory."))?;
+    delete_tx
+        .execute(
+            "DELETE FROM project_agent_documents WHERE project_id = ?1 AND logical_path = ?2",
+            rusqlite::params![project_id, logical_path],
+        )
+        .map_err(|_| err("Failed to remove hub memory."))?;
+    delete_tx
+        .execute(
+            "DELETE FROM project_agent_document_heads WHERE project_id = ?1 AND logical_path = ?2",
+            rusqlite::params![project_id, logical_path],
+        )
+        .map_err(|_| err("Failed to remove hub memory."))?;
+    delete_tx
+        .commit()
+        .map_err(|_| err("Failed to remove hub memory."))?;
+    let mirror = doc_context_path(&project_id, &logical_path);
+    match std::fs::remove_file(&mirror) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(err("Failed to remove the memory mirror file.")),
+    }
+    update_memory_index(&conn, &project_id, &logical_path, "", None)?;
+    append_activity(
+        &conn,
+        &project_id,
+        "document-written",
+        if principal.kind == "coordinator" { "coordinator" } else { "worker" },
+        Some(caller_thread),
+        None,
+        if principal.kind == "worker" {
+            principal.task_id.as_deref()
+        } else {
+            None
+        },
+        &format!("Forgot memory {logical_path}"),
+        &crate::todo::iso_now_ms(),
+    )?;
+    let result = json!({"deleted": true});
+    store_receipt(&conn, &request_id, &project_id, "forget", &result);
+    Ok(result)
 }
 
 fn configure(payload: &Value) -> Result<Value, WsErr> {
@@ -7148,6 +7518,75 @@ mod seed_document_tests {
         assert!(!root.join("createonly").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_note_helpers_match_upstream() {
+        assert_eq!(normalize_memory_note("Hello, World!"), "hello world");
+        assert_eq!(
+            memory_note_body("# Title\n\nSome note here"),
+            "some note here"
+        );
+        assert_eq!(
+            slugify_memory_title("Release Schedule!"),
+            "release-schedule"
+        );
+        assert_eq!(slugify_memory_title(&"A".repeat(60)), "a".repeat(48));
+        assert_eq!(slugify_memory_title("!!!"), "note");
+        assert_eq!(sanitize_memory_title("a\n\tb"), "a b");
+        assert!(group_memory_note_path("memory/2026-01-01-release-day.md"));
+        assert!(group_memory_note_path("memory/2026-01-01-release-day-2.md"));
+        assert!(!group_memory_note_path("memory/notes/2026-01-01-release.md"));
+        assert!(!group_memory_note_path("memory/٢٠٢٦-01-01-release.md"));
+    }
+
+    #[test]
+    fn memory_request_id_matches_contract_validation() {
+        assert!(memory_request_id(&json!({})).unwrap().len() > 0);
+        assert!(memory_request_id(&json!({"requestId": null})).is_ok());
+        assert_eq!(
+            memory_request_id(&json!({"requestId": "  req-1  "})).unwrap(),
+            "req-1"
+        );
+        assert!(memory_request_id(&json!({"requestId": ""})).is_err());
+        assert!(memory_request_id(&json!({"requestId": 7})).is_err());
+        assert!(memory_request_id(&json!({"requestId": "x".repeat(257)})).is_err());
+    }
+
+    #[test]
+    fn update_memory_index_ignores_missing_entry_on_forget() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_documents (
+                project_id TEXT NOT NULL,
+                logical_path TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                content TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_documents (project_id, logical_path, revision, content) \
+             VALUES ('project-1', 'memory/MEMORY.md', 1, '# Memory\n')",
+            [],
+        )
+        .unwrap();
+        update_memory_index(
+            &conn,
+            "project-1",
+            "memory/2026-01-01-missing.md",
+            "",
+            None,
+        )
+        .unwrap();
+        let revisions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_agent_documents",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revisions, 1);
     }
 
     #[test]
