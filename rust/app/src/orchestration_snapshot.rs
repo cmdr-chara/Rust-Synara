@@ -561,7 +561,8 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
     if let Ok(mut stmt) = conn.prepare(
         "SELECT messages.thread_id, messages.text FROM projection_thread_messages AS messages \
          JOIN projection_threads AS threads ON threads.thread_id = messages.thread_id \
-         WHERE threads.deleted_at IS NULL AND messages.role = 'assistant' \
+         WHERE threads.deleted_at IS NULL AND threads.archived_at IS NULL \
+           AND messages.role = 'assistant' \
            AND (messages.is_streaming IS NULL OR messages.is_streaming = 0) \
          ORDER BY messages.created_at, messages.message_id",
     ) && let Ok(mut rows) = stmt.query([])
@@ -1108,13 +1109,22 @@ fn conform_thread_contract(thread: &mut Value) {
     normalize_contract_shape(thread);
 }
 
-pub fn get_shell_snapshot() -> Result<Value, WsErr> {
-    let snap = get_snapshot()?;
-    let threads = snap
-        .get("threads")
-        .and_then(|t| t.as_array())
-        .cloned()
+fn live_rows(rows: Option<&Value>) -> Vec<Value> {
+    rows.and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|row| get(row, "deletedAt").is_null())
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+fn shell_snapshot_from_read_model(snap: &Value, providers: Vec<Value>) -> Value {
+    let spaces = live_rows(snap.get("spaces"));
+    let projects = live_rows(snap.get("projects"));
+    let threads = live_rows(snap.get("threads"))
         .iter()
         .map(to_thread_shell)
         .map(|mut t| {
@@ -1122,14 +1132,22 @@ pub fn get_shell_snapshot() -> Result<Value, WsErr> {
             t
         })
         .collect::<Vec<_>>();
-    Ok(json!({
+    json!({
         "snapshotSequence": snap.get("snapshotSequence"),
-        "spaces": snap.get("spaces"),
-        "projects": snap.get("projects"),
+        "spaces": spaces,
+        "projects": projects,
         "threads": threads,
         "updatedAt": snap.get("updatedAt"),
-        "providers": crate::provider_cache::provider_statuses(),
-    }))
+        "providers": providers,
+    })
+}
+
+pub fn get_shell_snapshot() -> Result<Value, WsErr> {
+    let snap = get_snapshot()?;
+    Ok(shell_snapshot_from_read_model(
+        &snap,
+        crate::provider_cache::provider_statuses(),
+    ))
 }
 
 fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, WsErr> {
@@ -1853,5 +1871,107 @@ mod tests {
         assert_eq!(turn_id("m-user"), Some("t1".to_string()));
         assert_eq!(turn_id("m-continued"), None);
         assert_eq!(turn_id("m-assistant"), None);
+    }
+
+    #[test]
+    fn shell_snapshot_filters_soft_deleted_rows_but_keeps_archived_threads() {
+        let at = "2026-07-24T00:00:00.000Z";
+        let snap = json!({
+            "snapshotSequence": 42,
+            "updatedAt": at,
+            "spaces": [
+                {"id": "space-live", "name": "Live", "updatedAt": at, "deletedAt": null},
+                {"id": "space-deleted", "name": "Deleted", "updatedAt": at, "deletedAt": at}
+            ],
+            "projects": [
+                {"id": "project-live", "title": "Live", "updatedAt": at, "deletedAt": null},
+                {"id": "project-deleted", "title": "Deleted", "updatedAt": at, "deletedAt": at}
+            ],
+            "threads": [
+                {"id": "thread-live", "projectId": "project-live", "title": "Live",
+                 "createdAt": at, "updatedAt": at, "archivedAt": null, "deletedAt": null},
+                {"id": "thread-archived", "projectId": "project-live", "title": "Archived",
+                 "createdAt": at, "updatedAt": at, "archivedAt": at, "deletedAt": null},
+                {"id": "thread-deleted", "projectId": "project-live", "title": "Deleted",
+                 "createdAt": at, "updatedAt": at, "archivedAt": null, "deletedAt": at}
+            ]
+        });
+
+        let shell = shell_snapshot_from_read_model(&snap, vec![json!({"id": "codex"})]);
+        let ids = |key: &str| -> Vec<String> {
+            shell[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(ids("spaces"), vec!["space-live"]);
+        assert_eq!(ids("projects"), vec!["project-live"]);
+        assert_eq!(ids("threads"), vec!["thread-live", "thread-archived"]);
+        assert!(!shell["threads"][1]
+            .as_object()
+            .unwrap()
+            .contains_key("latestReplyPreview"));
+        assert_eq!(shell["snapshotSequence"], json!(42));
+        assert_eq!(shell["updatedAt"], json!(at));
+        assert_eq!(shell["providers"], json!([{"id": "codex"}]));
+    }
+
+    #[test]
+    fn latest_reply_preview_excludes_archived_and_soft_deleted_threads() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        for (thread_id, archived_at, deleted_at) in [
+            ("thread-live", None, None),
+            ("thread-archived", Some(at), None),
+            ("thread-deleted", None, Some(at)),
+        ] {
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, model_selection_json, created_at, updated_at, \
+                  archived_at, deleted_at) \
+                 VALUES (?1, 'project-1', 'Thread', \
+                   '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?2, ?2, ?3, ?4)",
+                rusqlite::params![thread_id, at, archived_at, deleted_at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (message_id, thread_id, role, text, is_streaming, created_at, updated_at) \
+                 VALUES (?1, ?2, 'assistant', ?3, 0, ?4, ?4)",
+                rusqlite::params![
+                    format!("message-{thread_id}"),
+                    thread_id,
+                    format!("reply-{thread_id}"),
+                    at
+                ],
+            )
+            .unwrap();
+        }
+
+        let threads = load_threads(&conn);
+        let find = |id: &str| {
+            threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"))
+        };
+        assert_eq!(
+            find("thread-live")["latestReplyPreview"],
+            json!("reply-thread-live")
+        );
+        assert!(
+            !find("thread-archived")
+                .as_object()
+                .unwrap()
+                .contains_key("latestReplyPreview")
+        );
+        assert!(
+            !find("thread-deleted")
+                .as_object()
+                .unwrap()
+                .contains_key("latestReplyPreview")
+        );
     }
 }
