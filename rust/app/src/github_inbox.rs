@@ -2064,8 +2064,10 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let pin_rows = pin_rows();
     let pin_set = pins_from_rows(&pin_rows);
     let mut repo_projects: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
+    let mut repository_group_canonical: HashMap<String, String> = HashMap::new();
     let mut repository_keys_by_project: HashMap<String, HashSet<String>> = HashMap::new();
     let mut authoritative_inventory_projects: HashSet<String> = HashSet::new();
+    let mut inventory_incomplete = false;
     let mut errors: Vec<Value> = Vec::new();
 
     for (p, inventory) in projects.iter().zip(inventory_results) {
@@ -2095,10 +2097,21 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                     ));
                 }
                 for repo in inbox_repos {
-                    repo_projects.entry(repo.clone()).or_default().push(p);
+                    let key = repo.trim().to_lowercase();
+                    let canonical = repository_group_canonical
+                        .entry(key)
+                        .or_insert_with(|| repo.clone())
+                        .clone();
+                    let owners = repo_projects.entry(canonical).or_default();
+                    if !owners.iter().any(|owner| owner.id == p.id) {
+                        owners.push(p);
+                    }
                 }
             }
-            Err(e) => errors.push(list_error(p, Value::Null, e.0, "unavailable", Value::Null, false)),
+            Err(e) => {
+                inventory_incomplete = true;
+                errors.push(list_error(p, Value::Null, e.0, "unavailable", Value::Null, false));
+            }
         }
     }
 
@@ -2147,7 +2160,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let mut viewer: Option<String> = None;
     let mut rate_limit: Option<Value> = None;
     let mut review_requested_count: i64 = 0;
-    let mut review_incomplete = false;
+    let mut review_incomplete = inventory_incomplete;
     let mut recovery_contexts: Vec<PinRecoveryContext> = Vec::new();
     let github_snapshot_count = snapshot_jobs.len();
     let mut has_gitlab_rows = false;
@@ -2225,7 +2238,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                     load.entry.is_some(),
                 ));
             }
-            if load.entry.is_none() && state == "open" {
+            if load.entry.is_none() {
                 review_incomplete = true;
             }
         }
@@ -2260,9 +2273,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                     false,
                 ));
             }
-            if state == "open" {
-                review_incomplete = true;
-            }
+            review_incomplete = true;
             continue;
         }
 
