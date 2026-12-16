@@ -1392,70 +1392,11 @@ fn add_project_to_caller_scope(args: &Value, caller_thread: &str) -> Result<Valu
     add_project_id_to_scope(&conn, &bot_id, project_id)
 }
 
-/// Turns of `target_thread` that belong to one delegation: the turn its
-/// prompt started plus every later turn a report of an onward hand-off woke
-/// (fixed-point over the report chain, the same assessment settle_loop_once
-/// makes). Returns the included rows and their turn ids.
-fn delegation_turns(
-    conn2: &rusqlite::Connection,
-    target_thread: &str,
-    message_id: &str,
-) -> (Vec<(Option<String>, Option<String>, String)>, std::collections::HashSet<String>) {
-    let turns: Vec<(Option<String>, Option<String>, String)> = conn2
-        .prepare("SELECT turn_id,pending_message_id,state FROM projection_turns WHERE thread_id=?1 ORDER BY row_id ASC")
-        .and_then(|mut st| {
-            let rows = st.query_map([target_thread], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
-        })
-        .unwrap_or_default();
-    if !turns.iter().any(|t| t.1.as_deref() == Some(message_id)) {
-        return (Vec::new(), std::collections::HashSet::new());
-    }
-    let mut report_ids = std::collections::HashSet::<String>::new();
-    for _ in 0..8 {
-        let included: Vec<&(Option<String>, Option<String>, String)> = turns
-            .iter()
-            .filter(|t| {
-                t.1.as_deref() == Some(message_id)
-                    || t.1.as_ref().is_some_and(|pending| report_ids.contains(pending))
-            })
-            .collect();
-        let turn_ids: std::collections::HashSet<String> =
-            included.iter().filter_map(|t| t.0.clone()).collect();
-        let mut stmt = match conn2.prepare("SELECT report_message_id,from_turn_id FROM bot_delegations WHERE from_thread_id=?1") {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        let onward: Vec<(Option<String>, Option<String>)> = stmt
-            .query_map([target_thread], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default();
-        let before = report_ids.len();
-        for (report, from_turn) in onward {
-            if from_turn.as_ref().is_some_and(|turn| turn_ids.contains(turn)) {
-                if let Some(report) = report.filter(|v| !v.is_empty()) {
-                    report_ids.insert(report);
-                }
-            }
-        }
-        if report_ids.len() == before {
-            break;
-        }
-    }
-    let included: Vec<(Option<String>, Option<String>, String)> = turns
-        .into_iter()
-        .filter(|t| {
-            t.1.as_deref() == Some(message_id)
-                || t.1.as_ref().is_some_and(|pending| report_ids.contains(pending))
-        })
-        .collect();
-    let turn_ids = included.iter().filter_map(|t| t.0.clone()).collect();
-    (included, turn_ids)
-}
-
-/// Upstream endDelegation: interrupt the delegation's live turns, stop or
-/// cancel the hub work they claimed, cascade into the child delegations the
-/// chain handed on (only when cancelled), resolve an unanswered start card,
+/// Upstream endDelegation: assess the delegation with the same attribution-aware
+/// semantics the settlement sweep uses (own prompt, Hub-wake turns, onward
+/// report chains), interrupt the matching active turn and its claimed work,
+/// stop or cancel the hub items it claimed, cascade into the child delegations
+/// the chain handed on (only when cancelled), resolve an unanswered start card,
 /// then mark the record terminal. A failed record keeps reported_at null so
 /// the report sweep tells the asker (removal); a cancelled one marks it
 /// reported so Stop never wakes anyone.
@@ -1471,34 +1412,47 @@ fn end_delegation(
     if visited.contains(id) {
         return Ok(());
     }
-    let row: Option<(String, String, String, String, String, i64, String, String)> = conn2
+    let record: Option<DelegationSnapshot> = conn2
         .query_row(
-            "SELECT state,to_thread_id,message_id,to_project_id,root_id,depth,created_at,task_ids_json FROM bot_delegations WHERE delegation_id=?1",
+            &format!("SELECT {DELEGATION_SNAPSHOT_COLUMNS} FROM bot_delegations WHERE delegation_id=?1"),
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            delegation_snapshot_from_row,
         )
         .ok();
-    let Some((state, target_thread, message_id, target_project, root_id, depth, created_at, task_ids_raw)) = row else { return Ok(()) };
-    if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
+    let Some(record) = record else { return Ok(()) };
+    let state = record.state.clone();
+    if delegation_terminal_state(&state) {
         return Ok(());
     }
+    let target_thread = record.to_thread_id.clone();
+    let message_id = record.message_id.clone();
     let mut turn_ids = std::collections::HashSet::<String>::new();
     let mut claimed_item_ids: Vec<String> = Vec::new();
+    let mut task_ids = record.task_ids.clone();
     if state != "awaiting-start" {
-        let (included, ids) = delegation_turns(conn2, &target_thread, &message_id);
-        turn_ids = ids;
+        let assessed = assess_delegation(conn2, &record, chrono::Utc::now().timestamp_millis());
+        let mut active_turn_id: Option<String> = None;
+        let mut live_turn = false;
+        if let Some(assessed) = &assessed {
+            turn_ids = assessed.result.turn_ids.iter().cloned().collect();
+            claimed_item_ids = assessed.result.item_ids.clone();
+            // Keep the interrupt bound to this hand-off even if another turn
+            // starts next: only an active turn that assessment attributes to
+            // the delegation may be interrupted.
+            active_turn_id = assessed
+                .active_turn_id
+                .clone()
+                .filter(|active| !active.is_empty() && turn_ids.contains(active));
+            live_turn = assessed.live_turn;
+        }
+        for item_id in &claimed_item_ids {
+            if !task_ids.iter().any(|existing| existing == item_id) {
+                task_ids.push(item_id.clone());
+            }
+        }
         // Upstream refuses to end a hand-off whose start turn has not opened yet:
         // the pending start row is cleared only when its turn begins, and a turn
         // already running for this delegation is allowed through.
-        let active_turn_id: Option<String> = conn2
-            .query_row(
-                "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1",
-                [&target_thread],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-            .filter(|value| !value.is_empty() && turn_ids.contains(value));
         let pending_start: bool = conn2
             .query_row(
                 "SELECT COUNT(*) FROM projection_turns WHERE thread_id=?1 AND turn_id IS NULL AND state='pending' AND pending_message_id=?2",
@@ -1513,33 +1467,32 @@ fn end_delegation(
                 Some("conflict"),
             ));
         }
-        if included.iter().any(|t| matches!(t.2.as_str(), "pending" | "running")) {
+        if active_turn_id.is_some() {
+            interrupt_thread_turn_once(&target_thread, active_turn_id.as_deref(), interrupted);
+        } else if live_turn {
             interrupt_thread_once(&target_thread, interrupted);
         }
-        // Hub work claimed by those turns: interrupt live workers, cancel the
-        // ones still queued, as upstream does per task id.
-        if let Ok(mut stmt) = conn2.prepare("SELECT work_item_id,state,worker_thread_id,record_json FROM project_agent_work_items WHERE project_id=?1") {
-            if let Ok(rows) = stmt.query_map([&target_project], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
-            }) {
-                for row in rows.flatten() {
-                    let record = serde_json::from_str::<Value>(&row.3).unwrap_or(json!({}));
-                    let delegation_turn = record.get("delegationTurnId").and_then(Value::as_str).unwrap_or("");
-                    if delegation_turn.is_empty() || !turn_ids.contains(delegation_turn) {
-                        continue;
-                    }
-                    claimed_item_ids.push(row.0.clone());
-                    if matches!(row.1.as_str(), "starting" | "running" | "working" | "waiting") {
-                        if let Some(worker) = row.2.filter(|v| !v.is_empty()) {
-                            interrupt_thread_once(&worker, interrupted);
-                        }
-                    } else if row.1.as_str() == "queued" {
-                        let _ = conn2.execute(
-                            "UPDATE project_agent_work_items SET state='cancelled',slot_held=0,revision=revision+1 WHERE work_item_id=?1",
-                            params![row.0],
-                        );
-                    }
+        // Hub work claimed by those turns (including Hub-wake and onward turns):
+        // interrupt live workers, cancel the ones still queued, as upstream does
+        // per task id.
+        for task_id in &task_ids {
+            let item: Option<(String, Option<String>)> = conn2
+                .query_row(
+                    "SELECT state,worker_thread_id FROM project_agent_work_items WHERE work_item_id=?1",
+                    [task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            let Some((item_state, worker)) = item else { continue };
+            if matches!(item_state.as_str(), "starting" | "running" | "working" | "waiting") {
+                if let Some(worker) = worker.filter(|v| !v.is_empty()) {
+                    interrupt_thread_once(&worker, interrupted);
                 }
+            } else if item_state == "queued" {
+                let _ = conn2.execute(
+                    "UPDATE project_agent_work_items SET state='cancelled',slot_held=0,revision=revision+1 WHERE work_item_id=?1",
+                    params![task_id],
+                );
             }
         }
     }
@@ -1552,7 +1505,7 @@ fn end_delegation(
         let children: Vec<(String, Option<String>, String, i64)> = conn2
             .prepare("SELECT delegation_id,from_turn_id,root_id,depth FROM bot_delegations WHERE from_thread_id=?1 AND created_at>=?2 AND state NOT IN ('completed','cancelled','failed')")
             .and_then(|mut st| {
-                let rows = st.query_map(params![target_thread, created_at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                let rows = st.query_map(params![&target_thread, &record.created_at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
                 Ok(rows.filter_map(|r| r.ok()).collect())
             })
             .unwrap_or_default();
@@ -1562,7 +1515,7 @@ fn end_delegation(
             }
             let belongs = match child_turn.as_deref() {
                 Some(turn) => turn_ids.contains(turn),
-                None => child_root == root_id && child_depth == depth + 1,
+                None => child_root == record.root_id && child_depth == record.depth + 1,
             };
             if belongs {
                 let _ = end_delegation(conn2, &child_id, "cancelled", None, true, visited, interrupted);
@@ -1579,12 +1532,6 @@ fn end_delegation(
             "Not now",
             &json!({"cardId":card_id,"optionId":"not-now","delegationId":id,"createdAt":now()}),
         );
-    }
-    let mut task_ids: Vec<String> = serde_json::from_str::<Vec<String>>(&task_ids_raw).unwrap_or_default();
-    for item_id in claimed_item_ids {
-        if !task_ids.iter().any(|existing| existing == &item_id) {
-            task_ids.push(item_id);
-        }
     }
     let stamp = now();
     let reported_at: Option<&str> = if end_state == "cancelled" { Some(stamp.as_str()) } else { None };
@@ -1630,8 +1577,19 @@ fn cancel_delegation_in(conn: &Connection, id: &str) -> Result<Value, WsErr> {
 }
 
 fn interrupt_thread_once(thread_id: &str, interrupted: &mut Vec<Value>) {
+    interrupt_thread_turn_once(thread_id, None, interrupted);
+}
+
+fn interrupt_thread_turn_once(
+    thread_id: &str,
+    turn_id: Option<&str>,
+    interrupted: &mut Vec<Value>,
+) {
     if interrupted.iter().any(|value| value.as_str() == Some(thread_id)) { return }
-    let command = json!({"type":"thread.turn.interrupt","commandId":uuid_v4(),"threadId":thread_id,"createdAt":now()});
+    let mut command = json!({"type":"thread.turn.interrupt","commandId":uuid_v4(),"threadId":thread_id,"createdAt":now()});
+    if let Some(turn_id) = turn_id {
+        command["turnId"] = json!(turn_id);
+    }
     if crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).is_ok() {
         interrupted.push(json!(thread_id));
     }
@@ -2151,6 +2109,8 @@ struct DelegationSnapshot {
     created_at: String,
     started_at: Option<String>,
     settled_at: Option<String>,
+    root_id: String,
+    depth: i64,
 }
 
 fn delegation_snapshot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationSnapshot> {
@@ -2170,11 +2130,13 @@ fn delegation_snapshot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Del
         created_at: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
         started_at: row.get(10)?,
         settled_at: row.get(11)?,
+        root_id: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        depth: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
     })
 }
 
 const DELEGATION_SNAPSHOT_COLUMNS: &str =
-    "delegation_id,message_id,to_thread_id,to_project_id,from_thread_id,from_turn_id,state,result_summary,task_ids_json,created_at,started_at,settled_at";
+    "delegation_id,message_id,to_thread_id,to_project_id,from_thread_id,from_turn_id,state,result_summary,task_ids_json,created_at,started_at,settled_at,root_id,depth";
 
 fn load_active_delegations(conn: &Connection) -> Vec<DelegationSnapshot> {
     conn.prepare(&format!(
@@ -2225,6 +2187,8 @@ struct AssessedDelegation {
     result: SettlementResult,
     items: Vec<SettlementItem>,
     messages: Vec<(String, String)>,
+    active_turn_id: Option<String>,
+    live_turn: bool,
 }
 
 fn assess_delegation(
@@ -2446,10 +2410,20 @@ fn assess_delegation(
         now_ms,
         60_000,
     );
+    let delegated_turn_ids: std::collections::HashSet<&str> =
+        result.turn_ids.iter().map(String::as_str).collect();
+    let live_turn = turns.iter().any(|turn| {
+        turn.turn_id
+            .as_deref()
+            .is_some_and(|turn_id| delegated_turn_ids.contains(turn_id))
+            && matches!(turn.state.as_str(), "pending" | "running")
+    });
     Some(AssessedDelegation {
         result,
         items,
         messages,
+        active_turn_id: session_active_turn_id,
+        live_turn,
     })
 }
 
@@ -4591,11 +4565,26 @@ mod tests {
                 thread_id TEXT,
                 turn_id TEXT,
                 pending_message_id TEXT,
-                state TEXT
+                state TEXT,
+                requested_at TEXT,
+                completed_at TEXT,
+                assistant_message_id TEXT
              );
              CREATE TABLE projection_thread_sessions (
                 thread_id TEXT PRIMARY KEY,
                 active_turn_id TEXT
+             );
+             CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                deleted_at TEXT
+             );
+             CREATE TABLE projection_thread_messages (
+                message_id TEXT,
+                thread_id TEXT,
+                role TEXT,
+                text TEXT,
+                dispatch_origin TEXT,
+                created_at TEXT
              );
              CREATE TABLE project_agent_work_items (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4653,6 +4642,8 @@ mod tests {
               ('d-from','qa-proj','qa-thread',NULL,'dev-proj','dev-thread','synbot:delegation:d-from','d-from',1,'working',NULL,'[\"task-1\"]',NULL,NULL,'2026-01-01T00:00:01.000Z',NULL,'2026-01-01T00:00:01.000Z'),
               ('d-child','dev-proj','dev-thread','turn-dev','other-proj','other-thread','synbot:delegation:d-child','d-from',2,'working',NULL,'[]',NULL,NULL,'2026-01-01T00:00:02.000Z',NULL,'2026-01-01T00:00:02.000Z'),
               ('d-other','main-proj','main-thread',NULL,'other-proj','other-thread','synbot:delegation:d-other','d-other',1,'awaiting-start',NULL,'[]',NULL,NULL,'2026-01-01T00:00:03.000Z',NULL,'2026-01-01T00:00:03.000Z');
+             INSERT INTO projection_threads (thread_id,deleted_at) VALUES
+              ('qa-thread',NULL),('dev-thread',NULL),('other-thread',NULL),('main-thread',NULL);
              INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
               ('dev-thread','turn-dev','synbot:delegation:d-from','completed');
              INSERT INTO project_agent_work_items (work_item_id,project_id,state,worker_thread_id,record_json) VALUES
@@ -4721,6 +4712,11 @@ mod tests {
     }
 
     fn insert_delegation(conn: &Connection, id: &str, state: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO projection_threads (thread_id,deleted_at) VALUES ('qa-thread',NULL)",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,result_summary,task_ids_json,created_at,updated_at) \
              VALUES (?1,'req-1',?1,1,'[]','main-proj','main-thread','qa-proj','qa-thread',?2,'do it','[]',1,?3,NULL,'[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
@@ -4816,6 +4812,8 @@ mod tests {
             "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,from_turn_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,task_ids_json,created_at,updated_at) VALUES
               ('d-parent','req-1','d-parent',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread','synbot:delegation:d-parent','do it','[]',1,'working','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z'),
               ('d-child','req-2','d-parent',2,'[]','qa-proj','qa-thread','turn-1','other-proj','other-thread','synbot:delegation:d-child','onward','[]',1,'working','[]','2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z');
+             INSERT INTO projection_threads (thread_id,deleted_at) VALUES
+              ('qa-thread',NULL),('other-thread',NULL);
              INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
               ('qa-thread','turn-1','synbot:delegation:d-parent','running');
              INSERT INTO projection_thread_sessions (thread_id,active_turn_id) VALUES ('qa-thread','turn-1');
@@ -4918,6 +4916,8 @@ mod tests {
               ('d-start','req-1','d-start',1,'[]','main-proj','main-thread',NULL,'qa-proj','qa-thread','synbot:delegation:d-start','ask','[]',1,'awaiting-start','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z'),
               ('d-to-qa','req-2','d-to-qa',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread','synbot:delegation:d-to-qa','work','[]',1,'working','[]','2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z'),
               ('d-child','req-3','d-to-qa',2,'[]','qa-proj','qa-thread','turn-to-qa','other-proj','other-thread','synbot:delegation:d-child','onward','[]',1,'working','[]','2026-01-01T00:00:02.000Z','2026-01-01T00:00:02.000Z');
+             INSERT INTO projection_threads (thread_id,deleted_at) VALUES
+              ('qa-thread',NULL),('other-thread',NULL);
              INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
               ('qa-thread','turn-to-qa','synbot:delegation:d-to-qa','completed');",
         )
@@ -4945,6 +4945,8 @@ mod tests {
               ('d-to-qa','req-2','d-to-qa',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread','synbot:delegation:d-to-qa','work','[]',1,'working','[]','2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z'),
               ('d-child','req-3','d-to-qa',2,'[]','qa-proj','qa-thread','turn-to-qa','other-proj','other-thread','synbot:delegation:d-child','onward','[]',1,'working','[]','2026-01-01T00:00:02.000Z','2026-01-01T00:00:02.000Z'),
               ('d-to-other','req-4','d-to-other',1,'[]','main-proj','main-thread','turn-main','other-proj','other-thread','synbot:delegation:d-to-other','other','[]',1,'working','[]','2026-01-01T00:00:03.000Z','2026-01-01T00:00:03.000Z');
+             INSERT INTO projection_threads (thread_id,deleted_at) VALUES
+              ('qa-thread',NULL),('other-thread',NULL);
              INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
               ('qa-thread','turn-to-qa','synbot:delegation:d-to-qa','completed');",
         )
@@ -5643,6 +5645,189 @@ mod tests {
             )
             .unwrap();
         assert_eq!(activity_count, 0);
+    }
+
+    #[test]
+    fn cancel_delegation_catches_attributed_hub_wake_items_and_onward_children() {
+        let conn = settlement_test_conn();
+        conn.execute_batch(
+            "INSERT INTO projection_threads (thread_id,deleted_at) VALUES
+               ('qa-thread',NULL),('other-thread',NULL),('worker-thread',NULL),('other-worker',NULL);
+             INSERT INTO projection_thread_sessions (thread_id,active_turn_id) VALUES ('qa-thread','turn-wake');",
+        )
+        .unwrap();
+        insert_settlement_delegation(
+            &conn,
+            "d1",
+            "main-proj",
+            "main-thread",
+            Some("turn-main"),
+            "qa-proj",
+            "qa-thread",
+            "working",
+            "[]",
+            &settlement_time(-600),
+            Some(&settlement_time(-600)),
+        );
+        insert_settlement_delegation(
+            &conn,
+            "d-other",
+            "main-proj",
+            "main-thread",
+            Some("turn-main-other"),
+            "qa-proj",
+            "qa-thread",
+            "working",
+            "[\"w-other\"]",
+            &settlement_time(-700),
+            Some(&settlement_time(-700)),
+        );
+        insert_settlement_delegation(
+            &conn,
+            "d2",
+            "qa-proj",
+            "qa-thread",
+            Some("turn-wake"),
+            "other-proj",
+            "other-thread",
+            "working",
+            "[]",
+            &settlement_time(-30),
+            Some(&settlement_time(-30)),
+        );
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id,turn_id,pending_message_id,state,requested_at,completed_at,assistant_message_id) \
+             VALUES ('qa-thread','turn-1','synbot:delegation:d1','completed',?1,?2,NULL)",
+            params![settlement_time(-600), settlement_time(-500)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id,turn_id,pending_message_id,state,requested_at,completed_at,assistant_message_id) \
+             VALUES ('qa-thread','turn-wake','wake-1','running',?1,NULL,NULL)",
+            [settlement_time(-30)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id,turn_id,pending_message_id,state,requested_at,completed_at,assistant_message_id) \
+             VALUES ('qa-thread','turn-other-wake','wake-other','completed',?1,?2,NULL)",
+            params![settlement_time(-20), settlement_time(-15)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id,thread_id,role,text,dispatch_origin,created_at) VALUES \
+             ('wake-1','qa-thread','user','Hub finished','automation',?1), \
+             ('wake-other','qa-thread','user','w-other is done','automation',?2)",
+            params![settlement_time(-30), settlement_time(-20)],
+        )
+        .unwrap();
+        let item = |id: &str, state: &str, worker: Option<&str>, record: Value| {
+            conn.execute(
+                "INSERT INTO project_agent_work_items \
+                 (work_item_id,project_id,state,worker_thread_id,record_json) VALUES (?1,'qa-proj',?2,?3,?4)",
+                params![id, state, worker, record.to_string()],
+            )
+            .unwrap();
+        };
+        item(
+            "w-other",
+            "running",
+            Some("other-worker"),
+            json!({
+                "title":"Other work",
+                "delegationTurnId":"turn-other",
+                "sourceThreadId":"qa-thread",
+                "workerThreadId":"other-worker",
+                "updatedAt":settlement_time(-100),
+            }),
+        );
+        item(
+            "w1",
+            "queued",
+            None,
+            json!({
+                "title":"Task 1",
+                "delegationTurnId":"turn-1",
+                "sourceThreadId":"qa-thread",
+                "updatedAt":settlement_time(-500),
+            }),
+        );
+        item(
+            "w2",
+            "running",
+            Some("worker-thread"),
+            json!({
+                "title":"Task 2",
+                "delegationTurnId":"turn-wake",
+                "sourceThreadId":"qa-thread",
+                "workerThreadId":"worker-thread",
+                "updatedAt":settlement_time(-10),
+            }),
+        );
+        item(
+            "w3",
+            "queued",
+            None,
+            json!({
+                "title":"Task 3",
+                "delegationTurnId":"turn-other-wake",
+                "sourceThreadId":"qa-thread",
+                "updatedAt":settlement_time(-15),
+            }),
+        );
+
+        let record = load_active_delegations(&conn)
+            .into_iter()
+            .find(|record| record.id == "d1")
+            .unwrap();
+        let assessed = assess_delegation(&conn, &record, iso_ms(&settlement_time(0))).unwrap();
+        assert_eq!(
+            assessed.result.turn_ids,
+            vec!["turn-1".to_string(), "turn-wake".to_string()]
+        );
+        assert_eq!(
+            assessed.result.item_ids,
+            vec!["w1".to_string(), "w2".to_string()]
+        );
+        assert_eq!(assessed.active_turn_id.as_deref(), Some("turn-wake"));
+        assert!(assessed.live_turn);
+
+        let cancelled = cancel_delegation_in(&conn, "d1").unwrap();
+        assert_eq!(cancelled["state"], json!("cancelled"));
+        let task_ids: String = conn
+            .query_row(
+                "SELECT task_ids_json FROM bot_delegations WHERE delegation_id='d1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&task_ids).unwrap(),
+            vec!["w1".to_string(), "w2".to_string()]
+        );
+        let item_state = |id: &str| -> String {
+            conn.query_row(
+                "SELECT state FROM project_agent_work_items WHERE work_item_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(item_state("w1"), "cancelled");
+        assert_eq!(item_state("w2"), "running");
+        assert_eq!(item_state("w3"), "queued");
+        assert_eq!(item_state("w-other"), "running");
+        let child_state: String = conn
+            .query_row(
+                "SELECT state FROM bot_delegations WHERE delegation_id='d2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_state, "cancelled");
     }
 
 }
