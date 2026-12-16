@@ -5904,29 +5904,86 @@ fn should_cancel_active_turn(
     }
 }
 
-/// Upstream `decider.ts` `thread.turn.interrupt`: a delegation stop suppresses
+/// Upstream `decider.ts` `isDifferentUsageLimitStopTarget`: a targeted Stop
+/// must not inherit goal-pause ownership from a newer admitted send. An
+/// untargeted Stop, or one whose target is the live active turn or the
+/// usage-limit recovery/source turn, keeps the ordinary behavior.
+fn is_different_usage_limit_stop_target(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    recovery: &Value,
+    source: &Value,
+) -> bool {
+    let Some(turn_id) = turn_id else {
+        return false;
+    };
+    let active_turn_id: Option<String> = conn
+        .query_row(
+            "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    if active_turn_id.as_deref() == Some(turn_id) {
+        return false;
+    }
+    if recovery.is_object() {
+        let target = if recovery.get("state").and_then(Value::as_str) == Some("resuming") {
+            recovery.get("resumedTurnId").and_then(Value::as_str)
+        } else {
+            recovery.get("turnId").and_then(Value::as_str)
+        };
+        return target != Some(turn_id);
+    }
+    if source.is_object() {
+        return source.get("admissionSequence").is_some()
+            && source.get("turnId").and_then(Value::as_str) != Some(turn_id);
+    }
+    false
+}
+
+/// Upstream `decider.ts` `thread.turn.interrupt`: a delegation stop or a
+/// targeted Stop aimed at a different usage-limit recovery target suppresses
 /// the ordinary thread goal pause. While a goal is active and unpaused, an
 /// ordinary Stop still pauses it before emitting the interrupt request.
 fn turn_interrupt_goal_pause_at(
     conn: &Connection,
     thread_id: &str,
     command_id: &str,
+    turn_id: Option<&str>,
 ) -> Result<Option<String>, WsErr> {
     if is_mate_delegation_stop_command(command_id) {
         return Ok(None);
     }
-    let (goal, paused): (Option<String>, Option<String>) = conn
+    let (goal, paused, recovery_raw, source_raw): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
         .query_row(
-            "SELECT goal, goal_paused_at FROM projection_threads WHERE thread_id = ?1",
+            "SELECT goal, goal_paused_at, usage_limit_recovery_json, \
+                    usage_limit_recovery_source_json \
+             FROM projection_threads WHERE thread_id = ?1",
             params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|e| err(e.to_string()))?;
-    if goal.as_deref().is_some_and(|g| !g.trim().is_empty()) && paused.is_none() {
-        Ok(Some(iso_now_ms()))
-    } else {
-        Ok(None)
+    if !goal.as_deref().is_some_and(|g| !g.trim().is_empty()) || paused.is_some() {
+        return Ok(None);
     }
+    let recovery: Value = recovery_raw
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or(Value::Null);
+    let source: Value = source_raw
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or(Value::Null);
+    if is_different_usage_limit_stop_target(conn, thread_id, turn_id, &recovery, &source) {
+        return Ok(None);
+    }
+    Ok(Some(iso_now_ms()))
 }
 
 fn cancel_any_provider_turn(thread_id: &str) {
@@ -6128,10 +6185,17 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
         }
     }
     // thread.turn.interrupt pauses an active goal before the interrupt request,
-    // except for a delegation Stop whose exact-turn target keeps goal state.
+    // except for a delegation Stop or a targeted Stop aimed at a different
+    // usage-limit recovery target.
     let mut events: Vec<OutEvent> = Vec::new();
+    let requested_turn_id = s(command, "turnId");
     if event_type == "thread.turn-interrupt-requested"
-        && let Some(pause_at) = turn_interrupt_goal_pause_at(&conn, &thread_id, &command_id)?
+        && let Some(pause_at) = turn_interrupt_goal_pause_at(
+            &conn,
+            &thread_id,
+            &command_id,
+            requested_turn_id.as_deref(),
+        )?
     {
         let pause = out_event(
             "thread.meta-updated",
@@ -14574,21 +14638,52 @@ mod turn_interrupt_tests {
     }
 
     fn goal_interrupt_conn(goal: Option<&str>, paused_at: Option<&str>) -> Connection {
+        goal_interrupt_conn_with(goal, paused_at, None, None, None)
+    }
+
+    fn goal_interrupt_conn_with(
+        goal: Option<&str>,
+        paused_at: Option<&str>,
+        recovery: Option<&str>,
+        source: Option<&str>,
+        active_turn_id: Option<&str>,
+    ) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE projection_threads (
                thread_id TEXT PRIMARY KEY,
                goal TEXT,
-               goal_paused_at TEXT
+               goal_paused_at TEXT,
+               usage_limit_recovery_json TEXT,
+               usage_limit_recovery_source_json TEXT
+             );
+             CREATE TABLE projection_thread_sessions (
+               thread_id TEXT PRIMARY KEY,
+               active_turn_id TEXT
              );",
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO projection_threads (thread_id, goal, goal_paused_at) VALUES ('t', ?1, ?2)",
-            params![goal, paused_at],
+            "INSERT INTO projection_threads (thread_id, goal, goal_paused_at, \
+               usage_limit_recovery_json, usage_limit_recovery_source_json) \
+             VALUES ('t', ?1, ?2, ?3, ?4)",
+            params![goal, paused_at, recovery, source],
         )
         .unwrap();
+        if let Some(active) = active_turn_id {
+            conn.execute(
+                "INSERT INTO projection_thread_sessions (thread_id, active_turn_id) VALUES ('t', ?1)",
+                params![active],
+            )
+            .unwrap();
+        }
         conn
+    }
+
+    fn pause_for(conn: &Connection, command_id: &str, turn_id: Option<&str>) -> bool {
+        turn_interrupt_goal_pause_at(conn, "t", command_id, turn_id)
+            .unwrap()
+            .is_some()
     }
 
     #[test]
@@ -14607,27 +14702,109 @@ mod turn_interrupt_tests {
             turn_interrupt_goal_pause_at(
                 &conn,
                 "t",
-                "mates:exact-turn-stop:t:turn-1:1"
+                "mates:exact-turn-stop:t:turn-1:1",
+                Some("turn-1"),
             )
             .unwrap(),
             None
         );
-        assert!(turn_interrupt_goal_pause_at(&conn, "t", "mates:cancel-delegation:t:1")
-            .unwrap()
-            .is_some());
+        assert!(pause_for(&conn, "mates:cancel-delegation:t:1", None));
     }
 
     #[test]
     fn ordinary_interrupt_pauses_only_an_unpaused_active_goal() {
         let paused = goal_interrupt_conn(Some("Ship it"), Some("2026-01-01T00:00:00.000Z"));
         assert_eq!(
-            turn_interrupt_goal_pause_at(&paused, "t", "ordinary-command").unwrap(),
+            turn_interrupt_goal_pause_at(&paused, "t", "ordinary-command", None).unwrap(),
             None
         );
         let empty = goal_interrupt_conn(Some("  "), None);
         assert_eq!(
-            turn_interrupt_goal_pause_at(&empty, "t", "ordinary-command").unwrap(),
+            turn_interrupt_goal_pause_at(&empty, "t", "ordinary-command", None).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn targeted_interrupt_pauses_when_no_recovery_or_admitted_source() {
+        let conn = goal_interrupt_conn_with(
+            Some("Ship it"),
+            None,
+            None,
+            None,
+            Some("turn-live"),
+        );
+        assert!(pause_for(&conn, "stop-active", Some("turn-live")));
+        assert!(pause_for(&conn, "stop-stale", Some("turn-other")));
+    }
+
+    #[test]
+    fn waiting_recovery_suppresses_pause_only_for_matching_target() {
+        let conn = goal_interrupt_conn_with(
+            Some("Ship it"),
+            None,
+            Some(r#"{"id":"r1","state":"waiting","turnId":"turn-limit"}"#),
+            None,
+            None,
+        );
+        assert!(pause_for(&conn, "stop-limit", Some("turn-limit")));
+        assert!(!pause_for(&conn, "stop-other", Some("turn-other")));
+        assert!(pause_for(&conn, "stop-untargeted", None));
+    }
+
+    #[test]
+    fn resuming_recovery_uses_resumed_turn_target() {
+        let conn = goal_interrupt_conn_with(
+            Some("Ship it"),
+            None,
+            Some(
+                r#"{"id":"r1","state":"resuming","turnId":"turn-limit","resumedTurnId":"turn-resumed"}"#,
+            ),
+            None,
+            None,
+        );
+        assert!(pause_for(&conn, "stop-resumed", Some("turn-resumed")));
+        assert!(!pause_for(&conn, "stop-limit", Some("turn-limit")));
+        assert!(!pause_for(&conn, "stop-other", Some("turn-other")));
+    }
+
+    #[test]
+    fn resuming_recovery_without_resumed_turn_is_different_target() {
+        let conn = goal_interrupt_conn_with(
+            Some("Ship it"),
+            None,
+            Some(r#"{"id":"r1","state":"resuming","turnId":"turn-limit"}"#),
+            None,
+            None,
+        );
+        assert!(!pause_for(&conn, "stop-any", Some("turn-limit")));
+        assert!(pause_for(&conn, "stop-untargeted", None));
+    }
+
+    #[test]
+    fn admitted_source_suppresses_pause_only_for_matching_target() {
+        let conn = goal_interrupt_conn_with(
+            Some("Ship it"),
+            None,
+            None,
+            Some(r#"{"turnId":"pending:1","bindingKey":"admission","admissionSequence":1}"#),
+            Some("turn-live"),
+        );
+        assert!(pause_for(&conn, "stop-source", Some("pending:1")));
+        assert!(pause_for(&conn, "stop-active", Some("turn-live")));
+        assert!(!pause_for(&conn, "stop-other", Some("turn-other")));
+        assert!(pause_for(&conn, "stop-untargeted", None));
+    }
+
+    #[test]
+    fn source_without_admission_sequence_does_not_suppress_pause() {
+        let conn = goal_interrupt_conn_with(
+            Some("Ship it"),
+            None,
+            None,
+            Some(r#"{"turnId":"turn-source","bindingKey":"native"}"#),
+            Some("turn-live"),
+        );
+        assert!(pause_for(&conn, "stop-other", Some("turn-other")));
     }
 }
