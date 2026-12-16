@@ -4872,7 +4872,7 @@ fn resolve_library_write_target(root: &Path, normalized: &str) -> Result<PathBuf
     reject_library_git_metadata(root, &resolved, normalized)
 }
 
-struct LibraryAddPrincipal {
+struct ProjectAgentThreadPrincipal {
     kind: String,
     project_id: String,
     task_id: Option<String>,
@@ -4890,10 +4890,10 @@ fn library_add_task_for_thread(conn: &Connection, thread_id: &str) -> Option<(St
     .flatten()
 }
 
-fn resolve_library_add_principal(
+fn resolve_project_agent_thread_principal(
     conn: &Connection,
     thread_id: &str,
-) -> Result<LibraryAddPrincipal, WsErr> {
+) -> Result<ProjectAgentThreadPrincipal, WsErr> {
     if let Some(project_id) = conn
         .query_row(
             "SELECT project_id FROM project_agent_configs WHERE coordinator_thread_id = ?1",
@@ -4904,7 +4904,7 @@ fn resolve_library_add_principal(
         .map_err(|error| err(error.to_string()))?
     {
         require_hub_project(conn, &project_id)?;
-        return Ok(LibraryAddPrincipal {
+        return Ok(ProjectAgentThreadPrincipal {
             kind: "coordinator".to_string(),
             project_id,
             task_id: None,
@@ -4926,7 +4926,7 @@ fn resolve_library_add_principal(
             .as_ref()
             .filter(|(_, task_project)| task_project == &project_id)
             .map(|(task_id, _)| task_id.clone());
-        return Ok(LibraryAddPrincipal {
+        return Ok(ProjectAgentThreadPrincipal {
             kind: "worker".to_string(),
             project_id,
             task_id,
@@ -4934,7 +4934,7 @@ fn resolve_library_add_principal(
     }
     if let Some((task_id, project_id)) = task {
         require_hub_project(conn, &project_id)?;
-        return Ok(LibraryAddPrincipal {
+        return Ok(ProjectAgentThreadPrincipal {
             kind: "worker".to_string(),
             project_id,
             task_id: Some(task_id),
@@ -4972,7 +4972,7 @@ fn resolve_library_add_principal(
                 .map_err(|error| err(error.to_string()))?
             {
                 require_hub_project(conn, &project_id)?;
-                return Ok(LibraryAddPrincipal {
+                return Ok(ProjectAgentThreadPrincipal {
                     kind: "worker".to_string(),
                     project_id,
                     task_id: None,
@@ -5002,7 +5002,7 @@ fn resolve_library_add_principal(
             .map_err(|error| err(error.to_string()))?
             .is_some();
         if configured {
-            return Ok(LibraryAddPrincipal {
+            return Ok(ProjectAgentThreadPrincipal {
                 kind: "group-member".to_string(),
                 project_id: shell_project_id.clone(),
                 task_id: None,
@@ -5021,14 +5021,14 @@ fn resolve_library_add_principal(
         .optional()
         .map_err(|error| err(error.to_string()))?
     {
-        return Ok(LibraryAddPrincipal {
+        return Ok(ProjectAgentThreadPrincipal {
             kind: "group-member".to_string(),
             project_id,
             task_id: None,
         });
     }
 
-    Ok(LibraryAddPrincipal {
+    Ok(ProjectAgentThreadPrincipal {
         kind: "unmanaged".to_string(),
         project_id: shell_project_id,
         task_id: None,
@@ -5220,7 +5220,7 @@ pub(crate) fn library_add_for_thread(args: &Value, caller_thread: &str) -> Resul
         .map_err(|_| err("Failed to load project coordinator."))?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|error| err(error.to_string()))?;
-    let principal = resolve_library_add_principal(&conn, caller_thread)?;
+    let principal = resolve_project_agent_thread_principal(&conn, caller_thread)?;
     if principal.project_id != project_id {
         return Err(err(
             "This thread cannot access another project's coordinator.",
@@ -5321,6 +5321,76 @@ pub(crate) fn library_add_for_thread(args: &Value, caller_thread: &str) -> Resul
     Ok(result)
 }
 
+fn ignored_library_entry_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".DS_Store" | "Thumbs.db" | ".gitkeep" | ".gitignore" | ".gitattributes" | ".synara-library"
+    ) || name.eq_ignore_ascii_case(".git")
+}
+
+fn localeish_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| right.cmp(left))
+}
+
+fn read_library_entries(root: &Path, normalized: &str) -> Result<Vec<Value>, WsErr> {
+    let dir = resolve_library_dir(root, normalized)?;
+    let read_dir = std::fs::read_dir(&dir)
+        .map_err(|_| err("Failed to list the library directory."))?;
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|_| err("Failed to list the library directory."))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ignored_library_entry_name(&name) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|_| {
+            err(format!("Failed to inspect library entry \"{name}\"."))
+        })?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let kind = if metadata.is_dir() {
+            "directory"
+        } else if metadata.is_file() {
+            "file"
+        } else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| crate::todo::iso_from_ms(duration.as_millis() as i64))
+            .unwrap_or_default();
+        entries.push(json!({
+            "name": name,
+            "relativePath": if normalized.is_empty() {
+                name.clone()
+            } else {
+                format!("{normalized}/{name}")
+            },
+            "kind": kind,
+            "sizeBytes": if kind == "file" { metadata.len() } else { 0 },
+            "modifiedAt": modified,
+        }));
+    }
+    entries.sort_by(|left, right| {
+        let left_directory = left["kind"].as_str() == Some("directory");
+        let right_directory = right["kind"].as_str() == Some("directory");
+        right_directory
+            .cmp(&left_directory)
+            .then_with(|| {
+                localeish_compare(
+                    left["name"].as_str().unwrap_or_default(),
+                    right["name"].as_str().unwrap_or_default(),
+                )
+            })
+    });
+    Ok(entries)
+}
+
 fn library_list(payload: &Value) -> Result<Value, WsErr> {
     let project_id = payload["projectId"]
         .as_str()
@@ -5331,8 +5401,7 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
     let conn = &copy.conn;
     require_hub_project(conn, &project_id)?;
     let root = library_root(conn, &project_id)?;
-    let managed = config_row(conn, &project_id)
-        .unwrap_or(None)
+    let managed = config_row(conn, &project_id)?
         .and_then(|c| cfg_get(&c, 18))
         .is_none();
     let _queue_permit = acquire_library_queue_lock(&root);
@@ -5344,55 +5413,43 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
     } else {
         normalize_library_path(rel)?
     };
-    let dir = resolve_library_dir(&root, &normalized)?;
-    let mut entries: Vec<Value> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || matches!(name.as_str(), ".DS_Store" | "Thumbs.db" | ".git")
-            {
-                continue;
-            }
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let kind = if meta.is_dir() {
-                "directory"
-            } else if meta.is_file() {
-                "file"
-            } else {
-                continue;
-            };
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| crate::todo::iso_from_ms(d.as_millis() as i64))
-                .unwrap_or_default();
-            entries.push(json!({
-                "name": name,
-                "relativePath": if normalized.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{normalized}/{name}")
-                },
-                "kind": kind,
-                "sizeBytes": if kind == "file" { meta.len() } else { 0 },
-                "modifiedAt": modified,
-            }));
-        }
+    let entries = read_library_entries(&root, &normalized)?;
+    Ok(json!({"root": root.to_string_lossy(), "entries": entries}))
+}
+
+pub(crate) fn library_list_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let project_id = trimmed_tool_input(args, "projectId", usize::MAX, true)?
+        .unwrap_or_default();
+    let relative_path = trimmed_tool_input(args, "relativePath", usize::MAX, false)?;
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to load project coordinator."))?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|error| err(error.to_string()))?;
+    let principal = resolve_project_agent_thread_principal(&conn, caller_thread)?;
+    if principal.project_id != project_id {
+        return Err(err(
+            "This thread cannot access another project's coordinator.",
+        ));
     }
-    entries.sort_by(|a, b| {
-        let ka = a["kind"].as_str().unwrap_or("");
-        let kb = b["kind"].as_str().unwrap_or("");
-        ka.cmp(kb).then(
-            a["name"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["name"].as_str().unwrap_or("")),
-        )
-    });
+    require_hub_project(&conn, &project_id)?;
+
+    let _root_permit = acquire_library_root_lock(&project_id);
+    let root = library_root(&conn, &project_id)
+        .map_err(|_| err("Failed to resolve the hub library."))?;
+    let managed = config_row(&conn, &project_id)
+        .map_err(|_| err("Failed to resolve the hub library."))?
+        .and_then(|row| cfg_get(&row, 18))
+        .is_none();
+    let _queue_permit = acquire_library_queue_lock(&root);
+    ensure_library_repo(&root, managed, &project_id)
+        .map_err(|_| err("Failed to prepare the hub library."))?;
+    let normalized = match relative_path.as_deref() {
+        None => String::new(),
+        Some(path) => normalize_library_path(path)
+            .map_err(|_| err("Failed to list the hub library."))?,
+    };
+    let entries = read_library_entries(&root, &normalized)
+        .map_err(|_| err("Failed to list the hub library."))?;
     Ok(json!({"root": root.to_string_lossy(), "entries": entries}))
 }
 
@@ -6745,6 +6802,52 @@ mod seed_document_tests {
         assert!(create_only.ends_with("file.txt"));
         assert!(!root.join("createonly").exists());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn library_entries_match_upstream_filtering_and_order() {
+        let base = std::env::temp_dir().join(format!(
+            "synara-library-list-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let root = base.join("library");
+        std::fs::create_dir_all(root.join("zdir")).unwrap();
+        std::fs::create_dir_all(root.join("adir")).unwrap();
+        std::fs::write(root.join("visible.txt"), "visible").unwrap();
+        std::fs::write(root.join(".visible"), "dotfile").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored").unwrap();
+        std::fs::write(root.join(".synara-library"), "synara-library\n").unwrap();
+        std::fs::write(root.join("thumbs.db"), "shown").unwrap();
+        std::fs::write(root.join("Thumbs.db"), "ignored").unwrap();
+        std::fs::write(root.join(".GITKEEP"), "shown").unwrap();
+        std::fs::write(root.join("zdir").join("inside.txt"), "inside").unwrap();
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(
+                root.join("visible.txt"),
+                root.join("linked.txt"),
+            );
+        }
+        let entries = read_library_entries(&root, "").unwrap();
+        let names: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(names.contains(&".visible"));
+        assert!(names.contains(&"thumbs.db"));
+        assert!(names.contains(&".GITKEEP"));
+        assert!(!names.contains(&".gitignore"));
+        assert!(!names.contains(&".synara-library"));
+        assert!(!names.contains(&"Thumbs.db"));
+        assert!(!names.contains(&"linked.txt"));
+        let adir = names.iter().position(|name| *name == "adir").unwrap();
+        let zdir = names.iter().position(|name| *name == "zdir").unwrap();
+        let visible = names.iter().position(|name| *name == "visible.txt").unwrap();
+        assert!(adir < zdir && zdir < visible);
+        let nested = read_library_entries(&root, "zdir").unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0]["relativePath"].as_str(), Some("zdir/inside.txt"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

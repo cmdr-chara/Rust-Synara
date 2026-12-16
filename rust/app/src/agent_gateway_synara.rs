@@ -3185,53 +3185,9 @@ fn wait_for_threads(args: &Value) -> Result<Value, String> {
     }
 }
 
-fn library_root(project_id: &str) -> std::path::PathBuf {
-    project_context_root(project_id).join("library")
-}
-
-fn safe_relative(path: &str) -> Result<std::path::PathBuf, String> {
-    let rel = std::path::Path::new(path);
-    if rel.is_absolute() || path.split(['/', '\\']).any(|s| s == "..") {
-        return Err("Path must be relative without '..' segments.".into());
-    }
-    Ok(rel.to_path_buf())
-}
-
-fn library_list(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let root = library_root(&project_id);
-    let rel = match arg_str(args, "relativePath") {
-        Some(r) if !r.is_empty() => safe_relative(&r)?,
-        _ => std::path::PathBuf::new(),
-    };
-    let dir = root.join(&rel);
-    if dir.strip_prefix(&root).is_err() {
-        return Err("Path escapes the library root.".into());
-    }
-    let mut entries = Vec::new();
-    if dir.is_dir() {
-        if let Ok(read) = std::fs::read_dir(&dir) {
-            for entry in read.flatten().take(500) {
-                let meta = entry.metadata().ok();
-                entries.push(json!({
-                    "name": entry.file_name().to_string_lossy(),
-                    "kind": if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) { "directory" } else { "file" },
-                    "sizeBytes": meta.map(|m| m.len()).unwrap_or(0),
-                }));
-            }
-        }
-    }
-    entries.sort_by_key(|e| {
-        e.get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    });
-    Ok(json!({
-        "libraryRoot": root.to_string_lossy(),
-        "path": rel.to_string_lossy(),
-        "entries": entries,
-    }))
+fn library_list(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::library_list_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn library_add(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -4991,8 +4947,8 @@ pub(crate) fn call_synara_tool(
     args: &Value,
     caller_thread: Option<&str>,
 ) -> Result<Value, String> {
-    if name == "synara_project_library_add" {
-        // Linked-repository workers may add to their hub despite living in a
+    if matches!(name, "synara_project_library_add" | "synara_project_library_list") {
+        // Linked-repository workers may use their hub library despite living in a
         // different project; the service resolves hub membership itself.
         let conn = state_conn()?;
         validate_project_inputs(args, &conn)?;
@@ -5039,7 +4995,7 @@ pub(crate) fn call_synara_tool(
         "synara_read_thread_runtime_events" => read_thread_runtime_events(args),
         "synara_wait_for_threads" => wait_for_threads(args),
         "synara_list_connections" => list_connections(),
-        "synara_project_library_list" => library_list(args),
+        "synara_project_library_list" => library_list(args, caller_thread),
         "synara_project_library_add" => library_add(args, caller_thread),
         "synara_project_get_overview" => project_get_overview(args),
         "synara_project_context" => project_context(args),
@@ -5078,13 +5034,6 @@ pub(crate) fn call_synara_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn safe_relative_rejects_traversal() {
-        assert!(safe_relative("../etc").is_err());
-        assert!(safe_relative("/abs/path").is_err());
-        assert!(safe_relative("a/b/c.txt").is_ok());
-    }
 
     #[test]
     fn memory_note_helpers_match_upstream() {
