@@ -3,7 +3,7 @@
 //!
 //! The index is a cached entry list per root: `git ls-files` (tracked +
 //! untracked, gitignore-aware) when the root is a worktree, otherwise a
-//! recursive walk that skips VCS dirs, `node_modules` and dot-directories.
+//! breadth-first recursive walk that skips `IGNORED_DIRECTORY_NAMES`.
 //! Queries are ranked fuzzy matches: case-insensitive subsequence on the
 //! entry path, best score first.
 
@@ -286,40 +286,58 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
 fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
     let filter_gitignore = is_inside_git_work_tree(root);
     let mut entries: Vec<IndexEntry> = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut pending: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     let mut truncated = false;
-    'outer: while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
-        for child in read.flatten() {
-            let path = child.path();
-            let name = child.file_name();
-            let name = name.to_string_lossy();
-            let Ok(meta) = child.metadata() else {
+    while !pending.is_empty() && !truncated {
+        let current_directories = std::mem::take(&mut pending);
+        let mut candidates_by_directory: Vec<Vec<(PathBuf, String, bool)>> =
+            Vec::with_capacity(current_directories.len());
+        for (dir_path, relative_dir) in current_directories {
+            let Ok(read) = std::fs::read_dir(&dir_path) else {
+                candidates_by_directory.push(Vec::new());
                 continue;
             };
-            if !meta.is_dir() && !meta.is_file() {
-                continue;
+            let mut dirents: Vec<(String, PathBuf)> = read
+                .flatten()
+                .map(|child| {
+                    (
+                        child.file_name().to_string_lossy().to_string(),
+                        child.path(),
+                    )
+                })
+                .collect();
+            dirents.sort_by(|a, b| compare_directory_entry_names(&a.0, &b.0));
+            let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+            for (name, path) in dirents {
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_dir() && !meta.is_file() {
+                    continue;
+                }
+                if meta.is_dir() && IGNORED_DIRECTORY_NAMES.contains(&name.as_str()) {
+                    continue;
+                }
+                let rel = if relative_dir.is_empty() {
+                    name
+                } else {
+                    format!("{relative_dir}/{name}")
+                };
+                if is_path_in_ignored_directory(&rel) {
+                    continue;
+                }
+                candidates.push((path, rel, meta.is_dir()));
             }
-            if meta.is_dir()
-                && (name.starts_with('.') || IGNORED_DIRECTORY_NAMES.contains(&name.as_ref()))
-            {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel = to_posix_path(&rel.to_string_lossy());
-            if is_path_in_ignored_directory(&rel) {
-                continue;
-            }
-            candidates.push((path, rel, meta.is_dir()));
+            candidates_by_directory.push(candidates);
         }
+        let candidate_paths: Vec<String> = candidates_by_directory
+            .iter()
+            .flat_map(|candidates| candidates.iter().map(|(_, rel, _)| rel.clone()))
+            .collect();
         let allowed: Option<HashSet<String>> = if filter_gitignore {
-            let candidate_paths: Vec<String> =
-                candidates.iter().map(|(_, rel, _)| rel.clone()).collect();
             Some(
                 filter_git_ignored_paths(root, candidate_paths)
                     .into_iter()
@@ -328,26 +346,37 @@ fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
         } else {
             None
         };
-        for (path, rel, is_dir) in candidates {
-            if let Some(allowed) = &allowed {
-                if !allowed.contains(&rel) {
-                    continue;
+        for candidates in candidates_by_directory {
+            for (path, rel, is_dir) in candidates {
+                if let Some(allowed) = &allowed {
+                    if !allowed.contains(&rel) {
+                        continue;
+                    }
+                }
+                entries.push(IndexEntry {
+                    rel: rel.clone(),
+                    kind: if is_dir { "directory" } else { "file" },
+                });
+                if entries.len() >= WORKSPACE_INDEX_MAX_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                if is_dir {
+                    pending.push((path, rel));
                 }
             }
-            entries.push(IndexEntry {
-                rel,
-                kind: if is_dir { "directory" } else { "file" },
-            });
-            if entries.len() >= WORKSPACE_INDEX_MAX_ENTRIES {
-                truncated = true;
-                break 'outer;
-            }
-            if is_dir {
-                stack.push(path);
+            if truncated {
+                break;
             }
         }
     }
     (entries, truncated)
+}
+
+fn compare_directory_entry_names(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| right.cmp(left))
 }
 
 fn build_index(root: &Path) -> Index {
@@ -715,6 +744,46 @@ mod tests {
         assert!(!truncated);
         assert!(rels.contains(&"src/keep.ts"));
         assert!(!rels.iter().any(|rel| *rel == "dist" || rel.starts_with("dist/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_git_walk_orders_candidates_breadth_first() {
+        let dir = temp_dir("walk-order");
+        write_file(&dir, "root.txt");
+        write_file(&dir, "a/a.txt");
+        write_file(&dir, "a/z.txt");
+        write_file(&dir, "b/b.txt");
+        let (entries, truncated) = walk_entry_list(&dir);
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        assert_eq!(
+            rels,
+            vec!["a", "b", "root.txt", "a/a.txt", "a/z.txt", "b/b.txt"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_git_walk_includes_non_ignored_dot_directories() {
+        let dir = temp_dir("walk-dotdirs");
+        write_file(&dir, ".github/workflows/ci.yml");
+        write_file(&dir, ".env");
+        write_file(&dir, ".cache/data.bin");
+        write_file(&dir, ".git/HEAD");
+        write_file(&dir, "src/keep.ts");
+        let (entries, truncated) = walk_entry_list(&dir);
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        assert!(rels.contains(&".github"));
+        assert!(rels.contains(&".github/workflows"));
+        assert!(rels.contains(&".github/workflows/ci.yml"));
+        assert!(rels.contains(&".env"));
+        assert!(rels.contains(&"src/keep.ts"));
+        assert!(!rels
+            .iter()
+            .any(|rel| *rel == ".cache" || rel.starts_with(".cache/")));
+        assert!(!rels.iter().any(|rel| *rel == ".git" || rel.starts_with(".git/")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
