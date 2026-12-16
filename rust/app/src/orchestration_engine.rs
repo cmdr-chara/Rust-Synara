@@ -12599,39 +12599,56 @@ fn consolidate_message_segments(
     Ok(())
 }
 
+fn plan_orphan_streaming_completion_commands(
+    conn: &Connection,
+    thread_id: &str,
+    now: &str,
+) -> Result<Vec<Map<String, Value>>, WsErr> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT message_id, turn_id FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND role = 'assistant' AND is_streaming = 1 \
+             ORDER BY COALESCE(sequence, 0) ASC, created_at ASC, message_id ASC",
+        )
+        .map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
+    let rows = stmt
+        .query_map(params![thread_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
+    let mut commands = Vec::new();
+    for row in rows {
+        let (message_id, turn_id) =
+            row.map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
+        let mut command = Map::new();
+        command.insert(
+            "type".into(),
+            json!("thread.message.assistant.complete"),
+        );
+        command.insert(
+            "commandId".into(),
+            json!(format!(
+                "restart-reconcile-message:{thread_id}:{message_id}:{now}"
+            )),
+        );
+        command.insert("threadId".into(), json!(thread_id));
+        command.insert("messageId".into(), json!(message_id));
+        if let Some(turn_id) = turn_id {
+            command.insert("turnId".into(), json!(turn_id));
+        }
+        command.insert("createdAt".into(), json!(now));
+        commands.push(command);
+    }
+    Ok(commands)
+}
+
 fn settle_orphaned_streaming_messages(
     conn: &Connection,
     thread_id: &str,
-    turn_id: &str,
-    updated_at: &str,
+    now: &str,
 ) -> Result<(), WsErr> {
-    let message_ids: Vec<String> = {
-        let mut stmt = conn
-            .prepare(
-                "SELECT message_id FROM projection_thread_messages \
-                 WHERE thread_id = ?1 AND turn_id = ?2 AND is_streaming = 1",
-            )
-            .map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
-        let rows = stmt
-            .query_map(params![thread_id, turn_id], |r| r.get::<_, String>(0))
-            .map_err(|e| err(format!("orphaned streaming messages: {e}")))?;
-        rows.filter_map(Result::ok).collect()
-    };
-    for message_id in message_ids {
-        let text = load_message_text(conn, thread_id, &message_id).unwrap_or_default();
-        let text_json = encode_message_text_fallback(&text);
-        conn.execute(
-            "UPDATE projection_thread_messages SET text = ?3, text_json = ?4, \
-             is_streaming = 0, updated_at = ?5 WHERE thread_id = ?1 AND message_id = ?2",
-            params![thread_id, message_id, text, text_json, updated_at],
-        )
-        .map_err(|e| err(format!("settle orphaned message: {e}")))?;
-        consolidate_message_segments(conn, thread_id, &message_id, &text, updated_at)?;
-        conn.execute(
-            "DELETE FROM message_text_chunks WHERE thread_id = ?1 AND message_id = ?2",
-            params![thread_id, message_id],
-        )
-        .map_err(|e| err(format!("settle orphaned message chunks: {e}")))?;
+    for command in plan_orphan_streaming_completion_commands(conn, thread_id, now)? {
+        assistant_message_event_on(conn, &command, false)?;
     }
     Ok(())
 }
@@ -13036,20 +13053,28 @@ fn messages_import(command: &Map<String, Value>) -> Result<Value, WsErr> {
 }
 
 fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<Value, WsErr> {
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    assistant_message_event_on(&conn, command, delta)
+}
+
+fn assistant_message_event_on(
+    conn: &Connection,
+    command: &Map<String, Value>,
+    delta: bool,
+) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
     let message_id = s(command, "messageId").ok_or_else(|| err("missing messageId"))?;
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| err(e.to_string()))?;
-    require_thread(&conn, &thread_id)?;
-    let normalized_attachments = match normalize_command_attachments(&conn, command, &thread_id) {
+    require_thread(conn, &thread_id)?;
+    let normalized_attachments = match normalize_command_attachments(conn, command, &thread_id) {
         Ok(value) => value,
-        Err(error) => return Err(reject_attachment_invariant_with_receipt(&conn, command, error)),
+        Err(error) => return Err(reject_attachment_invariant_with_receipt(conn, command, error)),
     };
-    if let Err(error) = validate_attachment_claim_available(&conn, command) {
-        return Err(reject_attachment_invariant_with_receipt(&conn, command, error));
+    if let Err(error) = validate_attachment_claim_available(conn, command) {
+        return Err(reject_attachment_invariant_with_receipt(conn, command, error));
     }
     let existing: Option<(String, i64, Option<String>, Option<String>)> = conn
         .query_row(
@@ -13074,7 +13099,7 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
     let turn_id = existing_turn
         .or_else(|| s(command, "turnId"))
         .map_or(Value::Null, |v| json!(v));
-    let existing_full_text = load_existing_message_text(&conn, &thread_id, &message_id);
+    let existing_full_text = load_existing_message_text(conn, &thread_id, &message_id);
     let delta_text = command.get("delta").and_then(Value::as_str).unwrap_or("");
     let mut payload = Map::new();
     payload.insert("threadId".into(), json!(thread_id));
@@ -13129,10 +13154,10 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
         settle.payload["text"] = json!(format!("{existing_full_text}{delta_text}"));
         events.push(settle);
     }
-    let seq = commit_events(&conn, &events, command)?;
+    let seq = commit_events(conn, &events, command)?;
     for ev in &events {
-        let event_sequence = persisted_event_sequence(&conn, &ev.event_id)?;
-        project_message_sent(&conn, &thread_id, &ev.payload, event_sequence)?;
+        let event_sequence = persisted_event_sequence(conn, &ev.event_id)?;
+        project_message_sent(conn, &thread_id, &ev.payload, event_sequence)?;
     }
     Ok(json!({ "sequence": seq }))
 }
@@ -13974,6 +13999,10 @@ pub fn recover_orphaned_turns() -> Vec<String> {
         return Vec::new();
     }
     let now = iso_now_ms();
+    recover_orphaned_turns_at(&conn, &now)
+}
+
+fn recover_orphaned_turns_at(conn: &Connection, now: &str) -> Vec<String> {
     let orphans: Vec<(String, String)> = conn
         .prepare("SELECT thread_id, turn_id FROM projection_turns WHERE state = 'running'")
         .and_then(|mut stmt| {
@@ -13984,15 +14013,6 @@ pub fn recover_orphaned_turns() -> Vec<String> {
             Ok(rows)
         })
         .unwrap_or_default();
-    let mut affected_threads: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (thread_id, turn_id) in &orphans {
-        let _ = conn.execute(
-            "UPDATE projection_turns SET state = 'interrupted', completed_at = ?3              WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running'",
-            params![thread_id, turn_id, now],
-        );
-        let _ = settle_orphaned_streaming_messages(&conn, thread_id, turn_id, &now);
-        affected_threads.insert(thread_id.clone());
-    }
 
     // Any session that still looks active is orphaned for the same reason,
     // even when its turn row is missing or already settled (crash between
@@ -14015,18 +14035,43 @@ pub fn recover_orphaned_turns() -> Vec<String> {
             Ok(rows)
         })
         .unwrap_or_default();
+
+    let mut affected_threads: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (thread_id, _) in &orphans {
+        affected_threads.insert(thread_id.clone());
+    }
+    for (thread_id, _, _) in &stuck_sessions {
+        affected_threads.insert(thread_id.clone());
+    }
+
+    // Finalize orphaned streaming assistant messages before the session and
+    // interruption events, mirroring upstream planRestartTurnReconciliation:
+    // each completion dispatches through the normal assistant.complete command
+    // and thread.message-sent event path.
+    let mut completion_threads: Vec<String> = affected_threads.iter().cloned().collect();
+    completion_threads.sort();
+    for thread_id in &completion_threads {
+        let _ = settle_orphaned_streaming_messages(conn, thread_id, now);
+    }
+
+    for (thread_id, turn_id) in &orphans {
+        let _ = conn.execute(
+            "UPDATE projection_turns SET state = 'interrupted', completed_at = ?3              WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running'",
+            params![thread_id, turn_id, now],
+        );
+    }
+
     let detail = "Synara restarted while this turn was running.";
     for (thread_id, runtime_mode, provider_name) in &stuck_sessions {
         let _ = conn.execute(
             "UPDATE projection_thread_sessions              SET status = 'interrupted', active_turn_id = NULL, last_error = ?2, updated_at = ?3              WHERE thread_id = ?1",
             params![thread_id, detail, now],
         );
-        affected_threads.insert(thread_id.clone());
         let _ = crate::acp_runner::append_event(
-            &conn,
+            conn,
             thread_id,
             "thread.session-set",
-            &now,
+            now,
             json!({
                 "threadId": thread_id,
                 "session": {
@@ -14043,10 +14088,10 @@ pub fn recover_orphaned_turns() -> Vec<String> {
     }
     for thread_id in &affected_threads {
         let _ = crate::acp_runner::append_event(
-            &conn,
+            conn,
             thread_id,
             "thread.turn-interrupted",
-            &now,
+            now,
             json!({
                 "threadId": thread_id,
                 "reason": "server-restart",
@@ -14067,10 +14112,10 @@ pub fn recover_orphaned_turns() -> Vec<String> {
             params![thread_id, now],
         );
         let _ = crate::acp_runner::append_event(
-            &conn,
+            conn,
             thread_id,
             "thread.pending-interactions-settled",
-            &now,
+            now,
             json!({
                 "threadId": thread_id,
                 "reason": "server-restart",
@@ -16636,24 +16681,248 @@ mod message_text_chunk_projection_tests {
         assert!(chunk_rows(&conn, "m").is_empty());
     }
 
+    fn insert_streaming_event(
+        conn: &Connection,
+        event_id: &str,
+        stream_version: i64,
+        occurred_at: &str,
+        command_id: &str,
+        payload: &Value,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+             VALUES (?1, 'thread', 't', ?2, 'thread.message-sent', ?3, ?4, NULL, ?4, 'provider', ?5, ?6)",
+            params![
+                event_id,
+                stream_version,
+                occurred_at,
+                command_id,
+                payload.to_string(),
+                persisted_metadata_json(None),
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn insert_running_turn_fixture(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, checkpoint_files_json) \
+             VALUES ('t', 'turn-1', 'running', '2026-01-01T00:00:00.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES ('t', 'running', 'codex', 'turn-1', '2026-01-01T00:00:00.000Z', 'full-access')",
+            [],
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn orphaned_streaming_message_settlement_folds_chunks_before_clearing() {
+    fn orphaned_streaming_message_emits_completion_event_and_replays() {
         let conn = chunk_fixture();
+        insert_running_turn_fixture(&conn);
         let mut first = delta_payload("m", "partial ", "s1", "u1", None);
         first["turnId"] = json!("turn-1");
         let mut second = delta_payload("m", "answer", "s2", "u2", None);
         second["turnId"] = json!("turn-1");
-        project_message_sent(&conn, "t", &first, 1).unwrap();
-        project_message_sent(&conn, "t", &second, 2).unwrap();
+        let first_seq = insert_streaming_event(&conn, "evt-1", 1, "s1", "live-1", &first);
+        project_message_sent(&conn, "t", &first, first_seq).unwrap();
+        let second_seq = insert_streaming_event(&conn, "evt-2", 2, "s2", "live-2", &second);
+        project_message_sent(&conn, "t", &second, second_seq).unwrap();
 
-        settle_orphaned_streaming_messages(&conn, "t", "turn-1", "u9").unwrap();
+        let now = "2026-02-01T00:00:00.000Z";
+        let threads = recover_orphaned_turns_at(&conn, now);
+        assert_eq!(threads, vec!["t".to_string()]);
+
+        let completion_command = format!("restart-reconcile-message:t:m:{now}");
+        let (sequence, stream_version, correlation_id, causation_id, actor_kind, occurred_at, payload_json, metadata_json): (
+            i64,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT sequence, stream_version, correlation_id, causation_event_id, actor_kind, \
+                        occurred_at, payload_json, metadata_json \
+                 FROM orchestration_events WHERE command_id = ?1",
+                params![completion_command],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(sequence, second_seq + 1);
+        assert_eq!(stream_version, 3);
+        assert_eq!(correlation_id, completion_command);
+        assert_eq!(causation_id, None);
+        assert_eq!(actor_kind, "client");
+        assert_eq!(occurred_at, now);
+        let payload: Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload["threadId"], json!("t"));
+        assert_eq!(payload["messageId"], json!("m"));
+        assert_eq!(payload["role"], json!("assistant"));
+        assert_eq!(payload["text"], json!("partial answer"));
+        assert_eq!(payload["turnId"], json!("turn-1"));
+        assert_eq!(payload["streaming"], json!(false));
+        assert_eq!(payload["createdAt"], json!(now));
+        assert_eq!(payload["updatedAt"], json!(now));
+        let metadata: Value = serde_json::from_str(&metadata_json).unwrap();
+        assert_eq!(
+            metadata.get(PERSISTED_EVENT_SCHEMA_VERSION_KEY),
+            Some(&json!(CURRENT_PERSISTED_EVENT_SCHEMA_VERSION))
+        );
+
+        let (receipt_status, result_sequence, fingerprint_version, fingerprint): (String, i64, i64, String) = conn
+            .query_row(
+                "SELECT status, result_sequence, fingerprint_version, command_fingerprint \
+                 FROM orchestration_command_receipts WHERE command_id = ?1",
+                params![completion_command],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(receipt_status, "accepted");
+        assert_eq!(result_sequence, sequence);
+        assert_eq!(fingerprint_version, ORCHESTRATION_COMMAND_FINGERPRINT_VERSION);
+        assert_eq!(fingerprint.len(), 64);
+
+        let session_sequence: i64 = conn
+            .query_row(
+                "SELECT sequence FROM orchestration_events \
+                 WHERE event_type = 'thread.session-set' ORDER BY sequence ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sequence < session_sequence);
+
         let (text, streaming, _, text_sequence, text_json) = message_row(&conn, "m");
         assert_eq!(text, "partial answer");
         assert_eq!(streaming, 0);
-        assert_eq!(text_sequence, 2);
+        assert_eq!(text_sequence, sequence);
         assert_eq!(text_json, None);
         assert!(chunk_rows(&conn, "m").is_empty());
         assert!(segment_rows(&conn, "m").is_empty());
+
+        // Replaying the stored journal reproduces the settled projection.
+        conn.execute_batch(
+            "DELETE FROM message_text_chunks WHERE thread_id = 't'; \
+             DELETE FROM message_text_segments WHERE thread_id = 't'; \
+             DELETE FROM projection_thread_messages WHERE thread_id = 't';",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_type, stream_id, payload_json, sequence, occurred_at, metadata_json \
+                 FROM orchestration_events ORDER BY sequence",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, i64, String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (event_type, stream_id, payload_json, event_sequence, occurred_at, metadata_json) in rows {
+            let parsed: Value = serde_json::from_str(&payload_json).unwrap();
+            let payload = payload_after_persisted_upcast(&event_type, &parsed, &metadata_json);
+            replay_projection_event(
+                &conn,
+                &event_type,
+                &stream_id,
+                &payload,
+                event_sequence,
+                &occurred_at,
+            )
+            .unwrap();
+        }
+        let (replayed_text, replayed_streaming, _, replayed_text_sequence, _) = message_row(&conn, "m");
+        assert_eq!(replayed_text, "partial answer");
+        assert_eq!(replayed_streaming, 0);
+        assert_eq!(replayed_text_sequence, sequence);
+        assert!(chunk_rows(&conn, "m").is_empty());
+
+        // The completion event advances the text sequence fence, so a stale
+        // delta can no longer reopen or overwrite the settled message.
+        project_message_sent(&conn, "t", &first, first_seq).unwrap();
+        let (fenced_text, fenced_streaming, _, fenced_sequence, _) = message_row(&conn, "m");
+        assert_eq!(fenced_text, "partial answer");
+        assert_eq!(fenced_streaming, 0);
+        assert_eq!(fenced_sequence, sequence);
+        assert!(chunk_rows(&conn, "m").is_empty());
+    }
+
+    #[test]
+    fn recovery_finalizes_streaming_message_behind_dangling_active_turn() {
+        let conn = chunk_fixture();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES ('t', 'stopped', 'codex', 'dangling-turn', '2026-01-01T00:00:00.000Z', 'full-access')",
+            [],
+        )
+        .unwrap();
+        let mut delta = delta_payload("m", "orphaned text", "s1", "u1", None);
+        delta["turnId"] = json!("dangling-turn");
+        let delta_seq = insert_streaming_event(&conn, "evt-1", 1, "s1", "live-1", &delta);
+        project_message_sent(&conn, "t", &delta, delta_seq).unwrap();
+
+        let now = "2026-03-01T00:00:00.000Z";
+        let threads = recover_orphaned_turns_at(&conn, now);
+        assert_eq!(threads, vec!["t".to_string()]);
+
+        let completion_command = format!("restart-reconcile-message:t:m:{now}");
+        let (sequence, stream_version): (i64, i64) = conn
+            .query_row(
+                "SELECT sequence, stream_version FROM orchestration_events WHERE command_id = ?1",
+                params![completion_command],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sequence, delta_seq + 1);
+        assert_eq!(stream_version, 2);
+        let session_sequence: i64 = conn
+            .query_row(
+                "SELECT sequence FROM orchestration_events \
+                 WHERE event_type = 'thread.session-set' ORDER BY sequence ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sequence < session_sequence);
+
+        let (text, streaming, _, text_sequence, _) = message_row(&conn, "m");
+        assert_eq!(text, "orphaned text");
+        assert_eq!(streaming, 0);
+        assert_eq!(text_sequence, sequence);
+        assert!(chunk_rows(&conn, "m").is_empty());
     }
 
     #[test]
