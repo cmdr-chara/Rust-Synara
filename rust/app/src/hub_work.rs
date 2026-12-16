@@ -2413,11 +2413,47 @@ fn runtime_privilege_rank(runtime_mode: &str) -> u8 {
     }
 }
 
+fn worker_gateway_operation_id(record: &Value) -> String {
+    let source_thread = record
+        .get("sourceThreadId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let work_item_id = record
+        .get("workItemId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!(
+        "gateway:create:{}",
+        stable_gateway_digest(
+            &json!({
+                "principalKind": "hub-work",
+                "principalId": source_thread,
+                "callerTurnId": format!("hub-work:{work_item_id}"),
+                "requestId": work_item_id,
+            }),
+            32,
+        )
+    )
+}
+
+fn worker_source_turn_id(record: &Value) -> Option<String> {
+    let delegation_turn = record.get("delegationTurnId").and_then(Value::as_str);
+    let source_turn = record
+        .get("sourceMessages")
+        .and_then(Value::as_array)
+        .and_then(|messages| messages.first())
+        .and_then(|message| message.get("turnId"))
+        .and_then(Value::as_str);
+    delegation_turn
+        .or(source_turn)
+        .filter(|turn_id| !turn_id.is_empty())
+        .map(str::to_string)
+}
+
 fn prepare_worker_worktree(
     conn: &rusqlite::Connection,
     record: &Value,
     spec: &Value,
-    work_item_id: &str,
     target_project: &str,
 ) -> Result<WorkerWorktree, crate::todo::WsErr> {
     if spec.get("branchName").is_some_and(|value| !value.is_null()) {
@@ -2473,22 +2509,7 @@ fn prepare_worker_worktree(
             "Worktree workers require a Git repository. Pass its projectId or use environment: local.",
         ));
     }
-    let source_thread = record
-        .get("sourceThreadId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let operation_id = format!(
-        "gateway:create:{}",
-        stable_gateway_digest(
-            &json!({
-                "principalKind": "hub-work",
-                "principalId": source_thread,
-                "callerTurnId": format!("hub-work:{work_item_id}"),
-                "requestId": work_item_id,
-            }),
-            32,
-        )
-    );
+    let operation_id = worker_gateway_operation_id(record);
     let path = format!(
         "{}/{}",
         crate::git_domain::worktrees_dir(),
@@ -2665,7 +2686,7 @@ fn start_worker_on(
         return Err(err(message));
     }
     let worktree = if environment == "worktree" {
-        match prepare_worker_worktree(conn, record, &spec, &work_item_id, &target_project) {
+        match prepare_worker_worktree(conn, record, &spec, &target_project) {
             Ok(worktree) => Some(worktree),
             Err(e) => {
                 mark_worker_start_failed_on(conn, &work_item_id, &e.0);
@@ -2675,6 +2696,8 @@ fn start_worker_on(
     } else {
         None
     };
+    let gateway_operation_id = worker_gateway_operation_id(record);
+    let source_turn_id = worker_source_turn_id(record);
     let mut create = json!({
         "type": "thread.create",
         "commandId": format!("{work_item_id}-thread-create"),
@@ -2684,7 +2707,20 @@ fn start_worker_on(
         "createdAt": created_at,
         "runtimeMode": runtime_mode.clone(),
         "envMode": environment,
+        "creationSource": "synara_mcp",
+        "gatewayOperationId": gateway_operation_id,
+        "gatewayOperationIndex": 0,
     });
+    if let Some(source_thread_id) = source_thread_id.as_deref() {
+        create
+            .as_object_mut()
+            .map(|o| o.insert("sourceThreadId".into(), json!(source_thread_id)));
+    }
+    if let Some(source_turn_id) = source_turn_id {
+        create
+            .as_object_mut()
+            .map(|o| o.insert("sourceTurnId".into(), json!(source_turn_id)));
+    }
     if let Some(model) = model_selection.clone() {
         create.as_object_mut().map(|o| o.insert("modelSelection".into(), model));
     }
@@ -2732,7 +2768,7 @@ fn start_worker_on(
         "threadId": thread_id,
         "createdAt": created_at,
         "dispatchMode": "queue",
-        "dispatchOrigin": "hubWork",
+        "dispatchOrigin": "agent",
         "runtimeMode": runtime_mode,
         "message": {
             "messageId": message_id,
@@ -4859,6 +4895,125 @@ mod tests {
         record["creationSpec"]["environment"] = json!(environment);
         insert_worker_record(&fx, &record);
         (fx, record)
+    }
+
+    #[test]
+    fn start_worker_propagates_creation_provenance_metadata() {
+        let fx = worker_fixture("worker-provenance");
+        fx.conn
+            .execute(
+                "INSERT INTO projection_threads (thread_id, runtime_mode, env_mode) \
+                 VALUES ('coord', 'approval-required', 'local')",
+                [],
+            )
+            .unwrap();
+        let mut record = worker_record(
+            "work-provenance",
+            json!([{
+                "threadId": "coord",
+                "messageId": "coord-message",
+                "turnId": "source-turn",
+                "attachments": [],
+            }]),
+        );
+        record["delegationTurnId"] = json!("delegation-turn");
+        insert_worker_record(&fx, &record);
+
+        let mut commands = Vec::new();
+        {
+            let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                commands.push(command.clone());
+                Ok(json!({"sequence": commands.len()}))
+            };
+            start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+        }
+        assert_eq!(commands.len(), 2);
+        let create = &commands[0];
+        assert_eq!(create["type"], json!("thread.create"));
+        assert_eq!(create["creationSource"], json!("synara_mcp"));
+        assert_eq!(create["sourceThreadId"], json!("coord"));
+        assert_eq!(create["sourceTurnId"], json!("delegation-turn"));
+        assert_eq!(create["gatewayOperationIndex"], json!(0));
+        let expected_operation_id = format!(
+            "gateway:create:{}",
+            stable_gateway_digest(
+                &json!({
+                    "principalKind": "hub-work",
+                    "principalId": "coord",
+                    "callerTurnId": "hub-work:work-provenance",
+                    "requestId": "work-provenance",
+                }),
+                32,
+            )
+        );
+        assert_eq!(create["gatewayOperationId"], json!(expected_operation_id));
+
+        let turn = &commands[1];
+        assert_eq!(turn["type"], json!("thread.turn.start"));
+        assert_eq!(turn["dispatchMode"], json!("queue"));
+        assert_eq!(turn["dispatchOrigin"], json!("agent"));
+        assert!(turn.get("gatewayOperationId").is_none());
+        assert!(turn.get("sourceTurnId").is_none());
+    }
+
+    #[test]
+    fn start_worker_falls_back_to_source_turn_and_omits_null_or_empty() {
+        for (index, (delegation, source_turn, expected)) in [
+            (Some("delegation-turn"), Some("source-turn"), Some("delegation-turn")),
+            (None, Some("source-turn"), Some("source-turn")),
+            (None, None, None),
+            (Some(""), Some("source-turn"), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fx = worker_fixture(&format!("worker-source-turn-{index}"));
+            fx.conn
+                .execute(
+                    "INSERT INTO projection_threads (thread_id, runtime_mode, env_mode) \
+                     VALUES ('coord', 'approval-required', 'local')",
+                    [],
+                )
+                .unwrap();
+            let work_item_id = format!("work-source-turn-{index}");
+            let mut source_message = json!({
+                "threadId": "coord",
+                "messageId": "coord-message",
+                "attachments": [],
+            });
+            if let Some(source_turn) = source_turn {
+                source_message["turnId"] = json!(source_turn);
+            }
+            let mut record = worker_record(&work_item_id, json!([source_message]));
+            record["delegationTurnId"] = match delegation {
+                Some(turn) => json!(turn),
+                None => Value::Null,
+            };
+            insert_worker_record(&fx, &record);
+
+            let mut commands = Vec::new();
+            {
+                let mut dispatch = |command: &Value| -> Result<Value, crate::todo::WsErr> {
+                    commands.push(command.clone());
+                    Ok(json!({"sequence": commands.len()}))
+                };
+                start_worker_on("hub", &record, &fx.conn, &fx.root, &mut dispatch).unwrap();
+            }
+            let create = &commands[0];
+            match expected {
+                Some(turn) => assert_eq!(create["sourceTurnId"], json!(turn)),
+                None => assert!(
+                    create.get("sourceTurnId").is_none(),
+                    "unexpected sourceTurnId for case {index}: {create}"
+                ),
+            }
+            assert_eq!(create["sourceThreadId"], json!("coord"));
+            assert_eq!(create["creationSource"], json!("synara_mcp"));
+            assert_eq!(create["gatewayOperationIndex"], json!(0));
+            assert!(create["gatewayOperationId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("gateway:create:")));
+        }
     }
 
     #[test]
