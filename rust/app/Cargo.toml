@@ -51,6 +51,7 @@ regex = "1"
 unicode-segmentation = "1"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 sha2 = "0.10"
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 hkdf = "0.12"
 aes-gcm = "0.10"
 aes = "0.8"

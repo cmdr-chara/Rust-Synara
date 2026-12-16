@@ -8,6 +8,8 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const CODEX_RECOVERY_ENVIRONMENT_KEYS: &[&str] = &[
@@ -302,6 +304,9 @@ fn path_is_absolute(platform: &str, value: &str) -> bool {
 
 fn normalized_location(platform: &str, path: &str) -> String {
     let mut text = path.trim().replace('\\', "/");
+    while text.contains("//") {
+        text = text.replace("//", "/");
+    }
     while text.len() > 1 && text.ends_with('/') {
         text.pop();
     }
@@ -312,27 +317,79 @@ fn normalized_location(platform: &str, path: &str) -> String {
     }
 }
 
-fn paths_reference_same_location(platform: &str, left: &str, right: &str) -> bool {
-    let left = normalized_location(platform, left);
-    let right = normalized_location(platform, right);
-    if left.is_empty() || right.is_empty() {
+fn strip_verbatim_prefix(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn resolved_logical_path(_platform: &str, value: &str) -> String {
+    let mut path = PathBuf::from(value.trim());
+    if !path.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        path = cwd.join(path);
+    }
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut text = text;
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    text
+}
+
+fn resolved_paths_equal(platform: &str, left: &str, right: &str) -> bool {
+    if left.trim().is_empty() || right.trim().is_empty() {
         return false;
     }
-    if left == right {
-        return true;
+    resolved_logical_path(platform, left) == resolved_logical_path(platform, right)
+}
+
+fn resolve_codex_path_identity(platform: &str, value: &str) -> String {
+    let mut path = PathBuf::from(value.trim());
+    if !path.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        path = cwd.join(path);
     }
-    let left_path = Path::new(&left);
-    let right_path = Path::new(&right);
-    match (
-        std::fs::canonicalize(left_path),
-        std::fs::canonicalize(right_path),
-    ) {
-        (Ok(a), Ok(b)) => {
-            normalized_location(platform, &a.to_string_lossy())
-                == normalized_location(platform, &b.to_string_lossy())
+    let fallback = path.clone();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut candidate = path;
+    loop {
+        match fs::canonicalize(&candidate) {
+            Ok(real) => {
+                let stripped = strip_verbatim_prefix(&real.to_string_lossy());
+                let mut rebuilt = PathBuf::from(stripped);
+                for segment in missing.iter().rev() {
+                    rebuilt.push(segment);
+                }
+                return normalized_location(platform, &rebuilt.to_string_lossy());
+            }
+            Err(_) => {
+                let Some(parent) = candidate.parent() else {
+                    return normalized_location(platform, &fallback.to_string_lossy());
+                };
+                if parent == candidate {
+                    return normalized_location(platform, &fallback.to_string_lossy());
+                }
+                if let Some(name) = candidate.file_name() {
+                    missing.push(name.to_os_string());
+                }
+                candidate = parent.to_path_buf();
+            }
         }
-        _ => false,
     }
+}
+
+fn paths_reference_same_location(platform: &str, left: &str, right: &str) -> bool {
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return false;
+    }
+    resolve_codex_path_identity(platform, left) == resolve_codex_path_identity(platform, right)
 }
 
 fn resolve_base_codex_home(
@@ -399,10 +456,584 @@ fn codex_overlay_account_segment(
     Some(format!("{label}-{}", &hex[..12]))
 }
 
+fn without_inherited_codex_import_home(
+    platform: &str,
+    mut env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let overlay = env_get(platform, &env, "CODEX_HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let sqlite_home = env_get(platform, &env, "CODEX_SQLITE_HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let (Some(overlay), Some(sqlite_home)) = (overlay, sqlite_home) else {
+        return env;
+    };
+    let overlay_resolved = resolved_logical_path(platform, &overlay);
+    let sqlite_resolved = resolved_logical_path(platform, &sqlite_home);
+    let basename = |value: &str| value.rsplit('/').next().unwrap_or("").to_string();
+    if basename(&sqlite_resolved) != "codex-imports" {
+        return env;
+    }
+    let parent = overlay_resolved
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default();
+    if parent != format!("{sqlite_resolved}/overlays") {
+        return env;
+    }
+    let overlay_name = basename(&overlay_resolved);
+    if overlay_name.len() != 64
+        || !overlay_name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return env;
+    }
+    env_remove(platform, &mut env, "CODEX_HOME");
+    env_remove(platform, &mut env, "CODEX_SQLITE_HOME");
+    env
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: WinFileTime,
+    last_access_time: WinFileTime,
+    last_write_time: WinFileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(
+        handle: *mut core::ffi::c_void,
+        info: *mut WinByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn win_handle_identity(handle: *mut core::ffi::c_void) -> Option<FileIdentity> {
+    if handle.is_null() {
+        return None;
+    }
+    let mut info: WinByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some(FileIdentity {
+        device: info.volume_serial_number as u64,
+        inode: ((info.file_index_high as u64) << 32) | info.file_index_low as u64,
+    })
+}
+
+#[cfg(windows)]
+fn win_path_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let mut options = fs::OpenOptions::new();
+    options
+        .access_mode(0)
+        .share_mode(7)
+        .custom_flags(0x0200_0000);
+    let file = options.open(path).ok()?;
+    win_handle_identity(file.as_raw_handle() as *mut core::ffi::c_void)
+}
+
+fn path_identity_follow(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path).ok()?;
+        Some(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        win_path_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn handle_file_identity(file: &fs::File) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().ok()?;
+        Some(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        win_handle_identity(file.as_raw_handle() as *mut core::ffi::c_void)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+fn file_mode(metadata: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.mode() as u64
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() as u64
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
+fn prepared_metadata_matches(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    if left.file_type().is_file() != right.file_type().is_file()
+        || left.file_type().is_dir() != right.file_type().is_dir()
+        || left.file_type().is_symlink() != right.file_type().is_symlink()
+    {
+        return false;
+    }
+    if file_mode(left) != file_mode(right) || left.len() != right.len() {
+        return false;
+    }
+    if left.modified().ok() != right.modified().ok() {
+        return false;
+    }
+    if left.created().ok() != right.created().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if left.dev() != right.dev()
+            || left.ino() != right.ino()
+            || left.ctime() != right.ctime()
+            || left.ctime_nsec() != right.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+enum PreparedHomeSource {
+    Missing,
+    Bound {
+        canonical_home: PathBuf,
+        identity: FileIdentity,
+    },
+}
+
+fn bind_codex_prepared_home_source(
+    path: &Path,
+    require_real_directory: bool,
+) -> Result<PreparedHomeSource, ()> {
+    let initial = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PreparedHomeSource::Missing);
+        }
+        Err(_) => return Err(()),
+    };
+    let is_symlink = initial.file_type().is_symlink();
+    if require_real_directory && is_symlink {
+        return Err(());
+    }
+    if !initial.file_type().is_dir() && !is_symlink {
+        return Err(());
+    }
+    let initial_link = if is_symlink {
+        Some(fs::read_link(path).map_err(|_| ())?)
+    } else {
+        None
+    };
+    let canonical_home = fs::canonicalize(path).map_err(|_| ())?;
+    let canonical_stat = fs::symlink_metadata(&canonical_home).map_err(|_| ())?;
+    let final_logical = fs::symlink_metadata(path).map_err(|_| ())?;
+    let final_link = if final_logical.file_type().is_symlink() {
+        Some(fs::read_link(path).map_err(|_| ())?)
+    } else {
+        None
+    };
+    let logical_entry_is_stable =
+        prepared_metadata_matches(&initial, &final_logical) && initial_link == final_link;
+    let canonical_identity = path_identity_follow(&canonical_home).ok_or(())?;
+    let logical_target_identity = path_identity_follow(path).ok_or(())?;
+    let canonical_directory_is_stable = canonical_stat.file_type().is_dir()
+        && !canonical_stat.file_type().is_symlink()
+        && logical_target_identity == canonical_identity;
+    if !logical_entry_is_stable || !canonical_directory_is_stable {
+        return Err(());
+    }
+    Ok(PreparedHomeSource::Bound {
+        canonical_home,
+        identity: canonical_identity,
+    })
+}
+
+fn assert_bound_home_identity(source: &PreparedHomeSource) -> Result<(), ()> {
+    let PreparedHomeSource::Bound {
+        canonical_home,
+        identity,
+    } = source
+    else {
+        return Ok(());
+    };
+    let current = fs::symlink_metadata(canonical_home).map_err(|_| ())?;
+    if !current.file_type().is_dir()
+        || current.file_type().is_symlink()
+        || path_identity_follow(canonical_home) != Some(*identity)
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn assert_logical_home_matches_prepared_source(
+    logical_home: &Path,
+    source: &PreparedHomeSource,
+) -> Result<(), ()> {
+    match source {
+        PreparedHomeSource::Missing => match fs::symlink_metadata(logical_home) {
+            Ok(_) => Err(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(()),
+        },
+        PreparedHomeSource::Bound { identity, .. } => {
+            assert_bound_home_identity(source)?;
+            let target = fs::metadata(logical_home).map_err(|_| ())?;
+            if !target.file_type().is_dir() || path_identity_follow(logical_home) != Some(*identity) {
+                return Err(());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn assert_prepared_auth_and_source_bindings_current(
+    source_home: &str,
+    source_home_source: &PreparedHomeSource,
+    auth_home: &str,
+    auth_source: &PreparedHomeSource,
+) -> Result<(), ()> {
+    assert_logical_home_matches_prepared_source(Path::new(source_home), source_home_source)?;
+    assert_logical_home_matches_prepared_source(Path::new(auth_home), auth_source)?;
+    Ok(())
+}
+
+fn prepared_homes_share_identity(left: &PreparedHomeSource, right: &PreparedHomeSource) -> bool {
+    matches!(
+        (left, right),
+        (
+            PreparedHomeSource::Bound { identity: left, .. },
+            PreparedHomeSource::Bound { identity: right, .. },
+        ) if left == right
+    )
+}
+
+fn validate_codex_private_home_path(
+    platform: &str,
+    source_home: &str,
+    private_home: &str,
+) -> Result<(), ()> {
+    if paths_reference_same_location(platform, source_home, private_home) {
+        return Err(());
+    }
+    match fs::symlink_metadata(private_home) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(()),
+    }
+}
+
+fn assert_codex_private_auth_is_not_symlink(private_home: &Path) -> Result<(), ()> {
+    let auth_path = private_home.join("auth.json");
+    match fs::symlink_metadata(&auth_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(()),
+    }
+}
+
+fn assert_prepared_home_identity(source: &PreparedHomeSource) -> Result<(), ()> {
+    assert_bound_home_identity(source)
+}
+
+fn open_prepared_home_file(path: &Path) -> Result<fs::File, ()> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path).map_err(|_| ())
+}
+
+fn read_prepared_home_file_snapshot(
+    source: &PreparedHomeSource,
+    file_name: &str,
+) -> Result<Option<Vec<u8>>, ()> {
+    let PreparedHomeSource::Bound {
+        canonical_home, ..
+    } = source
+    else {
+        return Ok(None);
+    };
+    assert_prepared_home_identity(source)?;
+    let file_path = canonical_home.join(file_name);
+    let initial = match fs::symlink_metadata(&file_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert_prepared_home_identity(source)?;
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
+    if initial.file_type().is_symlink() || !initial.file_type().is_file() {
+        return Err(());
+    }
+    let initial_identity = path_identity_follow(&file_path).ok_or(())?;
+    let mut file = open_prepared_home_file(&file_path)?;
+    let before = file.metadata().map_err(|_| ())?;
+    let before_identity = handle_file_identity(&file).ok_or(())?;
+    if !before.file_type().is_file()
+        || before_identity != initial_identity
+        || !prepared_metadata_matches(&initial, &before)
+    {
+        return Err(());
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).map_err(|_| ())?;
+    let after = file.metadata().map_err(|_| ())?;
+    let after_identity = handle_file_identity(&file).ok_or(())?;
+    if after_identity != before_identity
+        || !prepared_metadata_matches(&before, &after)
+        || content.len() as u64 != after.len()
+    {
+        return Err(());
+    }
+    assert_prepared_home_identity(source)?;
+    Ok(Some(content))
+}
+
+fn parse_managed_codex_config(config: &str) -> Result<toml::Table, ()> {
+    let root = config.parse::<toml::Table>().map_err(|_| ())?;
+    if let Some(profile_value) = root.get("profile") {
+        let profile = profile_value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(())?;
+        let profiles = root
+            .get("profiles")
+            .and_then(toml::Value::as_table)
+            .ok_or(())?;
+        profiles
+            .get(profile)
+            .and_then(toml::Value::as_table)
+            .ok_or(())?;
+    }
+    Ok(root)
+}
+
+fn read_effective_codex_auth_credentials_store_mode(config: &str) -> Result<String, ()> {
+    let root = parse_managed_codex_config(config)?;
+    let Some(configured) = root.get("cli_auth_credentials_store") else {
+        return Ok("file".to_string());
+    };
+    let mode = configured.as_str().ok_or(())?;
+    if matches!(mode, "file" | "keyring" | "auto" | "ephemeral") {
+        Ok(mode.to_string())
+    } else {
+        Err(())
+    }
+}
+
+fn assert_managed_codex_home_uses_observable_auth(config: &str) -> Result<(), ()> {
+    let mode = read_effective_codex_auth_credentials_store_mode(config)?;
+    if mode == "keyring" || mode == "auto" {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+fn assert_codex_sqlite_home_matches_source(
+    platform: &str,
+    config: &str,
+    source_home: &str,
+) -> Result<(), ()> {
+    let root = parse_managed_codex_config(config)?;
+    let Some(configured) = root.get("sqlite_home") else {
+        return Ok(());
+    };
+    let configured = configured.as_str().ok_or(())?;
+    if !path_is_absolute(platform, configured)
+        || !paths_reference_same_location(platform, configured, source_home)
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn prepared_codex_authoritative_auth_home(
+    context: &RecoveryBindingContext<'_>,
+    env: &[(String, String)],
+    home_path: Option<&str>,
+    home_path_configured: bool,
+    shadow_home: Option<&str>,
+    account_id: Option<&str>,
+) -> Option<String> {
+    let source_home = resolve_base_codex_home(context.platform, env, context.home_dir, home_path);
+    let ambient_home = resolve_base_codex_home(context.platform, env, context.home_dir, None);
+    let has_dedicated_account_home = home_path_configured
+        && !paths_reference_same_location(context.platform, &source_home, &ambient_home);
+    let shadow_home_resolved = shadow_home
+        .map(|value| resolve_base_codex_home(context.platform, env, context.home_dir, Some(value)));
+    let segment = codex_overlay_account_segment(
+        account_id.unwrap_or(""),
+        &source_home,
+        shadow_home_resolved.as_deref(),
+    );
+    let runtime_home = if !context.base_dir.trim().is_empty() {
+        context.base_dir.trim().to_string()
+    } else {
+        Path::new(&source_home)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".synara")
+            .join("runtime")
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut overlay_home = Path::new(&runtime_home).join("codex-home-overlay");
+    if let Some(segment) = &segment {
+        overlay_home = overlay_home.join("accounts").join(segment);
+    }
+    let overlay_home = overlay_home.to_string_lossy().into_owned();
+    let authoritative_auth_home = if let Some(shadow) = &shadow_home_resolved {
+        shadow.clone()
+    } else if segment.is_some() && !has_dedicated_account_home {
+        overlay_home.clone()
+    } else {
+        source_home.clone()
+    };
+    let requires_real_private_home =
+        shadow_home_resolved.is_some() || (segment.is_some() && !has_dedicated_account_home);
+    let source_home_also_owns_auth =
+        resolved_paths_equal(context.platform, &authoritative_auth_home, &source_home);
+
+    if let Some(shadow) = &shadow_home_resolved {
+        validate_codex_private_home_path(context.platform, &source_home, shadow).ok()?;
+    }
+    if segment.is_some() && shadow_home_resolved.is_none() && !has_dedicated_account_home {
+        validate_codex_private_home_path(context.platform, &source_home, &overlay_home).ok()?;
+    }
+
+    let source_home_source = bind_codex_prepared_home_source(Path::new(&source_home), false).ok()?;
+    let auth_source = if source_home_also_owns_auth {
+        source_home_source.clone()
+    } else {
+        bind_codex_prepared_home_source(
+            Path::new(&authoritative_auth_home),
+            requires_real_private_home,
+        )
+        .ok()?
+    };
+    if !source_home_also_owns_auth
+        && prepared_homes_share_identity(&source_home_source, &auth_source)
+    {
+        return None;
+    }
+    assert_prepared_auth_and_source_bindings_current(
+        &source_home,
+        &source_home_source,
+        &authoritative_auth_home,
+        &auth_source,
+    )
+    .ok()?;
+    if requires_real_private_home
+        && let PreparedHomeSource::Bound { canonical_home, .. } = &auth_source
+    {
+        assert_codex_private_auth_is_not_symlink(canonical_home).ok()?;
+    }
+    let source_config_snapshot = read_prepared_home_file_snapshot(&source_home_source, "config.toml")
+        .ok()?
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    assert_managed_codex_home_uses_observable_auth(&source_config_snapshot).ok()?;
+    assert_codex_sqlite_home_matches_source(
+        context.platform,
+        &source_config_snapshot,
+        &source_home,
+    )
+    .ok()?;
+    assert_prepared_auth_and_source_bindings_current(
+        &source_home,
+        &source_home_source,
+        &authoritative_auth_home,
+        &auth_source,
+    )
+    .ok()?;
+    Some(authoritative_auth_home)
+}
+
 fn build_codex_context(
     context: &RecoveryBindingContext<'_>,
     instance: &crate::provider_instances::ResolvedInstance,
-) -> DriverContext {
+) -> Option<DriverContext> {
     let selected = fresh_selected_environment(context, instance);
     let config = &instance.config;
     let home_path_raw = trim_config_string(config, "homePath")
@@ -438,47 +1069,15 @@ fn build_codex_context(
             .is_some_and(|value| !value.trim().is_empty())
         || shadow_home.is_some();
     let codex_home = if needs_overlay_home {
-        let source_home = resolve_base_codex_home(
-            context.platform,
+        env = without_inherited_codex_import_home(context.platform, env);
+        prepared_codex_authoritative_auth_home(
+            context,
             &env,
-            context.home_dir,
             home_path.as_deref(),
-        );
-        let ambient_home =
-            resolve_base_codex_home(context.platform, &env, context.home_dir, None);
-        let has_dedicated_account_home = home_path_raw.is_some()
-            && !paths_reference_same_location(context.platform, &source_home, &ambient_home);
-        let shadow_home_resolved = shadow_home.as_deref().map(|value| {
-            resolve_base_codex_home(context.platform, &env, context.home_dir, Some(value))
-        });
-        let segment = codex_overlay_account_segment(
-            account_id.as_deref().unwrap_or(""),
-            &source_home,
-            shadow_home_resolved.as_deref(),
-        );
-        let runtime_home = if !context.base_dir.trim().is_empty() {
-            context.base_dir.trim().to_string()
-        } else {
-            Path::new(&source_home)
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(".synara")
-                .join("runtime")
-                .to_string_lossy()
-                .into_owned()
-        };
-        let mut overlay_home = Path::new(&runtime_home).join("codex-home-overlay");
-        if let Some(segment) = &segment {
-            overlay_home = overlay_home.join("accounts").join(segment);
-        }
-        let overlay_home = overlay_home.to_string_lossy().into_owned();
-        if let Some(shadow) = shadow_home_resolved {
-            shadow
-        } else if segment.is_some() && !has_dedicated_account_home {
-            overlay_home
-        } else {
-            source_home
-        }
+            home_path_raw.is_some(),
+            shadow_home.as_deref(),
+            account_id.as_deref(),
+        )?
     } else {
         resolve_base_codex_home(
             context.platform,
@@ -502,14 +1101,14 @@ fn build_codex_context(
     let claude_binary_path =
         provider_settings_binary_path(context.settings, "claudeAgent", "claude");
     let binary = codex_binary_path.clone();
-    DriverContext {
+    Some(DriverContext {
         env,
         home_dir,
         isolate_credentials,
         codex_binary_path,
         claude_binary_path,
         binary,
-    }
+    })
 }
 
 fn claude_home_environment(platform: &str, home_path: &str) -> Vec<(String, String)> {
@@ -1298,7 +1897,7 @@ pub(crate) fn recovery_binding_key(
                 && candidate.instance_id == instance_id
         })?;
     let driver_context = if provider == "codex" {
-        build_codex_context(context, &instance)
+        build_codex_context(context, &instance)?
     } else {
         build_claude_context(context, &instance)
     };
@@ -2137,5 +2736,333 @@ mod tests {
         assert_eq!(decode_keychain_json(&encoded), Some(json!({"a": 1})));
         assert_eq!(decode_keychain_json(&format!("0x{encoded}")), Some(json!({"a": 1})));
         assert_eq!(decode_keychain_json("not-json"), None);
+    }
+
+    fn codex_instance_key(
+        fixture: &Fixture,
+        settings: &Value,
+        env: &[(String, String)],
+        instance_id: &str,
+        working_directory: &str,
+    ) -> Option<String> {
+        let context = fixture.context(settings, env, host_platform());
+        recovery_binding_key(
+            &context,
+            "codex",
+            instance_id,
+            Some(working_directory),
+            Some(working_directory),
+        )
+    }
+
+    fn write_codex_instance_config(
+        fixture: &Fixture,
+        instance_id: &str,
+        config: Value,
+    ) -> Value {
+        json!({
+            "providers": {
+                "codex": {
+                    "enabled": true,
+                    "binaryPath": fixture.codex_exe.to_string_lossy(),
+                    "homePath": ""
+                }
+            },
+            "providerInstances": {
+                (instance_id): {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": config
+                }
+            }
+        })
+    }
+
+    fn symlink_directory(original: &Path, link: &Path) {
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(original, link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(original, link).unwrap();
+    }
+
+    fn symlink_file(original: &Path, link: &Path) {
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(original, link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(original, link).unwrap();
+    }
+
+    fn remove_directory_link(path: &Path) {
+        #[cfg(windows)]
+        fs::remove_dir(path).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(path).unwrap();
+    }
+
+    fn codex_auth_json(account_id: &str) -> String {
+        json!({
+            "tokens": {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "account_id": account_id
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn codex_overlay_binding_rejects_symlinked_private_homes_and_private_auth() {
+        let fixture = Fixture::new("codex-private-home");
+        let env = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+        let binary = fixture.codex_exe.to_string_lossy().into_owned();
+        let shadow = fixture.root.join("shadow-home");
+        fs::create_dir_all(&shadow).unwrap();
+        fs::write(shadow.join("auth.json"), codex_auth_json("acct-shadow")).unwrap();
+        let shadow_config = json!({
+            "shadowHomePath": shadow.to_string_lossy(),
+            "binaryPath": binary
+        });
+        let settings = write_codex_instance_config(&fixture, "codex_work", shadow_config.clone());
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_some());
+
+        let other_auth = fixture.root.join("other-auth.json");
+        fs::write(&other_auth, codex_auth_json("acct-other")).unwrap();
+        fs::remove_file(shadow.join("auth.json")).unwrap();
+        symlink_file(&other_auth, &shadow.join("auth.json"));
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+
+        let target_real = fixture.root.join("shadow-real");
+        fs::create_dir_all(&target_real).unwrap();
+        fs::write(target_real.join("auth.json"), codex_auth_json("acct-target")).unwrap();
+        let shadow_link = fixture.root.join("shadow-link");
+        symlink_directory(&target_real, &shadow_link);
+        let link_settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({
+                "shadowHomePath": shadow_link.to_string_lossy(),
+                "binaryPath": binary
+            }),
+        );
+        assert!(codex_instance_key(&fixture, &link_settings, &env, "codex_work", working).is_none());
+
+        let source = fixture.root.join("source-home");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("auth.json"), codex_auth_json("acct-source")).unwrap();
+        let alias_parent = fixture.root.join("aliased-parent");
+        symlink_directory(&fixture.root, &alias_parent);
+        let aliased_source = alias_parent.join("source-home");
+        let alias_settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({
+                "homePath": source.to_string_lossy(),
+                "shadowHomePath": aliased_source.to_string_lossy(),
+                "binaryPath": binary
+            }),
+        );
+        assert!(codex_instance_key(&fixture, &alias_settings, &env, "codex_work", working).is_none());
+        let same_settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({
+                "homePath": source.to_string_lossy(),
+                "shadowHomePath": source.to_string_lossy(),
+                "binaryPath": binary
+            }),
+        );
+        assert!(codex_instance_key(&fixture, &same_settings, &env, "codex_work", working).is_none());
+
+        let source_default = fixture.home.join(".codex").to_string_lossy().into_owned();
+        let overlay_segment = codex_overlay_account_segment("codex_work", &source_default, None).unwrap();
+        let overlay_accounts = fixture.base_dir.join("codex-home-overlay").join("accounts");
+        fs::create_dir_all(&overlay_accounts).unwrap();
+        let overlay_target = fixture.root.join("overlay-target");
+        fs::create_dir_all(&overlay_target).unwrap();
+        symlink_directory(&overlay_target, &overlay_accounts.join(&overlay_segment));
+        let overlay_settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({ "binaryPath": binary }),
+        );
+        assert!(codex_instance_key(&fixture, &overlay_settings, &env, "codex_work", working).is_none());
+    }
+
+    #[test]
+    fn codex_overlay_binding_enforces_observable_auth_store_mode() {
+        let fixture = Fixture::new("codex-store-mode");
+        let env = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+        let source = fixture.root.join("dedicated-home");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("auth.json"), codex_auth_json("acct-store")).unwrap();
+        let settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({
+                "homePath": source.to_string_lossy(),
+                "binaryPath": fixture.codex_exe.to_string_lossy()
+            }),
+        );
+        let config_path = source.join("config.toml");
+        let write_config = |text: &str| fs::write(&config_path, text).unwrap();
+
+        write_config("cli_auth_credentials_store = \"file\"\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_some());
+        write_config("cli_auth_credentials_store = \"ephemeral\"\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_some());
+        for mode in ["keyring", "auto"] {
+            write_config(&format!("cli_auth_credentials_store = \"{mode}\"\n"));
+            assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        }
+        write_config("cli_auth_credentials_store = \"bogus\"\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config("not valid = [\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config("profile = \"missing\"\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config("profile = \"\"\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+
+        let other_config = fixture.root.join("other-config.toml");
+        fs::write(
+            &other_config,
+            "cli_auth_credentials_store = \"file\"\n",
+        )
+        .unwrap();
+        fs::remove_file(&config_path).unwrap();
+        symlink_file(&other_config, &config_path);
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+    }
+
+    #[test]
+    fn codex_overlay_binding_enforces_sqlite_home_equality() {
+        let fixture = Fixture::new("codex-sqlite-home");
+        let env = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+        let source = fixture.root.join("dedicated-home");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("auth.json"), codex_auth_json("acct-sqlite")).unwrap();
+        let settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({
+                "homePath": source.to_string_lossy(),
+                "binaryPath": fixture.codex_exe.to_string_lossy()
+            }),
+        );
+        let config_path = source.join("config.toml");
+        let write_config = |text: &str| fs::write(&config_path, text).unwrap();
+        let toml_string = |value: &str| serde_json::to_string(value).unwrap();
+        let source_text = source.to_string_lossy().into_owned();
+        let other = fixture.root.join("other-codex-home").to_string_lossy().into_owned();
+
+        write_config(&format!("sqlite_home = {}\n", toml_string(&source_text)));
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_some());
+        write_config(&format!("sqlite_home = {}\n", toml_string(&other)));
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config("sqlite_home = \"relative/path\"\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config("sqlite_home = 5\n");
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config(&format!(
+            "profile = \"work\"\nsqlite_home = {}\n\n[profiles.work]\nsqlite_home = {}\n",
+            toml_string(&other),
+            toml_string(&source_text)
+        ));
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_none());
+        write_config(&format!(
+            "profile = \"work\"\n\n[profiles.work]\nsqlite_home = {}\n",
+            toml_string(&other)
+        ));
+        assert!(codex_instance_key(&fixture, &settings, &env, "codex_work", working).is_some());
+    }
+
+    #[test]
+    fn codex_prepared_home_binding_detects_replaced_and_retargeted_homes() {
+        let fixture = Fixture::new("codex-binding-identity");
+        let home = fixture.root.join("bound-home");
+        fs::create_dir_all(&home).unwrap();
+        let bound = bind_codex_prepared_home_source(&home, true).unwrap();
+        assert!(matches!(bound, PreparedHomeSource::Bound { .. }));
+        assert!(assert_logical_home_matches_prepared_source(&home, &bound).is_ok());
+
+        let original = fixture.root.join("bound-home-original");
+        fs::rename(&home, &original).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        assert!(assert_logical_home_matches_prepared_source(&home, &bound).is_err());
+
+        let target = fixture.root.join("symlink-target");
+        let other = fixture.root.join("retarget-other");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let link = fixture.root.join("logical-home");
+        symlink_directory(&target, &link);
+        assert!(bind_codex_prepared_home_source(&link, true).is_err());
+        let logical = bind_codex_prepared_home_source(&link, false).unwrap();
+        assert!(assert_logical_home_matches_prepared_source(&link, &logical).is_ok());
+        remove_directory_link(&link);
+        symlink_directory(&other, &link);
+        assert!(assert_logical_home_matches_prepared_source(&link, &logical).is_err());
+    }
+
+    #[test]
+    fn codex_overlay_binding_excludes_inherited_private_import_home() {
+        let fixture = Fixture::new("codex-inherited-import");
+        let env_base = fixture.env();
+        let working = fixture.workspace.to_str().unwrap();
+        let shadow = fixture.root.join("shadow-inherited");
+        fs::create_dir_all(&shadow).unwrap();
+        fs::write(shadow.join("auth.json"), codex_auth_json("acct-shadow")).unwrap();
+        let import_home = fixture.root.join("codex-imports");
+        let overlay = import_home.join("overlays").join("a".repeat(64));
+        fs::create_dir_all(&overlay).unwrap();
+        fs::write(
+            overlay.join("config.toml"),
+            "cli_auth_credentials_store = \"keyring\"\n",
+        )
+        .unwrap();
+        let settings = write_codex_instance_config(
+            &fixture,
+            "codex_work",
+            json!({
+                "shadowHomePath": shadow.to_string_lossy(),
+                "binaryPath": fixture.codex_exe.to_string_lossy()
+            }),
+        );
+        let clean_key = codex_instance_key(&fixture, &settings, &env_base, "codex_work", working);
+        assert!(clean_key.is_some());
+
+        let mut inherited_env = env_base.clone();
+        inherited_env.push((
+            "CODEX_HOME".to_string(),
+            overlay.to_string_lossy().into_owned(),
+        ));
+        inherited_env.push((
+            "CODEX_SQLITE_HOME".to_string(),
+            import_home.to_string_lossy().into_owned(),
+        ));
+        assert_eq!(
+            codex_instance_key(&fixture, &settings, &inherited_env, "codex_work", working),
+            clean_key
+        );
+
+        let stripped = without_inherited_codex_import_home(host_platform(), inherited_env.clone());
+        assert!(env_get(host_platform(), &stripped, "CODEX_HOME").is_none());
+        assert!(env_get(host_platform(), &stripped, "CODEX_SQLITE_HOME").is_none());
+
+        let mut ordinary_env = env_base.clone();
+        ordinary_env.push((
+            "CODEX_HOME".to_string(),
+            fixture.root.join("custom-codex").to_string_lossy().into_owned(),
+        ));
+        ordinary_env.push((
+            "CODEX_SQLITE_HOME".to_string(),
+            fixture.root.join("custom-sqlite").to_string_lossy().into_owned(),
+        ));
+        let preserved = without_inherited_codex_import_home(host_platform(), ordinary_env);
+        assert!(env_get(host_platform(), &preserved, "CODEX_HOME").is_some());
+        assert!(env_get(host_platform(), &preserved, "CODEX_SQLITE_HOME").is_some());
     }
 }
