@@ -8,7 +8,9 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -59,13 +61,142 @@ struct RunningTurn {
 static RUNNING: LazyLock<Mutex<HashMap<String, RunningTurn>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Newline-delimited JSON frames from the CLI stdout. A dedicated reader
+/// thread decouples blocking pipe reads from the turn loop so control
+/// requests can observe the SDK's bounded response timeout without wedging
+/// turn completion. Control responses are correlated by `request_id` and
+/// queued frames preserve ordinary stream messages for the main loop.
+struct ClaudeStdout {
+    frames: Receiver<Value>,
+    pending: Arc<Mutex<ControlPending>>,
+}
+
+struct ControlPending {
+    waiters: HashMap<String, Sender<Value>>,
+    closed: bool,
+}
+
+impl ClaudeStdout {
+    fn from_child(stdout: ChildStdout) -> Self {
+        let (frame_tx, frames) = mpsc::channel::<Value>();
+        let pending = Arc::new(Mutex::new(ControlPending {
+            waiters: HashMap::new(),
+            closed: false,
+        }));
+        let reader_pending = pending.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if value.get("type").and_then(Value::as_str) == Some("control_response") {
+                    if let Some(request_id) = value
+                        .pointer("/response/request_id")
+                        .and_then(Value::as_str)
+                    {
+                        let waiter = reader_pending.lock().ok().and_then(|mut pending| {
+                            pending.waiters.remove(request_id)
+                        });
+                        if let Some(waiter) = waiter {
+                            let _ = waiter.send(value);
+                            continue;
+                        }
+                    }
+                }
+                if frame_tx.send(value).is_err() {
+                    break;
+                }
+            }
+            if let Ok(mut pending) = reader_pending.lock() {
+                pending.closed = true;
+                pending.waiters.clear();
+            }
+        });
+        Self { frames, pending }
+    }
+
+    fn recv_blocking(&self) -> Option<Value> {
+        self.frames.recv().ok()
+    }
+}
+
+const CLAUDE_CONTEXT_USAGE_TIMEOUT: Duration = Duration::from_millis(1_000);
+
+#[derive(Clone)]
+struct ClaudeContextUsageState {
+    control_enabled: bool,
+    last_known_context_window: Option<f64>,
+    last_known_auto_compact_threshold: Option<f64>,
+}
+
+impl ClaudeContextUsageState {
+    fn initial(selected_model: Option<&str>, selected_settings: &Value) -> Self {
+        Self {
+            control_enabled: true,
+            last_known_context_window: resolve_claude_model_context_window(selected_model),
+            last_known_auto_compact_threshold: positive_json_number(
+                selected_settings.get("autoCompactWindow"),
+            ),
+        }
+    }
+
+    fn reset_for_model(&mut self, selected_model: Option<&str>, selected_settings: &Value) {
+        self.last_known_context_window = resolve_claude_model_context_window(selected_model);
+        self.last_known_auto_compact_threshold =
+            positive_json_number(selected_settings.get("autoCompactWindow"));
+    }
+
+    fn observe_live_context_usage(&mut self, usage: &Value) {
+        if let Some(raw) = positive_json_number(usage.get("rawMaxTokens")) {
+            self.last_known_context_window = Some(raw);
+        }
+        if let Some(threshold) = positive_json_number(usage.get("autoCompactThreshold")) {
+            self.last_known_auto_compact_threshold = Some(threshold);
+        }
+    }
+
+    fn observe_result_context_window(&mut self, model_usage: Option<&Value>) {
+        let reported = max_context_window_from_model_usage(model_usage);
+        if let Some(window) =
+            resolve_effective_claude_context_window(reported, self.last_known_context_window)
+        {
+            self.last_known_context_window = Some(window);
+        }
+    }
+
+    fn effective_budget(&self, selected_settings: &Value, selected_model: Option<&str>) -> f64 {
+        let capacity = self
+            .last_known_context_window
+            .or_else(|| claude_model_suffix_context_window(selected_model));
+        let auto_budget = self.last_known_auto_compact_threshold.or_else(|| {
+            positive_json_number(selected_settings.get("autoCompactWindow"))
+        });
+        match (auto_budget, capacity) {
+            (Some(budget), Some(capacity)) => budget.min(capacity),
+            (Some(budget), None) => budget,
+            (None, Some(capacity)) => capacity,
+            (None, None) => 200_000.0,
+        }
+    }
+}
+
 /// A live Claude CLI parked after a clean result. The process owns the SDK
 /// session loop, hooks, queued input and control protocol; reusing it avoids
 /// the one-shot `--resume` restart cost and preserves native mid-turn input.
 struct ParkedClaude {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
-    reader: BufReader<ChildStdout>,
+    reader: ClaudeStdout,
     session_id: Option<String>,
     launch_key: String,
     fast_mode_signature: Option<String>,
@@ -78,6 +209,7 @@ struct ParkedClaude {
     discovery: SharedClaudeSessionDiscovery,
     flag_state: ClaudeFlagState,
     api_model: Option<String>,
+    context_usage: ClaudeContextUsageState,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -1773,6 +1905,42 @@ fn claude_model_suffix_context_window(model: Option<&str>) -> Option<f64> {
     claude_window_tokens(&model[start + 1..model.len() - 1]).map(|tokens| tokens as f64)
 }
 
+/// Bootstrap model context capacity, upstream
+/// `resolveClaudeApiModelIdContextWindowMaxTokens`. The live
+/// `getContextUsage` `rawMaxTokens` response takes precedence once observed.
+fn resolve_claude_model_context_window(model: Option<&str>) -> Option<f64> {
+    let model = model?.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(suffix) = claude_model_suffix_context_window(Some(model)) {
+        return Some(suffix);
+    }
+    let slug = normalize_claude_capability_slug(Some(model))?;
+    // Opus/Sonnet 4.6 need the [1m] opt-in before extended capacity applies.
+    if matches!(slug.as_str(), "claude-opus-4-6" | "claude-sonnet-4-6") {
+        return Some(200_000.0);
+    }
+    let capabilities = claude_model_capabilities(Some(model));
+    if capabilities.supports_auto_compact_window {
+        return Some(1_000_000.0);
+    }
+    if matches!(slug.as_str(), "claude-opus-4-5" | "claude-haiku-4-5") {
+        return Some(200_000.0);
+    }
+    None
+}
+
+fn resolve_effective_claude_context_window(
+    reported_context_window: Option<f64>,
+    last_known_context_window: Option<f64>,
+) -> Option<f64> {
+    match (reported_context_window, last_known_context_window) {
+        (Some(reported), Some(last_known)) => Some(reported.max(last_known)),
+        (reported, last_known) => reported.or(last_known),
+    }
+}
+
 fn max_context_window_from_model_usage(model_usage: Option<&Value>) -> Option<f64> {
     model_usage
         .and_then(Value::as_object)?
@@ -1781,23 +1949,15 @@ fn max_context_window_from_model_usage(model_usage: Option<&Value>) -> Option<f6
         .reduce(f64::max)
 }
 
+#[cfg(test)]
 fn effective_claude_context_budget(
     model_usage: Option<&Value>,
     selected_settings: &Value,
     selected_model: Option<&str>,
 ) -> f64 {
-    let context_capacity = [
-        max_context_window_from_model_usage(model_usage),
-        claude_model_suffix_context_window(selected_model),
-    ]
-    .into_iter()
-    .flatten()
-    .reduce(f64::max)
-    .unwrap_or(200_000.0);
-    match positive_json_number(selected_settings.get("autoCompactWindow")) {
-        Some(auto_budget) => auto_budget.min(context_capacity),
-        None => context_capacity,
-    }
+    let mut state = ClaudeContextUsageState::initial(selected_model, selected_settings);
+    state.observe_result_context_window(model_usage);
+    state.effective_budget(selected_settings, selected_model)
 }
 
 fn context_window_configured_payload(selected_settings: &Value) -> Value {
@@ -1847,6 +2007,102 @@ fn normalize_claude_context_usage(usage: Option<&Value>, max_tokens: f64) -> Opt
         payload.insert("durationMs".to_string(), json_token_number(duration_ms));
     }
     Some(Value::Object(payload))
+}
+
+/// Port of upstream `snapshotFromClaudeContextUsage`: the live SDK control
+/// response is the authoritative context meter, preferring the resolved
+/// auto-compact threshold over the nominal window.
+fn snapshot_from_claude_context_usage(
+    usage: &Value,
+    total_processed_tokens: Option<f64>,
+) -> Option<Value> {
+    let usage = usage.as_object()?;
+    let used_tokens = usage
+        .get("totalTokens")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())?
+        .max(0.0)
+        .round();
+    let effective_max_tokens = positive_json_number(usage.get("autoCompactThreshold"))
+        .or_else(|| positive_json_number(usage.get("maxTokens")))
+        .or_else(|| positive_json_number(usage.get("rawMaxTokens")));
+    let raw_api_usage = usage.get("apiUsage").and_then(Value::as_object);
+    let raw_count = |key: &str| -> f64 {
+        raw_api_usage
+            .and_then(|api| api.get(key))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    };
+    let input_tokens = (raw_count("input_tokens")
+        + raw_count("cache_creation_input_tokens")
+        + raw_count("cache_read_input_tokens"))
+    .max(0.0)
+    .round();
+    let cached_input_tokens = raw_count("cache_read_input_tokens").max(0.0).round();
+    let output_tokens = raw_count("output_tokens").max(0.0).round();
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "usedTokens".to_string(),
+        json_token_number(match effective_max_tokens {
+            Some(max_tokens) => used_tokens.min(max_tokens),
+            None => used_tokens,
+        }),
+    );
+    payload.insert("lastUsedTokens".to_string(), json_token_number(used_tokens));
+    if let Some(max_tokens) = effective_max_tokens {
+        payload.insert("maxTokens".to_string(), json_token_number(max_tokens));
+        payload.insert(
+            "usedPercent".to_string(),
+            json_token_number((used_tokens / max_tokens * 100.0).min(100.0)),
+        );
+    }
+    if let Some(total) = total_processed_tokens.filter(|total| *total > used_tokens) {
+        payload.insert("totalProcessedTokens".to_string(), json_token_number(total));
+    }
+    if input_tokens > 0.0 {
+        payload.insert("inputTokens".to_string(), json_token_number(input_tokens));
+        payload.insert("lastInputTokens".to_string(), json_token_number(input_tokens));
+    }
+    if cached_input_tokens > 0.0 {
+        payload.insert(
+            "cachedInputTokens".to_string(),
+            json_token_number(cached_input_tokens),
+        );
+        payload.insert(
+            "lastCachedInputTokens".to_string(),
+            json_token_number(cached_input_tokens),
+        );
+    }
+    if output_tokens > 0.0 {
+        payload.insert("outputTokens".to_string(), json_token_number(output_tokens));
+        payload.insert("lastOutputTokens".to_string(), json_token_number(output_tokens));
+    }
+    if let Some(compacts) = usage.get("isAutoCompactEnabled").and_then(Value::as_bool) {
+        payload.insert("compactsAutomatically".to_string(), json!(compacts));
+    }
+    Some(Value::Object(payload))
+}
+
+/// Mirrors the runtime activity projection filter: an empty live snapshot
+/// must not replace a usable result-derived usage row.
+fn context_window_usage_is_reportable(payload: &Value) -> bool {
+    let positive = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+    };
+    positive("usedTokens")
+        || payload
+            .get("usedPercent")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+        || payload
+            .get("maxTokens")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+        || positive("totalProcessedTokens")
 }
 
 fn rounded_token_count(value: Option<&Value>) -> Option<f64> {
@@ -2055,33 +2311,18 @@ fn claude_usage_is_current_after_compaction(
     true
 }
 
-fn append_context_window_usage_activity(
+fn append_context_window_payload_activity(
     conn: &rusqlite::Connection,
     thread_id: &str,
     turn_id: &str,
-    result: &Value,
-    selected_settings: &Value,
-    selected_model: Option<&str>,
+    mut payload: Value,
     claude_cache: Option<&Value>,
 ) {
-    let usage = result.get("usage").filter(|value| value.is_object());
-    let Some(mut payload) = normalize_claude_context_usage(
-        usage,
-        effective_claude_context_budget(
-            result.get("modelUsage"),
-            selected_settings,
-            selected_model,
-        ),
-    ) else {
-        return;
-    };
     let Some(object) = payload.as_object_mut() else {
         return;
     };
     object.insert("provider".to_string(), json!("claudeAgent"));
-    // `compactsAutomatically` is deliberately absent until Rune implements the
-    // Claude `getContextUsage` control request; per-request usage cannot prove
-    // whether auto-compaction is enabled.
+    object.insert("tokenAccountingVersion".to_string(), json!(1));
     if let Some(claude_cache) = claude_cache {
         object.insert("claudeCache".to_string(), claude_cache.clone());
     }
@@ -2378,7 +2619,7 @@ fn spawn_claude(
     resume: Option<&str>,
     thread_id: Option<&str>,
     _instance_id: Option<&str>,
-) -> Result<(Child, ChildStdin, ChildStdout), WsErr> {
+) -> Result<(Child, ChildStdin, ClaudeStdout), WsErr> {
     let mut args = vec![
         "--output-format".to_string(),
         "stream-json".to_string(),
@@ -2439,68 +2680,124 @@ fn spawn_claude(
         .map_err(|e| err(format!("could not launch `claude` CLI: {e}")))?;
     let stdin = child.stdin.take().ok_or_else(|| err("claude stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| err("claude stdout"))?;
-    Ok((child, stdin, stdout))
+    Ok((child, stdin, ClaudeStdout::from_child(stdout)))
 }
 
-fn read_json_line(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>, WsErr> {
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| err(format!("claude read: {e}")))?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            return Ok(Some(v));
-        }
-    }
+fn read_json_line(reader: &ClaudeStdout) -> Result<Option<Value>, WsErr> {
+    Ok(reader.recv_blocking())
 }
 
-fn control_request_response(
+fn send_control_request(
     stdin: &Arc<Mutex<ChildStdin>>,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &ClaudeStdout,
     request_id: &str,
     request: Value,
-    operation: &str,
-) -> Result<Value, WsErr> {
-    write_line(
+) -> Result<Receiver<Value>, WsErr> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut pending = reader
+            .pending
+            .lock()
+            .map_err(|_| err("claude control pending"))?;
+        if pending.closed {
+            return Err(err("claude control channel closed"));
+        }
+        pending.waiters.insert(request_id.to_string(), tx);
+    }
+    if let Err(error) = write_line(
         stdin,
         &json!({
             "request_id": request_id,
             "type": "control_request",
             "request": request,
         }),
-    )?;
-    loop {
-        let Some(v) = read_json_line(reader)? else {
-            return Err(err(format!("claude exited during {operation}")));
-        };
-        if v.get("type").and_then(Value::as_str) == Some("control_response")
-            && v.pointer("/response/request_id").and_then(Value::as_str) == Some(request_id)
-        {
-            if v.pointer("/response/subtype").and_then(Value::as_str) == Some("success") {
-                return Ok(v
-                    .pointer("/response/response")
-                    .cloned()
-                    .unwrap_or(json!({})));
-            }
-            let msg = v
-                .pointer("/response/error")
-                .and_then(Value::as_str)
-                .unwrap_or("claude control request failed");
-            return Err(err(msg));
+    ) {
+        if let Ok(mut pending) = reader.pending.lock() {
+            pending.waiters.remove(request_id);
         }
+        return Err(error);
     }
+    Ok(rx)
+}
+
+fn parse_control_response(value: Value) -> Result<Value, WsErr> {
+    if value.pointer("/response/subtype").and_then(Value::as_str) == Some("success") {
+        Ok(value
+            .pointer("/response/response")
+            .cloned()
+            .unwrap_or(json!({})))
+    } else {
+        let msg = value
+            .pointer("/response/error")
+            .and_then(Value::as_str)
+            .unwrap_or("claude control request failed");
+        Err(err(msg))
+    }
+}
+
+fn control_request_response(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    reader: &ClaudeStdout,
+    request_id: &str,
+    request: Value,
+    operation: &str,
+) -> Result<Value, WsErr> {
+    let rx = send_control_request(stdin, reader, request_id, request)?;
+    match rx.recv() {
+        Ok(value) => parse_control_response(value),
+        Err(_) => Err(err(format!("claude exited during {operation}"))),
+    }
+}
+
+fn finish_context_usage_request(
+    reader: &ClaudeStdout,
+    request_id: &str,
+    rx: &Receiver<Value>,
+    control_enabled: &mut bool,
+    timeout: Duration,
+) -> Option<Value> {
+    match rx.recv_timeout(timeout) {
+        Ok(value) => parse_control_response(value).ok(),
+        Err(RecvTimeoutError::Timeout) => {
+            if let Ok(mut pending) = reader.pending.lock() {
+                pending.waiters.remove(request_id);
+            }
+            // A missing control response otherwise blocks every future turn.
+            *control_enabled = false;
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+fn read_claude_context_usage(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    reader: &ClaudeStdout,
+    control_enabled: &mut bool,
+) -> Option<Value> {
+    if !*control_enabled {
+        return None;
+    }
+    let request_id = format!("synara-context-usage-{}", uuid_v4());
+    let rx = send_control_request(
+        stdin,
+        reader,
+        &request_id,
+        json!({"subtype": "get_context_usage", "detail": "summary"}),
+    )
+    .ok()?;
+    finish_context_usage_request(
+        reader,
+        &request_id,
+        &rx,
+        control_enabled,
+        CLAUDE_CONTEXT_USAGE_TIMEOUT,
+    )
 }
 
 fn initialize_cli_response(
     stdin: &Arc<Mutex<ChildStdin>>,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &ClaudeStdout,
 ) -> Result<Value, WsErr> {
     control_request_response(
         stdin,
@@ -2513,7 +2810,7 @@ fn initialize_cli_response(
 
 fn set_permission_mode(
     stdin: &Arc<Mutex<ChildStdin>>,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &ClaudeStdout,
     mode: &str,
 ) -> Result<(), WsErr> {
     control_request_response(
@@ -2528,7 +2825,7 @@ fn set_permission_mode(
 
 fn set_model(
     stdin: &Arc<Mutex<ChildStdin>>,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &ClaudeStdout,
     model: &str,
 ) -> Result<(), WsErr> {
     control_request_response(
@@ -2543,7 +2840,7 @@ fn set_model(
 
 fn apply_flag_settings(
     stdin: &Arc<Mutex<ChildStdin>>,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &ClaudeStdout,
     settings: Value,
 ) -> Result<(), WsErr> {
     control_request_response(
@@ -2558,7 +2855,7 @@ fn apply_flag_settings(
 
 fn initialize_cli(
     stdin: &Arc<Mutex<ChildStdin>>,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &ClaudeStdout,
 ) -> Result<Value, WsErr> {
     initialize_cli_response(stdin, reader)
 }
@@ -3469,7 +3766,7 @@ fn discover_catalog_process(
 ) -> Result<Value, WsErr> {
     let binary_path = claude_binary_for_instance(instance_id, None);
     let account_plan = claude_account_plan(instance_id, None);
-    let (mut child, stdin_raw, stdout) = spawn_claude(
+    let (mut child, stdin_raw, reader) = spawn_claude(
         cwd,
         &binary_path,
         &account_plan,
@@ -3484,8 +3781,7 @@ fn discover_catalog_process(
         None,
     )?;
     let stdin = Arc::new(Mutex::new(stdin_raw));
-    let mut reader = BufReader::new(stdout);
-    let result = initialize_cli_response(&stdin, &mut reader)
+    let result = initialize_cli_response(&stdin, &reader)
         .map(|init| claude_catalog_from_initialize(&init));
     let _ = child.kill();
     let _ = child.wait();
@@ -3512,7 +3808,7 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
             &user_message(vec![json!({"type":"text","text":"/compact"})]),
         )?;
         loop {
-            let Some(v) = read_json_line(&mut parked.reader)? else {
+            let Some(v) = read_json_line(&parked.reader)? else {
                 return Err(err("claude exited during compaction"));
             };
             if v.get("type").and_then(Value::as_str) == Some("result") {
@@ -3607,7 +3903,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         None,
         None,
     );
-    let (mut child, stdin_raw, stdout) = spawn_claude(
+    let (mut child, stdin_raw, reader) = spawn_claude(
         &cwd,
         &binary_path,
         &account_plan,
@@ -3622,8 +3918,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         instance_id,
     )?;
     let stdin = Arc::new(Mutex::new(stdin_raw));
-    let mut reader = BufReader::new(stdout);
-    match initialize_cli(&stdin, &mut reader) {
+    match initialize_cli(&stdin, &reader) {
         Ok(init) => {
             let discovery = new_session_discovery(
                 &init,
@@ -3650,6 +3945,10 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 discovery,
                 flag_state: selected_claude_flag_state(&model_selection),
                 api_model: selected_model.clone(),
+                context_usage: ClaudeContextUsageState::initial(
+                    selected_model.as_deref(),
+                    &selected_settings,
+                ),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -3955,7 +4254,7 @@ fn run_turn(
     let (
         mut child,
         stdin,
-        mut reader,
+        reader,
         mut session_id,
         initial_cache_observation,
         initial_cache_request_usage_totals,
@@ -3966,6 +4265,7 @@ fn run_turn(
         session_discovery,
         mut current_flag_state,
         mut current_api_model,
+        mut context_usage_state,
     ) = if let Some(parked) = parked {
         (
             parked.child,
@@ -3981,9 +4281,10 @@ fn run_turn(
             parked.discovery,
             parked.flag_state,
             parked.api_model,
+            parked.context_usage,
         )
     } else {
-        let (child, stdin_raw, stdout) = spawn_claude(
+        let (child, stdin_raw, reader) = spawn_claude(
             &cwd,
             &binary_path,
             &account_plan,
@@ -3998,8 +4299,7 @@ fn run_turn(
             instance_id,
         )?;
         let stdin = Arc::new(Mutex::new(stdin_raw));
-        let mut reader = BufReader::new(stdout);
-        let init = initialize_cli(&stdin, &mut reader)?;
+        let init = initialize_cli(&stdin, &reader)?;
         let discovery = new_session_discovery(
             &init,
             instance_id,
@@ -4023,6 +4323,7 @@ fn run_turn(
             discovery,
             selected_claude_flag_state(&model_selection),
             selected_model.clone(),
+            ClaudeContextUsageState::initial(selected_model.as_deref(), &selected_settings),
         )
     };
 
@@ -4034,11 +4335,14 @@ fn run_turn(
     if !is_compaction {
         if let Some(model) = selected_model.as_deref() {
             if current_api_model.as_deref() != Some(model) {
-                set_model(&stdin, &mut reader, model)?;
+                set_model(&stdin, &reader, model)?;
                 current_api_model = Some(model.to_string());
                 api_model_changed = true;
             }
         }
+    }
+    if api_model_changed {
+        context_usage_state.reset_for_model(selected_model.as_deref(), &selected_settings);
     }
     let effective_interaction_mode = if is_compaction {
         process_last_interaction_mode
@@ -4056,7 +4360,7 @@ fn run_turn(
             let can_skip_redundant_spawn_mode_request =
                 first_turn_spawn_mode_authoritative && mode == process_spawn_permission_mode;
             if !can_skip_redundant_spawn_mode_request {
-                set_permission_mode(&stdin, &mut reader, mode)?;
+                set_permission_mode(&stdin, &reader, mode)?;
             }
         }
     }
@@ -4065,10 +4369,10 @@ fn run_turn(
     let (thinking_update, combined_update) =
         claude_flag_settings_updates(&current_flag_state, &requested_flag_state);
     if let Some(update) = thinking_update {
-        apply_flag_settings(&stdin, &mut reader, update)?;
+        apply_flag_settings(&stdin, &reader, update)?;
     }
     if let Some(update) = combined_update {
-        apply_flag_settings(&stdin, &mut reader, update)?;
+        apply_flag_settings(&stdin, &reader, update)?;
     }
     current_flag_state = requested_flag_state;
 
@@ -4119,7 +4423,7 @@ fn run_turn(
     let mut streamed_text_in_msg = false;
     let result = (|| -> Result<String, WsErr> {
         loop {
-            let Some(v) = read_json_line(&mut reader)? else {
+            let Some(v) = read_json_line(&reader)? else {
                 return Err(err("claude exited before turn result"));
             };
             let base_type = v.get("type").and_then(Value::as_str).unwrap_or("unknown");
@@ -4417,11 +4721,8 @@ fn run_turn(
                             );
                             let normalized_usage = normalize_claude_context_usage(
                                 Some(usage),
-                                effective_claude_context_budget(
-                                    None,
-                                    &selected_settings,
-                                    selected_model.as_deref(),
-                                ),
+                                context_usage_state
+                                    .effective_budget(&selected_settings, selected_model.as_deref()),
                             );
                             let request_total = normalized_usage.as_ref().and_then(|payload| {
                                 payload
@@ -4785,6 +5086,36 @@ fn run_turn(
                             }),
                         );
                     }
+                    let will_retry_edge = subtype != "success"
+                        && !cancelled.load(Ordering::SeqCst)
+                        && {
+                            let msg = v
+                                .get("result")
+                                .and_then(Value::as_str)
+                                .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
+                                .unwrap_or("claude turn error");
+                            is_edge_blocked_text(msg)
+                                && edge_attempt < edge_block_retry_delays_ms().len()
+                        };
+                    let live_context_usage = if will_retry_edge {
+                        None
+                    } else {
+                        read_claude_context_usage(
+                            &stdin,
+                            &reader,
+                            &mut context_usage_state.control_enabled,
+                        )
+                    };
+                    if let Some(live_usage) = live_context_usage.as_ref() {
+                        context_usage_state.observe_live_context_usage(live_usage);
+                        if positive_json_number(live_usage.get("rawMaxTokens")).is_none() {
+                            context_usage_state.observe_result_context_window(v.get("modelUsage"));
+                        }
+                    } else {
+                        context_usage_state.observe_result_context_window(v.get("modelUsage"));
+                    }
+                    let max_tokens = context_usage_state
+                        .effective_budget(&selected_settings, selected_model.as_deref());
                     if token_usage_state == "current" {
                         let mut usage_result = v.clone();
                         if compaction_boundary_observed {
@@ -4794,26 +5125,37 @@ fn run_turn(
                                 }
                             }
                         }
-                        append_context_window_usage_activity(
-                            &conn,
-                            thread_id,
-                            &turn_id,
-                            &usage_result,
-                            &selected_settings,
-                            selected_model.as_deref(),
-                            cache_observation.as_ref(),
+                        let result_snapshot = normalize_claude_context_usage(
+                            usage_result.get("usage").filter(|value| value.is_object()),
+                            max_tokens,
                         );
+                        let result_total_processed = result_snapshot.as_ref().and_then(|payload| {
+                            payload
+                                .get("totalProcessedTokens")
+                                .or_else(|| payload.get("usedTokens"))
+                                .and_then(Value::as_f64)
+                        });
+                        let live_snapshot = live_context_usage
+                            .as_ref()
+                            .and_then(|usage| {
+                                snapshot_from_claude_context_usage(usage, result_total_processed)
+                            })
+                            .filter(context_window_usage_is_reportable);
+                        if let Some(snapshot) = live_snapshot.or(result_snapshot) {
+                            append_context_window_payload_activity(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                snapshot,
+                                cache_observation.as_ref(),
+                            );
+                        }
                     } else {
                         // The usage attached to the compaction summarization call
                         // describes the discarded pre-compaction prefix. Upstream
                         // keeps only accounting at turn end; until cumulative
                         // processed-token accounting is ported, publish the reset
                         // context size without a cumulative total.
-                        let max_tokens = effective_claude_context_budget(
-                            v.get("modelUsage"),
-                            &selected_settings,
-                            selected_model.as_deref(),
-                        );
                         let _ = append_activity(
                             &conn,
                             thread_id,
@@ -4907,6 +5249,7 @@ fn run_turn(
                 discovery: session_discovery.clone(),
                 flag_state: current_flag_state.clone(),
                 api_model: current_api_model.clone(),
+                context_usage: context_usage_state.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -5834,7 +6177,7 @@ mod subagent_tests {
                 &serde_json::json!({}),
                 Some("claude-opus-5"),
             ),
-            200_000.0,
+            1_000_000.0,
         );
         assert_eq!(
             super::context_window_configured_payload(
@@ -6638,6 +6981,175 @@ for line in sys.stdin:
             "fast_mode_state": "unexpected",
         }))
         .is_none());
+    }
+
+    #[test]
+    fn context_window_budget_bootstraps_known_model_capacity() {
+        assert_eq!(
+            super::resolve_claude_model_context_window(Some("claude-opus-5")),
+            Some(1_000_000.0)
+        );
+        assert_eq!(
+            super::resolve_claude_model_context_window(Some("claude-opus-4-6")),
+            Some(200_000.0)
+        );
+        assert_eq!(
+            super::resolve_claude_model_context_window(Some("claude-opus-4-6[1m]")),
+            Some(1_000_000.0)
+        );
+        assert_eq!(
+            super::resolve_claude_model_context_window(Some("claude-opus-4-5")),
+            Some(200_000.0)
+        );
+        assert_eq!(
+            super::resolve_claude_model_context_window(Some("claude-haiku-4-5-20251001")),
+            Some(200_000.0)
+        );
+        assert_eq!(super::resolve_claude_model_context_window(Some("unknown")), None);
+    }
+
+    #[test]
+    fn claude_live_context_usage_snapshot_prefers_auto_compact_threshold() {
+        let usage = serde_json::json!({
+            "categories": [],
+            "totalTokens": 220_000,
+            "maxTokens": 1_000_000,
+            "rawMaxTokens": 1_000_000,
+            "percentage": 22,
+            "gridRows": [],
+            "model": "claude-sonnet-5",
+            "memoryFiles": [],
+            "mcpTools": [],
+            "agents": [],
+            "autoCompactThreshold": 200_000,
+            "isAutoCompactEnabled": true,
+            "apiUsage": {
+                "input_tokens": 10_000,
+                "output_tokens": 2_000,
+                "cache_creation_input_tokens": 5_000,
+                "cache_read_input_tokens": 105_000,
+            },
+        });
+        let snapshot = super::snapshot_from_claude_context_usage(&usage, Some(535_000.0))
+            .expect("live context usage snapshot");
+        assert_eq!(
+            snapshot,
+            serde_json::json!({
+                "usedTokens": 200_000,
+                "lastUsedTokens": 220_000,
+                "maxTokens": 200_000,
+                "usedPercent": 100,
+                "totalProcessedTokens": 535_000,
+                "inputTokens": 120_000,
+                "lastInputTokens": 120_000,
+                "cachedInputTokens": 105_000,
+                "lastCachedInputTokens": 105_000,
+                "outputTokens": 2_000,
+                "lastOutputTokens": 2_000,
+                "compactsAutomatically": true,
+            })
+        );
+        assert!(super::context_window_usage_is_reportable(&snapshot));
+        assert!(super::snapshot_from_claude_context_usage(
+            &serde_json::json!({"commands": [], "models": []}),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn claude_context_usage_state_tracks_live_threshold_and_window() {
+        let settings = serde_json::json!({"autoCompactWindow": 400_000});
+        let mut state =
+            super::ClaudeContextUsageState::initial(Some("claude-opus-5"), &settings);
+        assert_eq!(
+            state.effective_budget(&settings, Some("claude-opus-5")),
+            400_000.0
+        );
+        state.observe_live_context_usage(&serde_json::json!({
+            "rawMaxTokens": 1_000_000,
+            "autoCompactThreshold": 200_000,
+        }));
+        assert_eq!(state.last_known_context_window, Some(1_000_000.0));
+        assert_eq!(state.last_known_auto_compact_threshold, Some(200_000.0));
+        assert_eq!(
+            state.effective_budget(&settings, Some("claude-opus-5")),
+            200_000.0
+        );
+        state.observe_result_context_window(Some(&serde_json::json!({
+            "claude-opus-5": {"contextWindow": 200_000}
+        })));
+        assert_eq!(
+            state.last_known_context_window,
+            Some(1_000_000.0),
+            "stale result window never downgrades live capacity"
+        );
+        state.reset_for_model(Some("claude-opus-4-6"), &settings);
+        assert_eq!(state.last_known_context_window, Some(200_000.0));
+        assert_eq!(state.last_known_auto_compact_threshold, Some(400_000.0));
+    }
+
+    #[test]
+    fn context_usage_control_timeout_disables_future_requests() {
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        let (_, frames) = std::sync::mpsc::channel::<serde_json::Value>();
+        let reader = super::ClaudeStdout {
+            frames,
+            pending: std::sync::Arc::new(std::sync::Mutex::new(super::ControlPending {
+                waiters: std::collections::HashMap::new(),
+                closed: false,
+            })),
+        };
+        let mut enabled = true;
+        let outcome = super::finish_context_usage_request(
+            &reader,
+            "req-1",
+            &rx,
+            &mut enabled,
+            std::time::Duration::from_millis(20),
+        );
+        assert!(outcome.is_none());
+        assert!(!enabled);
+        drop(tx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        let mut enabled = true;
+        tx.send(serde_json::json!({
+            "type": "control_response",
+            "response": {"subtype": "error", "request_id": "req-2", "error": "unsupported"},
+        }))
+        .unwrap();
+        assert!(super::finish_context_usage_request(
+            &reader,
+            "req-2",
+            &rx,
+            &mut enabled,
+            std::time::Duration::from_millis(20),
+        )
+        .is_none());
+        assert!(enabled, "control errors do not disable future requests");
+
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        let mut enabled = true;
+        tx.send(serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "req-3",
+                "response": {"totalTokens": 1},
+            },
+        }))
+        .unwrap();
+        let value = super::finish_context_usage_request(
+            &reader,
+            "req-3",
+            &rx,
+            &mut enabled,
+            std::time::Duration::from_millis(20),
+        )
+        .expect("success response");
+        assert_eq!(value["totalTokens"], serde_json::json!(1));
+        assert!(enabled);
     }
 
 }
