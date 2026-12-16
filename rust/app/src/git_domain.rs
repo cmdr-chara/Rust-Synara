@@ -2526,12 +2526,12 @@ fn create_worktree(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     }
     args.push(&path);
     args.push(branch);
-    let out = run(cwd, &args)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let out = crate::git_pr::git_mutation_output(cwd, &args)
+        .map_err(|e| err(format!("git worktree add failed: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git worktree add failed: {}",
-            stderr.trim().lines().next().unwrap_or("git failed")
+            out.stderr.trim().lines().next().unwrap_or("git failed")
         )));
     }
     let checked_out = stdout(&path, &["branch", "--show-current"], "git")
@@ -2559,7 +2559,14 @@ fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         args.push("--force");
     }
     args.push(path);
-    stdout(cwd, &args, "git worktree remove failed")?;
+    let out = crate::git_pr::git_mutation_output(cwd, &args)
+        .map_err(|e| err(format!("git worktree remove failed: {}", e.0)))?;
+    if !out.succeeded() {
+        return Err(err(format!(
+            "git worktree remove failed: {}",
+            out.stderr.trim().lines().next().unwrap_or("git failed")
+        )));
+    }
     if payload
         .get("reclaimTemporaryBranch")
         .and_then(Value::as_bool)
@@ -2568,7 +2575,7 @@ fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
         if let Some(b) = wt_branch {
             // Only managed `synara/*` branches are reclaimed.
             if b.starts_with("synara/") {
-                let _ = run(cwd, &["branch", "-D", &b]);
+                let _ = crate::git_pr::git_mutation_output(cwd, &["branch", "-D", &b]);
             }
         }
     }

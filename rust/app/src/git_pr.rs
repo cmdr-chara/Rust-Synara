@@ -902,15 +902,12 @@ fn prepare_pull_request_thread(cwd: &str, payload: &Value) -> Result<Value, WsEr
         .unwrap_or_else(|| "repo".to_string());
     let worktree_path = worktrees_dir().join(&repo_name).join(&sanitized);
     let wt = worktree_path.to_string_lossy().to_string();
-    let out = run(cwd, &["worktree", "add", &wt, &local_pr_branch])?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &["worktree", "add", &wt, &local_pr_branch])
+        .map_err(|e| err(format!("git worktree add failed: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
+            out.stderr.trim().lines().next().unwrap_or("")
         )));
     }
     configure_pr_head_upstream(&wt, &pr, &info, &local_pr_branch);
@@ -1537,52 +1534,41 @@ pub(crate) fn create_detached_worktree_streaming(
 
     if let Some(nb) = &new_branch {
         emit("phase_started", Some("branch"), None);
-        let out = run(cwd, &["branch", nb, &resolved_ref])?;
-        if !out.status.success() {
+        let out = git_mutation_output(cwd, &["branch", nb.as_str(), &resolved_ref])
+            .map_err(|e| err(format!("git branch failed: {}", e.0)))?;
+        if !out.succeeded() {
             return Err(err(format!(
                 "git branch failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-                    .trim()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
+                out.stderr.trim().lines().next().unwrap_or("")
             )));
         }
     }
 
     emit("phase_started", Some("worktree"), None);
     let use_parallel = config_value(cwd, "checkout.workers").is_none();
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<&str> = Vec::new();
     if use_parallel {
-        args.extend(["-c".to_string(), "checkout.workers=0".to_string()]);
+        args.extend(["-c", "checkout.workers=0"]);
     }
-    args.push("worktree".into());
-    args.push("add".into());
+    args.push("worktree");
+    args.push("add");
     if let Some(nb) = &new_branch {
-        args.push(worktree_path.clone());
-        args.push(nb.clone());
+        args.push(worktree_path.as_str());
+        args.push(nb.as_str());
     } else {
-        args.push("--detach".into());
-        args.push(worktree_path.clone());
-        args.push(resolved_ref.clone());
+        args.push("--detach");
+        args.push(worktree_path.as_str());
+        args.push(resolved_ref.as_str());
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(&args)
-        .output()
-        .map_err(|e| err(format!("failed to spawn git: {e}")))?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &args)
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         if let Some(nb) = &new_branch {
-            let _ = run(cwd, &["branch", "-D", nb]);
+            let _ = git_mutation_output(cwd, &["branch", "-D", nb]);
         }
         return Err(err(format!(
             "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
+            out.stderr.trim().lines().next().unwrap_or("")
         )));
     }
 
@@ -1590,10 +1576,10 @@ pub(crate) fn create_detached_worktree_streaming(
         emit("phase_started", Some("copy-changes"), None);
         if let Err(e) = copy_checkout_changes(src, &worktree_path) {
             if detach_worktree_links(&worktree_path).is_ok() {
-                let _ = run(cwd, &["worktree", "remove", "--force", &worktree_path]);
+                let _ = git_mutation_output(cwd, &["worktree", "remove", "--force", &worktree_path]);
             }
             if let Some(nb) = &new_branch {
-                let _ = run(cwd, &["branch", "-D", nb]);
+                let _ = git_mutation_output(cwd, &["branch", "-D", nb]);
             }
             return Err(e);
         }
@@ -2073,15 +2059,15 @@ fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
 }
 
 #[derive(Debug)]
-struct BoundedGitOutput {
-    code: i32,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
+pub(crate) struct BoundedGitOutput {
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
 }
 
 impl BoundedGitOutput {
-    fn succeeded(&self) -> bool {
+    pub(crate) fn succeeded(&self) -> bool {
         !self.timed_out && self.code == 0
     }
 }
@@ -2154,7 +2140,7 @@ fn git_bounded_output_with_optional_timeout_and_mode(
 
 /// Local git mutation using upstream `GIT_MUTATION_OPTIONS`: no timeout and
 /// truncated stdout/stderr capture bounded by `DEFAULT_MAX_OUTPUT_BYTES`.
-fn git_mutation_output(cwd: &str, args: &[&str]) -> Result<BoundedGitOutput, WsErr> {
+pub(crate) fn git_mutation_output(cwd: &str, args: &[&str]) -> Result<BoundedGitOutput, WsErr> {
     git_bounded_output_with_optional_timeout_and_mode(
         cwd,
         args,
@@ -4668,12 +4654,12 @@ fn recreate_worktree(
         return (false, false);
     };
     let recreated = if branch.is_some() {
-        run(cwd, &["worktree", "add", path, &target])
-            .map(|o| o.status.success())
+        git_mutation_output(cwd, &["worktree", "add", path, &target])
+            .map(|o| o.succeeded())
             .unwrap_or(false)
     } else {
-        run(cwd, &["worktree", "add", "--detach", path, &target])
-            .map(|o| o.status.success())
+        git_mutation_output(cwd, &["worktree", "add", "--detach", path, &target])
+            .map(|o| o.succeeded())
             .unwrap_or(false)
     };
     if !recreated {
@@ -4741,8 +4727,8 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
 
         // Remove the worktree; on failure restore both stashes before failing.
         let removed = detach_worktree_links(&wt_path).is_ok()
-            && run(cwd, &["worktree", "remove", "--force", &wt_path])
-                .map(|o| o.status.success())
+            && git_mutation_output(cwd, &["worktree", "remove", "--force", &wt_path])
+                .map(|o| o.succeeded())
                 .unwrap_or(false);
         if !removed {
             let _ = pop_stash(&wt_path, source_stash.stash_ref.as_deref());
@@ -5062,8 +5048,8 @@ pub(crate) fn handoff_thread(cwd: &str, payload: &Value) -> Result<Value, WsErr>
     let transfer = pop_stash(&wt_created_path, source_stash.stash_ref.as_deref());
     if transfer.conflicts {
         let removed = detach_worktree_links(&wt_created_path).is_ok()
-            && run(cwd, &["worktree", "remove", "--force", &wt_created_path])
-                .map(|o| o.status.success())
+            && git_mutation_output(cwd, &["worktree", "remove", "--force", &wt_created_path])
+                .map(|o| o.succeeded())
                 .unwrap_or(false);
         // The pop partially applied in the worktree; the stash entry itself
         // survives because apply-by-sha only drops on success.
@@ -6129,6 +6115,122 @@ mod worktree_link_tests {
             .unwrap();
         assert!(out.status.success(), "remove: {}", String::from_utf8_lossy(&out.stderr));
         assert!(dir.join("vendor/lib.a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_worktree_creation_rolls_back_branch_on_add_failure() {
+        let dir = temp_repo("detached");
+        let cwd = dir.to_str().unwrap();
+        let wt = std::env::temp_dir().join(format!(
+            "synara-detached-wt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+
+        let mut events = Vec::new();
+        let result = create_detached_worktree_streaming(
+            cwd,
+            &json!({
+                "ref": "HEAD",
+                "path": wt.to_string_lossy(),
+                "newBranch": "synara/test-detached",
+            }),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        assert_eq!(result["worktree"]["path"], wt.to_string_lossy().as_ref());
+        assert_eq!(result["worktree"]["branch"], "synara/test-detached");
+        assert!(wt.join("a.txt").is_file());
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "phase_started" && event["phase"] == "branch"));
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "phase_started" && event["phase"] == "worktree"));
+        assert_eq!(events.last().unwrap()["kind"], "completed");
+
+        let remove = git_mutation_output(
+            cwd,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(remove.succeeded(), "{}", remove.stderr);
+        let delete =
+            git_mutation_output(cwd, &["branch", "-D", "synara/test-detached"]).unwrap();
+        assert!(delete.succeeded(), "{}", delete.stderr);
+        let _ = std::fs::remove_dir_all(&wt);
+
+        // A plain file at the target path makes `worktree add` fail after the
+        // branch is created; the rollback deletes the pre-created branch.
+        let blocked = dir.join("blocked-path");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let error = create_detached_worktree_streaming(
+            cwd,
+            &json!({
+                "ref": "HEAD",
+                "path": blocked.to_string_lossy(),
+                "newBranch": "synara/rollback-detached",
+            }),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.0.contains("git worktree add failed"), "{}", error.0);
+        let branches =
+            stdout(cwd, &["branch", "--list", "synara/rollback-detached"], "git").unwrap();
+        assert!(branches.trim().is_empty(), "branch was not rolled back: {branches}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktree_domain_handlers_use_bounded_mutation_capture() {
+        let dir = temp_repo("domain-wt");
+        let cwd = dir.to_str().unwrap();
+        let wt = std::env::temp_dir().join(format!(
+            "synara-domain-wt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt);
+        let created = crate::git_domain::handle(
+            "git.createWorktree",
+            &json!({
+                "cwd": cwd,
+                "branch": "HEAD",
+                "newBranch": "synara/domain-wt",
+                "path": wt.to_string_lossy(),
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(created["worktree"]["path"], wt.to_string_lossy().as_ref());
+        assert_eq!(created["worktree"]["branch"], "synara/domain-wt");
+        assert!(wt.join("a.txt").is_file());
+
+        let removed = crate::git_domain::handle(
+            "git.removeWorktree",
+            &json!({
+                "cwd": cwd,
+                "path": wt.to_string_lossy(),
+                "force": true,
+                "reclaimTemporaryBranch": true,
+            }),
+        )
+        .unwrap();
+        assert!(removed.is_none());
+        assert!(!wt.exists());
+        let branches = stdout(cwd, &["branch", "--list", "synara/domain-wt"], "git").unwrap();
+        assert!(branches.trim().is_empty(), "branch was not reclaimed: {branches}");
+
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, "file").unwrap();
+        let error = crate::git_domain::handle(
+            "git.createWorktree",
+            &json!({"cwd": cwd, "branch": "HEAD", "path": blocked.to_string_lossy()}),
+        )
+        .unwrap_err();
+        assert!(error.0.contains("git worktree add failed"), "{}", error.0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
