@@ -144,10 +144,157 @@ static SIDEBAR_PALETTE_QUERY_SIGNAL: OnceLock<Sender<()>> = OnceLock::new();
 
 const ARCHIVE_UNDO_TOAST_DURATION: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ArchiveToastView {
+    present: bool,
+    focused: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveCleanupTimer {
+    sequence: i64,
+    remaining: f64,
+    running_since: Option<f64>,
+    due_notified: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum ArchiveCleanupTimerStep {
+    Paused,
+    Running(Duration),
+    ExpiredWaiting,
+    Due,
+}
+
+impl ArchiveCleanupTimer {
+    fn new(sequence: i64) -> Self {
+        Self {
+            sequence,
+            remaining: ARCHIVE_UNDO_TOAST_DURATION.as_secs_f64(),
+            running_since: None,
+            due_notified: false,
+        }
+    }
+
+    fn pause(&mut self, clock: f64) {
+        if let Some(started) = self.running_since.take() {
+            let elapsed = (clock - started).max(0.0);
+            self.remaining = (self.remaining - elapsed).max(0.0);
+        }
+    }
+
+    fn sync(&mut self, clock: f64, can_run: bool) -> ArchiveCleanupTimerStep {
+        self.pause(clock);
+        if !can_run {
+            self.due_notified = false;
+            return ArchiveCleanupTimerStep::Paused;
+        }
+        if self.remaining <= 0.0 {
+            if self.due_notified {
+                return ArchiveCleanupTimerStep::ExpiredWaiting;
+            }
+            self.due_notified = true;
+            return ArchiveCleanupTimerStep::Due;
+        }
+        self.due_notified = false;
+        self.running_since = Some(clock);
+        ArchiveCleanupTimerStep::Running(Duration::from_secs_f64(self.remaining))
+    }
+}
+
+#[derive(Default)]
+struct ArchiveCleanupTick {
+    due: Vec<(String, i64)>,
+    wake_after: Option<Duration>,
+}
+
 #[derive(Default)]
 struct ArchiveCleanupState {
     sequences_by_thread_id: std::collections::HashMap<String, i64>,
     undo_pending_thread_ids: std::collections::HashSet<String>,
+    timers_by_thread_id: std::collections::HashMap<String, ArchiveCleanupTimer>,
+}
+
+impl ArchiveCleanupState {
+    fn register_sequence(&mut self, thread_id: &str, sequence: i64) {
+        self.sequences_by_thread_id
+            .insert(thread_id.to_string(), sequence);
+        self.timers_by_thread_id
+            .insert(thread_id.to_string(), ArchiveCleanupTimer::new(sequence));
+    }
+
+    fn begin_undo(&mut self, thread_id: &str, clock: f64) {
+        self.undo_pending_thread_ids.insert(thread_id.to_string());
+        if let Some(timer) = self.timers_by_thread_id.get_mut(thread_id) {
+            timer.pause(clock);
+            timer.due_notified = false;
+        }
+    }
+
+    fn clear_thread(&mut self, thread_id: &str) {
+        self.sequences_by_thread_id.remove(thread_id);
+        self.undo_pending_thread_ids.remove(thread_id);
+        self.timers_by_thread_id.remove(thread_id);
+    }
+
+    fn finish_undo(&mut self, thread_id: &str) {
+        self.undo_pending_thread_ids.remove(thread_id);
+        if let Some(timer) = self.timers_by_thread_id.get_mut(thread_id) {
+            timer.due_notified = false;
+        }
+    }
+
+    fn claim_sequence(&mut self, thread_id: &str, sequence: i64) -> bool {
+        if self.undo_pending_thread_ids.contains(thread_id) {
+            return false;
+        }
+        if self.sequences_by_thread_id.get(thread_id).copied() != Some(sequence) {
+            return false;
+        }
+        self.sequences_by_thread_id.remove(thread_id);
+        self.timers_by_thread_id.remove(thread_id);
+        true
+    }
+
+    fn sync(
+        &mut self,
+        clock: f64,
+        window_visible: bool,
+        window_focused: bool,
+        toast_view: impl Fn(&str, i64) -> ArchiveToastView,
+    ) -> ArchiveCleanupTick {
+        let mut thread_ids: Vec<String> = self.timers_by_thread_id.keys().cloned().collect();
+        thread_ids.sort();
+        let mut tick = ArchiveCleanupTick::default();
+        for thread_id in thread_ids {
+            let Some(sequence) = self
+                .timers_by_thread_id
+                .get(&thread_id)
+                .map(|timer| timer.sequence)
+            else {
+                continue;
+            };
+            let view = toast_view(&thread_id, sequence);
+            let undo_pending = self.undo_pending_thread_ids.contains(&thread_id);
+            let can_run =
+                !undo_pending && window_visible && window_focused && view.present && !view.focused;
+            let step = match self.timers_by_thread_id.get_mut(&thread_id) {
+                Some(timer) => timer.sync(clock, can_run),
+                None => continue,
+            };
+            match step {
+                ArchiveCleanupTimerStep::Running(remaining) => {
+                    tick.wake_after = Some(match tick.wake_after {
+                        Some(current) => current.min(remaining),
+                        None => remaining,
+                    });
+                }
+                ArchiveCleanupTimerStep::Due => tick.due.push((thread_id, sequence)),
+                ArchiveCleanupTimerStep::Paused | ArchiveCleanupTimerStep::ExpiredWaiting => {}
+            }
+        }
+        tick
+    }
 }
 
 static ARCHIVE_CLEANUP_STATE: OnceLock<Mutex<ArchiveCleanupState>> = OnceLock::new();
@@ -160,46 +307,43 @@ fn register_archive_cleanup_sequence(thread_id: &str, sequence: i64) {
     archive_cleanup_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .sequences_by_thread_id
-        .insert(thread_id.to_string(), sequence);
+        .register_sequence(thread_id, sequence);
 }
 
-pub(crate) fn begin_archive_undo(thread_id: &str) {
+pub(crate) fn begin_archive_undo(thread_id: &str, clock: f64) {
+    archive_cleanup_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin_undo(thread_id, clock);
+}
+
+pub(crate) fn archive_undo_pending(thread_id: &str) -> bool {
     archive_cleanup_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .undo_pending_thread_ids
-        .insert(thread_id.to_string());
+        .contains(thread_id)
 }
 
 fn clear_archive_cleanup_state(thread_id: &str) {
-    let mut state = archive_cleanup_state()
+    archive_cleanup_state()
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    state.sequences_by_thread_id.remove(thread_id);
-    state.undo_pending_thread_ids.remove(thread_id);
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_thread(thread_id);
 }
 
 fn finish_archive_undo(thread_id: &str) {
     archive_cleanup_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .undo_pending_thread_ids
-        .remove(thread_id);
+        .finish_undo(thread_id);
 }
 
 fn claim_archive_cleanup_sequence(thread_id: &str, sequence: i64) -> bool {
-    let mut state = archive_cleanup_state()
+    archive_cleanup_state()
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if state.undo_pending_thread_ids.contains(thread_id) {
-        return false;
-    }
-    if state.sequences_by_thread_id.get(thread_id).copied() != Some(sequence) {
-        return false;
-    }
-    state.sequences_by_thread_id.remove(thread_id);
-    true
+        .unwrap_or_else(|e| e.into_inner())
+        .claim_sequence(thread_id, sequence)
 }
 
 pub(crate) fn signal_sidebar_palette_query_changed() {
@@ -3257,12 +3401,11 @@ fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Str
             let sequence = receipt.get("sequence").and_then(Value::as_i64);
             if let Some(sequence) = sequence {
                 register_archive_cleanup_sequence(&tid, sequence);
-                schedule_archive_cleanup_expiry(&tid, sequence);
             }
             refresh_shell_snapshot(client, handle);
             let toast_tid = tid.clone();
             let toast_sequence = sequence;
-            handle.update(move |s, _tx| {
+            handle.update(move |s, tx| {
                 let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
                 s.toasts.push(crate::state::ToastRow {
                     id,
@@ -3273,6 +3416,7 @@ fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Str
                     archive_cleanup_sequence: toast_sequence,
                     ..Default::default()
                 });
+                tx.request_poll();
             });
         }
         Ok(None) => {
@@ -3284,23 +3428,46 @@ fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: Str
     }
 }
 
+fn is_thread_already_unarchived_error(error: &str, thread_id: &str) -> bool {
+    error.contains(&format!("thread {thread_id} is not archived"))
+        || (error.contains("thread.unarchive")
+            && error.contains("is not archived for command")
+            && error.contains(thread_id))
+}
+
 fn unarchive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     match dispatch_thread_command(client, "thread.unarchive", &tid) {
         Ok(Some(_)) => {
             clear_archive_cleanup_state(&tid);
             refresh_shell_snapshot(client, handle);
-            handle.update(move |s, _tx| {
+            handle.update(move |s, tx| {
                 s.archive_delete_confirm = None;
                 s.toasts.retain(|toast| toast.action_thread_id != tid);
+                tx.request_poll();
             });
         }
         Ok(None) => {
             finish_archive_undo(&tid);
-            handle.update(|s, _tx| push_error_toast(s, "Thread not restored", "The backend returned an empty reply."));
+            handle.update(|s, tx| {
+                push_error_toast(s, "Thread not restored", "The backend returned an empty reply.");
+                tx.request_poll();
+            });
+        }
+        Err(error) if is_thread_already_unarchived_error(&error, &tid) => {
+            clear_archive_cleanup_state(&tid);
+            refresh_shell_snapshot(client, handle);
+            handle.update(move |s, tx| {
+                s.archive_delete_confirm = None;
+                s.toasts.retain(|toast| toast.action_thread_id != tid);
+                tx.request_poll();
+            });
         }
         Err(error) => {
             finish_archive_undo(&tid);
-            handle.update(move |s, _tx| push_error_toast(s, "Thread not restored", &error));
+            handle.update(move |s, tx| {
+                push_error_toast(s, "Thread not restored", &error);
+                tx.request_poll();
+            });
         }
     }
 }
@@ -3374,12 +3541,55 @@ fn format_worktree_path_for_display(worktree_path: &str) -> String {
     }
 }
 
-fn schedule_archive_cleanup_expiry(thread_id: &str, sequence: i64) {
-    let thread_id = thread_id.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(ARCHIVE_UNDO_TOAST_DURATION);
+pub(crate) fn sync_archive_cleanup_timers(
+    s: &mut ShellState,
+    clock: f64,
+    tx: &mut rune::Tx,
+) -> bool {
+    let window_visible = tx.window_visible();
+    let window_focused = s.window_focused;
+    let tick = {
+        let mut state = archive_cleanup_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.sync(clock, window_visible, window_focused, |thread_id, sequence| {
+            let mut view = ArchiveToastView::default();
+            for toast in &s.toasts {
+                if toast.action_thread_id == thread_id
+                    && toast.archive_cleanup_sequence == Some(sequence)
+                {
+                    view.present = true;
+                    if tx.focus_within(&format!("toast-{}", toast.id)) {
+                        view.focused = true;
+                        break;
+                    }
+                }
+            }
+            view
+        })
+    };
+    if let Some(remaining) = tick.wake_after {
+        tx.wake_after(remaining);
+    }
+    let mut changed = false;
+    for (thread_id, sequence) in tick.due {
+        changed |= discard_archive_undo_toast_rows(s, &thread_id, sequence);
         send(ShellCommand::ArchiveUndoExpired(thread_id, sequence));
+    }
+    changed
+}
+
+fn discard_archive_undo_toast_rows(
+    s: &mut ShellState,
+    thread_id: &str,
+    sequence: i64,
+) -> bool {
+    let before = s.toasts.len();
+    s.toasts.retain(|toast| {
+        !(toast.action_thread_id == thread_id
+            && toast.archive_cleanup_sequence == Some(sequence))
     });
+    s.toasts.len() != before
 }
 
 fn discard_archive_undo_toast(
@@ -3389,10 +3599,7 @@ fn discard_archive_undo_toast(
 ) {
     let thread_id = thread_id.to_string();
     handle.update(move |s, _tx| {
-        s.toasts.retain(|toast| {
-            !(toast.action_thread_id == thread_id
-                && toast.archive_cleanup_sequence == Some(sequence))
-        });
+        discard_archive_undo_toast_rows(s, &thread_id, sequence);
     });
 }
 
@@ -6119,14 +6326,211 @@ mod archive_cleanup_tests {
         clear_archive_cleanup_state(thread_id);
         register_archive_cleanup_sequence(thread_id, 9);
 
-        begin_archive_undo(thread_id);
+        begin_archive_undo(thread_id, 0.0);
         assert!(!claim_archive_cleanup_sequence(thread_id, 9));
         finish_archive_undo(thread_id);
         assert!(claim_archive_cleanup_sequence(thread_id, 9));
 
         register_archive_cleanup_sequence(thread_id, 10);
-        begin_archive_undo(thread_id);
+        begin_archive_undo(thread_id, 0.0);
         clear_archive_cleanup_state(thread_id);
         assert!(!claim_archive_cleanup_sequence(thread_id, 10));
+    }
+
+    fn toast_view(present: bool, focused: bool) -> ArchiveToastView {
+        ArchiveToastView { present, focused }
+    }
+
+    fn assert_seconds(actual: Option<Duration>, expected: f64) {
+        let actual = actual.expect("expected a scheduled wake").as_secs_f64();
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "expected {expected}s wake, got {actual}s"
+        );
+    }
+
+    #[test]
+    fn timer_pauses_while_hidden_or_unfocused_and_resumes_remaining_time() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_sequence("thread-visibility", 11);
+        let visible = |_: &str, _: i64| toast_view(true, false);
+
+        let tick = state.sync(10.0, true, true, visible);
+        assert!(tick.due.is_empty());
+        assert_seconds(tick.wake_after, 8.0);
+
+        let tick = state.sync(12.0, true, false, visible);
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        let tick = state.sync(20.0, true, false, visible);
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        let tick = state.sync(25.0, false, true, visible);
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        let tick = state.sync(30.0, true, true, visible);
+        assert!(tick.due.is_empty());
+        assert_seconds(tick.wake_after, 6.0);
+
+        let tick = state.sync(35.5, true, true, visible);
+        assert!(tick.due.is_empty());
+        assert_seconds(tick.wake_after, 0.5);
+
+        let tick = state.sync(36.0, true, true, visible);
+        assert_eq!(tick.due, vec![("thread-visibility".to_string(), 11)]);
+        assert!(tick.wake_after.is_none());
+    }
+
+    #[test]
+    fn timer_pauses_while_the_toast_is_focused_or_missing() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_sequence("thread-toast-focus", 12);
+
+        let tick = state.sync(0.0, true, true, |_, _| toast_view(true, true));
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        let tick = state.sync(4.0, true, true, |_, _| toast_view(true, false));
+        assert_seconds(tick.wake_after, 8.0);
+
+        let tick = state.sync(8.0, true, true, |_, _| toast_view(false, false));
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        let tick = state.sync(12.0, true, true, |_, _| toast_view(true, false));
+        assert_seconds(tick.wake_after, 4.0);
+
+        let tick = state.sync(16.0, true, true, |_, _| toast_view(true, false));
+        assert_eq!(tick.due, vec![("thread-toast-focus".to_string(), 12)]);
+    }
+
+    #[test]
+    fn failed_undo_resumes_the_paused_remaining_lifetime() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_sequence("thread-undo-retry", 21);
+        let running = |_: &str, _: i64| toast_view(true, false);
+
+        let tick = state.sync(0.0, true, true, running);
+        assert_seconds(tick.wake_after, 8.0);
+        let tick = state.sync(2.0, true, true, running);
+        assert_seconds(tick.wake_after, 6.0);
+
+        state.begin_undo("thread-undo-retry", 3.0);
+        let tick = state.sync(10.0, true, true, running);
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        state.finish_undo("thread-undo-retry");
+        let tick = state.sync(11.0, true, true, running);
+        assert!(tick.due.is_empty());
+        assert_seconds(tick.wake_after, 5.0);
+
+        let tick = state.sync(16.0, true, true, running);
+        assert_eq!(tick.due, vec![("thread-undo-retry".to_string(), 21)]);
+    }
+
+    #[test]
+    fn undo_pending_defers_an_expired_timer_until_the_undo_fails() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_sequence("thread-undo-expired", 22);
+        let running = |_: &str, _: i64| toast_view(true, false);
+
+        let tick = state.sync(0.0, true, true, running);
+        assert_seconds(tick.wake_after, 8.0);
+        state.begin_undo("thread-undo-expired", 8.0);
+
+        let tick = state.sync(9.0, true, true, running);
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+
+        state.finish_undo("thread-undo-expired");
+        let tick = state.sync(9.5, true, true, running);
+        assert_eq!(tick.due, vec![("thread-undo-expired".to_string(), 22)]);
+        assert!(tick.wake_after.is_none());
+    }
+
+    #[test]
+    fn a_due_timer_rearms_after_undo_blocks_its_claim() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_sequence("thread-undo-due-race", 23);
+        let running = |_: &str, _: i64| toast_view(true, false);
+
+        let tick = state.sync(0.0, true, true, running);
+        assert_seconds(tick.wake_after, 8.0);
+        let tick = state.sync(8.0, true, true, running);
+        assert_eq!(tick.due, vec![("thread-undo-due-race".to_string(), 23)]);
+
+        state.begin_undo("thread-undo-due-race", 8.5);
+        assert!(!state.claim_sequence("thread-undo-due-race", 23));
+        let tick = state.sync(9.0, true, true, running);
+        assert!(tick.due.is_empty());
+
+        state.finish_undo("thread-undo-due-race");
+        let tick = state.sync(9.5, true, true, running);
+        assert_eq!(tick.due, vec![("thread-undo-due-race".to_string(), 23)]);
+        assert!(state.claim_sequence("thread-undo-due-race", 23));
+        assert!(state.sync(10.0, true, true, running).due.is_empty());
+    }
+
+    #[test]
+    fn successful_undo_clears_the_timer_and_sequence() {
+        let mut state = ArchiveCleanupState::default();
+        state.register_sequence("thread-undo-success", 24);
+        let running = |_: &str, _: i64| toast_view(true, false);
+        let tick = state.sync(0.0, true, true, running);
+        assert_seconds(tick.wake_after, 8.0);
+        state.begin_undo("thread-undo-success", 2.0);
+        state.clear_thread("thread-undo-success");
+
+        let tick = state.sync(20.0, true, true, running);
+        assert!(tick.due.is_empty());
+        assert!(tick.wake_after.is_none());
+        assert!(!state.claim_sequence("thread-undo-success", 24));
+    }
+
+    #[test]
+    fn sync_removes_an_expired_undo_toast_once() {
+        let thread_id = "test-sync-archive-expiry";
+        clear_archive_cleanup_state(thread_id);
+        register_archive_cleanup_sequence(thread_id, 33);
+        let mut state = crate::state::ShellState::default();
+        state.window_focused = true;
+        state.toasts.push(crate::state::ToastRow {
+            id: 1,
+            action_thread_id: thread_id.to_string(),
+            archive_cleanup_sequence: Some(33),
+            ..Default::default()
+        });
+        let mut tx = rune::Tx::default();
+
+        assert!(!sync_archive_cleanup_timers(&mut state, 10.0, &mut tx));
+        assert_eq!(state.toasts.len(), 1);
+        assert!(sync_archive_cleanup_timers(&mut state, 18.0, &mut tx));
+        assert!(state.toasts.is_empty());
+        assert!(claim_archive_cleanup_sequence(thread_id, 33));
+        clear_archive_cleanup_state(thread_id);
+    }
+
+    #[test]
+    fn already_unarchived_errors_are_scoped_to_this_unarchive_command() {
+        assert!(is_thread_already_unarchived_error(
+            "thread thread-1 is not archived",
+            "thread-1",
+        ));
+        assert!(is_thread_already_unarchived_error(
+            "thread.unarchive failed: Thread 'thread-1' is not archived for command 'thread.unarchive'",
+            "thread-1",
+        ));
+        assert!(!is_thread_already_unarchived_error(
+            "thread thread-2 is not archived",
+            "thread-1",
+        ));
+        assert!(!is_thread_already_unarchived_error(
+            "thread thread-1 not found",
+            "thread-1",
+        ));
     }
 }

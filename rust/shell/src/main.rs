@@ -6192,13 +6192,17 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                         el().key(format!("toast-action-{id}"))
                             .role("button")
                             .label(action_label.clone())
+                            .focusable(true)
                             .px(6.0)
                             .py(2.0)
                             .radius(6.0)
                             .child(text(action_label).font(type_::LABEL).color(k.c.text_base))
-                            .on_press(move |s: &mut ShellState| {
+                            .on_press_tx(move |s: &mut ShellState, tx: &mut rune::Tx| {
                                 if !action_tid.is_empty() {
-                                    crate::commands::begin_archive_undo(&action_tid);
+                                    if crate::commands::archive_undo_pending(&action_tid) {
+                                        return;
+                                    }
+                                    crate::commands::begin_archive_undo(&action_tid, tx.clock());
                                     crate::commands::send(
                                         crate::commands::ShellCommand::UnarchiveThread(
                                             action_tid.clone(),
@@ -6210,8 +6214,8 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                                             action_target_path.clone(),
                                         ),
                                     );
+                                    s.toasts.retain(|x| x.id != id);
                                 }
-                                s.toasts.retain(|x| x.id != id);
                             }),
                     ),
             );
@@ -6227,6 +6231,11 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                     .fill(k.c.layer_02)
                     .border(1.0, k.c.border_base)
                     .radius(16.0)
+                    .on_focus_within_change(
+                        |s: &mut ShellState, _focused, tx: &mut rune::Tx| {
+                            crate::commands::sync_archive_cleanup_timers(s, tx.clock(), tx);
+                        },
+                    )
                     .child(
                         el().key(format!("toast-icon-{id}"))
                             .size(16.0, 16.0)
@@ -6241,6 +6250,7 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                         el().key(format!("toast-close-{id}"))
                             .role("button")
                             .label("Dismiss")
+                            .focusable(true)
                             .size(20.0, 20.0)
                             .center()
                             .child(
@@ -6248,8 +6258,11 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                                     .color(k.c.text_muted),
                             )
                             .on_press(move |s: &mut ShellState| {
-                                s.toasts.retain(|x| x.id != id);
                                 if !action_thread_id.is_empty() {
+                                    if crate::commands::archive_undo_pending(&action_thread_id) {
+                                        return;
+                                    }
+                                    s.toasts.retain(|x| x.id != id);
                                     if let Some(sequence) = archive_cleanup_sequence {
                                         crate::commands::send(
                                             crate::commands::ShellCommand::ArchiveCleanupDismissed(
@@ -6258,6 +6271,8 @@ fn toast_overlay(s: &ShellState, k: &Kit) -> El {
                                             ),
                                         );
                                     }
+                                } else {
+                                    s.toasts.retain(|x| x.id != id);
                                 }
                             }),
                     ),
@@ -11704,8 +11719,8 @@ fn settings_archive_panel(s: &ShellState, k: &Kit) -> El {
                     )
                     .child(
                         archive_button(format!("archive-restore-{}", t.id), "Restore".into(), false, k)
-                            .on_press(move |_s: &mut ShellState| {
-                                crate::commands::begin_archive_undo(&tid_restore);
+                            .on_press_tx(move |_s: &mut ShellState, tx: &mut rune::Tx| {
+                                crate::commands::begin_archive_undo(&tid_restore, tx.clock());
                                 crate::commands::send(crate::commands::ShellCommand::UnarchiveThread(tid_restore.clone()));
                             }),
                     )
@@ -19966,6 +19981,7 @@ fn shell_poll(s: &mut ShellState, clock: f64, tx: &mut rune::Tx) -> bool {
     changed |= context_meter_tooltip_poll(s, clock, tx);
     changed |= model_chip_tooltip_poll(s, clock, tx);
     changed |= claude_settings_text_poll(s, clock, tx);
+    changed |= crate::commands::sync_archive_cleanup_timers(s, clock, tx);
     changed
 }
 
@@ -24351,7 +24367,7 @@ fn main() {
             _ => rune::ColorScheme::System,
         })
         .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
-        .on_focus(|s: &mut ShellState, focused, _tx| {
+        .on_focus(|s: &mut ShellState, focused, tx| {
             s.window_focused = focused;
             if focused && s.surface == "plugins" && s.plugins_tab != "mods" {
                 crate::commands::send(crate::commands::ShellCommand::FetchPluginLibrary);
@@ -24359,6 +24375,10 @@ fn main() {
             if focused && s.keybindings_loaded {
                 crate::commands::send(crate::commands::ShellCommand::RefreshKeybindings);
             }
+            crate::commands::sync_archive_cleanup_timers(s, tx.clock(), tx);
+        })
+        .on_visibility(|s: &mut ShellState, _visible, tx| {
+            crate::commands::sync_archive_cleanup_timers(s, tx.clock(), tx);
         })
         .on_modifiers(|s: &mut ShellState, mods, _tx| {
             if let Some(recorder) = &mut s.shortcut_recorder {
