@@ -954,6 +954,132 @@ fn preview_text_from_raw(raw: &str) -> Value {
     }
 }
 
+/// Provider notice ("Moved to background") that lists newly backgrounded tasks.
+const BACKGROUND_TASKS_CHANGED_NATIVE_EVENT_TYPE: &str = "background_tasks_changed";
+
+/// Tie-break rank for activities at the same sequence and timestamp: an end
+/// sorts after a patch or notice, a start before both.
+fn background_task_activity_lifecycle_rank(kind: &str) -> u8 {
+    match kind {
+        "task.started" => 0,
+        "task.completed" => 2,
+        _ => 1,
+    }
+}
+
+/// True for activities that can change the outstanding background-task set:
+/// a task status patch, a task's end, or a "Moved to background" notice.
+fn is_background_task_activity(activity: &Value) -> bool {
+    let kind = get(activity, "kind").as_str().unwrap_or_default();
+    if kind == "task.updated" || kind == "task.completed" {
+        return true;
+    }
+    kind == "runtime.warning"
+        && get(activity, "payload")
+            .get("nativeEventType")
+            .and_then(Value::as_str)
+            == Some(BACKGROUND_TASKS_CHANGED_NATIVE_EVENT_TYPE)
+}
+
+/// Mirrors the web client's activity order restricted to background-task kinds:
+/// sequence-less rows first, then sequence, created_at, lifecycle rank and id.
+fn compare_background_task_activities(left: &Value, right: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (
+        get(left, "sequence").as_i64(),
+        get(right, "sequence").as_i64(),
+    ) {
+        (Some(a), Some(b)) if a != b => return a.cmp(&b),
+        (Some(_), None) => return Ordering::Greater,
+        (None, Some(_)) => return Ordering::Less,
+        _ => {}
+    }
+    let created = get(left, "createdAt")
+        .as_str()
+        .unwrap_or_default()
+        .cmp(get(right, "createdAt").as_str().unwrap_or_default());
+    if created != Ordering::Equal {
+        return created;
+    }
+    let rank = background_task_activity_lifecycle_rank(
+        get(left, "kind").as_str().unwrap_or_default(),
+    )
+    .cmp(&background_task_activity_lifecycle_rank(
+        get(right, "kind").as_str().unwrap_or_default(),
+    ));
+    if rank != Ordering::Equal {
+        return rank;
+    }
+    get(left, "id")
+        .as_str()
+        .unwrap_or_default()
+        .cmp(get(right, "id").as_str().unwrap_or_default())
+}
+
+/// Background tasks still running anywhere in the thread, folded over the
+/// already-ordered activities. Not scoped to the latest turn: subagents from an
+/// earlier turn stay outstanding after a finished one wakes the agent.
+fn fold_outstanding_background_task_ids(
+    activities: &[&Value],
+) -> std::collections::HashSet<String> {
+    let mut outstanding = std::collections::HashSet::new();
+    for activity in activities {
+        let kind = get(activity, "kind").as_str().unwrap_or_default();
+        let payload = get(activity, "payload");
+        if kind == "runtime.warning" {
+            if payload.get("nativeEventType").and_then(Value::as_str)
+                != Some(BACKGROUND_TASKS_CHANGED_NATIVE_EVENT_TYPE)
+            {
+                continue;
+            }
+            let Some(tasks) = payload
+                .get("data")
+                .and_then(|data| data.get("tasks"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for task in tasks {
+                if let Some(task_id) = get(task, "task_id").as_str() {
+                    outstanding.insert(task_id.to_string());
+                }
+            }
+            continue;
+        }
+        let Some(task_id) = payload.get("taskId").and_then(Value::as_str) else {
+            continue;
+        };
+        if kind == "task.completed" {
+            outstanding.remove(task_id);
+        } else if kind == "task.updated" {
+            let status = payload.get("status").and_then(Value::as_str);
+            let stopped = matches!(status, Some("completed" | "failed" | "killed" | "paused"))
+                || payload.get("isBackgrounded") == Some(&Value::Bool(false));
+            if stopped {
+                outstanding.remove(task_id);
+            } else if payload.get("isBackgrounded") == Some(&Value::Bool(true)) {
+                outstanding.insert(task_id.to_string());
+            }
+        }
+    }
+    outstanding
+}
+
+/// Outstanding background tasks for one thread's shell row. Only counted while
+/// the session can still finish them (present and not stopped/errored); a
+/// thread with no session reports 0 without reading its task history.
+fn pending_background_task_count(activities: &[Value], session_status: Option<&str>) -> usize {
+    if !matches!(session_status, Some(status) if status != "stopped" && status != "error") {
+        return 0;
+    }
+    let mut rows: Vec<&Value> = activities
+        .iter()
+        .filter(|activity| is_background_task_activity(activity))
+        .collect();
+    rows.sort_by(|left, right| compare_background_task_activities(left, right));
+    fold_outstanding_background_task_ids(&rows).len()
+}
+
 fn to_thread_shell(thread: &Value) -> Value {
     let Some(obj) = thread.as_object() else {
         return thread.clone();
@@ -964,6 +1090,16 @@ fn to_thread_shell(thread: &Value) -> Value {
             .map(Vec::as_slice)
             .unwrap_or(&[]),
     );
+    let activities = obj
+        .get("activities")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let session_status = obj
+        .get("session")
+        .and_then(|session| session.get("status"))
+        .and_then(Value::as_str);
+    let pending_background_task_count = pending_background_task_count(activities, session_status);
     let mut shell = Map::new();
     for (k, v) in obj {
         if !THREAD_HEAVY_KEYS.contains(&k.as_str()) {
@@ -976,7 +1112,10 @@ fn to_thread_shell(thread: &Value) -> Value {
     if !preview.is_null() || !shell.contains_key("latestReplyPreview") {
         shell.insert("latestReplyPreview".into(), preview);
     }
-    shell.insert("pendingBackgroundTaskCount".into(), json!(0));
+    shell.insert(
+        "pendingBackgroundTaskCount".into(),
+        json!(pending_background_task_count),
+    );
     Value::Object(shell)
 }
 
@@ -1973,5 +2112,110 @@ mod tests {
                 .unwrap()
                 .contains_key("latestReplyPreview")
         );
+    }
+
+    #[test]
+    fn pending_background_tasks_fold_notices_patches_and_ends() {
+        let activities = vec![
+            // A "Moved to background" notice announces t1 and t2.
+            json!({"kind": "runtime.warning", "sequence": 1,
+                   "createdAt": "2026-01-01T00:00:01.000Z", "id": "a1",
+                   "payload": {"nativeEventType": "background_tasks_changed",
+                               "data": {"tasks": [{"task_id": "t1"}, {"task_id": "t2"}]}}}),
+            // t1 keeps running in the background.
+            json!({"kind": "task.updated", "sequence": 2,
+                   "createdAt": "2026-01-01T00:00:02.000Z", "id": "a2",
+                   "payload": {"taskId": "t1", "status": "running", "isBackgrounded": true}}),
+            // t2 ends.
+            json!({"kind": "task.completed", "sequence": 3,
+                   "createdAt": "2026-01-01T00:00:03.000Z", "id": "a3",
+                   "payload": {"taskId": "t2"}}),
+            // t3 is backgrounded by a patch.
+            json!({"kind": "task.updated", "sequence": 4,
+                   "createdAt": "2026-01-01T00:00:04.000Z", "id": "a4",
+                   "payload": {"taskId": "t3", "status": "running", "isBackgrounded": true}}),
+            // t1 fails and stops counting.
+            json!({"kind": "task.updated", "sequence": 5,
+                   "createdAt": "2026-01-01T00:00:05.000Z", "id": "a5",
+                   "payload": {"taskId": "t1", "status": "failed"}}),
+            // An unrelated runtime warning never changes the set.
+            json!({"kind": "runtime.warning", "sequence": 6,
+                   "createdAt": "2026-01-01T00:00:06.000Z", "id": "a6",
+                   "payload": {"nativeEventType": "other",
+                               "data": {"tasks": [{"task_id": "t9"}]}}}),
+        ];
+
+        assert_eq!(pending_background_task_count(&activities, Some("running")), 1);
+        assert_eq!(pending_background_task_count(&activities, Some("stopped")), 0);
+        assert_eq!(pending_background_task_count(&activities, Some("error")), 0);
+        assert_eq!(pending_background_task_count(&activities, None), 0);
+    }
+
+    #[test]
+    fn pending_background_tasks_order_by_sequence_then_lifecycle_rank() {
+        let started = json!({"kind": "task.updated", "sequence": 7,
+            "createdAt": "2026-01-01T00:00:07.000Z", "id": "a",
+            "payload": {"taskId": "t1", "status": "running", "isBackgrounded": true}});
+        let completed = json!({"kind": "task.completed", "sequence": 7,
+            "createdAt": "2026-01-01T00:00:07.000Z", "id": "b", "payload": {"taskId": "t1"}});
+        // Same sequence and timestamp: the end (rank 2) sorts after the start
+        // (rank 1), so t1 ends regardless of input order.
+        assert_eq!(pending_background_task_count(&[started.clone(), completed.clone()], Some("running")), 0);
+        assert_eq!(pending_background_task_count(&[completed.clone(), started.clone()], Some("running")), 0);
+
+        // A sequence-less end applies before a sequenced start.
+        let unsequenced_end = json!({"kind": "task.completed",
+            "createdAt": "2026-01-01T00:00:09.000Z", "id": "c", "payload": {"taskId": "t1"}});
+        assert_eq!(
+            pending_background_task_count(&[started, unsequenced_end], Some("running")),
+            1
+        );
+    }
+
+    #[test]
+    fn shell_thread_reports_pending_background_tasks_for_live_session() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        for (thread_id, status) in [("thread-running", "running"), ("thread-stopped", "stopped")] {
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, model_selection_json, created_at, updated_at) \
+                 VALUES (?1, 'project-1', 'Thread', \
+                   '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?2, ?2)",
+                rusqlite::params![thread_id, at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_sessions (thread_id, status, updated_at) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![thread_id, status, at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projection_thread_activities \
+                 (activity_id, thread_id, tone, kind, summary, payload_json, created_at, sequence) \
+                 VALUES (?1, ?2, 'info', 'task.updated', 'bg', ?3, ?4, 1)",
+                rusqlite::params![
+                    format!("activity-{thread_id}"),
+                    thread_id,
+                    "{\"taskId\":\"task-1\",\"status\":\"running\",\"isBackgrounded\":true}",
+                    at
+                ],
+            )
+            .unwrap();
+        }
+
+        let threads = load_threads(&conn);
+        let shell_count = |id: &str| {
+            let thread = threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"));
+            to_thread_shell(thread)
+                .get("pendingBackgroundTaskCount")
+                .and_then(Value::as_u64)
+        };
+        assert_eq!(shell_count("thread-running"), Some(1));
+        assert_eq!(shell_count("thread-stopped"), Some(0));
     }
 }
