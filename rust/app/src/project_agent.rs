@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
@@ -3163,8 +3163,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
     if let Some(lp) = payload.get("libraryPath") {
         if !lp.is_null() {
             let v = lp.as_str().unwrap_or_default();
-            let bad = !v.starts_with('/') && !(v.len() > 1 && v.as_bytes()[1] == b':');
-            if bad || v.split(['/', '\\']).any(|s| s == "..") {
+            if !library_path_is_absolute(v) || v.split(['/', '\\']).any(|s| s == "..") {
                 return Err(err(
                     "libraryPath must be an absolute path without '..' segments.",
                 ));
@@ -3271,6 +3270,19 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
         .as_ref()
         .and_then(|e| cfg_get(e, 23))
         .or(Some("[]".into()));
+    if let Some(input_value) = payload.get("libraryPath") {
+        let input_library_path = if input_value.is_null() {
+            None
+        } else {
+            Some(input_value.as_str().unwrap_or_default().to_string())
+        };
+        let existing_library_path = existing.as_ref().and_then(|e| cfg_get(e, 18));
+        if input_value.is_null() || input_library_path != existing_library_path {
+            let next_root = resolve_library_root(&project_id, input_library_path)?;
+            validate_project_library_root(&next_root, &project_id, true)
+                .map_err(|_| err("Failed to validate the new library path."))?;
+        }
+    }
     save_config(
         &conn,
         &project_id,
@@ -3619,6 +3631,10 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
     let library_path = config.as_ref().and_then(|c| cfg_get(c, 18));
     let library_is_custom = library_path.is_some();
     let library_root = resolve_library_root(&project_id, library_path)?;
+    if !library_is_custom {
+        validate_project_library_root(&library_root, &project_id, false)
+            .map_err(|_| err("Failed to resolve the hub library."))?;
+    }
     let coord = config.as_ref().and_then(|c| cfg_get(c, 0));
     if payload["requireEmpty"].as_bool() == Some(true) {
         let mut has_non_coordinator_work = false;
@@ -3765,15 +3781,29 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
     Ok(result)
 }
 
+fn library_path_is_absolute(value: &str) -> bool {
+    if cfg!(windows) {
+        if value.starts_with('/') || value.starts_with('\\') {
+            return true;
+        }
+        let bytes = value.as_bytes();
+        bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\')
+    } else {
+        value.starts_with('/')
+    }
+}
+
 fn resolve_library_root(project_id: &str, library_path: Option<String>) -> Result<PathBuf, WsErr> {
     if let Some(lp) = library_path {
-        let bad = !lp.starts_with('/') && !(lp.len() > 1 && lp.as_bytes()[1] == b':');
-        if bad || lp.split(['/', '\\']).any(|s| s == "..") {
+        if !library_path_is_absolute(&lp) || lp.split(['/', '\\']).any(|s| s == "..") {
             return Err(err(
                 "libraryPath must be an absolute path without '..' segments.",
             ));
         }
-        return Ok(PathBuf::from(lp));
+        return Ok(lexically_normalize_path(&PathBuf::from(lp)));
     }
     Ok(PathBuf::from(state_dir())
         .join("project-context")
@@ -3781,12 +3811,227 @@ fn resolve_library_root(project_id: &str, library_path: Option<String>) -> Resul
         .join("library"))
 }
 
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn canonicalize_library_location(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return crate::server_lifecycle::normalize_real_path(real);
+    }
+    let text = if cfg!(windows) {
+        path.to_string_lossy().replace('/', "\\")
+    } else {
+        path.to_string_lossy().to_string()
+    };
+    let single_rooted_windows_path = cfg!(windows)
+        && text.starts_with('\\')
+        && !text.starts_with("\\\\");
+    if single_rooted_windows_path {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = crate::server_lifecycle::normalize_real_path(cwd)
+            .to_string_lossy()
+            .replace('/', "\\");
+        if cwd.as_bytes().len() > 2 && cwd.as_bytes()[1] == b':' {
+            let drive = &cwd[..2];
+            let rest = text.trim_start_matches('\\');
+            return lexically_normalize_path(&PathBuf::from(format!(
+                "{drive}\\{rest}"
+            )));
+        }
+    }
+    if library_path_is_absolute(&text) {
+        lexically_normalize_path(path)
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        lexically_normalize_path(&cwd.join(path))
+    }
+}
+
+fn library_path_compare_key(path: &Path) -> Vec<String> {
+    lexically_normalize_path(path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(
+                format!("prefix:{}", prefix.as_os_str().to_string_lossy()).to_lowercase(),
+            ),
+            Component::RootDir => Some("root".to_string()),
+            Component::Normal(part) => {
+                let part = part.to_string_lossy().to_string();
+                Some(if cfg!(windows) {
+                    part.to_lowercase()
+                } else {
+                    part
+                })
+            }
+            Component::CurDir | Component::ParentDir => None,
+        })
+        .collect()
+}
+
+fn library_path_normal_components(path: &Path) -> Vec<String> {
+    lexically_normalize_path(path)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn same_library_path(left: &Path, right: &Path) -> bool {
+    library_path_compare_key(left) == library_path_compare_key(right)
+}
+
+fn library_path_contains(root: &Path, candidate: &Path) -> bool {
+    let root_key = library_path_compare_key(root);
+    let candidate_key = library_path_compare_key(candidate);
+    candidate_key.len() >= root_key.len() && candidate_key.starts_with(&root_key)
+}
+
+fn library_path_first_child_segment(root: &Path, candidate: &Path) -> Option<Option<String>> {
+    if !library_path_contains(root, candidate) {
+        return None;
+    }
+    let root_len = library_path_normal_components(root).len();
+    let candidate_parts = library_path_normal_components(candidate);
+    if candidate_parts.len() == root_len {
+        Some(None)
+    } else {
+        candidate_parts.get(root_len).cloned().map(Some)
+    }
+}
+
+fn read_library_marker_owner(root: &Path) -> Option<Option<String>> {
+    let text = std::fs::read_to_string(root.join(".synara-library")).ok()?;
+    let mut lines = text.split('\n');
+    if lines.next() != Some("synara-library") {
+        return None;
+    }
+    Some(
+        lines
+            .next()
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty())
+            .map(str::to_string),
+    )
+}
+
+fn validate_library_root_location_at(
+    root: &Path,
+    state_dir_path: &Path,
+    groups_workspace_root: &Path,
+    studio_workspace_root: &Path,
+    is_custom_path: bool,
+    project_id: &str,
+) -> Result<(), WsErr> {
+    let display = root.to_string_lossy().to_string();
+    let real_root = canonicalize_library_location(root);
+    let real_state_dir = canonicalize_library_location(state_dir_path);
+    if same_library_path(&real_root, &real_state_dir)
+        || library_path_contains(&real_root, &real_state_dir)
+    {
+        return Err(err(format!(
+            "Library path \"{display}\" cannot be the state directory or one of its ancestors."
+        )));
+    }
+    if is_custom_path {
+        for allowed in [groups_workspace_root, studio_workspace_root] {
+            let real_allowed = canonicalize_library_location(allowed);
+            let parent_is_allowed = real_root
+                .parent()
+                .is_some_and(|parent| same_library_path(parent, &real_allowed));
+            if same_library_path(&real_root, &real_allowed) || parent_is_allowed {
+                return Err(err(format!(
+                    "Library path \"{display}\" cannot be a workspace folder."
+                )));
+            }
+        }
+        let real_context_home = canonicalize_library_location(&state_dir_path.join("project-context"));
+        if let Some(first_segment) = library_path_first_child_segment(&real_context_home, &real_root) {
+            if first_segment.is_none() || first_segment.as_deref() != Some(project_id) {
+                return Err(err(format!(
+                    "Library path \"{display}\" is inside another hub's managed area."
+                )));
+            }
+        }
+    }
+    let stat = match std::fs::metadata(&real_root) {
+        Ok(stat) => Some(stat),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            return Err(err("Failed to inspect the library path."));
+        }
+    };
+    let Some(stat) = stat else {
+        return Ok(());
+    };
+    if !stat.is_dir() {
+        return Err(err(format!(
+            "Library path \"{display}\" is not a directory."
+        )));
+    }
+    if let Some(owner) = read_library_marker_owner(&real_root) {
+        if owner.as_deref().is_some_and(|owner| owner != project_id) {
+            return Err(err(format!(
+                "Library path \"{display}\" already belongs to another hub."
+            )));
+        }
+        return Ok(());
+    }
+    if real_root.join(".git").exists() {
+        if !is_custom_path {
+            return Ok(());
+        }
+        return Err(err(format!(
+            "Library path \"{display}\" is a git repository that was not created by Synara."
+        )));
+    }
+    let mut entries = std::fs::read_dir(&real_root)
+        .map_err(|_| err("Failed to inspect the library path."))?;
+    if entries.next().is_some() {
+        return Err(err(format!(
+            "Library path \"{display}\" is not empty; pick an empty folder or a Synara-managed location."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_project_library_root(
+    root: &Path,
+    project_id: &str,
+    is_custom_path: bool,
+) -> Result<(), WsErr> {
+    let (_, _, studio_workspace_root, groups_workspace_root) =
+        crate::server_lifecycle::canonical_workspace_roots();
+    validate_library_root_location_at(
+        root,
+        Path::new(&state_dir()),
+        &groups_workspace_root,
+        &studio_workspace_root,
+        is_custom_path,
+        project_id,
+    )
+}
+
 fn library_root(conn: &Connection, project_id: &str) -> Result<PathBuf, WsErr> {
     let cfg = config_row(conn, project_id).unwrap_or(None);
-    resolve_library_root(
-        project_id,
-        cfg.as_ref().and_then(|c| cfg_get(c, 18)),
-    )
+    let library_path = cfg.as_ref().and_then(|c| cfg_get(c, 18));
+    let is_custom = library_path.is_some();
+    let root = resolve_library_root(project_id, library_path)?;
+    validate_project_library_root(&root, project_id, is_custom)
+        .map_err(|_| err("Failed to resolve the hub library."))?;
+    Ok(root)
 }
 
 fn move_library_to_trash(root: &PathBuf) -> bool {
@@ -4002,7 +4247,11 @@ fn library_list(payload: &Value) -> Result<Value, WsErr> {
     let conn = &copy.conn;
     require_hub_project(conn, &project_id)?;
     let root = library_root(conn, &project_id)?;
-    ensure_library_repo(&root, true, &project_id)
+    let managed = config_row(conn, &project_id)
+        .unwrap_or(None)
+        .and_then(|c| cfg_get(&c, 18))
+        .is_none();
+    ensure_library_repo(&root, managed, &project_id)
         .map_err(|_| err("Failed to prepare the hub library."))?;
     let rel = payload["relativePath"].as_str().unwrap_or("");
     let normalized = if rel.is_empty() {
@@ -5098,5 +5347,141 @@ mod seed_document_tests {
             "Synara's health monitor owns bounded retries."
         ));
         assert!(PROJECT_BOT_HEARTBEAT_PROMPT.contains("reply with exactly \"SILENT\""));
+    }
+
+    #[test]
+    fn library_root_location_matches_upstream_confinement() {
+        let temp = crate::server_lifecycle::normalize_real_path(
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir()),
+        );
+        let base = temp.join(format!(
+            "synara-library-location-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let state = base.join("userdata");
+        let groups = base.join("Documents").join("Synara").join("Groups");
+        let studio = base.join("Documents").join("Synara").join("Studio");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&groups).unwrap();
+        std::fs::create_dir_all(&studio).unwrap();
+        let validate = |root: &Path, custom: bool, project: &str| {
+            validate_library_root_location_at(root, &state, &groups, &studio, custom, project)
+                .map_err(|error| error.0)
+        };
+        let reject = |root: &Path, custom: bool, project: &str, expected: &str| {
+            let message = match validate(root, custom, project) {
+                Ok(()) => panic!("expected rejection for {root:?} containing {expected:?}"),
+                Err(message) => message,
+            };
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in {message:?} for {root:?}"
+            );
+        };
+
+        let missing = base.join("missing-library");
+        assert!(validate(&missing, true, "project-a").is_ok());
+
+        reject(
+            &state,
+            true,
+            "project-a",
+            "cannot be the state directory or one of its ancestors",
+        );
+        reject(
+            &base,
+            true,
+            "project-a",
+            "cannot be the state directory or one of its ancestors",
+        );
+        reject(&groups, true, "project-a", "cannot be a workspace folder");
+        reject(
+            &groups.join("alpha-team"),
+            true,
+            "project-a",
+            "cannot be a workspace folder",
+        );
+        reject(
+            &groups.join("alpha-team").join("."),
+            true,
+            "project-a",
+            "cannot be a workspace folder",
+        );
+        assert!(
+            validate(&groups.join("alpha-team").join("nested"), true, "project-a").is_ok(),
+            "only workspace roots and direct workspace children are forbidden"
+        );
+
+        reject(
+            &state.join("project-context"),
+            true,
+            "project-a",
+            "inside another hub's managed area",
+        );
+        reject(
+            &state.join("project-context").join("project-b"),
+            true,
+            "project-a",
+            "inside another hub's managed area",
+        );
+        assert!(
+            validate(
+                &state.join("project-context").join("project-a"),
+                true,
+                "project-a"
+            )
+            .is_ok(),
+            "the current hub's managed area is not foreign"
+        );
+
+        let file_root = base.join("file-root");
+        std::fs::write(&file_root, "x").unwrap();
+        reject(&file_root, true, "project-a", "is not a directory");
+
+        let foreign_marked = base.join("foreign-marked");
+        std::fs::create_dir_all(&foreign_marked).unwrap();
+        std::fs::write(
+            foreign_marked.join(".synara-library"),
+            "synara-library\nproject-b\n",
+        )
+        .unwrap();
+        reject(
+            &foreign_marked,
+            true,
+            "project-a",
+            "already belongs to another hub",
+        );
+        std::fs::write(
+            foreign_marked.join(".synara-library"),
+            "synara-library\nproject-a\n",
+        )
+        .unwrap();
+        assert!(validate(&foreign_marked, true, "project-a").is_ok());
+
+        let foreign_git = base.join("foreign-git");
+        std::fs::create_dir_all(foreign_git.join(".git")).unwrap();
+        reject(
+            &foreign_git,
+            true,
+            "project-a",
+            "is a git repository that was not created by Synara",
+        );
+        assert!(validate(&foreign_git, false, "project-a").is_ok());
+
+        let occupied = base.join("occupied");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("user-file.txt"), "x").unwrap();
+        reject(
+            &occupied,
+            true,
+            "project-a",
+            "is not empty; pick an empty folder or a Synara-managed location",
+        );
+
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(validate(&empty, true, "project-a").is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
