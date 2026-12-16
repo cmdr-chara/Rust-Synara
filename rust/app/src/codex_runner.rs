@@ -2010,12 +2010,32 @@ impl Rpc {
         let now = iso_now_ms();
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
+            let lifecycle_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(
+                    &c,
+                    &ctx.thread_id,
+                );
             let _ = c.execute(
                 "INSERT OR REPLACE INTO projection_pending_interactions \
                  (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision, response_command_id, response_requested_at, created_at, resolved_at) \
-                 VALUES ('userInput', ?1, ?2, ?3, NULL, 'pending', NULL, NULL, NULL, ?4, NULL)",
-                params![request_id, ctx.thread_id, ctx.turn_id, now],
+                 VALUES ('userInput', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
+                params![
+                    request_id,
+                    ctx.thread_id,
+                    ctx.turn_id,
+                    lifecycle_generation,
+                    now
+                ],
             );
+            let mut activity_payload = json!({
+                "requestId": request_id,
+                "questions": questions,
+                "providerMethod": "item/tool/requestUserInput",
+                "providerPayload": params,
+            });
+            if let Some(generation) = lifecycle_generation.as_deref() {
+                activity_payload["lifecycleGeneration"] = json!(generation);
+            }
             let _ = append_activity(
                 &c,
                 &ctx.thread_id,
@@ -2023,12 +2043,7 @@ impl Rpc {
                 "info",
                 "user-input.requested",
                 "User input requested",
-                &json!({
-                    "requestId": request_id,
-                    "questions": questions,
-                    "providerMethod": "item/tool/requestUserInput",
-                    "providerPayload": params,
-                }),
+                &activity_payload,
             );
         }
 
@@ -2128,13 +2143,24 @@ impl Rpc {
         }
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
+            let lifecycle_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(
+                    &c,
+                    &ctx.thread_id,
+                );
             if let Err(e) = c.execute(
-                "INSERT OR REPLACE INTO projection_pending_interactions                  (interaction_kind, request_id, thread_id, turn_id,                   lifecycle_generation, status, decision,                   response_command_id, response_requested_at,                   created_at, resolved_at)                  VALUES ('approval', ?1, ?2, ?3, NULL, 'pending', NULL,                   NULL, NULL, ?4, NULL)",
-                params![request_id, ctx.thread_id, ctx.turn_id, now],
+                "INSERT OR REPLACE INTO projection_pending_interactions                  (interaction_kind, request_id, thread_id, turn_id,                   lifecycle_generation, status, decision,                   response_command_id, response_requested_at,                   created_at, resolved_at)                  VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL,                   NULL, NULL, ?5, NULL)",
+                params![
+                    request_id,
+                    ctx.thread_id,
+                    ctx.turn_id,
+                    lifecycle_generation,
+                    now
+                ],
             ) {
                 eprintln!("codex_runner: pending approval insert: {e}");
             }
-            let payload = json!({
+            let mut payload = json!({
                 "requestId": request_id,
                 "requestKind": request_kind,
                 "toolName": title,
@@ -2143,6 +2169,9 @@ impl Rpc {
                 "providerPayload": params,
                 "sessionApprovalAvailable": true,
             });
+            if let Some(generation) = lifecycle_generation.as_deref() {
+                payload["lifecycleGeneration"] = json!(generation);
+            }
             let _ = append_activity(
                 &c,
                 &ctx.thread_id,
@@ -3197,8 +3226,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         cancelled: cancelled.clone(),
         assistant_text: Some(assistant_text.clone()),
     };
+    let session_generation: Option<String>;
     let (mut child, mut rpc, reused_thread) =
         if let Some(mut parked) = take_parked(thread_id, &launch_key) {
+            session_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(&conn, thread_id);
             parked.rpc.approval_ctx = Some(approval_ctx.clone());
             let provider_thread_id = parked.provider_thread_id.clone();
             (parked.child, parked.rpc, Some(provider_thread_id))
@@ -3238,6 +3270,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     return Err(err(msg));
                 }
             };
+            session_generation = Some(crate::orchestration_engine::provider_session_started(
+                &conn,
+                thread_id,
+                "codex",
+                &turn_runtime_mode,
+                &iso_now_ms(),
+            )?);
             let mut child = child;
             let child_stdin = child.stdin.take().ok_or_else(|| err("codex stdin"))?;
             let stdout = child.stdout.take().ok_or_else(|| err("codex stdout"))?;
@@ -3716,6 +3755,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         }
         clear_late_codex_assistants_for_thread(thread_id);
     }
+    let session_exited = !parkable;
     if parkable {
         let registered = if let (Some(provider_thread_id), Ok(mut parked_map)) =
             (active_provider_thread_id.clone(), PARKED.lock())
@@ -3788,6 +3828,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            if session_exited {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
             crate::orchestration_engine::continue_queued_turn(thread_id);
             Ok(())
         }
@@ -3837,6 +3885,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            if session_exited {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
             if cancelled_flag {
                 crate::orchestration_engine::continue_queued_turn(thread_id);
             }

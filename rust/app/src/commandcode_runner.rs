@@ -529,6 +529,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         requested_effort,
     );
     let cancelled = Arc::new(AtomicBool::new(false));
+    let mut session_generation: Option<String> = None;
 
     let mut final_usage: Option<Value> = None;
     let mut started_tool_calls = std::collections::HashSet::new();
@@ -648,9 +649,16 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .spawn()
             .map_err(|e| err(format!("could not launch Command Code CLI: {e}")))?;
             let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| err("commandcode stdout"))?;
+                .stdout
+                .take()
+                .ok_or_else(|| err("commandcode stdout"))?;
+            session_generation = Some(crate::orchestration_engine::provider_session_started(
+                &conn,
+                thread_id,
+                "commandcode",
+                &turn_runtime_mode,
+                &iso_now_ms(),
+            )?);
         let stderr = child
             .stderr
             .take()
@@ -988,6 +996,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                session_generation.as_deref(),
+                &iso_now_ms(),
+            );
             crate::orchestration_engine::continue_queued_turn(thread_id);
             Ok(())
         }
@@ -1015,6 +1029,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             )?;
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
+            );
+            crate::orchestration_engine::provider_session_exited(
+                &conn,
+                thread_id,
+                session_generation.as_deref(),
+                &iso_now_ms(),
             );
             if cancelled_flag {
                 crate::orchestration_engine::continue_queued_turn(thread_id);

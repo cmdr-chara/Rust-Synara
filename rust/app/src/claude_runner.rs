@@ -4526,12 +4526,29 @@ fn handle_can_use_tool(
         if let Ok(c) = open_state_rw() {
             let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
             let now = iso_now_ms();
+            let lifecycle_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(&c, thread_id);
             let _ = c.execute(
                 "INSERT OR REPLACE INTO projection_pending_interactions \
                  (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision, response_command_id, response_requested_at, created_at, resolved_at) \
-                 VALUES ('userInput', ?1, ?2, ?3, NULL, 'pending', NULL, NULL, NULL, ?4, NULL)",
-                params![request_id, thread_id, turn_id, now],
+                 VALUES ('userInput', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
+                params![
+                    request_id,
+                    thread_id,
+                    turn_id,
+                    lifecycle_generation,
+                    now
+                ],
             );
+            let mut activity_payload = json!({
+                "requestId": request_id,
+                "questions": questions,
+                "providerMethod": "can_use_tool/AskUserQuestion",
+                "providerPayload": request,
+            });
+            if let Some(generation) = lifecycle_generation.as_deref() {
+                activity_payload["lifecycleGeneration"] = json!(generation);
+            }
             let _ = append_activity(
                 &c,
                 thread_id,
@@ -4539,12 +4556,7 @@ fn handle_can_use_tool(
                 "info",
                 "user-input.requested",
                 "User input requested",
-                &json!({
-                    "requestId": request_id,
-                    "questions": questions,
-                    "providerMethod": "can_use_tool/AskUserQuestion",
-                    "providerPayload": request,
-                }),
+                &activity_payload,
             );
         }
 
@@ -4624,12 +4636,32 @@ fn handle_can_use_tool(
     if let Ok(c) = open_state_rw() {
         let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
         let now = iso_now_ms();
+        let lifecycle_generation =
+            crate::orchestration_engine::current_provider_lifecycle_generation(&c, thread_id);
         let _ = c.execute(
             "INSERT OR REPLACE INTO projection_pending_interactions \
              (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision, response_command_id, response_requested_at, created_at, resolved_at) \
-             VALUES ('approval', ?1, ?2, ?3, NULL, 'pending', NULL, NULL, NULL, ?4, NULL)",
-            params![request_id, thread_id, turn_id, now],
+             VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
+            params![
+                request_id,
+                thread_id,
+                turn_id,
+                lifecycle_generation,
+                now
+            ],
         );
+        let mut activity_payload = json!({
+            "requestId": request_id,
+            "requestKind": permission_kind(tool_name),
+            "toolName": tool_name,
+            "detail": detail,
+            "providerMethod": "can_use_tool",
+            "providerPayload": request,
+            "sessionApprovalAvailable": request.get("permission_suggestions").is_some(),
+        });
+        if let Some(generation) = lifecycle_generation.as_deref() {
+            activity_payload["lifecycleGeneration"] = json!(generation);
+        }
         let _ = append_activity(
             &c,
             thread_id,
@@ -4637,15 +4669,7 @@ fn handle_can_use_tool(
             "warn",
             "approval.requested",
             "Approval requested",
-            &json!({
-                "requestId": request_id,
-                "requestKind": permission_kind(tool_name),
-                "toolName": tool_name,
-                "detail": detail,
-                "providerMethod": "can_use_tool",
-                "providerPayload": request,
-                "sessionApprovalAvailable": request.get("permission_suggestions").is_some(),
-            }),
+            &activity_payload,
         );
     }
 
@@ -7796,6 +7820,17 @@ fn run_turn(
 
     let parked = take_parked(thread_id, &launch_key);
     let fresh = parked.is_none();
+    let session_generation = if fresh {
+        Some(crate::orchestration_engine::provider_session_started(
+            &conn,
+            thread_id,
+            "claudeAgent",
+            &turn_runtime_mode,
+            &now,
+        )?)
+    } else {
+        crate::orchestration_engine::current_provider_lifecycle_generation(&conn, thread_id)
+    };
     let mut last_fast_mode_signature = parked
         .as_ref()
         .and_then(|parked| parked.fast_mode_signature.clone());
@@ -9442,14 +9477,37 @@ fn run_turn(
             };
             if registered {
                 crate::parked_lru::register(thread_id, "claude");
+            } else if let Ok(c) = open_state_rw() {
+                crate::orchestration_engine::provider_session_exited(
+                    &c,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
             }
         } else {
             let _ = child.kill();
             let _ = child.wait();
+            if let Ok(c) = open_state_rw() {
+                crate::orchestration_engine::provider_session_exited(
+                    &c,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
         }
     } else {
         let _ = child.kill();
         let _ = child.wait();
+        if let Ok(c) = open_state_rw() {
+            crate::orchestration_engine::provider_session_exited(
+                &c,
+                thread_id,
+                session_generation.as_deref(),
+                &iso_now_ms(),
+            );
+        }
     }
     if outcome.is_ok() || cancelled_flag {
         crate::orchestration_engine::continue_queued_turn(thread_id);

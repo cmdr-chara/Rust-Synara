@@ -13493,6 +13493,124 @@ fn settle_pending_interactions_for_ended_turn(
     }
 }
 
+fn settle_unanswerable_pending_interactions(
+    conn: &Connection,
+    thread_id: &str,
+    command_prefix: &str,
+    lifecycle_generation_scope: Option<&str>,
+    now: &str,
+) {
+    let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT interaction_kind, request_id, lifecycle_generation \
+         FROM projection_pending_interactions \
+         WHERE thread_id = ?1 AND status <> 'confirmed' \
+           AND (?2 IS NULL OR lifecycle_generation = ?2) \
+         ORDER BY created_at ASC, interaction_kind ASC, request_id ASC",
+    ) {
+        if let Ok(mapped) = stmt.query_map(
+            params![thread_id, lifecycle_generation_scope],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ) {
+            rows = mapped.filter_map(Result::ok).collect();
+        }
+    }
+    for (interaction_kind, request_id, lifecycle_generation) in rows {
+        let command = plan_stale_pending_request_activity_command(
+            command_prefix,
+            thread_id,
+            &interaction_kind,
+            &request_id,
+            lifecycle_generation.as_deref(),
+            now,
+        );
+        let _ = thread_activity_append_on(conn, &command);
+    }
+}
+
+/// Lifecycle generation of the thread's current provider session, stored in
+/// the durable provider session runtime row.
+pub(crate) fn current_provider_lifecycle_generation(
+    conn: &Connection,
+    thread_id: &str,
+) -> Option<String> {
+    conn.query_row(
+        "SELECT lifecycle_generation FROM provider_session_runtime WHERE thread_id = ?1",
+        params![thread_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|generation| !generation.is_empty())
+}
+
+/// Upstream `session.started` boundary: a freshly (re)started provider runtime
+/// has empty in-memory approval/user-input callbacks, so every unsettled row
+/// recorded before this boundary can never be answered. Rotate the thread's
+/// lifecycle generation and settle those rows through the shared stale-request
+/// failure activity. A reused parked process is not a new session and must not
+/// call this.
+pub(crate) fn provider_session_started(
+    conn: &Connection,
+    thread_id: &str,
+    provider: &str,
+    runtime_mode: &str,
+    now: &str,
+) -> Result<String, WsErr> {
+    let generation = uuid_v4();
+    conn.execute(
+        "INSERT INTO provider_session_runtime \
+         (thread_id, provider_name, adapter_key, runtime_mode, status, \
+          lifecycle_generation, last_seen_at) \
+         VALUES (?1, ?2, ?2, ?3, 'stopped', ?4, ?5) \
+         ON CONFLICT(thread_id) DO UPDATE SET \
+          provider_name = excluded.provider_name, \
+          adapter_key = excluded.adapter_key, \
+          runtime_mode = excluded.runtime_mode, \
+          lifecycle_generation = excluded.lifecycle_generation, \
+          last_seen_at = excluded.last_seen_at",
+        params![thread_id, provider, runtime_mode, generation, now],
+    )
+    .map_err(|e| err(format!("provider session start: {e}")))?;
+    settle_unanswerable_pending_interactions(
+        conn,
+        thread_id,
+        &format!("provider-session-start:{generation}"),
+        None,
+        now,
+    );
+    Ok(generation)
+}
+
+/// Upstream `session.exited` boundary: the runtime owning a lifecycle
+/// generation is gone, so every turn in that generation dies with it. Settle
+/// the unsettled interactions opened in the exited generation without touching
+/// other generations. Without a generation on the event, fall back to settling
+/// every unsettled row (the same blanket scope `session.started` uses).
+pub(crate) fn provider_session_exited(
+    conn: &Connection,
+    thread_id: &str,
+    lifecycle_generation: Option<&str>,
+    now: &str,
+) {
+    settle_unanswerable_pending_interactions(
+        conn,
+        thread_id,
+        &format!(
+            "provider-session-exit:{}",
+            lifecycle_generation.unwrap_or("all")
+        ),
+        lifecycle_generation,
+        now,
+    );
+    let _ = conn.execute(
+        "UPDATE provider_session_runtime \
+         SET status = 'stopped', last_seen_at = ?2 \
+         WHERE thread_id = ?1 AND (?3 IS NULL OR lifecycle_generation = ?3)",
+        params![thread_id, now, lifecycle_generation],
+    );
+}
+
 /// Shared provider-runner terminal hook. Runners publish the turn's terminal
 /// activity and session projection first, then call this once: settle the
 /// interactions whose provider callback just died, then run the usage-limit
@@ -22504,6 +22622,181 @@ mod pending_interaction_settlement_tests {
         provider_turn_ended(&conn, "t", "turn-1", "interrupted");
 
         assert_eq!(row(&conn, "approval", "req-wire").status, "confirmed");
+        assert_eq!(counts(&conn), (0, 0));
+    }
+
+    #[test]
+    fn session_start_settles_orphaned_interactions_and_rotates_generation() {
+        let conn = interaction_fixture();
+        conn.execute(
+            "INSERT INTO provider_session_runtime \
+             (thread_id, provider_name, adapter_key, status, lifecycle_generation, last_seen_at) \
+             VALUES ('t', 'codex', 'codex', 'stopped', 'generation-before-restart', ?1)",
+            params![CREATED],
+        )
+        .unwrap();
+        seed_row_on_turn(
+            &conn,
+            "userInput",
+            "req-pending",
+            "pending",
+            Some("generation-before-restart"),
+            None,
+        );
+        seed_row_on_turn(
+            &conn,
+            "approval",
+            "req-other-generation",
+            "uncertain",
+            Some("generation-older"),
+            Some("turn-older"),
+        );
+        seed_row_on_turn(
+            &conn,
+            "approval",
+            "req-confirmed",
+            "confirmed",
+            Some("generation-before-restart"),
+            None,
+        );
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+        assert_eq!(counts(&conn), (0, 1));
+
+        let now = "2026-07-14T12:00:02.000Z";
+        let generation =
+            provider_session_started(&conn, "t", "codex", "approval-required", now).unwrap();
+        assert_ne!(generation, "generation-before-restart");
+        assert_eq!(
+            current_provider_lifecycle_generation(&conn, "t").as_deref(),
+            Some(generation.as_str())
+        );
+
+        assert_eq!(row(&conn, "userInput", "req-pending").status, "confirmed");
+        assert_eq!(
+            row(&conn, "approval", "req-other-generation").status,
+            "confirmed"
+        );
+        assert_eq!(row(&conn, "approval", "req-confirmed").status, "confirmed");
+        assert_eq!(row(&conn, "approval", "req-confirmed").resolved_at, None);
+        assert_eq!(counts(&conn), (0, 0));
+
+        let failures: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT json_extract(payload_json, '$.requestId'), \
+                        json_extract(payload_json, '$.lifecycleGeneration') \
+                 FROM projection_thread_activities \
+                 WHERE kind LIKE 'provider.%.respond.failed' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.contains(&(
+            "req-pending".to_string(),
+            Some("generation-before-restart".to_string())
+        )));
+        assert!(failures.contains(&(
+            "req-other-generation".to_string(),
+            Some("generation-older".to_string())
+        )));
+
+        // Re-ingesting another session start must not duplicate settlements.
+        let next_generation =
+            provider_session_started(&conn, "t", "codex", "approval-required", now).unwrap();
+        assert_ne!(next_generation, generation);
+        let failures_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE kind LIKE 'provider.%.respond.failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failures_after, 2);
+    }
+
+    #[test]
+    fn session_exit_settles_only_the_exited_lifecycle_generation() {
+        let conn = interaction_fixture();
+        conn.execute(
+            "INSERT INTO provider_session_runtime \
+             (thread_id, provider_name, adapter_key, status, lifecycle_generation, last_seen_at) \
+             VALUES ('t', 'codex', 'codex', 'running', 'generation-a', ?1)",
+            params![CREATED],
+        )
+        .unwrap();
+        seed_row_on_turn(
+            &conn,
+            "userInput",
+            "req-exit-turn-1",
+            "pending",
+            Some("generation-a"),
+            Some("turn-1"),
+        );
+        seed_row_on_turn(
+            &conn,
+            "approval",
+            "req-exit-turn-2",
+            "pending",
+            Some("generation-a"),
+            Some("turn-2"),
+        );
+        seed_row_on_turn(
+            &conn,
+            "userInput",
+            "req-other-live",
+            "pending",
+            Some("generation-b"),
+            Some("turn-3"),
+        );
+        seed_row_on_turn(&conn, "approval", "req-legacy", "pending", None, Some("turn-4"));
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+        assert_eq!(counts(&conn), (2, 2));
+
+        let now = "2026-07-14T12:00:03.000Z";
+        provider_session_exited(&conn, "t", Some("generation-a"), now);
+
+        assert_eq!(row(&conn, "userInput", "req-exit-turn-1").status, "confirmed");
+        assert_eq!(row(&conn, "approval", "req-exit-turn-2").status, "confirmed");
+        assert_eq!(row(&conn, "userInput", "req-other-live").status, "pending");
+        assert_eq!(row(&conn, "approval", "req-legacy").status, "pending");
+        assert_eq!(counts(&conn), (1, 1));
+        let runtime_status: String = conn
+            .query_row(
+                "SELECT status FROM provider_session_runtime WHERE thread_id = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(runtime_status, "stopped");
+
+        let failure_generations: Vec<Option<String>> = conn
+            .prepare(
+                "SELECT json_extract(payload_json, '$.lifecycleGeneration') \
+                 FROM projection_thread_activities \
+                 WHERE kind LIKE 'provider.%.respond.failed' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            failure_generations,
+            vec![
+                Some("generation-a".to_string()),
+                Some("generation-a".to_string())
+            ]
+        );
+
+        provider_session_exited(&conn, "t", Some("generation-b"), now);
+        assert_eq!(row(&conn, "userInput", "req-other-live").status, "confirmed");
+        assert_eq!(row(&conn, "approval", "req-legacy").status, "pending");
+
+        provider_session_exited(&conn, "t", None, now);
+        assert_eq!(row(&conn, "approval", "req-legacy").status, "confirmed");
         assert_eq!(counts(&conn), (0, 0));
     }
 }

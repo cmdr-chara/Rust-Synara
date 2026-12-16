@@ -816,11 +816,31 @@ fn handle_permission_request(
     if let Ok(c) = open_state_rw() {
         let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
         let now = iso_now_ms();
+        let lifecycle_generation =
+            crate::orchestration_engine::current_provider_lifecycle_generation(&c, thread_id);
         if let Err(e) = c.execute(
-            "INSERT OR REPLACE INTO projection_pending_interactions              (interaction_kind, request_id, thread_id, turn_id,               lifecycle_generation, status, decision,               response_command_id, response_requested_at,               created_at, resolved_at)              VALUES ('approval', ?1, ?2, ?3, NULL, 'pending', NULL,               NULL, NULL, ?4, NULL)",
-            params![request_id, thread_id, turn_id, now],
+            "INSERT OR REPLACE INTO projection_pending_interactions              (interaction_kind, request_id, thread_id, turn_id,               lifecycle_generation, status, decision,               response_command_id, response_requested_at,               created_at, resolved_at)              VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL,               NULL, NULL, ?5, NULL)",
+            params![
+                request_id,
+                thread_id,
+                turn_id,
+                lifecycle_generation,
+                now
+            ],
         ) {
             eprintln!("opencode_runner: pending permission insert: {e}");
+        }
+        let mut activity_payload = json!({
+            "requestId": request_id,
+            "requestKind": permission_request_kind(action),
+            "toolName": title,
+            "detail": title,
+            "providerMethod": "permission.asked",
+            "providerPayload": data,
+            "sessionApprovalAvailable": true,
+        });
+        if let Some(generation) = lifecycle_generation.as_deref() {
+            activity_payload["lifecycleGeneration"] = json!(generation);
         }
         let _ = append_activity(
             &c,
@@ -829,15 +849,7 @@ fn handle_permission_request(
             "warn",
             "approval.requested",
             "Approval requested",
-            &json!({
-                "requestId": request_id,
-                "requestKind": permission_request_kind(action),
-                "toolName": title,
-                "detail": title,
-                "providerMethod": "permission.asked",
-                "providerPayload": data,
-                "sessionApprovalAvailable": true,
-            }),
+            &activity_payload,
         );
     }
 
@@ -1180,12 +1192,29 @@ fn handle_form_request(
     if let Ok(c) = open_state_rw() {
         let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
         let now = iso_now_ms();
+        let lifecycle_generation =
+            crate::orchestration_engine::current_provider_lifecycle_generation(&c, thread_id);
         let _ = c.execute(
             "INSERT OR REPLACE INTO projection_pending_interactions \
              (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision, response_command_id, response_requested_at, created_at, resolved_at) \
-             VALUES ('userInput', ?1, ?2, ?3, NULL, 'pending', NULL, NULL, NULL, ?4, NULL)",
-            params![request_id, thread_id, turn_id, now],
+             VALUES ('userInput', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
+            params![
+                request_id,
+                thread_id,
+                turn_id,
+                lifecycle_generation,
+                now
+            ],
         );
+        let mut activity_payload = json!({
+            "requestId": request_id,
+            "questions": questions,
+            "providerMethod": "form.created",
+            "providerPayload": form,
+        });
+        if let Some(generation) = lifecycle_generation.as_deref() {
+            activity_payload["lifecycleGeneration"] = json!(generation);
+        }
         let _ = append_activity(
             &c,
             thread_id,
@@ -1193,12 +1222,7 @@ fn handle_form_request(
             "info",
             "user-input.requested",
             "User input requested",
-            &json!({
-                "requestId": request_id,
-                "questions": questions,
-                "providerMethod": "form.created",
-                "providerPayload": form,
-            }),
+            &activity_payload,
         );
     }
 
@@ -2633,8 +2657,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         model_selection.get("instanceId").and_then(Value::as_str),
     );
     let cancelled = Arc::new(AtomicBool::new(false));
+    let session_generation: Option<String>;
     let (child_shared, port, password, reused_session_id) =
         if let Some(parked) = take_parked(thread_id, &launch_key) {
+            session_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(&conn, thread_id);
             (
                 parked.child,
                 parked.port,
@@ -2687,6 +2714,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     return Err(err(msg));
                 }
             };
+            session_generation = Some(crate::orchestration_engine::provider_session_started(
+                &conn,
+                thread_id,
+                "opencode",
+                &turn_runtime_mode,
+                &iso_now_ms(),
+            )?);
             (Arc::new(Mutex::new(child)), port, password, None)
         };
     let auth = basic_auth_header(&password);
@@ -3276,6 +3310,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let parkable = matches!(result, Ok(ref reason) if reason == "completed")
         && !cancelled_flag
         && server_alive;
+    let session_exited = !parkable;
     if parkable {
         let registered = if let (Some(session_id), Ok(mut parked_map)) = (active_session_id.clone(), PARKED.lock()) {
             parked_map.insert(
@@ -3333,6 +3368,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            if session_exited {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
             crate::orchestration_engine::continue_queued_turn(thread_id);
             Ok(())
         }
@@ -3363,6 +3406,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            if session_exited {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
             if cancelled_flag {
                 crate::orchestration_engine::continue_queued_turn(thread_id);
             }

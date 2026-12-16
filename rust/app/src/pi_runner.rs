@@ -705,8 +705,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     );
     let cancelled = Arc::new(AtomicBool::new(false));
 
+    let session_generation: Option<String>;
     let (mut child, stdin, mut reader, reused) =
         if let Some(parked) = take_parked(thread_id, &launch_key) {
+            session_generation =
+                crate::orchestration_engine::current_provider_lifecycle_generation(&conn, thread_id);
             (parked.child, parked.stdin, parked.reader, true)
         } else {
             let (child, stdin, stdout) = spawn_pi(
@@ -716,6 +719,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 thread_id,
                 model_selection.get("instanceId").and_then(Value::as_str),
             )?;
+            session_generation = Some(crate::orchestration_engine::provider_session_started(
+                &conn,
+                thread_id,
+                "pi",
+                &turn_runtime_mode,
+                &iso_now_ms(),
+            )?);
             (
                 child,
                 Arc::new(Mutex::new(stdin)),
@@ -833,6 +843,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
     let cancelled_flag = cancelled.load(Ordering::SeqCst);
     let clean = matches!(result, Ok(ref reason) if reason == "completed") && !cancelled_flag;
+    let mut session_exited = false;
     if clean && child.try_wait().ok().flatten().is_none() {
         if let Ok(mut parked_map) = PARKED.lock() {
             parked_map.insert(
@@ -844,10 +855,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     launch_key,
                 },
             );
+        } else {
+            session_exited = true;
         }
     } else {
         let _ = child.kill();
         let _ = child.wait();
+        session_exited = true;
     }
 
     let conn = open_state_rw()?;
@@ -875,6 +889,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            if session_exited {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
             crate::orchestration_engine::continue_queued_turn(thread_id);
             Ok(())
         }
@@ -904,6 +926,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             crate::orchestration_engine::provider_turn_ended(
                 &conn, thread_id, &turn_id, state,
             );
+            if session_exited {
+                crate::orchestration_engine::provider_session_exited(
+                    &conn,
+                    thread_id,
+                    session_generation.as_deref(),
+                    &iso_now_ms(),
+                );
+            }
             if cancelled_flag {
                 crate::orchestration_engine::continue_queued_turn(thread_id);
             }

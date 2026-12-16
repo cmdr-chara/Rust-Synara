@@ -1091,10 +1091,24 @@ async fn authorize_computer_task(thread_id: &str, tool_name: &str) -> bool {
                     return;
                 };
                 let now = crate::todo::iso_now_ms();
+                let lifecycle_generation =
+                    crate::orchestration_engine::current_provider_lifecycle_generation(
+                        &conn, &thread,
+                    );
                 let _ = conn.execute(
-                    "INSERT OR REPLACE INTO projection_pending_interactions                      (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision,                       response_command_id, response_requested_at, created_at, resolved_at)                      VALUES ('approval', ?1, ?2, ?3, NULL, 'pending', NULL, NULL, NULL, ?4, NULL)",
-                    rusqlite::params![request_id, thread, turn, now],
+                    "INSERT OR REPLACE INTO projection_pending_interactions                      (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision,                       response_command_id, response_requested_at, created_at, resolved_at)                      VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
+                    rusqlite::params![request_id, thread, turn, lifecycle_generation, now],
                 );
+                let mut activity_payload = json!({
+                    "requestId": request_id,
+                    "approvalScope": "computer-task",
+                    "toolName": tool,
+                    "detail": "Use the computer for this task",
+                    "sessionApprovalAvailable": false,
+                });
+                if let Some(generation) = lifecycle_generation.as_deref() {
+                    activity_payload["lifecycleGeneration"] = json!(generation);
+                }
                 let _ = crate::acp_runner::append_activity(
                     &conn,
                     &thread,
@@ -1102,13 +1116,7 @@ async fn authorize_computer_task(thread_id: &str, tool_name: &str) -> bool {
                     "warn",
                     "approval.requested",
                     "Computer approval",
-                    &json!({
-                        "requestId": request_id,
-                        "approvalScope": "computer-task",
-                        "toolName": tool,
-                        "detail": "Use the computer for this task",
-                        "sessionApprovalAvailable": false,
-                    }),
+                    &activity_payload,
                 );
             }) as futures_util::future::BoxFuture<'static, ()>
         })
@@ -1170,10 +1178,24 @@ async fn authorize_foreground_activation(thread_id: &str, tool_name: &str, detai
                     return;
                 };
                 let now = crate::todo::iso_now_ms();
+                let lifecycle_generation =
+                    crate::orchestration_engine::current_provider_lifecycle_generation(
+                        &conn, &thread,
+                    );
                 let _ = conn.execute(
-                    "INSERT OR REPLACE INTO projection_pending_interactions                      (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision,                       response_command_id, response_requested_at, created_at, resolved_at)                      VALUES ('approval', ?1, ?2, ?3, NULL, 'pending', NULL, NULL, NULL, ?4, NULL)",
-                    rusqlite::params![request_id, thread, turn, now],
+                    "INSERT OR REPLACE INTO projection_pending_interactions                      (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, decision,                       response_command_id, response_requested_at, created_at, resolved_at)                      VALUES ('approval', ?1, ?2, ?3, ?4, 'pending', NULL, NULL, NULL, ?5, NULL)",
+                    rusqlite::params![request_id, thread, turn, lifecycle_generation, now],
                 );
+                let mut activity_payload = json!({
+                    "requestId": request_id,
+                    "approvalScope": "computer-foreground",
+                    "toolName": tool,
+                    "detail": detail,
+                    "sessionApprovalAvailable": false,
+                });
+                if let Some(generation) = lifecycle_generation.as_deref() {
+                    activity_payload["lifecycleGeneration"] = json!(generation);
+                }
                 let _ = crate::acp_runner::append_activity(
                     &conn,
                     &thread,
@@ -1181,13 +1203,7 @@ async fn authorize_foreground_activation(thread_id: &str, tool_name: &str, detai
                     "warn",
                     "approval.requested",
                     "Computer approval",
-                    &json!({
-                        "requestId": request_id,
-                        "approvalScope": "computer-foreground",
-                        "toolName": tool,
-                        "detail": detail,
-                        "sessionApprovalAvailable": false,
-                    }),
+                    &activity_payload,
                 );
             }) as futures_util::future::BoxFuture<'static, ()>
         })
