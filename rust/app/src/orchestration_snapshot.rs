@@ -680,7 +680,12 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         snooze_reminder_at, usage_limit_recovery_source_json, usage_limit_recovery_json, \
         usage_limit_recovery_cancelled_at, usage_limit_recovery_cancelled_turn_id, \
         usage_limit_recovery_last_reset_at, pull_requests_json, pending_approval_count, \
-        pending_user_input_count, created_at, updated_at, deleted_at";
+        pending_user_input_count, created_at, updated_at, deleted_at, \
+        EXISTS ( \
+          SELECT 1 FROM project_import_origins \
+          WHERE project_import_origins.thread_id = projection_threads.thread_id \
+            AND project_import_origins.status = 'completed' \
+        ) AS is_project_import";
     let sql = format!("SELECT {cols} FROM projection_threads ORDER BY created_at, thread_id");
     // Latest finished assistant text per thread for sidebar previews: the list
     // snapshot strips heavy message rows, so the preview must be computed here.
@@ -717,6 +722,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
             "is_pinned",
             "has_actionable_proposed_plan",
             "create_branch_flow_completed",
+            "is_project_import",
         ],
     );
 
@@ -726,6 +732,10 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         let Some(tobj) = thread.as_object_mut() else {
             continue;
         };
+        // Upstream projects `isProjectImport: true` only for completed imports.
+        if tobj.get("isProjectImport").and_then(Value::as_bool) != Some(true) {
+            tobj.remove("isProjectImport");
+        }
         let approvals = tobj
             .get("pendingApprovalCount")
             .and_then(|v| v.as_i64())
@@ -1243,6 +1253,10 @@ fn to_thread_shell(thread: &Value) -> Value {
         if !THREAD_HEAVY_KEYS.contains(&k.as_str()) {
             shell.insert(k.clone(), v.clone());
         }
+    }
+    // Shell rows always carry a goal string (`threadRow.goal ?? ""` upstream).
+    if !matches!(shell.get("goal"), Some(Value::String(_))) {
+        shell.insert("goal".into(), json!(""));
     }
     // List snapshots carry no message rows (heavy keys are stripped), so the
     // per-thread preview computed in load_threads must survive; only overwrite
@@ -2623,5 +2637,103 @@ mod tests {
             at,
         );
         assert_eq!(shell_flags(&deleted, &conn, true), (false, Some(true)));
+    }
+
+    #[test]
+    fn thread_rows_expose_project_import_provenance_only_when_completed() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        for (thread_id, origin) in [
+            ("thread-completed", Some(("s1", "completed"))),
+            ("thread-pending", Some(("s2", "pending"))),
+            ("thread-ordinary", None),
+        ] {
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, model_selection_json, created_at, updated_at) \
+                 VALUES (?1, 'project-1', 'Thread', \
+                   '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?2, ?2)",
+                rusqlite::params![thread_id, at],
+            )
+            .unwrap();
+            if let Some((source_key, origin_status)) = origin {
+                conn.execute(
+                    "INSERT INTO project_import_origins \
+                     (source_key, provider, source_home, external_id, project_id, thread_id, \
+                      status, created_at) \
+                     VALUES (?1, 'claude', '/tmp/source', ?1, 'project-1', ?2, ?3, ?4)",
+                    rusqlite::params![source_key, thread_id, origin_status, at],
+                )
+                .unwrap();
+            }
+        }
+
+        let threads = load_threads(&conn);
+        let find = |id: &str| {
+            threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"))
+        };
+        assert_eq!(
+            find("thread-completed").get("isProjectImport"),
+            Some(&json!(true))
+        );
+        assert!(
+            find("thread-pending")
+                .as_object()
+                .unwrap()
+                .get("isProjectImport")
+                .is_none()
+        );
+        assert!(
+            find("thread-ordinary")
+                .as_object()
+                .unwrap()
+                .get("isProjectImport")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shell_thread_goal_defaults_empty_string_while_detail_omits_null_goal() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        for (thread_id, goal) in [
+            ("thread-no-goal", None),
+            ("thread-goal", Some("Ship parity")),
+        ] {
+            conn.execute(
+                "INSERT INTO projection_threads \
+                 (thread_id, project_id, title, model_selection_json, created_at, updated_at, goal) \
+                 VALUES (?1, 'project-1', 'Thread', \
+                   '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?2, ?2, ?3)",
+                rusqlite::params![thread_id, at, goal],
+            )
+            .unwrap();
+        }
+
+        let threads = load_threads(&conn);
+        let shell = |id: &str| {
+            let thread = threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing thread {id}"));
+            to_thread_shell(thread)
+        };
+        assert_eq!(shell("thread-no-goal").get("goal"), Some(&json!("")));
+        assert_eq!(
+            shell("thread-goal").get("goal"),
+            Some(&json!("Ship parity"))
+        );
+
+        let detail = thread_detail_snapshot(&conn, "thread-no-goal").unwrap();
+        assert!(
+            detail["thread"]
+                .as_object()
+                .unwrap()
+                .get("goal")
+                .is_none()
+        );
     }
 }
