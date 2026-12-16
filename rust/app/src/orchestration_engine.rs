@@ -118,6 +118,87 @@ fn fingerprint_orchestration_command(command: &Map<String, Value>) -> (i64, Stri
     )
 }
 
+fn command_attachment_claim(command: &Map<String, Value>) -> Option<(Vec<String>, String, String)> {
+    let command_type = command.get("type").and_then(Value::as_str)?;
+    let thread_id = command.get("threadId").and_then(Value::as_str)?.to_string();
+    let (attachments, message_id) = if command_type == "thread.turn.start" {
+        let message = command.get("message").and_then(Value::as_object)?;
+        (
+            message.get("attachments").and_then(Value::as_array)?,
+            message.get("messageId").and_then(Value::as_str)?.to_string(),
+        )
+    } else if (command_type == "thread.message.assistant.complete"
+        || command_type == "thread.message.assistant.delta")
+        && command.get("attachments").is_some()
+    {
+        (
+            command.get("attachments").and_then(Value::as_array)?,
+            command.get("messageId").and_then(Value::as_str)?.to_string(),
+        )
+    } else {
+        return None;
+    };
+    let mut requested_ids: Vec<String> = attachments
+        .iter()
+        .filter_map(|attachment| {
+            let object = attachment.as_object()?;
+            let kind = object.get("type").and_then(Value::as_str)?;
+            if kind != "image" && kind != "file" {
+                return None;
+            }
+            object
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    requested_ids.sort();
+    Some((requested_ids, thread_id, message_id))
+}
+
+fn validate_accepted_attachment_retry(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<(), WsErr> {
+    let Some((requested_ids, thread_id, message_id)) = command_attachment_claim(command) else {
+        return Ok(());
+    };
+    let mut exact_identity = true;
+    let mut claimed_count = 0usize;
+    if requested_ids.is_empty() {
+        exact_identity = true;
+    }
+    for attachment_id in &requested_ids {
+        let claimed: Option<(String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT owner_thread_id, owner_kind, owner_id, claim_message_id \
+                 FROM managed_attachment_blobs WHERE attachment_id = ?1 AND state = 'claimed'",
+                params![attachment_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| err(format!("read managed attachment claim: {e}")))?;
+        let Some((owner_thread_id, owner_kind, owner_id, claim_message_id)) = claimed else {
+            exact_identity = false;
+            continue;
+        };
+        claimed_count += 1;
+        if owner_thread_id != thread_id
+            || owner_kind != "local-loopback"
+            || owner_id != "local-loopback"
+            || claim_message_id.as_deref() != Some(message_id.as_str())
+        {
+            exact_identity = false;
+        }
+    }
+    if !exact_identity || claimed_count != requested_ids.len() {
+        return Err(err(
+            "The command ID was already accepted with a different managed attachment set or owner.",
+        ));
+    }
+    Ok(())
+}
+
 fn command_receipt_verdict(command: &Map<String, Value>) -> Result<Option<Value>, WsErr> {
     let Some(command_id) = s(command, "commandId") else {
         return Ok(None);
@@ -148,6 +229,7 @@ fn command_receipt_verdict(command: &Map<String, Value>) -> Result<Option<Value>
         return Err(err(detail));
     }
     if status == "accepted" {
+        validate_accepted_attachment_retry(&conn, command)?;
         return Ok(Some(json!({ "sequence": result_sequence })));
     }
     Err(err(error.unwrap_or_else(|| "Previously rejected.".into())))
@@ -768,6 +850,75 @@ mod command_fingerprint_tests {
             fingerprint_orchestration_command(changed.as_object().unwrap()),
             first
         );
+    }
+
+    #[test]
+    fn accepted_attachment_retry_requires_the_same_claimed_identity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE managed_attachment_blobs (
+                attachment_id TEXT PRIMARY KEY,
+                owner_thread_id TEXT NOT NULL,
+                owner_kind TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                claim_message_id TEXT,
+                state TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs \
+             (attachment_id, owner_thread_id, owner_kind, owner_id, claim_message_id, state) \
+             VALUES ('att_v2_one', 'thread-a', 'local-loopback', 'local-loopback', 'message-a', 'claimed')",
+            [],
+        )
+        .unwrap();
+        let command = json!({
+            "type": "thread.message.assistant.complete",
+            "commandId": "command-a",
+            "threadId": "thread-a",
+            "messageId": "message-a",
+            "attachments": [
+                {"type": "assistant-selection", "id": "ignored", "assistantMessageId": "assistant-a", "text": "selection"},
+                {"type": "image", "id": "att_v2_one"}
+            ]
+        });
+        validate_accepted_attachment_retry(&conn, command.as_object().unwrap()).unwrap();
+
+        conn.execute(
+            "UPDATE managed_attachment_blobs SET claim_message_id = 'other-message' \
+             WHERE attachment_id = 'att_v2_one'",
+            [],
+        )
+        .unwrap();
+        let error = validate_accepted_attachment_retry(&conn, command.as_object().unwrap())
+            .expect_err("changed claim owner must reject the retry");
+        assert_eq!(
+            error.0,
+            "The command ID was already accepted with a different managed attachment set or owner."
+        );
+
+        conn.execute(
+            "DELETE FROM managed_attachment_blobs WHERE attachment_id = 'att_v2_one'",
+            [],
+        )
+        .unwrap();
+        assert!(validate_accepted_attachment_retry(&conn, command.as_object().unwrap()).is_err());
+
+        let no_managed_attachments = json!({
+            "type": "thread.turn.start",
+            "threadId": "thread-a",
+            "message": {
+                "messageId": "message-b",
+                "attachments": [{
+                    "type": "assistant-selection",
+                    "assistantMessageId": "assistant-a",
+                    "text": "selection"
+                }]
+            }
+        });
+        validate_accepted_attachment_retry(&conn, no_managed_attachments.as_object().unwrap())
+            .unwrap();
     }
 }
 
