@@ -231,6 +231,12 @@ impl ClaudeRequestUsage {
     fn unsettled_cache_read_tokens(&self) -> f64 {
         self.cache_reads.values().sum()
     }
+
+    fn reset(&mut self) {
+        self.requests.clear();
+        self.previous_requests.clear();
+        self.cache_reads.clear();
+    }
 }
 
 /// Cumulative processed-token accounting carried by a live Claude session,
@@ -323,6 +329,15 @@ impl ClaudeTokenAccounting {
         self.processed_token_result_baseline = self.processed_token_total;
         self.request_usage.settle_turn();
         total_processed_tokens
+    }
+
+    /// Port of upstream `conversation_reset`: the live query survives `/clear`
+    /// while the SDK conversation counters restart. Request tracking clears so
+    /// repeated response identities count fresh, and the settled result
+    /// baseline advances to the retained cumulative total.
+    fn reset_conversation(&mut self) {
+        self.request_usage.reset();
+        self.processed_token_result_baseline = self.processed_token_total;
     }
 }
 
@@ -2245,6 +2260,13 @@ fn context_window_usage_is_reportable(payload: &Value) -> bool {
 fn without_processed_token_total(mut snapshot: Value) -> Value {
     if let Some(object) = snapshot.as_object_mut() {
         object.remove("totalProcessedTokens");
+    }
+    snapshot
+}
+
+fn without_claude_cache(mut snapshot: Value) -> Value {
+    if let Some(object) = snapshot.as_object_mut() {
+        object.remove("claudeCache");
     }
     snapshot
 }
@@ -5358,6 +5380,20 @@ fn run_turn(
                         )?;
                     }
                 }
+                "conversation_reset" => {
+                    // Port of upstream `conversation_reset`: `/clear` keeps the
+                    // live query but discards the conversation context, so all
+                    // cache evidence is invalidated and request tracking starts
+                    // fresh. The cumulative token total survives while the
+                    // settled result baseline advances to it.
+                    cache_observation = None;
+                    cache_request_started_at = None;
+                    if let Some(usage) = last_known_token_usage.take() {
+                        last_known_token_usage = Some(without_claude_cache(usage));
+                    }
+                    token_accounting.reset_conversation();
+                    compaction_message_id = None;
+                }
                 "result" => {
                     // Pending steers end with their turn: one the CLI still
                     // holds runs as its own next turn, where foreground work
@@ -7723,6 +7759,70 @@ for line in sys.stdin:
                 "claudeCache": cache,
             })
         );
+    }
+
+    #[test]
+    fn claude_request_usage_reset_forgets_settled_tail_and_cache_reads() {
+        let mut request_usage = super::ClaudeRequestUsage::default();
+        assert_eq!(request_usage.add("msg_1", 7_000.0, 3_000.0), 7_000.0);
+        request_usage.settle_turn();
+        assert_eq!(request_usage.unsettled_cache_read_tokens(), 0.0);
+        assert_eq!(request_usage.add("msg_1", 9_999.0, 3_000.0), 0.0);
+
+        request_usage.reset();
+        assert_eq!(request_usage.unsettled_cache_read_tokens(), 0.0);
+        assert_eq!(request_usage.add("msg_1", 7_000.0, 3_000.0), 7_000.0);
+        assert_eq!(request_usage.unsettled_cache_read_tokens(), 3_000.0);
+    }
+
+    #[test]
+    fn claude_conversation_reset_advances_baseline_and_clears_request_tracking() {
+        let mut accounting = super::ClaudeTokenAccounting::default();
+        accounting.record_request_usage(Some("msg_1"), Some(500.0), 40.0);
+        let first_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"total_tokens": 500})),
+            1_000_000.0,
+        );
+        assert_eq!(
+            accounting.settle_result(true, &first_leg, 0.0),
+            Some(500.0)
+        );
+        accounting.record_request_usage(Some("msg_2"), Some(100.0), 10.0);
+        assert_eq!(accounting.processed_token_total, 600.0);
+        assert_eq!(accounting.processed_token_result_baseline, 500.0);
+
+        accounting.reset_conversation();
+        assert_eq!(accounting.processed_token_total, 600.0);
+        assert_eq!(accounting.processed_token_result_baseline, 600.0);
+        assert_eq!(accounting.request_usage.unsettled_cache_read_tokens(), 0.0);
+
+        // The discarded conversation's settled identities count fresh again.
+        assert_eq!(
+            accounting.record_request_usage(Some("msg_1"), Some(500.0), 20.0),
+            500.0
+        );
+        assert_eq!(accounting.processed_token_total, 1_100.0);
+        let next_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"total_tokens": 25})),
+            1_000_000.0,
+        );
+        assert_eq!(
+            accounting.settle_result(true, &next_leg, 0.0),
+            Some(625.0)
+        );
+        assert_eq!(accounting.processed_token_result_baseline, 625.0);
+    }
+
+    #[test]
+    fn claude_conversation_reset_strips_only_cache_evidence() {
+        let cleared = super::without_claude_cache(serde_json::json!({
+            "usedTokens": 7_000,
+            "totalProcessedTokens": 9_000,
+            "claudeCache": {"model": "claude-opus-5"},
+        }));
+        assert!(cleared.get("claudeCache").is_none());
+        assert_eq!(cleared["usedTokens"], serde_json::json!(7_000));
+        assert_eq!(cleared["totalProcessedTokens"], serde_json::json!(9_000));
     }
 
 }
