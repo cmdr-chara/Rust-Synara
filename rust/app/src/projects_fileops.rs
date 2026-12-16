@@ -375,7 +375,7 @@ pub fn format_text(payload: &Value) -> Result<Value, WsErr> {
     }))
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), WsErr> {
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), WsErr> {
     let parent = target
         .parent()
         .ok_or_else(|| err("path has no parent directory"))?;

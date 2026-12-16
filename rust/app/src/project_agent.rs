@@ -538,7 +538,7 @@ fn write_system_document_at_revision(
         std::fs::create_dir_all(parent)
             .map_err(|_| err("Failed to materialize project document."))?;
     }
-    std::fs::write(&mirror, content)
+    crate::projects_fileops::atomic_write(&mirror, content.as_bytes())
         .map_err(|_| err("Failed to materialize project document."))?;
     Ok(())
 }
@@ -1752,6 +1752,32 @@ fn append_activity(
     summary: &str,
     created_at: &str,
 ) -> Result<(), WsErr> {
+    append_activity_with_source(
+        conn,
+        project_id,
+        kind,
+        actor_kind,
+        actor_thread_id,
+        goal_id,
+        task_id,
+        None,
+        summary,
+        created_at,
+    )
+}
+
+fn append_activity_with_source(
+    conn: &Connection,
+    project_id: &str,
+    kind: &str,
+    actor_kind: &str,
+    actor_thread_id: Option<&str>,
+    goal_id: Option<&str>,
+    task_id: Option<&str>,
+    source: Option<Value>,
+    summary: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
     conn.execute(
         "INSERT INTO project_agent_activity \
          (activity_id, project_id, sequence, kind, actor_kind, actor_thread_id, goal_id, task_id, \
@@ -1766,7 +1792,7 @@ fn append_activity(
             actor_thread_id,
             goal_id,
             task_id,
-            Value::Null.to_string(),
+            source.unwrap_or(Value::Null).to_string(),
             summary,
             created_at,
         ],
@@ -2891,14 +2917,23 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
     let content = payload["content"].as_str().unwrap_or_default().to_string();
     let head = conn
         .query_row(
-            "SELECT revision, disk_hash FROM project_agent_document_heads \
+            "SELECT revision, disk_hash, content_hash FROM project_agent_document_heads \
              WHERE project_id = ?1 AND logical_path = ?2",
             rusqlite::params![&project_id, &logical_path],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| err(e.to_string()))?;
-    let (current_revision, head_disk) = head.map(|(r, d)| (r, d)).unwrap_or((0, None));
+    let has_head = head.is_some();
+    let (current_revision, head_disk, head_content_hash) = head
+        .map(|(revision, disk_hash, content_hash)| (revision, disk_hash, content_hash))
+        .unwrap_or((0, None, String::new()));
     if let Some(exp) = payload["expectedRevision"].as_i64() {
         if exp != current_revision {
             return Err(err(
@@ -2908,8 +2943,23 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
     }
     let disk = std::fs::read_to_string(doc_context_path(&project_id, &logical_path)).ok();
     let disk_hash = disk
-        .map(|d| format!("{:x}", Sha256::digest(d.as_bytes())))
-        .unwrap_or_else(|| head_disk.clone().unwrap_or_default());
+        .as_deref()
+        .map(|content| format!("{:x}", Sha256::digest(content.as_bytes())));
+    let import_external = payload["importExternal"].as_bool() == Some(true);
+    if has_head && !import_external && let Some(disk_hash) = disk_hash.as_deref() {
+        let synced_marker = head_disk.as_deref().unwrap_or(head_content_hash.as_str());
+        if disk_hash != synced_marker && disk_hash != head_content_hash {
+            return Err(err(
+                "The Markdown file changed outside Synara. Import the external copy explicitly instead of overwriting it.",
+            ));
+        }
+    }
+    let requested_content = content;
+    let content = if import_external {
+        disk.clone().unwrap_or(requested_content)
+    } else {
+        requested_content
+    };
     let now = crate::todo::iso_now_ms();
     let content_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
     let revision_no = current_revision + 1;
@@ -2963,7 +3013,7 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
     if let Some(parent) = mirror.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&mirror, &content)
+    crate::projects_fileops::atomic_write(&mirror, content.as_bytes())
         .map_err(|_| err("Failed to materialize project document."))?;
     conn.execute(
         "UPDATE project_agent_document_heads SET disk_hash = ?3, conflict_pending = 0 \
@@ -2971,8 +3021,7 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
         rusqlite::params![project_id, logical_path, content_hash],
     )
     .map_err(|e| err(e.to_string()))?;
-    let _ = disk_hash;
-    append_activity(
+    append_activity_with_source(
         &conn,
         &project_id,
         "document-written",
@@ -2980,6 +3029,7 @@ fn write_document(payload: &Value) -> Result<Value, WsErr> {
         None,
         None,
         None,
+        Some(json!({"path": logical_path})),
         &format!("Wrote {logical_path}"),
         &now,
     )?;
@@ -3255,7 +3305,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
             .map(|s| !s.trim().is_empty())
             == Some(true)
         {
-            append_activity(
+            append_activity_with_source(
                 &conn,
                 &project_id,
                 "document-written",
@@ -3263,6 +3313,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
                 None,
                 None,
                 None,
+                Some(json!({"path": "instructions.md"})),
                 "Imported existing project instructions without overwriting newer server content.",
                 &now,
             )?;
