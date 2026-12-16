@@ -1154,11 +1154,1029 @@ fn claude_background_task_is_ambient(task: &Value) -> bool {
     task.get("ambient").and_then(Value::as_bool) == Some(true)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClaudeTaskTarget {
+    Root,
+    Subagent(String),
+}
+
+#[derive(Clone, Debug)]
+struct ClaudeSubagentRun {
+    tool_use_id: String,
+    task_id: Option<String>,
+    child_thread_id: String,
+    child_message_id: String,
+    owner_tool_use_id: Option<String>,
+    background: bool,
+    title: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClaudeTaskState {
+    runs: HashMap<String, ClaudeSubagentRun>,
+    run_history: HashMap<String, ClaudeSubagentRun>,
+    tool_owners: HashMap<String, String>,
+    task_owners: HashMap<String, String>,
+    tool_use_id_by_task_id: HashMap<String, String>,
+    tool_use_id_aliases: HashMap<String, String>,
+    settled_tool_use_ids: HashMap<String, String>,
+    foreground_tasks: HashMap<String, Option<String>>,
+}
+
+fn claude_resolve_subagent_tool_use_id(state: &ClaudeTaskState, tool_use_id: &str) -> String {
+    state
+        .tool_use_id_aliases
+        .get(tool_use_id)
+        .cloned()
+        .unwrap_or_else(|| tool_use_id.to_string())
+}
+
+fn claude_subagent_launcher_target(
+    state: &ClaudeTaskState,
+    run: &ClaudeSubagentRun,
+) -> ClaudeTaskTarget {
+    match run.owner_tool_use_id.as_deref() {
+        Some(owner) if state.run_history.contains_key(owner) => {
+            ClaudeTaskTarget::Subagent(owner.to_string())
+        }
+        _ => ClaudeTaskTarget::Root,
+    }
+}
+
+fn claude_resolve_task_event_owner(
+    state: &ClaudeTaskState,
+    task_id: &str,
+    tool_use_id: Option<&str>,
+) -> (ClaudeTaskTarget, Option<ClaudeSubagentRun>) {
+    let subagent_tool_use_id = state
+        .tool_use_id_by_task_id
+        .get(task_id)
+        .cloned()
+        .or_else(|| tool_use_id.map(|id| claude_resolve_subagent_tool_use_id(state, id)));
+    if let Some(tool_id) = subagent_tool_use_id {
+        if let Some(run) = state.run_history.get(&tool_id) {
+            return (claude_subagent_launcher_target(state, run), Some(run.clone()));
+        }
+    }
+    let owner_tool_use_id = state
+        .task_owners
+        .get(task_id)
+        .cloned()
+        .or_else(|| tool_use_id.and_then(|id| state.tool_owners.get(id).cloned()));
+    let owner = owner_tool_use_id
+        .as_deref()
+        .and_then(|id| state.run_history.get(id));
+    match owner {
+        Some(run) => (ClaudeTaskTarget::Subagent(run.tool_use_id.clone()), None),
+        None => (ClaudeTaskTarget::Root, None),
+    }
+}
+
+fn claude_pending_tools_launched_by_context(
+    state: &ClaudeTaskState,
+    pending_tools: &HashMap<String, (String, Value)>,
+    context: &ClaudeTaskTarget,
+    description: &str,
+) -> bool {
+    pending_tools.iter().any(|(tool_id, (_, input))| {
+        let owner = state.tool_owners.get(tool_id);
+        let in_context = match context {
+            ClaudeTaskTarget::Root => owner.is_none(),
+            ClaudeTaskTarget::Subagent(run_id) => owner == Some(run_id),
+        };
+        if !in_context {
+            return false;
+        }
+        let tool_description = input
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let tool_command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        tool_description == description || tool_command == description
+    })
+}
+
+fn claude_resolve_background_task_owner(
+    state: &ClaudeTaskState,
+    pending_tools: &HashMap<String, (String, Value)>,
+    task: &Value,
+) -> ClaudeTaskTarget {
+    let task_id = task.get("task_id").and_then(Value::as_str).unwrap_or("");
+    let known = claude_resolve_task_event_owner(state, task_id, None);
+    if known.1.is_some() || known.0 != ClaudeTaskTarget::Root {
+        return known.0;
+    }
+    let parent_task_id = task
+        .get("parent_task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !parent_task_id.is_empty() {
+        if let Some(parent_tool_use_id) = state.tool_use_id_by_task_id.get(parent_task_id) {
+            if let Some(parent_run) = state.run_history.get(parent_tool_use_id) {
+                return ClaudeTaskTarget::Subagent(parent_run.tool_use_id.clone());
+            }
+        }
+    }
+    let description = task
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if description.is_empty() {
+        return ClaudeTaskTarget::Root;
+    }
+    if claude_pending_tools_launched_by_context(
+        state,
+        pending_tools,
+        &ClaudeTaskTarget::Root,
+        description,
+    ) {
+        return ClaudeTaskTarget::Root;
+    }
+    for run in state.runs.values() {
+        let target = ClaudeTaskTarget::Subagent(run.tool_use_id.clone());
+        if claude_pending_tools_launched_by_context(state, pending_tools, &target, description) {
+            return target;
+        }
+    }
+    ClaudeTaskTarget::Root
+}
+
+fn claude_ensure_subagent_run(
+    state: &mut ClaudeTaskState,
+    root_thread_id: &str,
+    tool_use_id: &str,
+    title: Option<&str>,
+    launch_input: Option<Value>,
+) -> Option<ClaudeSubagentRun> {
+    if let Some(existing) = state.runs.get(tool_use_id) {
+        return Some(existing.clone());
+    }
+    if let Some(previous) = state.run_history.get(tool_use_id).cloned() {
+        state.run_history.remove(tool_use_id);
+        state.run_history.insert(tool_use_id.to_string(), previous.clone());
+        state.runs.insert(tool_use_id.to_string(), previous.clone());
+        return Some(previous);
+    }
+    let owner_tool_use_id = state.tool_owners.get(tool_use_id).cloned();
+    let title = title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            launch_input.as_ref().and_then(|input| {
+                input
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+            })
+        })
+        .unwrap_or("Subagent task");
+    let (child_thread_id, child_message_id) =
+        crate::subagent_threads::ensure_subagent_thread_titled(root_thread_id, title)?;
+    let background = launch_input
+        .as_ref()
+        .and_then(|input| input.get("run_in_background"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let run = ClaudeSubagentRun {
+        tool_use_id: tool_use_id.to_string(),
+        task_id: None,
+        child_thread_id,
+        child_message_id,
+        owner_tool_use_id,
+        background,
+        title: Some(title.to_string()),
+    };
+    state
+        .runs
+        .insert(tool_use_id.to_string(), run.clone());
+    state
+        .run_history
+        .insert(tool_use_id.to_string(), run.clone());
+    Some(run)
+}
+
+fn claude_update_subagent_run(state: &mut ClaudeTaskState, run: ClaudeSubagentRun) {
+    if state.runs.contains_key(&run.tool_use_id) {
+        state
+            .runs
+            .insert(run.tool_use_id.clone(), run.clone());
+    }
+    state
+        .run_history
+        .insert(run.tool_use_id.clone(), run);
+}
+
+fn claude_subagent_run_for_task(
+    state: &mut ClaudeTaskState,
+    tool_use_id: Option<&str>,
+    task_id: &str,
+) -> Option<ClaudeSubagentRun> {
+    if let Some(tool_id) = tool_use_id.filter(|id| !id.is_empty()) {
+        let resolved = claude_resolve_subagent_tool_use_id(state, tool_id);
+        if let Some(run) = state.runs.get(&resolved).cloned() {
+            if run.task_id.is_none() {
+                let mut updated = run.clone();
+                updated.task_id = Some(task_id.to_string());
+                claude_update_subagent_run(state, updated.clone());
+                return Some(updated);
+            }
+            return Some(run);
+        }
+    }
+    state
+        .runs
+        .values()
+        .find(|run| run.task_id.as_deref() == Some(task_id))
+        .cloned()
+}
+
+fn claude_settle_subagent_run(
+    state: &mut ClaudeTaskState,
+    terminal_task_ids: &mut HashSet<String>,
+    tool_use_id: &str,
+    status: &str,
+) {
+    let Some(run) = state.runs.remove(tool_use_id) else {
+        return;
+    };
+    if let Some(task_id) = run.task_id.as_ref() {
+        terminal_task_ids.insert(task_id.clone());
+        state.foreground_tasks.remove(task_id);
+    }
+    state
+        .settled_tool_use_ids
+        .insert(run.tool_use_id, status.to_string());
+}
+
+fn claude_task_activity_target(
+    state: &ClaudeTaskState,
+    target: &ClaudeTaskTarget,
+    root_thread_id: &str,
+    root_turn_id: &str,
+) -> Option<(String, String)> {
+    match target {
+        ClaudeTaskTarget::Root => Some((root_thread_id.to_string(), root_turn_id.to_string())),
+        ClaudeTaskTarget::Subagent(tool_use_id) => state.run_history.get(tool_use_id).map(|run| {
+            (
+                run.child_thread_id.clone(),
+                format!("subagent-{}", run.child_thread_id),
+            )
+        }),
+    }
+}
+
+fn append_claude_task_activity(
+    conn: &rusqlite::Connection,
+    state: &ClaudeTaskState,
+    target: &ClaudeTaskTarget,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    tone: &str,
+    kind: &str,
+    summary: &str,
+    payload: &Value,
+) {
+    if let Some((thread_id, turn_id)) =
+        claude_task_activity_target(state, target, root_thread_id, root_turn_id)
+    {
+        let _ = append_activity(
+            conn,
+            &thread_id,
+            &turn_id,
+            tone,
+            kind,
+            summary,
+            payload,
+        );
+    }
+}
+
+fn append_claude_task_warning(
+    conn: &rusqlite::Connection,
+    state: &ClaudeTaskState,
+    target: &ClaudeTaskTarget,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    message: &str,
+    detail: &Value,
+) {
+    if let Some((thread_id, turn_id)) =
+        claude_task_activity_target(state, target, root_thread_id, root_turn_id)
+    {
+        append_claude_runtime_warning(conn, &thread_id, &turn_id, message, Some(detail));
+    }
+}
+
+fn claude_handle_task_started(
+    conn: &rusqlite::Connection,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    state: &mut ClaudeTaskState,
+    terminal_task_ids: &mut HashSet<String>,
+    pending_tools: &HashMap<String, (String, Value)>,
+    frame: &Value,
+) {
+    let Some(task_id) = frame
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|task_id| !task_id.is_empty())
+    else {
+        return;
+    };
+    terminal_task_ids.remove(task_id);
+    state.foreground_tasks.remove(task_id);
+
+    let message_tool_use_id = frame
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|tool_id| !tool_id.is_empty());
+    let known_subagent_tool_use_id = state.tool_use_id_by_task_id.get(task_id).cloned();
+    if let Some(known) = &known_subagent_tool_use_id {
+        if state.run_history.contains_key(known) {
+            let stale_aliases: Vec<String> = state
+                .tool_use_id_aliases
+                .iter()
+                .filter(|(alias, owner)| {
+                    *owner == known && Some(alias.as_str()) != message_tool_use_id
+                })
+                .map(|(alias, _)| alias.clone())
+                .collect();
+            for alias in stale_aliases {
+                state.tool_use_id_aliases.remove(&alias);
+            }
+        }
+    }
+    if let (Some(tool_id), Some(known)) = (message_tool_use_id, &known_subagent_tool_use_id) {
+        if known != tool_id && state.run_history.contains_key(known) {
+            state
+                .tool_use_id_aliases
+                .insert(tool_id.to_string(), known.clone());
+        }
+    }
+
+    let subagent_type = frame
+        .get("subagent_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let task_type = frame
+        .get("task_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let resume_owner = message_tool_use_id.and_then(|tool_id| state.tool_owners.get(tool_id).cloned());
+    let resume_tool_name = message_tool_use_id
+        .and_then(|tool_id| pending_tools.get(tool_id))
+        .map(|(name, _)| name.as_str())
+        .unwrap_or("");
+    let recovering_expired_run = known_subagent_tool_use_id
+        .as_ref()
+        .is_none_or(|known| !state.run_history.contains_key(known))
+        && resume_tool_name == "SendMessage"
+        && (subagent_type.is_some() || task_type == "local_agent");
+    if recovering_expired_run {
+        if let Some(tool_id) = message_tool_use_id {
+            let recovered_tool_id = match &known_subagent_tool_use_id {
+                Some(known) if !state.task_owners.contains_key(task_id) => known.clone(),
+                _ => format!("task:{task_id}"),
+            };
+            state
+                .tool_use_id_aliases
+                .insert(tool_id.to_string(), recovered_tool_id.clone());
+            if let Some(owner) = resume_owner {
+                state.tool_owners.insert(recovered_tool_id, owner);
+            }
+        }
+    }
+
+    let started_tool_use_id =
+        message_tool_use_id.map(|tool_id| claude_resolve_subagent_tool_use_id(state, tool_id));
+    let eligible = started_tool_use_id.as_ref().is_some_and(|tool_id| {
+        subagent_type.is_some()
+            || recovering_expired_run
+            || state.runs.contains_key(tool_id)
+            || state.run_history.contains_key(tool_id)
+    });
+    let mut started_run: Option<ClaudeSubagentRun> = None;
+    if eligible {
+        let tool_id = started_tool_use_id.clone().unwrap_or_default();
+        let resumed =
+            state.settled_tool_use_ids.remove(&tool_id).is_some() || recovering_expired_run;
+        let launch_input = message_tool_use_id
+            .and_then(|raw_tool_id| pending_tools.get(raw_tool_id))
+            .map(|(_, input)| input.clone());
+        let description = frame
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let title = description.or(subagent_type);
+        if let Some(mut run) =
+            claude_ensure_subagent_run(state, root_thread_id, &tool_id, title, launch_input)
+        {
+            if run
+                .title
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                if let Some(title) = title {
+                    run.title = Some(title.to_string());
+                }
+            }
+            run.task_id = Some(task_id.to_string());
+            if frame.get("is_backgrounded").and_then(Value::as_bool) == Some(true) || resumed {
+                run.background = true;
+            }
+            if !state.runs.contains_key(&tool_id) {
+                state.runs.insert(tool_id.clone(), run.clone());
+            }
+            claude_update_subagent_run(state, run.clone());
+            state
+                .tool_use_id_by_task_id
+                .insert(task_id.to_string(), tool_id);
+            started_run = Some(run);
+        }
+    } else if let Some(tool_id) = started_tool_use_id.as_ref() {
+        let owner_tool_use_id = state.tool_owners.get(tool_id).cloned();
+        state.task_owners.insert(
+            task_id.to_string(),
+            owner_tool_use_id.unwrap_or_else(|| root_thread_id.to_string()),
+        );
+        state
+            .tool_use_id_by_task_id
+            .insert(task_id.to_string(), tool_id.clone());
+    }
+
+    let (started_target, owner_run) =
+        claude_resolve_task_event_owner(state, task_id, message_tool_use_id);
+    let owner_run = owner_run.or(started_run);
+    if frame.get("is_backgrounded").and_then(Value::as_bool) == Some(false)
+        && started_target == ClaudeTaskTarget::Root
+        && owner_run.as_ref().is_none_or(|run| !run.background)
+    {
+        state.foreground_tasks.insert(
+            task_id.to_string(),
+            owner_run.as_ref().map(|run| run.tool_use_id.clone()),
+        );
+    }
+
+    let description = frame
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let summary = if task_type == "plan" {
+        "Plan task started".to_string()
+    } else if !task_type.is_empty() {
+        format!("{task_type} task started")
+    } else {
+        "Task started".to_string()
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("taskId".into(), json!(task_id));
+    if !task_type.is_empty() {
+        payload.insert("taskType".into(), json!(task_type));
+    }
+    if let Some(subagent_type) = subagent_type {
+        payload.insert("subagentType".into(), json!(subagent_type));
+    }
+    if let Some(tool_id) = owner_run
+        .as_ref()
+        .map(|run| run.tool_use_id.clone())
+        .or_else(|| message_tool_use_id.map(str::to_string))
+    {
+        payload.insert("toolUseId".into(), json!(tool_id));
+    }
+    if let Some(description) = description {
+        payload.insert("detail".into(), json!(description));
+    }
+    append_claude_task_activity(
+        conn,
+        state,
+        &started_target,
+        root_thread_id,
+        root_turn_id,
+        "info",
+        "task.started",
+        &summary,
+        &Value::Object(payload),
+    );
+}
+
+fn claude_handle_task_updated(
+    conn: &rusqlite::Connection,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    state: &mut ClaudeTaskState,
+    terminal_task_ids: &mut HashSet<String>,
+    known_background_task_ids: &mut HashSet<String>,
+    frame: &Value,
+) {
+    let Some(task_id) = frame
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|task_id| !task_id.is_empty())
+    else {
+        return;
+    };
+    let patch = frame.get("patch");
+    let status = patch
+        .and_then(|patch| patch.get("status"))
+        .and_then(Value::as_str);
+    let is_backgrounded = patch
+        .and_then(|patch| patch.get("is_backgrounded"))
+        .and_then(Value::as_bool);
+    if status.is_none() && is_backgrounded.is_none() {
+        return;
+    }
+    let is_terminal = matches!(status, Some("completed" | "failed" | "killed"));
+    if !is_terminal && terminal_task_ids.contains(task_id) {
+        return;
+    }
+    if is_terminal {
+        terminal_task_ids.insert(task_id.to_string());
+    }
+    if is_terminal || is_backgrounded == Some(true) {
+        state.foreground_tasks.remove(task_id);
+    }
+    if is_terminal || is_backgrounded == Some(false) {
+        known_background_task_ids.remove(task_id);
+    }
+    let run_for_task = state
+        .runs
+        .values()
+        .find(|run| run.task_id.as_deref() == Some(task_id))
+        .cloned();
+    if let Some(mut run) = run_for_task.clone() {
+        if !is_terminal {
+            if let Some(background) = is_backgrounded {
+                run.background = background;
+                claude_update_subagent_run(state, run);
+            }
+        }
+    }
+    let (owner_target, owner_run) = claude_resolve_task_event_owner(state, task_id, None);
+    if is_backgrounded == Some(false)
+        && !terminal_task_ids.contains(task_id)
+        && owner_target == ClaudeTaskTarget::Root
+    {
+        state.foreground_tasks.insert(
+            task_id.to_string(),
+            owner_run.as_ref().map(|run| run.tool_use_id.clone()),
+        );
+    }
+    let error = patch
+        .and_then(|patch| patch.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let summary = match status {
+        Some("paused") => "Task paused",
+        Some("killed") => "Task killed",
+        _ if is_backgrounded == Some(true) => "Task moved to background",
+        _ => "Task updated",
+    };
+    let tone = if status == Some("failed") {
+        "error"
+    } else {
+        "info"
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("taskId".into(), json!(task_id));
+    if let Some(status) = status {
+        payload.insert("status".into(), json!(status));
+    }
+    if let Some(background) = is_backgrounded {
+        payload.insert("isBackgrounded".into(), json!(background));
+    }
+    if let Some(tool_id) = owner_run.as_ref().map(|run| run.tool_use_id.clone()) {
+        payload.insert("toolUseId".into(), json!(tool_id));
+    }
+    if let Some(error) = error {
+        payload.insert("detail".into(), json!(error));
+    }
+    append_claude_task_activity(
+        conn,
+        state,
+        &owner_target,
+        root_thread_id,
+        root_turn_id,
+        tone,
+        "task.updated",
+        summary,
+        &Value::Object(payload),
+    );
+    if is_terminal {
+        if let (Some(status), Some(run)) = (status, run_for_task) {
+            let settled_status = match status {
+                "completed" => "completed",
+                "failed" => "failed",
+                _ => "stopped",
+            };
+            claude_settle_subagent_run(state, terminal_task_ids, &run.tool_use_id, settled_status);
+        }
+    }
+}
+
+fn claude_handle_task_progress_or_notification(
+    conn: &rusqlite::Connection,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    state: &mut ClaudeTaskState,
+    terminal_task_ids: &mut HashSet<String>,
+    known_background_task_ids: &mut HashSet<String>,
+    pending_tools: &HashMap<String, (String, Value)>,
+    frame: &Value,
+    is_notification: bool,
+) {
+    let Some(task_id) = frame
+        .get("task_id")
+        .and_then(Value::as_str)
+        .filter(|task_id| !task_id.is_empty())
+    else {
+        return;
+    };
+    let raw_tool_use_id = frame
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .filter(|tool_id| !tool_id.is_empty());
+    if let Some(tool_use_id) = raw_tool_use_id {
+        let current_tool_id = state.tool_use_id_by_task_id.get(task_id).cloned();
+        let resolved_tool_id = claude_resolve_subagent_tool_use_id(state, tool_use_id);
+        if let Some(current) = current_tool_id {
+            if current != resolved_tool_id {
+                return;
+            }
+        } else if !state.task_owners.contains_key(task_id)
+            && !(pending_tools.contains_key(tool_use_id)
+                && !state.tool_owners.contains_key(tool_use_id))
+        {
+            return;
+        }
+    }
+    if is_notification {
+        terminal_task_ids.insert(task_id.to_string());
+        state.foreground_tasks.remove(task_id);
+        known_background_task_ids.remove(task_id);
+    } else if terminal_task_ids.contains(task_id) {
+        return;
+    }
+
+    let (owner_target, owner_run) =
+        claude_resolve_task_event_owner(state, task_id, raw_tool_use_id);
+    let progress_run = owner_run.clone();
+    let mut payload = serde_json::Map::new();
+    payload.insert("taskId".into(), json!(task_id));
+    if is_notification {
+        if let Some(status) = frame.get("status").and_then(Value::as_str) {
+            payload.insert("status".into(), json!(status));
+        }
+        if let Some(summary) = frame
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            payload.insert("summary".into(), json!(summary));
+            payload.insert("detail".into(), json!(summary));
+        }
+        if let Some(usage) = frame.get("usage").filter(|usage| usage.is_object()) {
+            payload.insert("usage".into(), usage.clone());
+        }
+        if let Some(tool_id) = owner_run.as_ref().map(|run| run.tool_use_id.clone()) {
+            payload.insert("toolUseId".into(), json!(tool_id));
+        }
+    } else {
+        let description = frame
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Task");
+        payload.insert("description".into(), json!(description));
+        let summary = frame
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        payload.insert("detail".into(), json!(summary.unwrap_or(description)));
+        if let Some(summary) = summary {
+            payload.insert("summary".into(), json!(summary));
+        }
+        if let Some(usage) = frame.get("usage").filter(|usage| usage.is_object()) {
+            payload.insert("usage".into(), usage.clone());
+        }
+        if let Some(last_tool_name) = frame
+            .get("last_tool_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            payload.insert("lastToolName".into(), json!(last_tool_name));
+        }
+        if let Some(run) = &progress_run {
+            payload.insert("toolUseId".into(), json!(run.tool_use_id));
+            if let Some(title) = run
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                payload.insert("subagentTitle".into(), json!(title));
+            }
+        }
+        if let Some(status) = frame.get("status").and_then(Value::as_str) {
+            payload.insert("status".into(), json!(status));
+        }
+    }
+    let has_tool_use_id = payload.get("toolUseId").is_some();
+    let (kind, summary) = if is_notification {
+        ("task.updated", "Subagent update")
+    } else if has_tool_use_id {
+        ("task.progress", "Subagent progress")
+    } else {
+        ("task.progress", "Reasoning update")
+    };
+    append_claude_task_activity(
+        conn,
+        state,
+        &owner_target,
+        root_thread_id,
+        root_turn_id,
+        "info",
+        kind,
+        summary,
+        &Value::Object(payload),
+    );
+
+    let progress_run = if is_notification {
+        claude_subagent_run_for_task(state, raw_tool_use_id, task_id).or_else(|| {
+            raw_tool_use_id.and_then(|tool_id| {
+                let resolved = claude_resolve_subagent_tool_use_id(state, tool_id);
+                state.run_history.get(&resolved).cloned()
+            })
+        })
+    } else {
+        progress_run.or_else(|| {
+            raw_tool_use_id.and_then(|tool_id| {
+                let resolved = claude_resolve_subagent_tool_use_id(state, tool_id);
+                state.run_history.get(&resolved).cloned()
+            })
+        })
+    };
+    if let Some(run) = progress_run {
+        let text = frame
+            .get("summary")
+            .and_then(Value::as_str)
+            .or_else(|| frame.get("description").and_then(Value::as_str))
+            .unwrap_or("");
+        if !text.trim().is_empty() {
+            let line = format!("{}\n", text.trim());
+            crate::subagent_threads::append_subagent_text(
+                &run.child_thread_id,
+                &run.child_message_id,
+                &line,
+                true,
+            );
+        }
+        if is_notification {
+            crate::subagent_threads::append_subagent_text(
+                &run.child_thread_id,
+                &run.child_message_id,
+                "",
+                false,
+            );
+        }
+    }
+    if is_notification {
+        if let Some(run) = claude_subagent_run_for_task(state, raw_tool_use_id, task_id) {
+            let settled_status = match frame.get("status").and_then(Value::as_str) {
+                Some("failed") => "failed",
+                Some("stopped") => "stopped",
+                _ => "completed",
+            };
+            claude_settle_subagent_run(state, terminal_task_ids, &run.tool_use_id, settled_status);
+        }
+    }
+}
+
+fn claude_handle_background_tasks_changed(
+    conn: &rusqlite::Connection,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    state: &mut ClaudeTaskState,
+    known_background_task_ids: &mut HashSet<String>,
+    terminal_task_ids: &HashSet<String>,
+    pending_tools: &HashMap<String, (String, Value)>,
+    frame: &Value,
+) {
+    let snapshot_tasks: Vec<Value> = frame
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter(|task| {
+                    task.get("task_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|task_id| !terminal_task_ids.contains(task_id))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let added: Vec<Value> = snapshot_tasks
+        .iter()
+        .filter(|task| {
+            task.get("task_id")
+                .and_then(Value::as_str)
+                .is_none_or(|task_id| !known_background_task_ids.contains(task_id))
+        })
+        .cloned()
+        .collect();
+    known_background_task_ids.clear();
+    for task in &snapshot_tasks {
+        if let Some(task_id) = task.get("task_id").and_then(Value::as_str) {
+            known_background_task_ids.insert(task_id.to_string());
+            state.foreground_tasks.remove(task_id);
+        }
+    }
+    let announced: Vec<Value> = added
+        .into_iter()
+        .filter(|task| !claude_background_task_is_ambient(task))
+        .collect();
+    if announced.is_empty() {
+        return;
+    }
+    let mut owners_by_task: Vec<(String, ClaudeTaskTarget)> = Vec::new();
+    for task in &snapshot_tasks {
+        let Some(task_id) = task.get("task_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let target = claude_resolve_background_task_owner(state, pending_tools, task);
+        if let ClaudeTaskTarget::Subagent(owner_tool_use_id) = &target {
+            let task_type = task.get("task_type").and_then(Value::as_str).unwrap_or("");
+            if task_type != "local_agent"
+                && !state.task_owners.contains_key(task_id)
+                && !state.tool_use_id_by_task_id.contains_key(task_id)
+            {
+                state
+                    .task_owners
+                    .insert(task_id.to_string(), owner_tool_use_id.clone());
+            }
+        }
+        owners_by_task.push((task_id.to_string(), target));
+    }
+    let mut owners: Vec<ClaudeTaskTarget> = Vec::new();
+    for (_, target) in &owners_by_task {
+        if !owners.contains(target) {
+            owners.push(target.clone());
+        }
+    }
+    for owner in owners {
+        let owned_added: Vec<&Value> = announced
+            .iter()
+            .filter(|task| {
+                let task_id = task.get("task_id").and_then(Value::as_str).unwrap_or("");
+                owners_by_task
+                    .iter()
+                    .any(|(id, target)| id == task_id && *target == owner)
+            })
+            .collect();
+        if owned_added.is_empty() {
+            continue;
+        }
+        let owned_tasks: Vec<Value> = snapshot_tasks
+            .iter()
+            .filter(|task| {
+                if claude_background_task_is_ambient(task) {
+                    return false;
+                }
+                let task_id = task.get("task_id").and_then(Value::as_str).unwrap_or("");
+                owners_by_task
+                    .iter()
+                    .any(|(id, target)| id == task_id && *target == owner)
+            })
+            .cloned()
+            .collect();
+        let labels: Vec<String> = owned_added
+            .iter()
+            .map(|task| {
+                task.get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|description| !description.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        task.get("task_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    })
+            })
+            .collect();
+        let notice = if labels.len() == 1 {
+            labels[0].clone()
+        } else {
+            format!("{} tasks: {}", labels.len(), labels.join(", "))
+                .chars()
+                .take(200)
+                .collect()
+        };
+        let mut detail = frame.clone();
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("tasks".to_string(), Value::Array(owned_tasks));
+        }
+        append_claude_task_warning(
+            conn,
+            state,
+            &owner,
+            root_thread_id,
+            root_turn_id,
+            &notice,
+            &detail,
+        );
+    }
+}
+
+fn claude_settle_foreground_tasks_at_turn_end(
+    conn: &rusqlite::Connection,
+    root_thread_id: &str,
+    root_turn_id: &str,
+    state: &mut ClaudeTaskState,
+    terminal_task_ids: &mut HashSet<String>,
+    known_background_task_ids: &HashSet<String>,
+    status: &str,
+) {
+    let turn_status = match status {
+        "completed" => "completed",
+        "failed" => "failed",
+        _ => "stopped",
+    };
+    let entries: Vec<(String, Option<String>)> = state.foreground_tasks.drain().collect();
+    for (task_id, tool_use_id) in entries {
+        let run = tool_use_id
+            .as_deref()
+            .and_then(|id| state.run_history.get(id).cloned());
+        if run.as_ref().is_some_and(|run| run.background)
+            || known_background_task_ids.contains(&task_id)
+        {
+            continue;
+        }
+        let settled_status = tool_use_id
+            .as_deref()
+            .and_then(|id| state.settled_tool_use_ids.get(id).cloned())
+            .unwrap_or_else(|| turn_status.to_string());
+        terminal_task_ids.insert(task_id.clone());
+        let mut payload = serde_json::Map::new();
+        payload.insert("taskId".into(), json!(task_id));
+        payload.insert("status".into(), json!(settled_status));
+        if let Some(tool_id) = tool_use_id.as_ref() {
+            payload.insert("toolUseId".into(), json!(tool_id));
+        }
+        let summary = match settled_status.as_str() {
+            "failed" => "Task failed",
+            "stopped" => "Task stopped",
+            _ => "Task completed",
+        };
+        let tone = if settled_status == "failed" {
+            "error"
+        } else {
+            "info"
+        };
+        append_claude_task_activity(
+            conn,
+            state,
+            &ClaudeTaskTarget::Root,
+            root_thread_id,
+            root_turn_id,
+            tone,
+            "task.completed",
+            summary,
+            &Value::Object(payload),
+        );
+        if let Some(tool_id) = tool_use_id.as_deref() {
+            claude_settle_subagent_run(state, terminal_task_ids, tool_id, &settled_status);
+        }
+    }
+}
+
 /// Upstream `case "background_tasks_changed"`: REPLACE semantics. The SDK
 /// sends the full live background set; only newly backgrounded, non-ambient
 /// work is announced, and the notice carries the full (non-ambient) set so
 /// ingestion can fold outstanding background tasks. Removals settle through
 /// their own task lifecycle events and announce nothing.
+#[cfg(test)]
 fn claude_background_task_notice(
     known_task_ids: &mut HashSet<String>,
     terminal_task_ids: &HashSet<String>,
@@ -1476,6 +2494,9 @@ struct ParkedClaude {
     /// Tasks whose lifecycle already ended; a later background snapshot must
     /// not resurrect them as a "Moved to background" notice.
     terminal_task_ids: HashSet<String>,
+    /// Subagent run/task ownership routing, persisted while the live process
+    /// is parked so background work from an earlier turn stays on its thread.
+    task_state: ClaudeTaskState,
     /// Unrecognized SDK message kinds already logged for this session, so one
     /// unknown kind cannot flood the server log.
     warned_unhandled_sdk_kinds: HashSet<String>,
@@ -5613,6 +6634,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 ),
                 known_background_task_ids: HashSet::new(),
                 terminal_task_ids: HashSet::new(),
+                task_state: ClaudeTaskState::default(),
                 warned_unhandled_sdk_kinds: HashSet::new(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
@@ -5935,6 +6957,10 @@ fn run_turn(
         .as_ref()
         .map(|parked| parked.terminal_task_ids.clone())
         .unwrap_or_default();
+    let mut task_state = parked
+        .as_ref()
+        .map(|parked| parked.task_state.clone())
+        .unwrap_or_default();
     let mut warned_unhandled_sdk_kinds = parked
         .as_ref()
         .map(|parked| parked.warned_unhandled_sdk_kinds.clone())
@@ -6110,7 +7136,6 @@ fn run_turn(
     let mut auth_refresh_retried = false;
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
-    let mut subagent_threads: HashMap<String, (String, String)> = HashMap::new();
     let mut final_usage: Option<Value> = None;
     let mut final_result_frame: Option<Value> = None;
     let mut settlement_metrics: Option<(f64, f64)> = None;
@@ -6383,104 +7408,48 @@ fn run_turn(
                             Some(&v),
                         );
                     } else if subtype == "background_tasks_changed" {
-                        if let Some((notice, detail)) = claude_background_task_notice(
+                        claude_handle_background_tasks_changed(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &mut task_state,
                             &mut known_background_task_ids,
                             &terminal_task_ids,
+                            &pending_tools,
                             &v,
-                        ) {
-                            append_claude_runtime_warning(
-                                &conn,
-                                thread_id,
-                                &turn_id,
-                                &notice,
-                                Some(&detail),
-                            );
-                        }
+                        );
+                    } else if subtype == "task_started" {
+                        claude_handle_task_started(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &mut task_state,
+                            &mut terminal_task_ids,
+                            &pending_tools,
+                            &v,
+                        );
+                    } else if subtype == "task_updated" {
+                        claude_handle_task_updated(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &mut task_state,
+                            &mut terminal_task_ids,
+                            &mut known_background_task_ids,
+                            &v,
+                        );
                     } else if subtype == "task_progress" || subtype == "task_notification" {
-                        if subtype == "task_notification" {
-                            // Terminal evidence retires the task from future
-                            // background snapshots.
-                            if let Some(task_id) = v.get("task_id").and_then(Value::as_str) {
-                                terminal_task_ids.insert(task_id.to_string());
-                                known_background_task_ids.remove(task_id);
-                            }
-                        }
-                        // Subagent progress/terminal, sliced from upstream
-                        // ClaudeAdapter: emit only when the event's tool_use_id
-                        // matches an in-flight tool call — unattributable events
-                        // are dropped exactly as upstream drops them. The deep
-                        // layer (SendMessage alias retirement, child-thread
-                        // mirroring, workflow pause/kill) is not ported yet.
-                        let tool_use_id =
-                            v.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                        let task_id = v.get("task_id").and_then(Value::as_str).unwrap_or("");
-                        let attributable =
-                            !tool_use_id.is_empty() && pending_tools.contains_key(tool_use_id);
-                        if attributable && !task_id.is_empty() {
-                            let mut payload = serde_json::Map::new();
-                            payload.insert("taskId".into(), json!(task_id));
-                            if let Some(d) = v.get("description").and_then(Value::as_str) {
-                                if !d.trim().is_empty() {
-                                    payload.insert("description".into(), json!(d.trim()));
-                                }
-                            }
-                            if let Some(sum) = v.get("summary").and_then(Value::as_str) {
-                                if !sum.trim().is_empty() {
-                                    payload.insert("summary".into(), json!(sum.trim()));
-                                }
-                            }
-                            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-                                payload.insert("usage".into(), u.clone());
-                            }
-                            if let Some(lt) = v.get("last_tool_name").and_then(Value::as_str) {
-                                if !lt.trim().is_empty() {
-                                    payload.insert("lastToolName".into(), json!(lt.trim()));
-                                }
-                            }
-                            if let Some(st) = v.get("status").and_then(Value::as_str) {
-                                payload.insert("status".into(), json!(st));
-                            }
-                            let kind = if subtype == "task_progress" {
-                                "task.progress"
-                            } else {
-                                "task.updated"
-                            };
-                            let summary = if subtype == "task_progress" {
-                                "Subagent progress"
-                            } else {
-                                "Subagent update"
-                            };
-                            if let Ok(c) = open_state_rw() {
-                                let _ = append_activity(
-                                    &c,
-                                    thread_id,
-                                    &turn_id,
-                                    "info",
-                                    kind,
-                                    summary,
-                                    &Value::Object(payload),
-                                );
-                            }
-                            if let Some((child_tid, child_msg)) = subagent_threads.get(tool_use_id)
-                            {
-                                let text = v
-                                    .get("summary")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| v.get("description").and_then(Value::as_str))
-                                    .unwrap_or("");
-                                if !text.trim().is_empty() {
-                                    let line = format!("{}\n", text.trim());
-                                    crate::subagent_threads::append_subagent_text(
-                                        child_tid, child_msg, &line, true,
-                                    );
-                                }
-                                if subtype == "task_notification" {
-                                    crate::subagent_threads::append_subagent_text(
-                                        child_tid, child_msg, "", false,
-                                    );
-                                }
-                            }
-                        }
+                        claude_handle_task_progress_or_notification(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &mut task_state,
+                            &mut terminal_task_ids,
+                            &mut known_background_task_ids,
+                            &pending_tools,
+                            &v,
+                            subtype == "task_notification",
+                        );
                     } else if !is_known_claude_system_subtype(subtype) {
                         // Kinds this adapter does not model are Claude's own
                         // bookkeeping or features newer than the adapter: Claude
@@ -6666,10 +7635,25 @@ fn run_turn(
                             let input = block.get("input").cloned().unwrap_or(json!({}));
                             if let Some(id) = block.get("id").and_then(Value::as_str) {
                                 pending_tools.insert(id.to_string(), (name.clone(), input.clone()));
+                                if let Some(parent_tool_use_id) = v
+                                    .get("parent_tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|parent| !parent.is_empty())
+                                {
+                                    let resolved_parent = claude_resolve_subagent_tool_use_id(
+                                        &task_state,
+                                        parent_tool_use_id,
+                                    );
+                                    if task_state.run_history.contains_key(&resolved_parent) {
+                                        task_state
+                                            .tool_owners
+                                            .insert(id.to_string(), resolved_parent);
+                                    }
+                                }
                                 // Upstream #2349: a Task tool call spawns a
                                 // subagent — mirror it as a native child thread
                                 // so it appears in the Subagents pane.
-                                if name == "Task" {
+                                if name == "Task" || name == "Agent" {
                                     let desc = input
                                         .get("description")
                                         .and_then(Value::as_str)
@@ -6677,13 +7661,13 @@ fn run_turn(
                                             input.get("subagent_type").and_then(Value::as_str)
                                         })
                                         .unwrap_or("Task subagent");
-                                    if let Some(ids) =
-                                        crate::subagent_threads::ensure_subagent_thread_titled(
-                                            thread_id, desc,
-                                        )
-                                    {
-                                        subagent_threads.insert(id.to_string(), ids);
-                                    }
+                                    let _ = claude_ensure_subagent_run(
+                                        &mut task_state,
+                                        thread_id,
+                                        id,
+                                        Some(desc),
+                                        Some(input.clone()),
+                                    );
                                 }
                                 // Work that started after a steer was queued
                                 // would otherwise hold it until it returns
@@ -6734,6 +7718,36 @@ fn run_turn(
                             let is_error =
                                 block.get("is_error").and_then(Value::as_bool) == Some(true);
                             let content = block.get("content").cloned().unwrap_or(Value::Null);
+                            if name == "Task" || name == "Agent" {
+                                if let Some(run) = task_state.run_history.get(use_id).cloned() {
+                                    let launch_status = v
+                                        .get("tool_use_result")
+                                        .and_then(|result| result.get("status"))
+                                        .and_then(Value::as_str);
+                                    if launch_status == Some("async_launched")
+                                        || launch_status == Some("remote_launched")
+                                    {
+                                        let mut updated = run.clone();
+                                        updated.background = true;
+                                        claude_update_subagent_run(&mut task_state, updated);
+                                        if let Some(task_id) = run.task_id.as_ref() {
+                                            task_state.foreground_tasks.remove(task_id);
+                                        }
+                                    } else if task_state.runs.contains_key(use_id)
+                                        && !run.background
+                                        && (launch_status == Some("completed") || is_error)
+                                    {
+                                        let settled_status =
+                                            if is_error { "failed" } else { "completed" };
+                                        claude_settle_subagent_run(
+                                            &mut task_state,
+                                            &mut terminal_task_ids,
+                                            use_id,
+                                            settled_status,
+                                        );
+                                    }
+                                }
+                            }
                             if crate::claude_tasks::apply_tool_result(
                                 &mut tracked_tasks,
                                 &name,
@@ -6822,6 +7836,7 @@ fn run_turn(
                                     }
                                 }
                             }
+                            pending_tools.remove(use_id);
                         }
                     }
                 }
@@ -7210,6 +8225,22 @@ fn run_turn(
 
     let cancelled_flag = cancelled.load(Ordering::SeqCst);
     let clean = matches!(result, Ok(ref reason) if reason == "completed") && !cancelled_flag;
+    let turn_end_status = if clean {
+        "completed"
+    } else if cancelled_flag {
+        "stopped"
+    } else {
+        "failed"
+    };
+    claude_settle_foreground_tasks_at_turn_end(
+        &conn,
+        thread_id,
+        &turn_id,
+        &mut task_state,
+        &mut terminal_task_ids,
+        &known_background_task_ids,
+        turn_end_status,
+    );
     if settlement_metrics.is_none() {
         let carried = final_result_frame.is_some();
         let carried_leg = final_result_frame
@@ -7448,6 +8479,7 @@ fn run_turn(
                 context_usage: context_usage_state.clone(),
                 known_background_task_ids: known_background_task_ids.clone(),
                 terminal_task_ids: terminal_task_ids.clone(),
+                task_state: task_state.clone(),
                 warned_unhandled_sdk_kinds: warned_unhandled_sdk_kinds.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
@@ -10871,6 +11903,131 @@ try:
                 "result": "done",
                 "session_id": "fake-claude-session",
             })
+        elif "taskownership" in text:
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-task-1", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "Delegating."},
+                    {"type": "tool_use", "id": "toolu_outer", "name": "Task",
+                     "input": {"description": "Outer worker", "prompt": "Run the background command.",
+                               "subagent_type": "worker-low"}},
+                ]},
+            })
+            emit({
+                "type": "system", "subtype": "task_started", "task_id": "task-outer",
+                "tool_use_id": "toolu_outer", "task_type": "local_agent",
+                "subagent_type": "worker-low", "is_backgrounded": False,
+                "description": "Outer worker", "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_updated", "task_id": "task-outer",
+                "patch": {"status": "paused"}, "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "assistant", "parent_tool_use_id": "toolu_outer",
+                "message": {"id": "msg-sub-1", "content": [
+                    {"type": "text", "text": "Working on background job."},
+                    {"type": "tool_use", "id": "toolu_bg_bash", "name": "Bash",
+                     "input": {"command": "sleep 3 && echo bg",
+                               "description": "Sleep briefly then echo bg",
+                               "run_in_background": True}},
+                ]},
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bash-bg", "task_type": "local_bash",
+                           "description": "Sleep briefly then echo bg"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_started", "task_id": "bash-bg",
+                "tool_use_id": "toolu_bg_bash", "task_type": "local_bash",
+                "is_backgrounded": True, "description": "Sleep briefly then echo bg",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_progress", "task_id": "bash-bg",
+                "tool_use_id": "toolu_bg_bash", "description": "Running sleep",
+                "last_tool_name": "Bash", "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_updated", "task_id": "bash-bg",
+                "patch": {"status": "completed"}, "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_progress", "task_id": "bash-bg",
+                "tool_use_id": "toolu_bg_bash", "description": "late dropped",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bash-bg", "task_type": "local_bash",
+                           "description": "Sleep briefly then echo bg"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-task-done", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result", "subtype": "success", "result": "done",
+                "session_id": "fake-claude-session",
+            })
+        elif "backgroundresurface" in text:
+            emit({
+                "type": "system", "subtype": "task_updated", "task_id": "bg-race",
+                "patch": {"is_backgrounded": True}, "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bg-race", "task_type": "local_bash", "description": "sleep 5"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bg-returning", "task_type": "local_bash",
+                           "description": "first background run"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_updated", "task_id": "bg-returning",
+                "patch": {"is_backgrounded": False}, "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_updated", "task_id": "bg-returning",
+                "patch": {"is_backgrounded": True}, "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bg-returning", "task_type": "local_bash",
+                           "description": "second background run"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "task_notification", "task_id": "bg-returning",
+                "status": "completed", "summary": "done",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bg-returning", "task_type": "local_bash",
+                           "description": "third background run"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system", "subtype": "future_unknown_subtype",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-bg-done", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result", "subtype": "success", "result": "done",
+                "session_id": "fake-claude-session",
+            })
         elif "contextwarn" in text:
             for suffix in ("1", "2"):
                 emit({
@@ -11125,19 +12282,36 @@ finally:
     }
 
     fn claude_turn_activity_rows(thread_id: &str, turn_id: &str) -> Vec<ClaudeActivityRow> {
+        claude_activity_rows_with_where(
+            "SELECT sequence, tone, kind, summary, payload_json FROM projection_thread_activities \
+             WHERE thread_id=?1 AND turn_id=?2 ORDER BY sequence ASC",
+            rusqlite::params![thread_id, turn_id],
+        )
+    }
+
+    fn claude_thread_activity_rows(thread_id: &str) -> Vec<ClaudeActivityRow> {
+        claude_activity_rows_with_where(
+            "SELECT sequence, tone, kind, summary, payload_json FROM projection_thread_activities \
+             WHERE thread_id=?1 ORDER BY sequence ASC",
+            rusqlite::params![thread_id],
+        )
+    }
+
+    fn claude_activity_rows_with_where(
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Vec<ClaudeActivityRow> {
         let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
             return Vec::new();
         };
-        let Ok(mut statement) = conn.prepare(
-            "SELECT sequence, tone, kind, summary, payload_json FROM projection_thread_activities \
-             WHERE thread_id=?1 AND turn_id=?2 ORDER BY sequence ASC",
-        ) else {
+        let Ok(mut statement) = conn.prepare(sql) else {
             return Vec::new();
         };
-        let rows = statement
-            .query_map(rusqlite::params![thread_id, turn_id], |row| {
+        statement
+            .query_map(params, |row| {
                 let payload_json: String = row.get(4)?;
-                let payload = serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null);
+                let payload =
+                    serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null);
                 Ok(ClaudeActivityRow {
                     sequence: row.get(0)?,
                     tone: row.get(1)?,
@@ -11147,9 +12321,8 @@ finally:
                 })
             })
             .ok()
-            .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
-            .unwrap_or_default();
-        rows
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -11812,6 +12985,137 @@ finally:
     }
 
     #[test]
+    fn claude_task_owner_resolution_routes_nested_and_background_work() {
+        let run = |tool_use_id: &str,
+                   task_id: Option<&str>,
+                   child_thread_id: &str,
+                   owner_tool_use_id: Option<&str>,
+                   title: &str| super::ClaudeSubagentRun {
+            tool_use_id: tool_use_id.to_string(),
+            task_id: task_id.map(str::to_string),
+            child_thread_id: child_thread_id.to_string(),
+            child_message_id: "child-msg".to_string(),
+            owner_tool_use_id: owner_tool_use_id.map(str::to_string),
+            background: false,
+            title: Some(title.to_string()),
+        };
+        let mut state = super::ClaudeTaskState::default();
+        let outer = run(
+            "toolu_outer",
+            Some("task-outer"),
+            "child-outer",
+            None,
+            "Outer worker",
+        );
+        let inner = run(
+            "toolu_inner",
+            Some("task-inner"),
+            "child-inner",
+            Some("toolu_outer"),
+            "Inner worker",
+        );
+        state.runs.insert("toolu_outer".to_string(), outer.clone());
+        state.runs.insert("toolu_inner".to_string(), inner.clone());
+        state
+            .run_history
+            .insert("toolu_outer".to_string(), outer.clone());
+        state
+            .run_history
+            .insert("toolu_inner".to_string(), inner.clone());
+        state
+            .tool_use_id_by_task_id
+            .insert("task-outer".to_string(), "toolu_outer".to_string());
+        state
+            .tool_use_id_by_task_id
+            .insert("task-inner".to_string(), "toolu_inner".to_string());
+        state
+            .tool_use_id_aliases
+            .insert("toolu_resume".to_string(), "toolu_inner".to_string());
+        state
+            .tool_owners
+            .insert("toolu_outer_bash".to_string(), "toolu_outer".to_string());
+        assert_eq!(
+            super::claude_resolve_subagent_tool_use_id(&state, "toolu_resume"),
+            "toolu_inner"
+        );
+        // A subagent's own task reports to its launcher context.
+        let (target, run) = super::claude_resolve_task_event_owner(&state, "task-inner", None);
+        assert_eq!(target, super::ClaudeTaskTarget::Subagent("toolu_outer".to_string()));
+        assert_eq!(run.expect("inner run").tool_use_id, "toolu_inner");
+        let (target, run) = super::claude_resolve_task_event_owner(&state, "task-outer", None);
+        assert_eq!(target, super::ClaudeTaskTarget::Root);
+        assert!(run.is_some());
+
+        let mut pending_tools = std::collections::HashMap::new();
+        pending_tools.insert(
+            "toolu_outer_bash".to_string(),
+            (
+                "Bash".to_string(),
+                serde_json::json!({
+                    "command": "sleep 3 && echo bg",
+                    "description": "Sleep briefly then echo bg",
+                }),
+            ),
+        );
+        pending_tools.insert(
+            "toolu_root_bash".to_string(),
+            (
+                "Bash".to_string(),
+                serde_json::json!({"description": "root job"}),
+            ),
+        );
+        let resolve = |task: serde_json::Value| {
+            super::claude_resolve_background_task_owner(&state, &pending_tools, &task)
+        };
+        // Description match routes a subagent's background Bash to its child.
+        assert_eq!(
+            resolve(serde_json::json!({
+                "task_id": "bash-bg",
+                "task_type": "local_bash",
+                "description": "Sleep briefly then echo bg",
+            })),
+            super::ClaudeTaskTarget::Subagent("toolu_outer".to_string())
+        );
+        // Raw command fallback matches the same in-flight tool.
+        assert_eq!(
+            resolve(serde_json::json!({
+                "task_id": "bash-bg",
+                "task_type": "local_bash",
+                "description": "sleep 3 && echo bg",
+            })),
+            super::ClaudeTaskTarget::Subagent("toolu_outer".to_string())
+        );
+        // Explicit parent_task_id wins when the description is absent.
+        assert_eq!(
+            resolve(serde_json::json!({
+                "task_id": "bash-parent",
+                "task_type": "local_bash",
+                "description": "",
+                "parent_task_id": "task-outer",
+            })),
+            super::ClaudeTaskTarget::Subagent("toolu_outer".to_string())
+        );
+        // A root-owned tool stays on the root thread.
+        assert_eq!(
+            resolve(serde_json::json!({
+                "task_id": "root-bg",
+                "task_type": "local_bash",
+                "description": "root job",
+            })),
+            super::ClaudeTaskTarget::Root
+        );
+        assert_eq!(
+            super::claude_task_activity_target(
+                &state,
+                &super::ClaudeTaskTarget::Subagent("toolu_outer".to_string()),
+                "root-thread",
+                "root-turn",
+            ),
+            Some(("child-outer".to_string(), "subagent-child-outer".to_string()))
+        );
+    }
+
+    #[test]
     fn claude_info_permission_refusal_and_background_warnings_match_upstream() {
         let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
             .lock()
@@ -11904,6 +13208,212 @@ finally:
                 .all(|warning| warning.sequence < completed.sequence)
         );
         harness.wait_parked("thread-notice-warn");
+    }
+
+    #[test]
+    fn claude_task_lifecycle_ownership_routes_to_child_threads() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-task-ownership") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-task-owner");
+        harness.start_turn("thread-task-owner", "turn-task-owner", "taskownership");
+        assert_eq!(
+            harness.wait_turn_state("thread-task-owner", "turn-task-owner"),
+            "completed"
+        );
+
+        let root_rows = claude_turn_activity_rows("thread-task-owner", "turn-task-owner");
+        let started = root_rows
+            .iter()
+            .find(|row| row.kind == "task.started")
+            .expect("root task.started");
+        assert_eq!(started.summary, "local_agent task started");
+        assert_eq!(started.payload["taskId"], serde_json::json!("task-outer"));
+        assert_eq!(started.payload["taskType"], serde_json::json!("local_agent"));
+        assert_eq!(
+            started.payload["subagentType"],
+            serde_json::json!("worker-low")
+        );
+        assert_eq!(started.payload["toolUseId"], serde_json::json!("toolu_outer"));
+        assert_eq!(started.payload["detail"], serde_json::json!("Outer worker"));
+        let paused = root_rows
+            .iter()
+            .find(|row| row.kind == "task.updated")
+            .expect("root task.updated");
+        assert_eq!(paused.summary, "Task paused");
+        assert_eq!(paused.payload["status"], serde_json::json!("paused"));
+        assert_eq!(
+            paused.payload["toolUseId"],
+            serde_json::json!("toolu_outer")
+        );
+        // The foreground task left open at turn end is settled on the root.
+        let settled = root_rows
+            .iter()
+            .find(|row| row.kind == "task.completed")
+            .expect("foreground task.completed at turn end");
+        assert_eq!(settled.summary, "Task completed");
+        assert_eq!(settled.payload["taskId"], serde_json::json!("task-outer"));
+        assert_eq!(settled.payload["status"], serde_json::json!("completed"));
+
+        let child_tid: String = {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            conn.query_row(
+                "SELECT thread_id FROM projection_threads \
+                 WHERE parent_thread_id = 'thread-task-owner' AND title = 'Outer worker'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("child thread for outer worker")
+        };
+        let child_rows = claude_thread_activity_rows(&child_tid);
+        for row in &root_rows {
+            assert!(
+                row.payload["taskId"] != serde_json::json!("bash-bg"),
+                "subagent background task leaked onto the root thread: {row:?}"
+            );
+        }
+        let child_warnings: Vec<_> = child_rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        assert_eq!(child_warnings.len(), 1);
+        assert_eq!(
+            child_warnings[0].payload["message"],
+            serde_json::json!("Sleep briefly then echo bg")
+        );
+        assert_eq!(child_warnings[0].summary, "Moved to background");
+        assert_eq!(
+            child_warnings[0].payload["nativeEventType"],
+            serde_json::json!("background_tasks_changed")
+        );
+        let child_task_ids: Vec<&str> = child_warnings[0].payload["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|task| task["task_id"].as_str())
+            .collect();
+        assert_eq!(child_task_ids, vec!["bash-bg"]);
+
+        let child_started = child_rows
+            .iter()
+            .find(|row| row.kind == "task.started")
+            .expect("child task.started");
+        assert_eq!(child_started.summary, "local_bash task started");
+        assert_eq!(child_started.payload["taskId"], serde_json::json!("bash-bg"));
+        assert_eq!(
+            child_started.payload["taskType"],
+            serde_json::json!("local_bash")
+        );
+        assert_eq!(
+            child_started.payload["toolUseId"],
+            serde_json::json!("toolu_bg_bash")
+        );
+        assert_eq!(
+            child_started.payload["detail"],
+            serde_json::json!("Sleep briefly then echo bg")
+        );
+        let child_progress = child_rows
+            .iter()
+            .find(|row| row.kind == "task.progress")
+            .expect("child task.progress");
+        assert_eq!(child_progress.summary, "Reasoning update");
+        assert_eq!(
+            child_progress.payload["description"],
+            serde_json::json!("Running sleep")
+        );
+        assert_eq!(
+            child_progress.payload["lastToolName"],
+            serde_json::json!("Bash")
+        );
+        let child_updated = child_rows
+            .iter()
+            .find(|row| row.kind == "task.updated" && row.payload.get("status").is_some())
+            .expect("child task.updated");
+        assert_eq!(child_updated.summary, "Task updated");
+        assert_eq!(
+            child_updated.payload["status"],
+            serde_json::json!("completed")
+        );
+        assert!(root_rows
+            .iter()
+            .chain(child_rows.iter())
+            .all(|row| !row.payload.to_string().contains("late dropped")));
+        assert_eq!(
+            child_rows
+                .iter()
+                .filter(|row| row.kind == "runtime.warning")
+                .count(),
+            1,
+            "terminal task must not resurface in a lagging background snapshot"
+        );
+        harness.wait_parked("thread-task-owner");
+    }
+
+    #[test]
+    fn claude_background_notices_suppress_and_resurface_like_upstream() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK.lock().unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-background-resurface") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-bg-surface");
+        harness.start_turn(
+            "thread-bg-surface",
+            "turn-bg-surface",
+            "backgroundresurface",
+        );
+        assert_eq!(
+            harness.wait_turn_state("thread-bg-surface", "turn-bg-surface"),
+            "completed"
+        );
+        let rows = claude_turn_activity_rows("thread-bg-surface", "turn-bg-surface");
+        let warnings: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        let messages: Vec<&str> = warnings
+            .iter()
+            .map(|row| row.payload["message"].as_str().unwrap_or(""))
+            .collect();
+        // A task_updated backgrounding patch never pre-seeds the snapshot, a
+        // foreground patch lets the next snapshot re-announce, and terminal
+        // evidence suppresses a lagging re-list.
+        assert_eq!(
+            messages,
+            vec![
+                "sleep 5",
+                "first background run",
+                "second background run",
+            ]
+        );
+        for warning in &warnings {
+            assert_eq!(warning.summary, "Moved to background");
+            assert_eq!(
+                warning.payload["nativeEventType"],
+                serde_json::json!("background_tasks_changed")
+            );
+        }
+        let task_updates: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.kind == "task.updated" && row.payload["taskId"] == serde_json::json!("bg-returning")
+            })
+            .collect();
+        let background_states: Vec<_> = task_updates
+            .iter()
+            .filter_map(|row| row.payload.get("isBackgrounded").and_then(serde_json::Value::as_bool))
+            .collect();
+        assert_eq!(background_states, vec![false, true]);
+        assert!(task_updates
+            .iter()
+            .any(|row| row.payload["status"] == serde_json::json!("completed")
+                && row.payload["detail"] == serde_json::json!("done")));
+        assert!(rows
+            .iter()
+            .all(|row| !row.payload.to_string().contains("future_unknown_subtype")));
+        harness.wait_parked("thread-bg-surface");
     }
 
     #[test]
