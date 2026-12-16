@@ -373,7 +373,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_project_list_threads",
-            "List every hub thread in the project with its live state, PR link, last update time, and task id.",
+            "Coordinator only. List every hub thread — in the hub and in linked repositories — with its live state, PR link, last update time, and task id.",
             schema(
                 json!({
                     "projectId": {"type": "string"},
@@ -3976,50 +3976,9 @@ fn project_list_tasks(args: &Value, caller_thread: Option<&str>) -> Result<Value
     crate::project_agent::list_tasks_for_thread(args, caller).map_err(|error| error.0)
 }
 
-fn project_list_threads(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT t.thread_id, t.title, t.branch, t.updated_at, t.archived_at, t.pull_requests_json, \
-             (SELECT status FROM projection_thread_sessions s WHERE s.thread_id = t.thread_id), \
-             (SELECT state FROM projection_turns tu WHERE tu.thread_id = t.thread_id \
-               ORDER BY COALESCE(tu.started_at, tu.requested_at) DESC LIMIT 1) \
-             FROM projection_threads t \
-             WHERE t.project_id = ?1 AND t.deleted_at IS NULL \
-             ORDER BY t.updated_at DESC LIMIT 200",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows: Vec<Value> = stmt
-        .query_map(rusqlite::params![project_id], |r| {
-            let prs_raw: Option<String> = r.get(5)?;
-            let pr_url = prs_raw
-                .and_then(|p| serde_json::from_str::<Value>(&p).ok())
-                .and_then(|v| v.as_array().cloned())
-                .and_then(|arr| {
-                    arr.iter().find_map(|l| {
-                        l.pointer("/pullRequest/url")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                });
-            Ok(json!({
-                "threadId": r.get::<_, String>(0)?,
-                "title": r.get::<_, Option<String>>(1)?,
-                "branch": r.get::<_, Option<String>>(2)?,
-                "updatedAt": r.get::<_, Option<String>>(3)?,
-                "archived": r.get::<_, Option<String>>(4)?.is_some(),
-                "pullRequestUrl": pr_url,
-                "sessionStatus": r.get::<_, Option<String>>(6)?,
-                "latestTurnState": r.get::<_, Option<String>>(7)?,
-            }))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(json!({"threads": rows}))
+fn project_list_threads(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::list_group_threads_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_read_document(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -4640,6 +4599,7 @@ pub(crate) fn call_synara_tool(
             | "synara_project_forget"
             | "synara_project_get_overview"
             | "synara_project_list_tasks"
+            | "synara_project_list_threads"
             | "synara_project_read_document"
     ) {
         // Linked-repository workers may use hub resources despite living in a
@@ -4669,7 +4629,7 @@ pub(crate) fn call_synara_tool(
         "synara_checkpoint_verify" => checkpoint_verify_tool(args, caller_thread),
         "synara_get_usage" | "synara_list_provider_usage" => account_usage(args),
         "synara_project_list_tasks" => project_list_tasks(args, caller_thread),
-        "synara_project_list_threads" => project_list_threads(args),
+        "synara_project_list_threads" => project_list_threads(args, caller_thread),
         "synara_project_read_document" => project_read_document(args, caller_thread),
         "synara_project_write_document" => project_write_document(args, caller_thread),
         "synara_project_remember" => project_remember(args, caller_thread),

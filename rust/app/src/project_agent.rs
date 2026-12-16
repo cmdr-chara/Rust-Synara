@@ -8,7 +8,7 @@ use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1026,6 +1026,402 @@ pub(crate) fn read_document_for_thread(args: &Value, caller_thread: &str) -> Res
     require_project_access(conn, &principal, &input.project_id)?;
     let logical_path = normalize_doc_path(&input.logical_path)?;
     read_document_result(conn, &input.project_id, &logical_path, input.revision)
+}
+
+// ---- synara_project_list_threads (listGroupThreads) ----
+
+const LIST_GROUP_THREADS_TASK_LIMIT: i64 = 500;
+
+struct GroupThreadShell {
+    thread_id: String,
+    title: String,
+    project_id: String,
+    archived: bool,
+    updated_at: Option<String>,
+    pending_approvals: bool,
+    pending_user_input: bool,
+    session_status: Option<String>,
+    latest_turn_state: Option<String>,
+    latest_turn_started: bool,
+    latest_turn_completed: bool,
+    pull_request_state: Option<String>,
+    pull_request_url: Option<String>,
+    pull_request_is_draft: Option<bool>,
+}
+
+#[derive(Default)]
+struct GroupThreadStateInput {
+    archived: bool,
+    has_pending_approvals: bool,
+    has_pending_user_input: bool,
+    needs_you: bool,
+    index_archived: bool,
+    has_latest_turn: bool,
+    latest_turn_state: Option<String>,
+    latest_turn_started: bool,
+    latest_turn_completed: bool,
+    session_status: Option<String>,
+    task_status: Option<String>,
+    task_archived: bool,
+    pull_request_state: Option<String>,
+    pull_request_is_draft: Option<bool>,
+}
+
+fn can_session_answer_pending_requests(session_status: Option<&str>) -> bool {
+    match session_status {
+        None => true,
+        Some(status) => !matches!(status, "closed" | "error" | "stopped"),
+    }
+}
+
+fn is_latest_turn_settled(input: &GroupThreadStateInput) -> bool {
+    if !input.latest_turn_started {
+        return false;
+    }
+    if !input.latest_turn_completed {
+        return false;
+    }
+    if matches!(
+        input.latest_turn_state.as_deref(),
+        Some("interrupted") | Some("error")
+    ) {
+        return true;
+    }
+    match input.session_status.as_deref() {
+        None => true,
+        Some(status) => status != "running",
+    }
+}
+
+fn has_live_latest_turn(input: &GroupThreadStateInput) -> bool {
+    input.latest_turn_started && !is_latest_turn_settled(input)
+}
+
+fn is_thread_actively_working(input: &GroupThreadStateInput) -> bool {
+    input.session_status.as_deref() == Some("running")
+        && (!input.has_latest_turn || has_live_latest_turn(input))
+}
+
+fn is_group_thread_errored(input: &GroupThreadStateInput) -> bool {
+    input.session_status.as_deref() == Some("error")
+        || (input.latest_turn_state.as_deref() == Some("error") && is_latest_turn_settled(input))
+}
+
+fn resolve_group_thread_state(input: &GroupThreadStateInput) -> &'static str {
+    if input.archived
+        || input.index_archived
+        || input.task_archived
+        || matches!(input.task_status.as_deref(), Some("done") | Some("cancelled"))
+    {
+        return "resolved";
+    }
+    let can_answer = can_session_answer_pending_requests(input.session_status.as_deref());
+    let has_pending_request =
+        can_answer && (input.has_pending_approvals || input.has_pending_user_input);
+    if has_pending_request || input.needs_you || is_group_thread_errored(input) {
+        return "waiting";
+    }
+    let session_status = input.session_status.as_deref();
+    if is_thread_actively_working(input)
+        || matches!(session_status, Some("connecting") | Some("starting"))
+    {
+        return "working";
+    }
+    if input.pull_request_state.as_deref() == Some("open")
+        && input.pull_request_is_draft != Some(true)
+    {
+        return "review";
+    }
+    if input
+        .pull_request_state
+        .as_deref()
+        .is_some_and(|state| state != "open")
+    {
+        return "resolved";
+    }
+    "idle"
+}
+
+fn group_thread_state_label(state: &str) -> &'static str {
+    match state {
+        "waiting" => "Waiting on you",
+        "working" => "Working",
+        "review" => "Ready for review",
+        "landing" => "Landing",
+        "idle" => "Idle",
+        "resolved" => "Resolved",
+        _ => "",
+    }
+}
+
+fn group_thread_state_order(state: &str) -> u8 {
+    match state {
+        "waiting" => 0,
+        "working" => 1,
+        "review" => 2,
+        "landing" => 3,
+        "idle" => 4,
+        "resolved" => 5,
+        _ => 9,
+    }
+}
+
+fn parse_list_group_threads_input(args: &Value) -> Result<String, WsErr> {
+    match args.get("projectId") {
+        Some(Value::String(project_id)) if !project_id.trim().is_empty() => {
+            Ok(project_id.trim().to_string())
+        }
+        _ => Err(err("Invalid tool input: projectId")),
+    }
+}
+
+pub(crate) fn list_group_threads_for_thread(
+    args: &Value,
+    caller_thread: &str,
+) -> Result<Value, WsErr> {
+    let copy = open_state_copy().ok_or_else(|| err("Failed to load hub threads."))?;
+    let conn = &copy.conn;
+    let principal = resolve_project_agent_thread_principal(conn, caller_thread)?;
+    let project_id = parse_list_group_threads_input(args)?;
+    list_group_threads_result(conn, &principal, &project_id)
+}
+
+fn list_group_threads_result(
+    conn: &Connection,
+    principal: &ProjectAgentThreadPrincipal,
+    project_id: &str,
+) -> Result<Value, WsErr> {
+    if !(principal.kind == "coordinator" && principal.project_id == project_id) {
+        return Err(err("Only the hub's coordinator can list hub threads."));
+    }
+    require_hub_project(conn, project_id)?;
+    let coordinator_thread_id: String = conn
+        .query_row(
+            "SELECT coordinator_thread_id FROM project_agent_configs WHERE project_id = ?1",
+            [project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| err(error.to_string()))?
+        .ok_or_else(|| err("Project Coordinator is not configured."))?;
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_id = |id: String| {
+        if id != coordinator_thread_id && seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    };
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id FROM projection_threads \
+                 WHERE project_id = ?1 AND deleted_at IS NULL ORDER BY thread_id",
+            )
+            .map_err(|error| err(error.to_string()))?;
+        let mut rows = stmt.query([project_id]).map_err(|error| err(error.to_string()))?;
+        while let Some(row) = rows.next().map_err(|error| err(error.to_string()))? {
+            push_id(row.get::<_, String>(0).map_err(|error| err(error.to_string()))?);
+        }
+    }
+
+    let mut index_archived: HashMap<String, bool> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id, archived FROM project_agent_thread_index \
+                 WHERE project_id = ?1 ORDER BY thread_id",
+            )
+            .map_err(|error| err(error.to_string()))?;
+        let mut rows = stmt.query([project_id]).map_err(|error| err(error.to_string()))?;
+        while let Some(row) = rows.next().map_err(|error| err(error.to_string()))? {
+            let thread_id: String = row.get(0).map_err(|error| err(error.to_string()))?;
+            let archived: i64 = row.get(1).unwrap_or(0);
+            index_archived.insert(thread_id.clone(), archived != 0);
+            push_id(thread_id);
+        }
+    }
+
+    let mut task_by_thread: HashMap<String, (String, String, bool)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id, assigned_thread_id, status, archived_at \
+                 FROM project_agent_tasks WHERE project_id = ?1 \
+                 ORDER BY created_at DESC, task_id DESC LIMIT ?2",
+            )
+            .map_err(|error| err(error.to_string()))?;
+        let mut rows = stmt
+            .query(rusqlite::params![project_id, LIST_GROUP_THREADS_TASK_LIMIT])
+            .map_err(|error| err(error.to_string()))?;
+        while let Some(row) = rows.next().map_err(|error| err(error.to_string()))? {
+            let task_id: String = row.get(0).map_err(|error| err(error.to_string()))?;
+            let assigned: Option<String> = row.get(1).map_err(|error| err(error.to_string()))?;
+            let status: String = row.get(2).map_err(|error| err(error.to_string()))?;
+            let archived_at: Option<String> = row.get(3).map_err(|error| err(error.to_string()))?;
+            if let Some(thread_id) = assigned {
+                push_id(thread_id.clone());
+                task_by_thread.insert(thread_id, (task_id, status, archived_at.is_some()));
+            }
+        }
+    }
+
+    let mut needs_you: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id, needs_you FROM project_agent_managed_workers \
+                 WHERE project_id = ?1 ORDER BY thread_id",
+            )
+            .map_err(|error| err(error.to_string()))?;
+        let mut rows = stmt.query([project_id]).map_err(|error| err(error.to_string()))?;
+        while let Some(row) = rows.next().map_err(|error| err(error.to_string()))? {
+            let thread_id: String = row.get(0).map_err(|error| err(error.to_string()))?;
+            let flag: i64 = row.get(1).unwrap_or(0);
+            if flag != 0 {
+                needs_you.insert(thread_id.clone());
+            }
+            push_id(thread_id);
+        }
+    }
+
+    let shells: Vec<GroupThreadShell> = ids
+        .iter()
+        .filter_map(|thread_id| load_group_thread_shell(conn, thread_id))
+        .collect();
+
+    let mut project_titles: HashMap<String, Option<String>> = HashMap::new();
+    for shell in &shells {
+        if !project_titles.contains_key(&shell.project_id) {
+            let title: Option<String> = conn
+                .query_row(
+                    "SELECT title FROM projection_projects \
+                     WHERE project_id = ?1 AND deleted_at IS NULL",
+                    [&shell.project_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| err(error.to_string()))?;
+            project_titles.insert(shell.project_id.clone(), title);
+        }
+    }
+
+    let mut entries: Vec<(u8, Option<String>, Value)> = shells
+        .into_iter()
+        .map(|shell| {
+            let task = task_by_thread.get(&shell.thread_id);
+            let state = resolve_group_thread_state(&GroupThreadStateInput {
+                archived: shell.archived,
+                has_pending_approvals: shell.pending_approvals,
+                has_pending_user_input: shell.pending_user_input,
+                needs_you: needs_you.contains(&shell.thread_id),
+                index_archived: index_archived
+                    .get(&shell.thread_id)
+                    .copied()
+                    .unwrap_or(false),
+                has_latest_turn: shell.latest_turn_state.is_some(),
+                latest_turn_state: shell.latest_turn_state.clone(),
+                latest_turn_started: shell.latest_turn_started,
+                latest_turn_completed: shell.latest_turn_completed,
+                session_status: shell.session_status.clone(),
+                task_status: task.map(|(_, status, _)| status.clone()),
+                task_archived: task.is_some_and(|(_, _, archived)| *archived),
+                pull_request_state: shell.pull_request_state.clone(),
+                pull_request_is_draft: shell.pull_request_is_draft,
+            });
+            let mut entry = json!({
+                "threadId": shell.thread_id,
+                "title": shell.title,
+                "projectId": shell.project_id,
+                "projectTitle": project_titles
+                    .get(&shell.project_id)
+                    .cloned()
+                    .flatten(),
+                "state": state,
+                "stateLabel": group_thread_state_label(state),
+                "taskId": task.map(|(task_id, _, _)| task_id.clone()),
+                "pullRequestUrl": shell.pull_request_url,
+                "pullRequestState": shell.pull_request_state,
+                "updatedAt": shell.updated_at,
+            });
+            if let (Some(object), Some(is_draft)) =
+                (entry.as_object_mut(), shell.pull_request_is_draft)
+            {
+                object.insert("pullRequestIsDraft".into(), json!(is_draft));
+            }
+            (
+                group_thread_state_order(state),
+                shell.updated_at,
+                entry,
+            )
+        })
+        .collect();
+
+    entries.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| right.1.cmp(&left.1))
+    });
+
+    Ok(json!({
+        "threads": entries.into_iter().map(|(_, _, entry)| entry).collect::<Vec<_>>(),
+    }))
+}
+
+fn load_group_thread_shell(conn: &Connection, thread_id: &str) -> Option<GroupThreadShell> {
+    conn.query_row(
+        "SELECT t.thread_id, t.title, t.project_id, t.archived_at, t.updated_at, \
+                t.pending_approval_count, t.pending_user_input_count, t.last_known_pr_json, \
+                (SELECT s.status FROM projection_thread_sessions s WHERE s.thread_id = t.thread_id), \
+                (SELECT tu.state FROM projection_turns tu WHERE tu.thread_id = t.thread_id \
+                   ORDER BY COALESCE(tu.started_at, tu.requested_at) DESC LIMIT 1), \
+                (SELECT tu.started_at FROM projection_turns tu WHERE tu.thread_id = t.thread_id \
+                   ORDER BY COALESCE(tu.started_at, tu.requested_at) DESC LIMIT 1), \
+                (SELECT tu.completed_at FROM projection_turns tu WHERE tu.thread_id = t.thread_id \
+                   ORDER BY COALESCE(tu.started_at, tu.requested_at) DESC LIMIT 1) \
+         FROM projection_threads t WHERE t.thread_id = ?1 AND t.deleted_at IS NULL",
+        [thread_id],
+        |row| {
+            let pull_request = row
+                .get::<_, Option<String>>(7)?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            Ok(GroupThreadShell {
+                thread_id: row.get(0)?,
+                title: row.get(1)?,
+                project_id: row.get(2)?,
+                archived: row.get::<_, Option<String>>(3)?.is_some(),
+                updated_at: row.get(4)?,
+                pending_approvals: row.get::<_, Option<i64>>(5)?.unwrap_or(0) > 0,
+                pending_user_input: row.get::<_, Option<i64>>(6)?.unwrap_or(0) > 0,
+                session_status: row.get(8)?,
+                latest_turn_state: row.get(9)?,
+                latest_turn_started: row
+                    .get::<_, Option<String>>(10)?
+                    .is_some_and(|value| !value.is_empty()),
+                latest_turn_completed: row
+                    .get::<_, Option<String>>(11)?
+                    .is_some_and(|value| !value.is_empty()),
+                pull_request_state: pull_request
+                    .as_ref()
+                    .and_then(|value| value.get("state"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                pull_request_url: pull_request
+                    .as_ref()
+                    .and_then(|value| value.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                pull_request_is_draft: pull_request
+                    .as_ref()
+                    .and_then(|value| value.get("isDraft"))
+                    .and_then(Value::as_bool),
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
 }
 
 fn list_thread_index(payload: &Value) -> Result<Value, WsErr> {
@@ -8940,5 +9336,339 @@ mod read_document_tool_tests {
             require_project_access(&conn, &user, "repo-1").unwrap_err().0,
             "The coordinator is only available on hubs."
         );
+    }
+}
+
+#[cfg(test)]
+mod group_thread_tests {
+    use super::*;
+
+    fn new_hub_project(conn: &Connection, hub_id: &str) {
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+            rusqlite::params![hub_id, groups.join(hub_id).to_string_lossy()],
+        )
+        .unwrap();
+    }
+
+    fn group_thread_test_conn() -> (Connection, String, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_configs (
+                project_id TEXT PRIMARY KEY, coordinator_thread_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_thread_index (
+                project_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project_id, thread_id)
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                assigned_thread_id TEXT, status TEXT NOT NULL,
+                archived_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_managed_workers (
+                project_id TEXT NOT NULL, thread_id TEXT PRIMARY KEY,
+                needs_you INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                title TEXT NOT NULL, archived_at TEXT, updated_at TEXT NOT NULL,
+                deleted_at TEXT, pending_approval_count INTEGER,
+                pending_user_input_count INTEGER, last_known_pr_json TEXT
+            );
+            CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT);
+            CREATE TABLE projection_turns (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL,
+                turn_id TEXT, state TEXT NOT NULL, requested_at TEXT NOT NULL,
+                started_at TEXT, completed_at TEXT
+            );",
+        )
+        .unwrap();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let repo_id = format!("repo-{}", crate::orchestration_engine::uuid_v4());
+        new_hub_project(&conn, &hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'repo','Repo',?2,NULL)",
+            rusqlite::params![repo_id, std::env::temp_dir().to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_configs VALUES (?1,'coord-1')",
+            [&hub_id],
+        )
+        .unwrap();
+        (conn, hub_id, repo_id)
+    }
+
+    fn coordinator(hub_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "coordinator".to_string(),
+            project_id: hub_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    #[test]
+    fn list_group_threads_requires_the_hub_coordinator() {
+        let (conn, hub_id, repo_id) = group_thread_test_conn();
+
+        for principal in [
+            ProjectAgentThreadPrincipal {
+                kind: "worker".to_string(),
+                project_id: hub_id.clone(),
+                task_id: None,
+            },
+            ProjectAgentThreadPrincipal {
+                kind: "group-member".to_string(),
+                project_id: hub_id.clone(),
+                task_id: None,
+            },
+            ProjectAgentThreadPrincipal {
+                kind: "user".to_string(),
+                project_id: "ignored".to_string(),
+                task_id: None,
+            },
+            ProjectAgentThreadPrincipal {
+                kind: "coordinator".to_string(),
+                project_id: repo_id.clone(),
+                task_id: None,
+            },
+        ] {
+            assert_eq!(
+                list_group_threads_result(&conn, &principal, &hub_id)
+                    .unwrap_err()
+                    .0,
+                "Only the hub's coordinator can list hub threads."
+            );
+        }
+
+        assert_eq!(
+            list_group_threads_result(&conn, &coordinator("missing-hub"), "missing-hub")
+                .unwrap_err()
+                .0,
+            "Project \"missing-hub\" was not found."
+        );
+        assert_eq!(
+            list_group_threads_result(&conn, &coordinator(&repo_id), &repo_id)
+                .unwrap_err()
+                .0,
+            "The coordinator is only available on hubs."
+        );
+
+        let unconfigured = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        new_hub_project(&conn, &unconfigured);
+        assert_eq!(
+            list_group_threads_result(&conn, &coordinator(&unconfigured), &unconfigured)
+                .unwrap_err()
+                .0,
+            "Project Coordinator is not configured."
+        );
+    }
+
+    #[test]
+    fn list_group_threads_maps_rows_to_upstream_shape_and_order() {
+        let (conn, hub_id, repo_id) = group_thread_test_conn();
+        let open_pr = json!({
+            "number": 7, "title": "PR", "url": "https://example.invalid/pr/7",
+            "baseBranch": "main", "headBranch": "feat", "state": "open", "isDraft": false
+        });
+        let draft_pr = json!({
+            "number": 8, "title": "Draft", "url": "https://example.invalid/pr/8",
+            "baseBranch": "main", "headBranch": "feat2", "state": "open", "isDraft": true
+        });
+        let threads: [(&str, &str, &str, Option<&str>, &str, i64, i64, Option<&str>); 10] = [
+            ("coord-1", &hub_id, "Coordinator", None, "2026-01-09", 0, 0, None),
+            ("t-waiting", &hub_id, "Waiting", None, "2026-01-05", 0, 0, None),
+            ("t-pending", &hub_id, "Pending", None, "2026-01-04", 1, 0, None),
+            ("t-errored", &hub_id, "Errored", None, "2026-01-03", 0, 0, None),
+            ("t-working", &hub_id, "Working", None, "2026-01-06", 0, 0, None),
+            ("t-review", &hub_id, "Review", None, "2026-01-02", 0, 0, Some("open")),
+            ("t-draft", &hub_id, "Draft", None, "2026-01-01", 0, 0, Some("draft")),
+            ("t-archived", &hub_id, "Archived", Some("2025-12-01"), "2026-01-07", 0, 0, None),
+            ("t-resolved-task", &hub_id, "Resolved", None, "2025-12-15", 0, 0, None),
+            ("t-idle", &hub_id, "Idle", None, "2025-12-31", 0, 0, None),
+        ];
+        for (id, project, title, archived, updated, approvals, inputs, pr) in threads {
+            let pr_json = match pr {
+                Some("open") => Some(open_pr.to_string()),
+                Some("draft") => Some(draft_pr.to_string()),
+                _ => None,
+            };
+            conn.execute(
+                "INSERT INTO projection_threads VALUES (?1,?2,?3,?4,?5,NULL,?6,?7,?8)",
+                rusqlite::params![id, project, title, archived, updated, approvals, inputs, pr_json],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projection_threads VALUES ('t-linked',?1,'Linked',NULL,'2026-01-08',\
+             NULL,0,0,?2)",
+            rusqlite::params![repo_id, open_pr.to_string()],
+        )
+        .unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO projection_thread_sessions VALUES ('t-working','running');
+             INSERT INTO projection_thread_sessions VALUES ('t-errored','error');
+             INSERT INTO projection_thread_sessions VALUES ('t-review','idle');
+             INSERT INTO projection_thread_sessions VALUES ('t-idle','idle');
+             INSERT INTO projection_turns
+                 (thread_id, turn_id, state, requested_at, started_at, completed_at)
+                 VALUES ('t-working','turn-1','running','2026-01-06','2026-01-06',NULL);",
+        )
+        .unwrap();
+        for (task_id, thread_id, status, created_at) in [
+            ("task-done", "t-resolved-task", "done", "2026-01-01"),
+            ("task-open", "t-review", "in_progress", "2026-01-02"),
+        ] {
+            conn.execute(
+                "INSERT INTO project_agent_tasks
+                    (task_id, project_id, assigned_thread_id, status, created_at)
+                 VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params![task_id, hub_id, thread_id, status, created_at],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO project_agent_managed_workers VALUES (?1,'t-waiting',1)",
+            [&hub_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_thread_index VALUES (?1,'t-idle',0)",
+            [&hub_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_thread_index VALUES (?1,'t-linked',0)",
+            [&hub_id],
+        )
+        .unwrap();
+
+        let result = list_group_threads_result(&conn, &coordinator(&hub_id), &hub_id).unwrap();
+        let rows = result["threads"].as_array().unwrap();
+        let order: Vec<&str> = rows
+            .iter()
+            .map(|row| row["threadId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "t-waiting",
+                "t-pending",
+                "t-errored",
+                "t-working",
+                "t-linked",
+                "t-review",
+                "t-draft",
+                "t-idle",
+                "t-archived",
+                "t-resolved-task",
+            ]
+        );
+        assert!(
+            !order.contains(&"coord-1"),
+            "coordinator thread must not be listed"
+        );
+
+        let by_id = |id: &str| {
+            rows.iter()
+                .find(|row| row["threadId"] == json!(id))
+                .unwrap()
+                .clone()
+        };
+        let waiting = by_id("t-waiting");
+        assert_eq!(waiting["state"], json!("waiting"));
+        assert_eq!(waiting["stateLabel"], json!("Waiting on you"));
+        assert!(waiting["taskId"].is_null());
+        assert_eq!(waiting["projectTitle"], json!("Hub"));
+        assert!(waiting.get("pullRequestIsDraft").is_none());
+
+        let working = by_id("t-working");
+        assert_eq!(working["state"], json!("working"));
+        assert!(working["taskId"].is_null());
+
+        let review = by_id("t-review");
+        assert_eq!(review["state"], json!("review"));
+        assert_eq!(review["stateLabel"], json!("Ready for review"));
+        assert_eq!(review["taskId"], json!("task-open"));
+        assert_eq!(review["pullRequestState"], json!("open"));
+        assert_eq!(
+            review["pullRequestUrl"],
+            json!("https://example.invalid/pr/7")
+        );
+        assert_eq!(review["pullRequestIsDraft"], json!(false));
+
+        let linked = by_id("t-linked");
+        assert_eq!(linked["projectId"], json!(repo_id));
+        assert_eq!(linked["projectTitle"], json!("Repo"));
+        assert_eq!(linked["state"], json!("review"));
+
+        let archived = by_id("t-archived");
+        assert_eq!(archived["state"], json!("resolved"));
+        assert_eq!(archived["stateLabel"], json!("Resolved"));
+
+        let resolved_task = by_id("t-resolved-task");
+        assert_eq!(resolved_task["state"], json!("resolved"));
+        assert_eq!(resolved_task["taskId"], json!("task-done"));
+
+        let draft = by_id("t-draft");
+        assert_eq!(draft["state"], json!("idle"));
+        assert_eq!(draft["pullRequestIsDraft"], json!(true));
+    }
+
+    #[test]
+    fn parse_list_group_threads_input_rejects_missing_or_blank_project() {
+        assert!(parse_list_group_threads_input(&json!({})).is_err());
+        assert!(parse_list_group_threads_input(&json!({"projectId": "  "})).is_err());
+        assert!(parse_list_group_threads_input(&json!({"projectId": 5})).is_err());
+        assert_eq!(
+            parse_list_group_threads_input(&json!({"projectId": " hub-1 "})).unwrap(),
+            "hub-1"
+        );
+    }
+
+    #[test]
+    fn resolve_group_thread_state_matches_upstream_precedence() {
+        let mut input = GroupThreadStateInput {
+            archived: true,
+            has_pending_approvals: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_group_thread_state(&input), "resolved");
+
+        input.archived = false;
+        input.session_status = Some("stopped".to_string());
+        assert_eq!(
+            resolve_group_thread_state(&input),
+            "idle",
+            "a stopped session cannot answer stale pending requests"
+        );
+
+        input.has_pending_approvals = false;
+        input.session_status = Some("starting".to_string());
+        assert_eq!(resolve_group_thread_state(&input), "working");
+
+        input.session_status = None;
+        input.pull_request_state = Some("merged".to_string());
+        assert_eq!(resolve_group_thread_state(&input), "resolved");
+
+        input.pull_request_state = Some("open".to_string());
+        input.pull_request_is_draft = Some(true);
+        assert_eq!(resolve_group_thread_state(&input), "idle");
+
+        input.pull_request_state = None;
+        input.pull_request_is_draft = None;
+        input.latest_turn_state = Some("error".to_string());
+        input.has_latest_turn = true;
+        input.latest_turn_started = true;
+        input.latest_turn_completed = true;
+        input.session_status = Some("running".to_string());
+        assert_eq!(resolve_group_thread_state(&input), "waiting");
     }
 }
