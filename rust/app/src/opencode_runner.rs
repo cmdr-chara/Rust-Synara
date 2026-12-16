@@ -20,7 +20,8 @@ use rusqlite::params;
 use serde_json::{Map, Value, json};
 
 use crate::acp_runner::{
-    append_activity, append_assistant_text, err, session_set_event, set_session, set_turn_state,
+    append_activity, append_assistant_text, err, redact_sensitive_json_fields, session_set_event,
+    set_session, set_turn_state,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -836,7 +837,7 @@ fn handle_permission_request(
             "toolName": title,
             "detail": title,
             "providerMethod": "permission.asked",
-            "providerPayload": data,
+            "providerPayload": redact_sensitive_json_fields(data),
             "sessionApprovalAvailable": true,
         });
         if let Some(generation) = lifecycle_generation.as_deref() {

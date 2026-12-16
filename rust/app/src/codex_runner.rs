@@ -21,8 +21,9 @@ use serde_json::{Value, json};
 
 use crate::acp_runner::{
     AssistantTextTracker, append_activity, append_context_window_updated, append_event, err,
-    next_provider_runtime_sequence, readable_reasoning_detail, session_set_event, set_session,
-    set_turn_state, turn_start_delivery_mode, upsert_reasoning_activity,
+    next_provider_runtime_sequence, readable_reasoning_detail, redact_sensitive_json_fields,
+    requested_permission_profile, session_set_event, set_session, set_turn_state,
+    turn_start_delivery_mode, upsert_reasoning_activity,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -1787,6 +1788,46 @@ fn codex_request_kind(method: &str) -> Option<&'static str> {
     }
 }
 
+fn codex_request_type(method: &str) -> Option<&'static str> {
+    match method {
+        "item/commandExecution/requestApproval" => Some("command_execution_approval"),
+        "item/fileRead/requestApproval" => Some("file_read_approval"),
+        "item/fileChange/requestApproval" => Some("file_change_approval"),
+        "item/permissions/requestApproval" => Some("permissions_approval"),
+        "mcpServer/elicitation/request" => Some("tool_approval"),
+        "applyPatchApproval" => Some("apply_patch_approval"),
+        "execCommandApproval" => Some("exec_command_approval"),
+        "item/tool/requestUserInput" => Some("tool_user_input"),
+        "item/tool/call" => Some("dynamic_tool_call"),
+        _ => None,
+    }
+}
+
+fn codex_approval_request_payload(
+    request_id: &str,
+    method: &str,
+    request_kind: &str,
+    title: &str,
+    params: &Value,
+) -> Value {
+    let mut payload = json!({
+        "requestId": request_id,
+        "requestKind": request_kind,
+        "toolName": title,
+        "detail": title,
+        "providerMethod": method,
+        "providerPayload": redact_sensitive_json_fields(params),
+        "sessionApprovalAvailable": true,
+    });
+    if let Some(request_type) = codex_request_type(method) {
+        payload["requestType"] = json!(request_type);
+        if let Some(permission_profile) = requested_permission_profile(request_type, params) {
+            payload["permissionProfile"] = permission_profile;
+        }
+    }
+    payload
+}
+
 fn is_mcp_tool_approval(method: &str, params: &Value) -> bool {
     method == "mcpServer/elicitation/request"
         && params
@@ -2160,15 +2201,13 @@ impl Rpc {
             ) {
                 eprintln!("codex_runner: pending approval insert: {e}");
             }
-            let mut payload = json!({
-                "requestId": request_id,
-                "requestKind": request_kind,
-                "toolName": title,
-                "detail": title,
-                "providerMethod": method,
-                "providerPayload": params,
-                "sessionApprovalAvailable": true,
-            });
+            let mut payload = codex_approval_request_payload(
+                &request_id,
+                method,
+                request_kind,
+                &title,
+                &params,
+            );
             if let Some(generation) = lifecycle_generation.as_deref() {
                 payload["lifecycleGeneration"] = json!(generation);
             }
@@ -4566,6 +4605,44 @@ exec python3 '{}' \"$@\"
         assert_eq!(v["sandbox"], "danger-full-access");
         let g = super::runtime_overrides("approval-required");
         assert_eq!(g["approvalPolicy"], "on-request");
+    }
+
+    #[test]
+    fn permission_approval_payload_derives_profile_and_redacts_credentials() {
+        let payload = super::codex_approval_request_payload(
+            "request-1",
+            "item/permissions/requestApproval",
+            "permissions",
+            "Needs package metadata",
+            &json!({
+                "reason": "Needs network access",
+                "permissions": {
+                    "network": {"enabled": true},
+                    "fileSystem": {"read": ["/tmp/example"]},
+                },
+                "api_key": "sk-live-secret",
+            }),
+        );
+        assert_eq!(payload["requestType"], "permissions_approval");
+        assert_eq!(
+            payload["permissionProfile"],
+            json!({
+                "network": {"enabled": true},
+                "fileSystem": {"read": ["/tmp/example"]},
+            })
+        );
+        assert_eq!(payload["providerPayload"]["api_key"], "[redacted]");
+        assert!(!payload.to_string().contains("sk-live-secret"));
+
+        let command = super::codex_approval_request_payload(
+            "request-2",
+            "item/commandExecution/requestApproval",
+            "command",
+            "Run tests",
+            &json!({"command": "cargo test", "permissions": {"network": {"enabled": true}}}),
+        );
+        assert_eq!(command["requestType"], "command_execution_approval");
+        assert!(command.get("permissionProfile").is_none());
     }
 
     fn assistant_delivery_test_conn() -> rusqlite::Connection {

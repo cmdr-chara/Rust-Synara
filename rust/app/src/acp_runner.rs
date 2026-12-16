@@ -2097,6 +2097,168 @@ pub(crate) fn bound_activity_data(value: &Value) -> Value {
     Value::Object(fallback)
 }
 
+const EXACT_SENSITIVE_KEYS: &[&str] = &[
+    "accesskey",
+    "accesskeyid",
+    "apikey",
+    "authtoken",
+    "authorization",
+    "clientsecret",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "idtoken",
+    "passphrase",
+    "passwd",
+    "password",
+    "privatekey",
+    "proxyauthorization",
+    "pwd",
+    "refreshtoken",
+    "secret",
+    "secretkey",
+    "sessiontoken",
+    "setcookie",
+    "token",
+];
+const SECRET_TERMINAL_WORDS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "passphrase",
+    "passwd",
+    "password",
+    "pwd",
+    "secret",
+    "secrets",
+];
+const TOKEN_TERMINAL_WORDS: &[&str] = &["token", "tokens"];
+const SECRET_TOKEN_QUALIFIERS: &[&str] = &[
+    "access", "api", "auth", "bearer", "bot", "client", "gateway", "id", "jwt", "machine",
+    "oauth", "personal", "refresh", "secret", "service", "session", "sso", "user", "webhook",
+];
+pub(crate) const REDACTED_SENSITIVE_VALUE: &str = "[redacted]";
+
+fn sensitive_key_tokens(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut spaced = String::with_capacity(key.len() * 2);
+    for (index, &ch) in chars.iter().enumerate() {
+        let previous = index.checked_sub(1).and_then(|i| chars.get(i));
+        let next = chars.get(index + 1);
+        let boundary = match previous {
+            Some(&prev)
+                if (prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                    && ch.is_ascii_uppercase() =>
+            {
+                true
+            }
+            Some(&prev)
+                if prev.is_ascii_uppercase()
+                    && ch.is_ascii_uppercase()
+                    && next.is_some_and(|c| c.is_ascii_lowercase()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if boundary {
+            spaced.push(' ');
+        }
+        spaced.push(ch);
+    }
+    spaced
+        .to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Upstream `isSensitiveKey`: a JSON key names a credential when it is a
+/// provider credential environment name or follows the normalized key/token
+/// word tables.
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
+    let provider_key = key.trim().to_ascii_uppercase();
+    if crate::provider_env::PROVIDER_CREDENTIAL_KEYS
+        .iter()
+        .any(|candidate| *candidate == provider_key)
+    {
+        return true;
+    }
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if EXACT_SENSITIVE_KEYS.contains(&normalized.as_str()) {
+        return true;
+    }
+    let tokens = sensitive_key_tokens(key);
+    let Some(terminal) = tokens.last().map(String::as_str) else {
+        return false;
+    };
+    if SECRET_TERMINAL_WORDS.contains(&terminal) {
+        return true;
+    }
+    if TOKEN_TERMINAL_WORDS.contains(&terminal) {
+        let qualifier = tokens.len().checked_sub(2).map(|index| tokens[index].as_str());
+        return match qualifier {
+            None => true,
+            Some(qualifier) => SECRET_TOKEN_QUALIFIERS.contains(&qualifier),
+        };
+    }
+    terminal == "key"
+        && tokens[..tokens.len() - 1]
+            .iter()
+            .any(|token| matches!(token.as_str(), "api" | "private" | "proxy" | "secret"))
+}
+
+/// Upstream `redactSensitiveJsonFields`: replace every credential-named field
+/// with the redaction marker before an approval payload is persisted.
+pub(crate) fn redact_sensitive_json_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut redacted = serde_json::Map::with_capacity(object.len());
+            for (key, entry) in object {
+                if is_sensitive_key(key) {
+                    redacted.insert(
+                        key.clone(),
+                        Value::String(REDACTED_SENSITIVE_VALUE.to_string()),
+                    );
+                } else {
+                    redacted.insert(key.clone(), redact_sensitive_json_fields(entry));
+                }
+            }
+            Value::Object(redacted)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(redact_sensitive_json_fields)
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Upstream `requestedPermissionProfile`: only a `permissions_approval` request
+/// carries a permission profile, derived from `args.permissions` when it is a
+/// non-empty object and bounded the same way activity data is.
+pub(crate) fn requested_permission_profile(request_type: &str, args: &Value) -> Option<Value> {
+    if request_type != "permissions_approval" {
+        return None;
+    }
+    let permissions = args.get("permissions")?.as_object()?;
+    if permissions.is_empty() {
+        return None;
+    }
+    let redacted = redact_sensitive_json_fields(&Value::Object(permissions.clone()));
+    Some(bound_activity_data(&redacted))
+}
+
 fn bound_activity_payload(payload: &Value) -> Value {
     let Some(object) = payload.as_object() else {
         return payload.clone();
@@ -10308,6 +10470,93 @@ mod tests {
         let preview = bounded["preview"].as_str().unwrap();
         assert!(js_string_len(preview) <= 2_000);
         assert!(preview.ends_with("... [truncated]"));
+    }
+
+    #[test]
+    fn requested_permission_profile_derives_and_bounds_permissions() {
+        let args = json!({
+            "reason": "Needs package metadata",
+            "permissions": {
+                "network": {"enabled": true},
+                "fileSystem": {"read": ["/tmp/example"]},
+            },
+        });
+        let profile = requested_permission_profile("permissions_approval", &args)
+            .expect("permissions profile");
+        assert_eq!(
+            profile,
+            json!({
+                "network": {"enabled": true},
+                "fileSystem": {"read": ["/tmp/example"]},
+            })
+        );
+        assert_eq!(
+            requested_permission_profile("command_execution_approval", &args),
+            None
+        );
+        assert_eq!(
+            requested_permission_profile("permissions_approval", &json!({"permissions": {}})),
+            None
+        );
+        assert_eq!(
+            requested_permission_profile("permissions_approval", &json!({})),
+            None
+        );
+
+        let mut permissions = serde_json::Map::new();
+        for index in 0..120 {
+            permissions.insert(
+                format!("field-{index:03}"),
+                json!({"enabled": true, "value": "x".repeat(3_000)}),
+            );
+        }
+        let oversized =
+            requested_permission_profile("permissions_approval", &json!({"permissions": permissions}))
+                .expect("bounded permissions profile");
+        assert_eq!(oversized["__synaraTruncated"], json!(true));
+        assert!(oversized["originalJsonChars"].as_u64().unwrap() > 300_000);
+        assert!(js_string_len(&serde_json::to_string(&oversized).unwrap()) <= 16_000);
+    }
+
+    #[test]
+    fn sensitive_keys_and_redaction_match_upstream_rules() {
+        for key in [
+            "Authorization",
+            "api_key",
+            "x-api-key",
+            "accessToken",
+            "refresh_token",
+            "clientSecret",
+            "password",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(is_sensitive_key(key), "expected sensitive: {key}");
+        }
+        for key in ["network", "fileSystem", "max_tokens", "total_tokens", "repo", "key"] {
+            assert!(!is_sensitive_key(key), "expected benign: {key}");
+        }
+        let redacted = redact_sensitive_json_fields(&json!({
+            "repo": "synara",
+            "token": "ghp_live_secret",
+            "headers": {"Authorization": "Bearer live-secret", "Accept": "application/json"},
+            "max_tokens": 5,
+        }));
+        assert_eq!(
+            redacted,
+            json!({
+                "repo": "synara",
+                "token": "[redacted]",
+                "headers": {"Authorization": "[redacted]", "Accept": "application/json"},
+                "max_tokens": 5,
+            })
+        );
+        let profile = requested_permission_profile(
+            "permissions_approval",
+            &json!({"permissions": {"network": {"enabled": true}, "token": "live-secret"}}),
+        )
+        .unwrap();
+        assert_eq!(profile["network"], json!({"enabled": true}));
+        assert_eq!(profile["token"], json!("[redacted]"));
     }
 
     #[test]

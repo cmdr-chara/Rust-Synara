@@ -16,7 +16,8 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::acp_runner::{
-    append_activity, append_assistant_text, err, session_set_event, set_session, set_turn_state,
+    append_activity, append_assistant_text, err, redact_sensitive_json_fields, session_set_event,
+    set_session, set_turn_state,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -4451,7 +4452,8 @@ fn handle_can_use_tool(
         .and_then(Value::as_str)
         .unwrap_or("tool");
     let input = request.get("input").cloned().unwrap_or(json!({}));
-    let detail = serde_json::to_string(&input).unwrap_or_else(|_| tool_name.to_string());
+    let detail = serde_json::to_string(&redact_sensitive_json_fields(&input))
+        .unwrap_or_else(|_| tool_name.to_string());
     let respond = |result: Value| -> Result<(), WsErr> {
         write_line(
             stdin,
@@ -4496,7 +4498,7 @@ fn handle_can_use_tool(
                         "requestId": request_id,
                         "plan": plan,
                         "providerMethod": "can_use_tool/ExitPlanMode",
-                        "providerPayload": request,
+                        "providerPayload": redact_sensitive_json_fields(request),
                     }),
                 );
             }
@@ -4544,7 +4546,7 @@ fn handle_can_use_tool(
                 "requestId": request_id,
                 "questions": questions,
                 "providerMethod": "can_use_tool/AskUserQuestion",
-                "providerPayload": request,
+                "providerPayload": redact_sensitive_json_fields(request),
             });
             if let Some(generation) = lifecycle_generation.as_deref() {
                 activity_payload["lifecycleGeneration"] = json!(generation);
@@ -4656,7 +4658,7 @@ fn handle_can_use_tool(
             "toolName": tool_name,
             "detail": detail,
             "providerMethod": "can_use_tool",
-            "providerPayload": request,
+            "providerPayload": redact_sensitive_json_fields(request),
             "sessionApprovalAvailable": request.get("permission_suggestions").is_some(),
         });
         if let Some(generation) = lifecycle_generation.as_deref() {
