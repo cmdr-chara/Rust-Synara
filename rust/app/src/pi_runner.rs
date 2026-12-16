@@ -346,6 +346,10 @@ fn spawn_pi(
 /// uses `--no-session`, so discovery cannot mutate the user's session store.
 fn rpc_query(cwd: &str, command: &str, instance_id: Option<&str>) -> Result<Value, WsErr> {
     let working_dir = if cwd.is_empty() { "/" } else { cwd };
+    // Discovery must see the same generated provider catalogs as a real turn;
+    // otherwise a freshly configured CrowLLM key could not be selected before
+    // the first session spawn.
+    crate::pi_opencode_catalog::refresh_for_instance(instance_id);
     let binary = pi_binary_for_instance(instance_id);
     let environment = pi_process_environment_for_instance(instance_id)?;
     let mut cmd = crate::acp_runner::provider_process_command_in_environment(

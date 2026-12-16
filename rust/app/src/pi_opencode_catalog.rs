@@ -178,7 +178,7 @@ struct Cache {
 }
 static PUBLIC_CATALOG: LazyLock<Mutex<Option<Cache>>> = LazyLock::new(|| Mutex::new(None));
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -188,7 +188,7 @@ fn now_ms() -> i64 {
 /// Blocking HTTP inside an isolated thread: reqwest's blocking client panics
 /// when dropped in async context. Same hardening as upstream outboundHttp:
 /// 5s timeout, response byte cap, no redirects.
-fn fetch_json(url: &str) -> Result<Value, WsErr> {
+pub(crate) fn fetch_json(url: &str) -> Result<Value, WsErr> {
     let url_owned = url.to_string();
     std::thread::scope(|scope| {
         scope
@@ -217,7 +217,10 @@ fn fetch_json(url: &str) -> Result<Value, WsErr> {
 /// Match Pi 1.4.0 `AuthStorage.read` for one provider: a BOM-tolerant parse of
 /// `auth.json` returning the stored credential untouched. A malformed or
 /// missing snapshot behaves like the SDK's fail-closed reload (no credential).
-fn stored_auth_credential(agent_dir: &std::path::Path, provider: &str) -> Option<Value> {
+pub(crate) fn stored_auth_credential(
+    agent_dir: &std::path::Path,
+    provider: &str,
+) -> Option<Value> {
     let text = std::fs::read_to_string(agent_dir.join("auth.json")).ok()?;
     let parsed: Value = serde_json::from_str(strip_bom(&text)).ok()?;
     parsed.as_object()?.get(provider).cloned()
@@ -225,7 +228,7 @@ fn stored_auth_credential(agent_dir: &std::path::Path, provider: &str) -> Option
 
 /// JavaScript truthiness for a stored credential: the SDK treats `null`,
 /// `false`, `0`, and `""` exactly like a missing entry.
-fn credential_is_truthy(value: &Value) -> bool {
+pub(crate) fn credential_is_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -249,7 +252,7 @@ fn credential_env_value(credential: &Value, name: &str) -> Option<String> {
 /// interpolation consults the credential's `env` map first and then the
 /// effective environment, and the whole value must resolve. Command values are
 /// treated as configured without execution so credentials are never run here.
-fn auth_key_resolves(
+pub(crate) fn auth_key_resolves(
     raw: &str,
     credential: &Value,
     env_value: &dyn Fn(&str) -> Option<String>,
@@ -908,7 +911,7 @@ fn parse_models_json(text: &str) -> Option<Value> {
     validate_models_config(&value).then_some(value)
 }
 
-fn read_models_json(agent_dir: &std::path::Path) -> Value {
+pub(crate) fn read_models_json(agent_dir: &std::path::Path) -> Value {
     std::fs::read_to_string(agent_dir.join("models.json"))
         .ok()
         .and_then(|text| parse_models_json(&text))
@@ -968,7 +971,7 @@ fn config_value_env_var_names(config: &str) -> Vec<String> {
     names
 }
 
-fn configured_provider_api_key_present(
+pub(crate) fn configured_provider_api_key_present(
     api_key: &str,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
@@ -1167,7 +1170,7 @@ fn provider_route_outside_allowlist(provider: Option<&Value>) -> bool {
     false
 }
 
-fn write_atomic(path: &std::path::Path, content: &str, file: &str) -> Result<(), WsErr> {
+pub(crate) fn write_atomic(path: &std::path::Path, content: &str, file: &str) -> Result<(), WsErr> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, content).map_err(|e| err(format!("{file} write: {e}")))?;
     std::fs::rename(&tmp, path).map_err(|e| err(format!("{file} rename: {e}")))?;
@@ -1179,7 +1182,7 @@ const MODELS_STORE_FILE: &str = "models-store.json";
 /// Pi 1.4.0 `FileModelsStore`: a provider-id map of persisted catalog entries.
 /// Malformed content fails closed like the SDK's parse-inside-lock error, so
 /// another writer's file is never rewritten from an empty document.
-fn read_models_store(agent_dir: &std::path::Path) -> Option<Value> {
+pub(crate) fn read_models_store(agent_dir: &std::path::Path) -> Option<Value> {
     let text = std::fs::read_to_string(agent_dir.join(MODELS_STORE_FILE)).ok()?;
     let value: Value = serde_json::from_str(strip_bom(&text)).ok()?;
     value.is_object().then_some(value)
@@ -1487,6 +1490,10 @@ pub fn refresh_for_instance(instance_id: Option<&str>) {
     };
     let agent_dir = pi_agent_dir_for_instance(&instance);
     refresh_pi_opencode_catalog_for_environment(&agent_dir, &environment);
+    crate::pi_crowllm_catalog::refresh_pi_crowllm_catalog_for_environment(
+        &agent_dir,
+        &environment,
+    );
 }
 
 #[cfg(test)]
