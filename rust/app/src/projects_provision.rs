@@ -656,7 +656,8 @@ fn run_clone_command(
         return Err(classify_clone_failure("", true));
     }
     if output.code != 0 {
-        return Err(classify_clone_failure(&output.stderr, false));
+        let detail = format!("{}\n{}", output.stdout, output.stderr);
+        return Err(classify_clone_failure(&detail, false));
     }
     Ok(())
 }
@@ -673,11 +674,8 @@ fn clone_progress_output_callback(
         buffer.push_str(chunk);
         let mut parts: Vec<String> = buffer.split(['\r', '\n']).map(str::to_string).collect();
         buffer = parts.pop().unwrap_or_default();
-        if buffer.len() > 4_096 {
-            buffer = buffer
-                .chars()
-                .skip(buffer.chars().count() - 4_096)
-                .collect();
+        if buffer.encode_utf16().count() > 4_096 {
+            buffer = utf16_suffix(&buffer, 4_096);
         }
         for part in parts {
             let Some(message) = safe_clone_progress_message(&part) else {
@@ -718,12 +716,41 @@ fn safe_clone_progress_message(raw_line: &str) -> Option<String> {
     if !PROGRESS.is_match(normalized) {
         return None;
     }
-    Some(
-        normalized
-            .chars()
-            .take(MAX_CLONE_PROGRESS_MESSAGE_CHARS)
-            .collect(),
-    )
+    Some(utf16_prefix(
+        normalized,
+        MAX_CLONE_PROGRESS_MESSAGE_CHARS,
+    ))
+}
+
+fn utf16_prefix(text: &str, max_units: usize) -> String {
+    let mut units = 0;
+    let mut end = text.len();
+    for (index, ch) in text.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            end = index;
+            break;
+        }
+        units = next;
+    }
+    if units <= max_units && end == text.len() {
+        return text.to_string();
+    }
+    text[..end].to_string()
+}
+
+fn utf16_suffix(text: &str, max_units: usize) -> String {
+    let mut units = 0;
+    let mut start = 0;
+    for (index, ch) in text.char_indices().rev() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            start = index + ch.len_utf8();
+            break;
+        }
+        units = next;
+    }
+    text[start..].to_string()
 }
 
 fn classify_clone_failure(detail: &str, configured_timeout: bool) -> WsErr {
@@ -1427,6 +1454,15 @@ mod tests {
                 .expect("lock map")
                 .contains_key(&key)
         );
+    }
+
+    #[test]
+    fn utf16_progress_truncation_counts_units_without_splitting_scalars() {
+        assert_eq!(utf16_prefix("abcdef", 3), "abc");
+        assert_eq!(utf16_prefix("a😀b", 3), "a😀");
+        assert_eq!(utf16_prefix("a😀b", 2), "a");
+        assert_eq!(utf16_suffix("abcdef", 3), "def");
+        assert_eq!(utf16_suffix("a😀b", 2), "b");
     }
 
     #[test]
