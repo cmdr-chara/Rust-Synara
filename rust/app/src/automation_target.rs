@@ -95,7 +95,7 @@ pub(crate) struct ProviderAvailability {
     pub instances: Option<Vec<ProviderInstanceAvailability>>,
 }
 
-fn canonical_provider_driver(provider: &str) -> String {
+pub(crate) fn canonical_provider_driver(provider: &str) -> String {
     if provider == "claude" {
         "claudeAgent".to_string()
     } else {
@@ -637,7 +637,7 @@ fn validate_advertised_option(
     Ok(())
 }
 
-fn provider_default_model(provider: &str) -> Option<&'static str> {
+pub(crate) fn provider_default_model(provider: &str) -> Option<&'static str> {
     match provider {
         "codex" => Some("gpt-6-astra"),
         "claudeAgent" => Some("claude-sonnet-5"),

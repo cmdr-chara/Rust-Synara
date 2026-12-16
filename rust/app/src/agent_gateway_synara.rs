@@ -571,6 +571,17 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                     "prompt": {"type": "string"},
                     "title": {"type": "string"},
                     "projectId": {"type": "string"},
+                    "target": {
+                        "type": "object",
+                        "properties": {
+                            "provider": {"type": "string", "enum": AUTOMATION_PROVIDER_KINDS},
+                            "instanceId": {"type": "string"},
+                            "model": {"type": "string"},
+                            "options": {"type": "object"},
+                        },
+                        "required": ["provider", "model"],
+                        "additionalProperties": false,
+                    },
                     "provider": {"type": "string"},
                     "model": {"type": "string"},
                     "options": {
@@ -819,7 +830,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_create_threads",
-            "Create an exact batch of 1-20 standalone Synara threads. Each item needs prompt and optional target/projectId/title. Validation failures create nothing; durable retries with the same requestId replay the exact operation.",
+            "Create an exact batch of 1-20 standalone Synara threads. Each item needs prompt and an explicit target; optional projectId/title. Validation failures create nothing; durable retries with the same requestId replay the exact operation.",
             schema(
                 json!({
                     "requestId": {"type": "string", "maxLength": 256},
@@ -833,9 +844,19 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                                 "prompt": {"type": "string"},
                                 "title": {"type": "string"},
                                 "projectId": {"type": "string"},
-                                "target": {"type": "object"},
+                                "target": {
+                                    "type": "object",
+                                    "properties": {
+                                        "provider": {"type": "string", "enum": AUTOMATION_PROVIDER_KINDS},
+                                        "instanceId": {"type": "string"},
+                                        "model": {"type": "string"},
+                                        "options": {"type": "object"},
+                                    },
+                                    "required": ["provider", "model"],
+                                    "additionalProperties": false,
+                                },
                             },
-                            "required": ["prompt"],
+                            "required": ["prompt", "target"],
                         },
                     },
                 }),
@@ -3440,7 +3461,96 @@ fn interaction_mode_for_gateway_target(
     }
 }
 
-fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+fn resolve_thread_project_id(
+    conn: &rusqlite::Connection,
+    caller_thread: Option<&str>,
+    args: &Value,
+) -> Result<String, String> {
+    match arg_str(args, "projectId") {
+        Some(p) if !p.trim().is_empty() => Ok(p),
+        _ => {
+            // Resolve from the calling thread, else fall back to the first project.
+            let from_caller = caller_thread.and_then(|t| {
+                conn.query_row(
+                    "SELECT project_id FROM projection_threads WHERE thread_id = ?1",
+                    [t],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            });
+            from_caller
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT project_id FROM projection_projects LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .ok_or_else(|| "No project found: pass projectId explicitly.".to_string())
+        }
+    }
+}
+
+fn build_thread_model_selection(
+    provider: String,
+    model: Option<String>,
+    options: Option<&Value>,
+) -> Result<Value, String> {
+    let effective_model = match model {
+        Some(model) => model,
+        None => crate::automation_target::provider_default_model(&provider)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "Provider \"{provider}\" has no default model; pass an explicit \"model\" argument."
+                )
+            })?,
+    };
+    let mut selection = serde_json::Map::new();
+    selection.insert("provider".into(), json!(provider));
+    selection.insert("model".into(), json!(effective_model));
+    if let Some(options) = options {
+        selection.insert("options".into(), options.clone());
+    }
+    Ok(Value::Object(selection))
+}
+
+fn read_thread_target(args: &Value) -> Result<Option<Value>, String> {
+    if let Some(target) = read_model_selection_arg(args, "target")? {
+        return Ok(Some(target));
+    }
+    let provider = read_string_arg(args, "provider", false)?;
+    let model = read_string_arg(args, "model", false)?;
+    if provider.is_none() && model.is_none() {
+        return Ok(None);
+    }
+    let raw_provider = provider.ok_or_else(|| missing_arg("provider"))?;
+    let provider = crate::automation_target::canonical_provider_driver(&raw_provider);
+    if !AUTOMATION_PROVIDER_KINDS.contains(&provider.as_str()) {
+        return Err(format!(
+            "Unknown provider \"{raw_provider}\". Supported providers: {}.",
+            AUTOMATION_PROVIDER_KINDS.join(", ")
+        ));
+    }
+    let options = read_record_arg(args, "options")?;
+    let selection = build_thread_model_selection(provider, model, options)?;
+    Ok(Some(selection))
+}
+
+fn resolve_thread_creation_target(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    target: &Value,
+) -> Result<Value, SynaraToolError> {
+    let workspace_root = automation_project_workspace_root(conn, project_id)?;
+    Ok(crate::automation_target::resolve_automation_target(
+        target,
+        &workspace_root,
+    )?)
+}
+
+fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
     let request_id = arg_str(args, "requestId").ok_or("Missing required argument: requestId")?;
     let thread_id = deterministic_thread_id(&format!("gateway:{request_id}"));
     let conn = state_conn()?;
@@ -3468,34 +3578,16 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
             t.chars().take(200).collect()
         }
     };
-    let project_id = match arg_str(args, "projectId") {
-        Some(p) if !p.trim().is_empty() => p,
-        _ => {
-            // Resolve from the calling thread, else fall back to the first project.
-            let from_caller = caller_thread.and_then(|t| {
-                conn.query_row(
-                    "SELECT project_id FROM projection_threads WHERE thread_id = ?1",
-                    [t],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-            });
-            from_caller
-                .or_else(|| {
-                    conn.query_row(
-                        "SELECT project_id FROM projection_projects LIMIT 1",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                })
-                .ok_or("No project found: pass projectId explicitly.")?
-        }
+    let project_id = resolve_thread_project_id(&conn, caller_thread, args)?;
+    let explicit_target = read_thread_target(args)?;
+    let resolved_target = match &explicit_target {
+        Some(target) => Some(resolve_thread_creation_target(&conn, &project_id, target)?),
+        None => None,
     };
     {
         let wants_local = arg_str(args, "environment").as_deref() != Some("worktree");
         if let Err(e) = assert_may_drive_local(&conn, caller_thread, wants_local) {
-            return Err(e);
+            return Err(e.into());
         }
     }
     // Isolated worktree environment: the worktree is created before dispatch
@@ -3548,7 +3640,8 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
             return Err(format!(
                 "git worktree add failed: {}",
                 stderr.trim().lines().next().unwrap_or("git failed")
-            ));
+            )
+            .into());
         }
         worktree = Some((path, branch));
     }
@@ -3573,24 +3666,22 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         Some(mode) if !mode.is_empty() && mode != "auto" => mode.to_string(),
         _ => "approval-required".to_string(),
     };
-    // The engine consumes a modelSelection object (upstream ThreadCreatedPayload);
-    // the flat provider/model gateway arguments are conveniences over it.
-    // "claude" is accepted as the friendly alias of the upstream provider key.
-    let provider = arg_str(args, "provider").map(|p| {
-        if p == "claude" {
-            "claudeAgent".to_string()
-        } else {
-            p
-        }
-    });
-    let model = arg_str(args, "model");
-    let options = args.get("options").filter(|v| v.is_object()).cloned();
-    let interaction_mode =
-        interaction_mode_for_gateway_target(provider.as_deref(), options.as_ref());
+    let interaction_mode = resolved_target
+        .as_ref()
+        .map(|target| {
+            interaction_mode_for_gateway_target(
+                target.get("provider").and_then(Value::as_str),
+                target.get("options"),
+            )
+        })
+        .unwrap_or("default");
     {
         let obj = create.as_object_mut().unwrap();
         obj.insert("runtimeMode".into(), json!(runtime_mode));
         obj.insert("interactionMode".into(), json!(interaction_mode));
+        if let Some(target) = &resolved_target {
+            obj.insert("modelSelection".into(), target.clone());
+        }
     }
     if let Some(caller) = caller_thread {
         let obj = create.as_object_mut().unwrap();
@@ -3603,31 +3694,15 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         obj.insert("worktreePath".into(), json!(path));
         obj.insert("workingDirectory".into(), json!(path));
     }
-    if provider.is_some() || model.is_some() {
-        let mut selection = serde_json::Map::new();
-        if let Some(p) = provider {
-            selection.insert("provider".into(), json!(p));
-        }
-        if let Some(m) = model {
-            selection.insert("model".into(), json!(m));
-        }
-        if let Some(opts) = options {
-            selection.insert("options".into(), json!(opts));
-        }
-        create
-            .as_object_mut()
-            .unwrap()
-            .insert("modelSelection".into(), Value::Object(selection));
-    }
     if let Err(e) = dispatch_command(create) {
         if e.contains("UNIQUE") || e.contains("already exists") {
             return Ok(json!({"threadId": thread_id, "replayed": true}));
         }
-        return Err(format!("thread create failed: {e}"));
+        return Err(format!("thread create failed: {e}").into());
     }
     let started = if let Some(prompt) = arg_str(args, "prompt") {
         if !prompt.trim().is_empty() {
-            dispatch_command(json!({
+            let mut turn = json!({
                 "type": "thread.turn.start",
                 "commandId": format!("gateway-mcp-{request_id}-turn-start"),
                 "threadId": thread_id,
@@ -3642,8 +3717,13 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
                     "text": prompt,
                     "attachments": [],
                 },
-            }))
-            .map_err(|e| format!("turn start failed: {e}"))?;
+            });
+            if let Some(target) = &resolved_target {
+                turn.as_object_mut()
+                    .unwrap()
+                    .insert("modelSelection".into(), target.clone());
+            }
+            dispatch_command(turn).map_err(|e| format!("turn start failed: {e}"))?;
             true
         } else {
             false
@@ -4686,7 +4766,7 @@ fn list_mcp_connectors_tool() -> Result<Value, String> {
         .map_err(|e| e.0)
 }
 
-fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Value, SynaraToolError> {
     let request_id = arg_str(args, "requestId").ok_or("Missing required argument: requestId")?;
     let threads = args
         .get("threads")
@@ -4699,7 +4779,10 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
     for (i, item) in threads.iter().enumerate() {
         match item.get("prompt").and_then(Value::as_str) {
             Some(p) if !p.trim().is_empty() => {}
-            _ => return Err(format!("threads[{i}].prompt is required.")),
+            _ => return Err(format!("threads[{i}].prompt is required.").into()),
+        }
+        if read_model_selection_arg(item, "target")?.is_none() {
+            return Err(format!("threads[{i}].target is required.").into());
         }
     }
     // Hub coordinators never create threads directly: their tasks go into the
@@ -4771,13 +4854,13 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
             }));
         }
     }
-    let mut results = Vec::new();
+    let mut prepared = Vec::with_capacity(threads.len());
     for (i, item) in threads.iter().enumerate() {
         let mut item_args = json!({
             "requestId": format!("batch-{request_id}-{i}"),
             "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
         });
-        for key in ["title", "projectId"] {
+        for key in ["title", "projectId", "target"] {
             if let Some(v) = item.get(key) {
                 item_args
                     .as_object_mut()
@@ -4785,17 +4868,21 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
                     .insert(key.into(), v.clone());
             }
         }
-        if let Some(target) = item.get("target").and_then(Value::as_object) {
-            for key in ["provider", "model", "options"] {
-                if let Some(v) = target.get(key) {
-                    item_args
-                        .as_object_mut()
-                        .unwrap()
-                        .insert(key.into(), v.clone());
-                }
-            }
+        prepared.push(item_args);
+    }
+    // Target resolution is part of preflight: an invalid target in any item must
+    // fail before an earlier item creates a thread or worktree.
+    for item_args in &prepared {
+        let conn = state_conn()?;
+        let explicit_target = read_thread_target(item_args)?;
+        if let Some(target) = &explicit_target {
+            let project_id = resolve_thread_project_id(&conn, caller_thread, item_args)?;
+            resolve_thread_creation_target(&conn, &project_id, target)?;
         }
-        match create_thread_tool(&item_args, caller_thread) {
+    }
+    let mut results = Vec::new();
+    for (i, item_args) in prepared.iter().enumerate() {
+        match create_thread_tool(item_args, caller_thread) {
             Ok(mut result) => {
                 let link = result
                     .get("threadId")
@@ -4813,8 +4900,11 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
                     .insert("index".into(), json!(i));
                 results.push(result);
             }
-            Err(e) => {
-                return Err(format!("threads[{i}] creation failed: {e}"));
+            Err(error) => {
+                if error.gateway().is_some() {
+                    return Err(error);
+                }
+                return Err(format!("threads[{i}] creation failed: {}", error.message()).into());
             }
         }
     }
@@ -5808,6 +5898,8 @@ pub(crate) fn call_synara_tool_structured(
     match name {
         "synara_create_automation" => create_automation(args, caller_thread),
         "synara_update_automation" => update_automation(args, caller_thread),
+        "synara_create_thread" => create_thread_tool(args, caller_thread),
+        "synara_create_threads" => create_threads_batch(args, caller_thread),
         _ => dispatch_synara_tool(name, args, caller_thread).map_err(SynaraToolError::Message),
     }
 }
@@ -5857,7 +5949,9 @@ fn dispatch_synara_tool(
             let caller_turn = caller_thread.and_then(active_caller_turn);
             crate::bots::tool_call(name, args, caller_thread, caller_turn.as_deref())
         }
-        "synara_create_thread" => create_thread_tool(args, caller_thread),
+        "synara_create_thread" => {
+            create_thread_tool(args, caller_thread).map_err(|error| error.message())
+        }
         "synara_send_message" => send_message_tool(args, caller_thread),
         "synara_interrupt_thread" => interrupt_thread_tool(args, caller_thread),
         "synara_set_thread_title" => set_thread_title_tool(args, caller_thread),
@@ -5878,7 +5972,9 @@ fn dispatch_synara_tool(
         "synara_project_link_repository" => link_repository(args),
         "synara_diagnose_thread" => diagnose_thread(args),
         "synara_list_mcp_connectors" => list_mcp_connectors_tool(),
-        "synara_create_threads" => create_threads_batch(args, caller_thread),
+        "synara_create_threads" => {
+            create_threads_batch(args, caller_thread).map_err(|error| error.message())
+        }
         "synara_update_plan" => update_plan(args),
         "synara_add_mcp_connector" => add_mcp_connector(args, caller_thread),
         "synara_remove_mcp_connector" => remove_mcp_connector(args, caller_thread),
@@ -6222,6 +6318,18 @@ mod gateway_command_parity_tests {
                 json!({"provider": "codex", "model": "fixture-model"}).to_string(),
                 env_mode,
             ],
+        )
+        .unwrap();
+    }
+
+    fn update_thread_model_selection(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        selection: &Value,
+    ) {
+        conn.execute(
+            "UPDATE projection_threads SET model_selection_json = ?1 WHERE thread_id = ?2",
+            params![selection.to_string(), thread_id],
         )
         .unwrap();
     }
@@ -6772,7 +6880,7 @@ mod gateway_command_parity_tests {
                 "requestId": "create-plan",
                 "projectId": "project-1",
                 "provider": "opencode",
-                "model": "fixture-model",
+                "model": "openai/gpt-5",
                 "options": {"agent": "plan"},
             }),
             Some("parent-thread"),
@@ -6795,6 +6903,422 @@ mod gateway_command_parity_tests {
         );
         assert_eq!(created_event.1["creationSource"], json!("synara_mcp"));
         assert_eq!(created_event.1["sourceThreadId"], json!("parent-thread"));
+    }
+
+    #[test]
+    fn create_thread_target_resolution_returns_structured_errors_before_mutation() {
+        let state = TestState::new("create-target-errors");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        drop(conn);
+
+        let create = |args: Value| {
+            call_synara_tool_structured("synara_create_thread", &args, Some("caller"))
+        };
+
+        let missing_model = create(json!({
+            "requestId": "create-bad-model",
+            "projectId": "project-1",
+            "provider": "codex",
+            "model": "gpt-5.6-sol-low"
+        }))
+        .unwrap_err()
+        .gateway()
+        .cloned()
+        .expect("missing model is structured");
+        assert_eq!(missing_model.code, "model_unavailable");
+        assert_eq!(
+            missing_model.message,
+            "Model \"gpt-5.6-sol-low\" is not available for codex. Use an exact slug from synara_capabilities."
+        );
+        assert!(missing_model.details["availableModels"]
+            .as_array()
+            .is_some_and(|models| models.iter().any(|model| model == "gpt-5.6-sol")));
+
+        let invalid_option = create(json!({
+            "requestId": "create-bad-option",
+            "projectId": "project-1",
+            "provider": "codex",
+            "model": "gpt-5.6-sol",
+            "options": { "reasoningEffort": "ultra" }
+        }))
+        .unwrap_err()
+        .gateway()
+        .cloned()
+        .expect("invalid effort is structured");
+        assert_eq!(invalid_option.code, "model_option_unavailable");
+        assert_eq!(
+            invalid_option.details["available"],
+            json!(["low", "medium", "high"])
+        );
+
+        let missing_instance = create(json!({
+            "requestId": "create-bad-instance",
+            "projectId": "project-1",
+            "target": {
+                "provider": "codex",
+                "instanceId": "missing_instance",
+                "model": "gpt-5.6-sol"
+            }
+        }))
+        .unwrap_err()
+        .gateway()
+        .cloned()
+        .expect("instance error is structured");
+        assert_eq!(missing_instance.code, "provider_unavailable");
+        assert_eq!(
+            missing_instance.details["availableInstanceIds"],
+            json!(["codex"])
+        );
+
+        let no_default = create(json!({
+            "requestId": "create-pi-default",
+            "projectId": "project-1",
+            "provider": "pi"
+        }))
+        .unwrap_err();
+        assert!(no_default.gateway().is_none());
+        assert_eq!(
+            no_default.message(),
+            "Provider \"pi\" has no default model; pass an explicit \"model\" argument."
+        );
+
+        let conn = state.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE project_id = 'project-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn create_thread_resolves_claude_alias_and_provider_default_targets() {
+        let state = TestState::new("create-target-resolve");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        drop(conn);
+
+        let mut harness = default_test_target_harness();
+        harness.models.insert(
+            "claudeAgent".to_string(),
+            Ok(json!({
+                "source": "test",
+                "models": [{
+                    "slug": "sonnet",
+                    "name": "Claude sonnet alias",
+                    "resolvedModel": "claude-sonnet-5",
+                    "supportsAutoMode": true,
+                    "optionDescriptors": [{
+                        "id": "autoCompactWindow",
+                        "label": "Context window",
+                        "type": "select",
+                        "options": [
+                            { "id": "200k", "label": "200k" }
+                        ]
+                    }]
+                }]
+            })),
+        );
+        crate::automation_target::set_test_target_harness(harness);
+
+        let alias = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "create-alias",
+                "projectId": "project-1",
+                "target": {
+                    "provider": "claudeAgent",
+                    "model": "sonnet",
+                    "options": { "autoCompactWindow": "200k" }
+                }
+            }),
+            Some("caller"),
+        )
+        .expect("alias target resolves");
+        let alias_thread = alias["threadId"].as_str().unwrap().to_string();
+        let conn = state.conn();
+        let alias_events = thread_events(&conn, &alias_thread);
+        let alias_created = alias_events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("thread.created");
+        assert_eq!(
+            alias_created.1["modelSelection"]["provider"],
+            json!("claudeAgent")
+        );
+        assert_eq!(
+            alias_created.1["modelSelection"]["model"],
+            json!("claude-sonnet-5")
+        );
+        assert_eq!(
+            alias_created.1["modelSelection"]["options"]["autoCompactWindow"],
+            json!("200k")
+        );
+        assert_eq!(
+            alias_created.1["modelSelection"]["supportsAutoMode"],
+            json!(true)
+        );
+        let stored: String = conn
+            .query_row(
+                "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+                [&alias_thread],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored_value: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored_value["provider"], json!("claudeAgent"));
+        assert_eq!(stored_value["model"], json!("claude-sonnet-5"));
+        assert_eq!(stored_value["supportsAutoMode"], json!(true));
+        drop(conn);
+
+        let conn = state.conn();
+        update_thread_model_selection(
+            &conn,
+            "caller",
+            &json!({
+                "provider": "codex",
+                "instanceId": "codex",
+                "model": "gpt-5.6-sol",
+                "options": { "reasoningEffort": "high" }
+            }),
+        );
+        drop(conn);
+
+        let default_model = call_synara_tool_structured(
+            "synara_create_thread",
+            &json!({
+                "requestId": "create-default",
+                "projectId": "project-1",
+                "provider": "codex"
+            }),
+            Some("caller"),
+        )
+        .expect("provider default resolves");
+        let default_thread = default_model["threadId"].as_str().unwrap().to_string();
+        let conn = state.conn();
+        let stored: String = conn
+            .query_row(
+                "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+                [&default_thread],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored_value = serde_json::from_str::<Value>(&stored).unwrap();
+        assert_eq!(stored_value["model"], json!("gpt-6-astra"));
+        assert_eq!(stored_value["instanceId"], json!("codex"));
+        assert!(
+            stored_value.get("options").is_none(),
+            "flat provider must not inherit the caller's options"
+        );
+    }
+
+    #[test]
+    fn create_thread_flat_provider_uses_default_without_caller_inheritance() {
+        let state = TestState::new("create-flat-default");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        update_thread_model_selection(
+            &conn,
+            "caller",
+            &json!({
+                "provider": "codex",
+                "instanceId": "codex",
+                "model": "gpt-5.6-sol",
+                "options": { "reasoningEffort": "high" }
+            }),
+        );
+        drop(conn);
+
+        let stored_selection = |request_id: &str, extra: Value| -> Value {
+            let mut args = json!({
+                "requestId": request_id,
+                "projectId": "project-1",
+                "provider": "codex"
+            });
+            if let (Some(target), Some(source)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            let created = call_synara_tool_structured(
+                "synara_create_thread",
+                &args,
+                Some("caller"),
+            )
+            .expect("thread creation resolves");
+            let thread_id = created["threadId"].as_str().unwrap().to_string();
+            let conn = state.conn();
+            let stored: String = conn
+                .query_row(
+                    "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+                    [&thread_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(&stored).unwrap()
+        };
+
+        let defaulted = stored_selection("create-default-model", json!({}));
+        assert_eq!(defaulted["provider"], json!("codex"));
+        assert_eq!(defaulted["model"], json!("gpt-6-astra"));
+        assert_eq!(defaulted["instanceId"], json!("codex"));
+        assert!(defaulted.get("options").is_none());
+
+        let explicit_options = stored_selection(
+            "create-explicit-options",
+            json!({ "options": { "reasoningEffort": "low" } }),
+        );
+        assert_eq!(explicit_options["model"], json!("gpt-6-astra"));
+        assert_eq!(explicit_options["options"]["reasoningEffort"], json!("low"));
+
+        let explicit_model = stored_selection(
+            "create-explicit-model",
+            json!({ "model": "gpt-5-codex" }),
+        );
+        assert_eq!(explicit_model["model"], json!("gpt-5-codex"));
+        assert!(explicit_model.get("options").is_none());
+    }
+
+    #[test]
+    fn create_threads_batch_preflights_explicit_targets_before_creation() {
+        let state = TestState::new("create-batch-targets");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        drop(conn);
+
+        let error = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "batch-invalid-target",
+                "threads": [
+                    {
+                        "prompt": "Valid first task",
+                        "projectId": "project-1",
+                        "target": { "provider": "codex", "model": "gpt-5.6-sol" }
+                    },
+                    {
+                        "prompt": "Invalid second task",
+                        "projectId": "project-1",
+                        "target": { "provider": "codex", "model": "gpt-5.6-sol-low" }
+                    }
+                ]
+            }),
+            Some("caller"),
+        )
+        .unwrap_err()
+        .gateway()
+        .cloned()
+        .expect("batch target error is structured");
+        assert_eq!(error.code, "model_unavailable");
+        let conn = state.conn();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "preflight failure must not create the first thread");
+        drop(conn);
+
+        let created = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "batch-valid-target",
+                "threads": [
+                    {
+                        "prompt": "First task",
+                        "projectId": "project-1",
+                        "target": {
+                            "provider": "codex",
+                            "instanceId": "codex",
+                            "model": "gpt-5.6-sol"
+                        }
+                    },
+                    {
+                        "prompt": "Second task",
+                        "projectId": "project-1",
+                        "target": { "provider": "codex", "model": "gpt-5-codex" }
+                    }
+                ]
+            }),
+            Some("caller"),
+        )
+        .expect("valid batch resolves");
+        let threads = created["threads"].as_array().expect("threads");
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0]["index"], json!(0));
+        assert_eq!(threads[1]["index"], json!(1));
+        let first_thread = threads[0]["threadId"].as_str().unwrap().to_string();
+        let conn = state.conn();
+        let stored: String = conn
+            .query_row(
+                "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+                [&first_thread],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored_value: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored_value["provider"], json!("codex"));
+        assert_eq!(stored_value["instanceId"], json!("codex"));
+        assert_eq!(stored_value["model"], json!("gpt-5.6-sol"));
+    }
+
+    #[test]
+    fn create_threads_batch_requires_explicit_targets_before_creation() {
+        let state = TestState::new("create-batch-target-required");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(&conn, "caller", "project-1", "approval-required", "default");
+        drop(conn);
+
+        let error = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "batch-missing-target",
+                "threads": [
+                    {
+                        "prompt": "Valid first task",
+                        "projectId": "project-1",
+                        "target": { "provider": "codex", "model": "gpt-5-codex" }
+                    },
+                    {
+                        "prompt": "Flat provider is not accepted",
+                        "projectId": "project-1",
+                        "provider": "codex"
+                    }
+                ]
+            }),
+            Some("caller"),
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "threads[1].target is required.");
+        let conn = state.conn();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "preflight failure must not create any thread");
+
+        let missing_provider = call_synara_tool_structured(
+            "synara_create_threads",
+            &json!({
+                "requestId": "batch-target-provider",
+                "threads": [{
+                    "prompt": "Target without provider",
+                    "projectId": "project-1",
+                    "target": { "model": "gpt-5-codex" }
+                }]
+            }),
+            Some("caller"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_provider.message(),
+            "Missing required argument \"provider\"."
+        );
     }
 
     #[test]
