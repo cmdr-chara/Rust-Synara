@@ -13428,6 +13428,85 @@ pub(crate) fn settle_usage_limit_fenced_turn(
     )
 }
 
+fn other_turn_still_open(conn: &Connection, thread_id: &str, turn_id: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM projection_turns \
+         WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id <> '' \
+           AND turn_id <> ?2 AND completed_at IS NULL",
+        params![thread_id, turn_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .unwrap_or(true)
+}
+
+/// Upstream terminal-turn settlement (`ProviderRuntimeIngestion`): an approval
+/// or user-input callback dies with the turn that owns it, so any row the ended
+/// turn still expects an answer for can never be answered. Settle those rows
+/// (and orphaned turn-less rows once the thread has no other live turn) through
+/// the shared stale-request failure activity so the card and pending counts
+/// clear. Claude is excluded because its background callbacks can outlive a
+/// foreground turn.
+fn settle_pending_interactions_for_ended_turn(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    now: &str,
+) {
+    let provider: Option<String> = conn
+        .query_row(
+            "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    if provider.as_deref() == Some("claudeAgent") {
+        return;
+    }
+    let include_turnless = !other_turn_still_open(conn, thread_id, turn_id);
+    let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT interaction_kind, request_id, lifecycle_generation \
+         FROM projection_pending_interactions \
+         WHERE thread_id = ?1 AND status <> 'confirmed' \
+           AND (turn_id = ?2 OR (?3 = 1 AND (turn_id IS NULL OR turn_id = ''))) \
+         ORDER BY created_at ASC, interaction_kind ASC, request_id ASC",
+    ) {
+        if let Ok(mapped) = stmt.query_map(
+            params![thread_id, turn_id, include_turnless],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ) {
+            rows = mapped.filter_map(Result::ok).collect();
+        }
+    }
+    for (interaction_kind, request_id, lifecycle_generation) in rows {
+        let command = plan_stale_pending_request_activity_command(
+            &format!("provider-turn-end:{turn_id}"),
+            thread_id,
+            &interaction_kind,
+            &request_id,
+            lifecycle_generation.as_deref(),
+            now,
+        );
+        let _ = thread_activity_append_on(conn, &command);
+    }
+}
+
+/// Shared provider-runner terminal hook. Runners publish the turn's terminal
+/// activity and session projection first, then call this once: settle the
+/// interactions whose provider callback just died, then run the usage-limit
+/// lifecycle for the finished turn.
+pub(crate) fn provider_turn_ended(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    state: &str,
+) {
+    settle_pending_interactions_for_ended_turn(conn, thread_id, turn_id, &iso_now_ms());
+    usage_limit_provider_turn_ended(conn, thread_id, turn_id, state);
+}
+
 /// Emit the terminal usage-limit lifecycle command for a finished provider
 /// turn. A completed resumed turn finishes (clears) the owned recovery wait;
 /// an interrupted/failed resumed turn settles that wait with the same cancel
@@ -16110,6 +16189,7 @@ fn recovery_has_dangling_active_turn(
 }
 
 fn plan_stale_pending_request_activity_command(
+    command_prefix: &str,
     thread_id: &str,
     interaction_kind: &str,
     request_id: &str,
@@ -16121,7 +16201,8 @@ fn plan_stale_pending_request_activity_command(
     } else {
         "user-input"
     };
-    let command_key = format!("restart-reconcile:{thread_id}:{request_kind}:{request_id}:{now}");
+    let command_key =
+        format!("{command_prefix}:{thread_id}:{request_kind}:{request_id}:{now}");
     let detail = format!(
         "Stale pending {request_kind} request: {request_id}. \
          Provider callback state does not survive app restarts or recovered sessions. \
@@ -16309,6 +16390,7 @@ fn recover_orphaned_turns_at(conn: &Connection, now: &str) -> Vec<String> {
         &unsettled_interactions
     {
         let command = plan_stale_pending_request_activity_command(
+            "restart-reconcile",
             thread_id,
             interaction_kind,
             request_id,
@@ -21542,13 +21624,31 @@ mod pending_interaction_settlement_tests {
         status: &str,
         lifecycle_generation: Option<&str>,
     ) {
+        seed_row_on_turn(
+            conn,
+            interaction_kind,
+            request_id,
+            status,
+            lifecycle_generation,
+            Some("turn-1"),
+        );
+    }
+
+    fn seed_row_on_turn(
+        conn: &Connection,
+        interaction_kind: &str,
+        request_id: &str,
+        status: &str,
+        lifecycle_generation: Option<&str>,
+        turn_id: Option<&str>,
+    ) {
         upsert_pending_interaction_row(
             conn,
             &PendingInteractionRow {
                 interaction_kind: interaction_kind.to_string(),
                 request_id: request_id.to_string(),
                 thread_id: "t".to_string(),
-                turn_id: Some("turn-1".to_string()),
+                turn_id: turn_id.map(str::to_string),
                 lifecycle_generation: lifecycle_generation.map(str::to_string),
                 status: status.to_string(),
                 decision: None,
@@ -21557,6 +21657,26 @@ mod pending_interaction_settlement_tests {
                 created_at: CREATED.to_string(),
                 resolved_at: None,
             },
+        )
+        .unwrap();
+    }
+
+    fn seed_session_provider(conn: &Connection, provider_name: &str) {
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES ('t', 'running', ?1, NULL, ?2, 'approval-required')",
+            params![provider_name, CREATED],
+        )
+        .unwrap();
+    }
+
+    fn seed_turn(conn: &Connection, turn_id: &str, completed_at: Option<&str>) {
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, completed_at, checkpoint_files_json) \
+             VALUES ('t', ?1, 'completed', ?2, ?3, '[]')",
+            params![turn_id, CREATED, completed_at],
         )
         .unwrap();
     }
@@ -22258,6 +22378,133 @@ mod pending_interaction_settlement_tests {
             )
             .unwrap();
         assert_eq!(failure_activities, 1);
+    }
+
+    #[test]
+    fn turn_end_settles_only_the_ended_turns_unanswerable_interactions() {
+        let conn = interaction_fixture();
+        seed_session_provider(&conn, "codex");
+        seed_turn(&conn, "turn-1", Some("2026-07-14T12:00:05.000Z"));
+        seed_turn(&conn, "turn-2", None);
+        seed_row_on_turn(
+            &conn,
+            "approval",
+            "req-ended",
+            "pending",
+            Some("gen-a"),
+            Some("turn-1"),
+        );
+        seed_row_on_turn(
+            &conn,
+            "userInput",
+            "req-live",
+            "pending",
+            Some("gen-a"),
+            Some("turn-2"),
+        );
+        seed_row_on_turn(&conn, "userInput", "req-turnless", "retryable", None, None);
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+        assert_eq!(counts(&conn), (1, 2));
+
+        let now = "2026-07-14T12:00:06.000Z";
+        settle_pending_interactions_for_ended_turn(&conn, "t", "turn-1", now);
+
+        let ended = row(&conn, "approval", "req-ended");
+        assert_eq!(ended.status, "confirmed");
+        assert_eq!(ended.resolved_at.as_deref(), Some(now));
+        assert_eq!(row(&conn, "userInput", "req-live").status, "pending");
+        assert_eq!(row(&conn, "userInput", "req-turnless").status, "retryable");
+        assert_eq!(counts(&conn), (0, 2));
+
+        conn.execute(
+            "UPDATE projection_turns SET completed_at = ?1 WHERE turn_id = 'turn-2'",
+            params![now],
+        )
+        .unwrap();
+        settle_pending_interactions_for_ended_turn(&conn, "t", "turn-2", now);
+
+        // The last live turn is gone, so its turn-less orphan is unanswerable too.
+        assert_eq!(row(&conn, "userInput", "req-live").status, "confirmed");
+        assert_eq!(row(&conn, "userInput", "req-turnless").status, "confirmed");
+        assert_eq!(counts(&conn), (0, 0));
+
+        let failures: Vec<String> = conn
+            .prepare(
+                "SELECT json_extract(payload_json, '$.detail') \
+                 FROM projection_thread_activities \
+                 WHERE kind LIKE 'provider.%.respond.failed' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(failures.len(), 3);
+        assert!(failures[0].contains("Stale pending approval request: req-ended"));
+        assert!(failures.iter().any(|detail| detail.contains("req-turnless")));
+    }
+
+    #[test]
+    fn turn_end_keeps_claude_background_interactions_answerable() {
+        let conn = interaction_fixture();
+        seed_session_provider(&conn, "claudeAgent");
+        seed_turn(&conn, "turn-1", Some("2026-07-14T12:00:05.000Z"));
+        seed_row(&conn, "approval", "req-claude-bg", "pending", Some("gen-a"));
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+
+        settle_pending_interactions_for_ended_turn(
+            &conn,
+            "t",
+            "turn-1",
+            "2026-07-14T12:00:06.000Z",
+        );
+
+        // Claude's live callback owner, not a foreground terminal event, settles it.
+        assert_eq!(row(&conn, "approval", "req-claude-bg").status, "pending");
+        assert_eq!(counts(&conn), (1, 0));
+    }
+
+    #[test]
+    fn turn_end_settlement_failure_activity_is_idempotent() {
+        let conn = interaction_fixture();
+        seed_session_provider(&conn, "codex");
+        seed_turn(&conn, "turn-1", Some(CREATED));
+        seed_row(&conn, "userInput", "req-uncertain", "uncertain", Some("gen-a"));
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+
+        let now = "2026-07-14T12:00:06.000Z";
+        settle_pending_interactions_for_ended_turn(&conn, "t", "turn-1", now);
+        assert_eq!(row(&conn, "userInput", "req-uncertain").status, "confirmed");
+        settle_pending_interactions_for_ended_turn(
+            &conn,
+            "t",
+            "turn-1",
+            "2026-07-14T12:00:07.000Z",
+        );
+        let failure_activities: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE kind = 'provider.user-input.respond.failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure_activities, 1);
+        assert_eq!(counts(&conn), (0, 0));
+    }
+
+    #[test]
+    fn provider_turn_ended_settles_turn_interactions() {
+        let conn = interaction_fixture();
+        seed_session_provider(&conn, "codex");
+        seed_turn(&conn, "turn-1", Some(CREATED));
+        seed_row(&conn, "approval", "req-wire", "responding", None);
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+
+        provider_turn_ended(&conn, "t", "turn-1", "interrupted");
+
+        assert_eq!(row(&conn, "approval", "req-wire").status, "confirmed");
+        assert_eq!(counts(&conn), (0, 0));
     }
 }
 

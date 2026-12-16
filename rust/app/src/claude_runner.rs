@@ -9337,7 +9337,7 @@ fn run_turn(
                     thread_id,
                     &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": null, "updatedAt": iso_now_ms()}),
                 )?;
-                crate::orchestration_engine::usage_limit_provider_turn_ended(
+                crate::orchestration_engine::provider_turn_ended(
                     &conn, thread_id, &turn_id, state,
                 );
                 Ok(())
@@ -9390,7 +9390,7 @@ fn run_turn(
                     thread_id,
                     &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": session_error, "updatedAt": iso_now_ms()}),
                 )?;
-                crate::orchestration_engine::usage_limit_provider_turn_ended(
+                crate::orchestration_engine::provider_turn_ended(
                     &conn, thread_id, &turn_id, state,
                 );
                 Err(e)
