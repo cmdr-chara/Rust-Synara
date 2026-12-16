@@ -786,24 +786,29 @@ fn score_local_name(name: &str, query: &str) -> Option<u64> {
 }
 
 fn validated_query(payload: &Value, min_len: usize) -> Result<String, WsErr> {
-    let query = payload
+    let trimmed = payload
         .get("query")
         .and_then(|v| v.as_str())
-        .filter(|s| s.trim().len() >= min_len && s.len() <= QUERY_MAX)
-        .ok_or_else(|| {
-            WsErr(
-                format!("query must be a string between {min_len} and {QUERY_MAX} characters"),
-                Some("VALIDATION"),
-            )
-        })?;
-    Ok(query.trim().to_string())
+        .map(str::trim)
+        .unwrap_or("");
+    // Upstream contracts apply trim before the max-length check and measure
+    // length in JS UTF-16 code units, not UTF-8 bytes.
+    let code_unit_len = trimmed.encode_utf16().count();
+    if code_unit_len < min_len || code_unit_len > QUERY_MAX {
+        return Err(WsErr(
+            format!("query must be a string between {min_len} and {QUERY_MAX} characters"),
+            Some("VALIDATION"),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn required_cwd(payload: &Value) -> Result<PathBuf, WsErr> {
     let cwd = payload
         .get("cwd")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| WsErr("cwd is required".to_string(), Some("VALIDATION")))?;
     Ok(PathBuf::from(cwd))
 }
@@ -1120,7 +1125,7 @@ pub fn search_entries(payload: &Value) -> Result<Value, WsErr> {
             )
         })? as usize;
     let kind_filter = match payload.get("kind") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(s)) if s == "file" || s == "directory" => Some(s.clone()),
         Some(_) => {
             return Err(WsErr(
@@ -1154,21 +1159,38 @@ pub fn search_local_entries(payload: &Value) -> Result<Value, WsErr> {
     let root = payload
         .get("rootPath")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| WsErr("rootPath is required".to_string(), Some("VALIDATION")))?;
     let query = validated_query(payload, 1)?;
-    let limit = payload
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .filter(|l| *l >= 1 && *l <= SEARCH_LOCAL_MAX_LIMIT as u64)
-        .map(|l| l as usize)
-        .unwrap_or(LOCAL_DEFAULT_LIMIT)
-        .min(LOCAL_DEFAULT_LIMIT);
-    let include_files = payload
-        .get("includeFiles")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let limit = match payload.get("limit") {
+        None => LOCAL_DEFAULT_LIMIT,
+        Some(value) => {
+            let raw = value
+                .as_u64()
+                .filter(|l| *l >= 1 && *l <= SEARCH_LOCAL_MAX_LIMIT as u64)
+                .ok_or_else(|| {
+                    WsErr(
+                        format!(
+                            "limit must be an integer between 1 and {SEARCH_LOCAL_MAX_LIMIT}"
+                        ),
+                        Some("VALIDATION"),
+                    )
+                })?;
+            (raw as usize).min(LOCAL_DEFAULT_LIMIT)
+        }
+    };
+    let include_files = match payload.get("includeFiles") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(WsErr(
+                "includeFiles must be a boolean".to_string(),
+                Some("VALIDATION"),
+            ));
+        }
+    };
     let normalized_query = normalize_local_search_query(&query);
     if normalized_query.is_empty() {
         return Ok(json!({ "entries": [], "truncated": false }));
@@ -1987,6 +2009,99 @@ mod tests {
         let too_deep = in_depth.with_file_name("d6").join("target.txt");
         assert!(paths.contains(&in_depth.to_string_lossy().to_string()));
         assert!(!paths.contains(&too_deep.to_string_lossy().to_string()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn search_entries_trims_whitespace_and_measures_query_in_code_units() {
+        let dir = temp_dir("trimmed-cwd-query");
+        write_file(&dir, "src/Composer.tsx");
+
+        let max_length_multibyte = "é".repeat(QUERY_MAX);
+        let accepted = search_entries(&json!({
+            "cwd": format!("  {}  ", dir.display()),
+            "query": format!("  {max_length_multibyte}  "),
+            "limit": 10
+        }))
+        .expect("trimmed cwd and code-unit-length query accepted");
+        assert!(result_entries(&accepted).is_empty());
+
+        let error = search_entries(&json!({
+            "cwd": dir,
+            "query": "é".repeat(QUERY_MAX + 1),
+            "limit": 10
+        }))
+        .expect_err("query longer than max code units rejected");
+        assert_eq!(error.1.as_deref(), Some("VALIDATION"));
+
+        let matched = search_entries(&json!({
+            "cwd": format!(" {} ", dir.display()),
+            "query": "  Composer  ",
+            "limit": 10
+        }))
+        .expect("trimmed cwd search");
+        assert!(result_field(&matched, "path").contains(&"src/Composer.tsx".to_string()));
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_rejects_non_literal_kind() {
+        let dir = temp_dir("kind-validate");
+        write_file(&dir, "a.ts");
+
+        for kind in [json!(null), json!("symlink"), json!(7)] {
+            let error = search_entries(&json!({
+                "cwd": dir,
+                "query": "a",
+                "kind": kind,
+                "limit": 10
+            }))
+            .expect_err("invalid kind rejected");
+            assert_eq!(error.1.as_deref(), Some("VALIDATION"));
+        }
+        clear_workspace_index_cache(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_local_entries_trims_root_path_and_validates_inputs() {
+        let root = temp_dir("local-trim-validate");
+        write_file(&root, "project.ts");
+
+        let trimmed = search_local_entries(&json!({
+            "rootPath": format!("  {}  ", root.display()),
+            "query": "project"
+        }))
+        .expect("trimmed root search");
+        assert!(result_field(&trimmed, "name").contains(&"project.ts".to_string()));
+
+        for limit in [json!(0), json!(101), json!(-1), json!("10")] {
+            let error = search_local_entries(&json!({
+                "rootPath": root,
+                "query": "project",
+                "limit": limit
+            }))
+            .expect_err("invalid limit rejected");
+            assert_eq!(error.1.as_deref(), Some("VALIDATION"));
+        }
+
+        let error = search_local_entries(&json!({
+            "rootPath": root,
+            "query": "project",
+            "includeFiles": "yes"
+        }))
+        .expect_err("non-boolean includeFiles rejected");
+        assert_eq!(error.1.as_deref(), Some("VALIDATION"));
+
+        let clamped = search_local_entries(&json!({
+            "rootPath": root,
+            "query": "project",
+            "limit": 75
+        }))
+        .expect("valid limit above default clamps");
+        assert!(result_field(&clamped, "name").contains(&"project.ts".to_string()));
+
         std::fs::remove_dir_all(&root).ok();
     }
 }
