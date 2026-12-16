@@ -665,6 +665,107 @@ fn load_thread_messages(conn: &Connection, thread_id: &str) -> Vec<Value> {
     messages
 }
 
+/// Link sources a stored `pull_requests_json` row may carry. Upstream refuses a whole
+/// stored list when any entry fails to decode, so an older build never writes back a
+/// partially understood list; readers then fall back to the legacy single slot.
+const PULL_REQUEST_LINK_SOURCES: &[&str] =
+    &["created", "agent", "user", "checkout", "discovered", "legacy"];
+
+fn is_trimmed_non_empty_str(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Structural decode of one `OrchestrationThreadPullRequest`. Optional fields are
+/// validated only when present, matching upstream's decode-or-reject behavior closely
+/// enough for the snapshot fallback.
+fn is_stored_pull_request(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let Some(number) = obj.get("number").and_then(Value::as_u64) else {
+        return false;
+    };
+    if number == 0
+        || !is_trimmed_non_empty_str(obj.get("title"))
+        || obj.get("url").and_then(Value::as_str).is_none()
+        || !is_trimmed_non_empty_str(obj.get("baseBranch"))
+        || !is_trimmed_non_empty_str(obj.get("headBranch"))
+        || !matches!(
+            obj.get("state").and_then(Value::as_str),
+            Some("open" | "closed" | "merged")
+        )
+    {
+        return false;
+    }
+    if obj.get("isDraft").is_some_and(|v| !v.is_boolean()) {
+        return false;
+    }
+    if let Some(mergeability) = obj.get("mergeability") {
+        if !matches!(
+            mergeability.as_str(),
+            Some("mergeable" | "conflicting" | "unknown")
+        ) {
+            return false;
+        }
+    }
+    for key in ["additions", "deletions", "changedFiles"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() && !v.is_u64() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_stored_pull_request_link(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    is_stored_pull_request(obj.get("pullRequest").unwrap_or(&Value::Null))
+        && obj
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| PULL_REQUEST_LINK_SOURCES.contains(&source))
+        && obj.get("linkedAt").and_then(Value::as_str).is_some()
+        && obj
+            .get("dismissedAt")
+            .is_none_or(|dismissed| dismissed.is_null() || dismissed.is_string())
+}
+
+/// `null` when the stored column is absent, not an array, or holds any entry this
+/// build cannot decode.
+fn decode_stored_pull_request_links(value: &Value) -> Option<Vec<Value>> {
+    let links = value.as_array()?;
+    if !links.iter().all(is_stored_pull_request_link) {
+        return None;
+    }
+    Some(links.clone())
+}
+
+/// Mirrors upstream `resolveStoredPullRequestLinks` / `legacyPullRequestLinks`: a decoded
+/// stored list wins; otherwise the single `lastKnownPr` slot becomes one `legacy` link
+/// stamped with the thread's `updated_at`, so readers never lose that PR.
+fn resolve_stored_pull_request_links(
+    pull_requests: Option<&Value>,
+    last_known_pr: &Value,
+    updated_at: &Value,
+) -> Vec<Value> {
+    if let Some(links) = pull_requests.and_then(decode_stored_pull_request_links) {
+        return links;
+    }
+    if last_known_pr.is_object() {
+        return vec![json!({
+            "pullRequest": last_known_pr,
+            "source": "legacy",
+            "linkedAt": updated_at,
+        })];
+    }
+    Vec::new()
+}
+
 fn load_threads(conn: &Connection) -> Vec<Value> {
     let cols = "thread_id AS id, project_id, title, branch, worktree_path, latest_turn_id, \
         runtime_mode, interaction_mode, model_selection_json, handoff_json, env_mode, \
@@ -732,6 +833,15 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         let Some(tobj) = thread.as_object_mut() else {
             continue;
         };
+        // Upstream resolves the stored link list before projecting every surface: the
+        // `pull_requests_json` column when it decodes, else the pre-link `last_known_pr_json`
+        // slot expressed as one `legacy` link.
+        let resolved_pull_requests = resolve_stored_pull_request_links(
+            tobj.get("pullRequests"),
+            tobj.get("lastKnownPr").unwrap_or(&Value::Null),
+            tobj.get("updatedAt").unwrap_or(&Value::Null),
+        );
+        tobj.insert("pullRequests".into(), json!(resolved_pull_requests));
         // Upstream projects `isProjectImport: true` only for completed imports.
         if tobj.get("isProjectImport").and_then(Value::as_bool) != Some(true) {
             tobj.remove("isProjectImport");
@@ -2735,5 +2845,64 @@ mod tests {
                 .get("goal")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn thread_pull_requests_fall_back_to_legacy_slot_when_stored_links_are_absent_or_undecodable() {
+        let conn = state_fixture();
+        let at = "2026-07-24T00:00:00.000Z";
+        let legacy_pr = r#"{"number":1,"title":"Legacy PR","url":"https://github.com/acme/repo/pull/1","baseBranch":"main","headBranch":"feature","state":"open"}"#;
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at, \
+              last_known_pr_json) \
+             VALUES ('thread-pr', 'project-1', 'Thread', \
+               '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', ?1, ?1, ?2)",
+            rusqlite::params![at, legacy_pr],
+        )
+        .unwrap();
+
+        let pull_requests = |conn: &Connection| {
+            let threads = load_threads(conn);
+            threads
+                .iter()
+                .find(|thread| get(thread, "id").as_str() == Some("thread-pr"))
+                .and_then(|thread| thread.get("pullRequests"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        // A row the link backfill never reached exposes its single PR as a legacy link
+        // stamped with the thread's updatedAt.
+        let legacy = pull_requests(&conn);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0]["source"], json!("legacy"));
+        assert_eq!(legacy[0]["linkedAt"], json!(at));
+        assert_eq!(legacy[0]["pullRequest"]["number"], json!(1));
+
+        // Stored links win over the legacy slot.
+        let stored = r#"[{"pullRequest":{"number":2,"title":"Second","url":"https://github.com/acme/repo/pull/2","baseBranch":"main","headBranch":"second","state":"merged"},"source":"agent","linkedAt":"2026-07-25T00:00:00.000Z"}]"#;
+        conn.execute(
+            "UPDATE projection_threads SET pull_requests_json = ?1 WHERE thread_id = 'thread-pr'",
+            rusqlite::params![stored],
+        )
+        .unwrap();
+        let links = pull_requests(&conn);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0]["source"], json!("agent"));
+        assert_eq!(links[0]["pullRequest"]["number"], json!(2));
+
+        // A list this build cannot fully decode reads as the legacy slot, never fatal.
+        let undecodable = r#"[{"pullRequest":{"number":2,"title":"Second","url":"https://github.com/acme/repo/pull/2","baseBranch":"main","headBranch":"second","state":"merged"},"source":"future-source","linkedAt":"2026-07-25T00:00:00.000Z"}]"#;
+        conn.execute(
+            "UPDATE projection_threads SET pull_requests_json = ?1 WHERE thread_id = 'thread-pr'",
+            rusqlite::params![undecodable],
+        )
+        .unwrap();
+        let fallback = pull_requests(&conn);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["source"], json!("legacy"));
+        assert_eq!(fallback[0]["pullRequest"]["number"], json!(1));
     }
 }
