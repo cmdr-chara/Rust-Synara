@@ -20,6 +20,11 @@ const LISTED_NOTES_PREVIEW_CHARS: usize = 500;
 const MAX_LISTED_THREADS: usize = 100;
 const MAX_THREAD_ACTIVITIES: usize = 100;
 
+const FOLLOW_UP_MODES: [&str; 3] = ["auto", "queue", "steer"];
+const DEFAULT_FOLLOW_UP_MODE: &str = "auto";
+const FOLLOW_UP_MODE_DESCRIPTION: &str = "Dispatch mode: \"auto\" (default) never interrupts — it steers a live turn where the provider supports that natively and otherwise runs after it; \"queue\" always runs after the live turn; \"steer\" interrupts — natively where the provider supports it, otherwise Synara queues the message first and stops the running turn so it runs next. Use \"steer\" only when the change must land before the current turn finishes even at the cost of stopping it.";
+const FOLLOW_UP_DISPATCH_DESCRIPTION: &str = "Send a Synara follow-up message to an existing thread. Mode \"auto\" (default) delivers as early as it can without interrupting: it starts an idle thread, steers a live turn where the provider supports that natively, and otherwise waits for the current turn. Use mode \"queue\" when the follow-up must wait for the current turn. Use mode \"steer\" when it must take effect immediately — it steers the live turn where the provider supports that natively, and otherwise queues the message at the head and interrupts the running turn. With no live turn all modes start normally. The result's \"dispatched\" is the mode Synara resolved; a turn that settled in the meantime simply starts normally.";
+
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -543,6 +548,10 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                     "projectId": {"type": "string"},
                     "provider": {"type": "string"},
                     "model": {"type": "string"},
+                    "options": {
+                        "type": "object",
+                        "description": "Optional provider target options, such as {\"agent\":\"plan\"} for OpenCode.",
+                    },
                     "environment": {"type": "string", "enum": ["local", "worktree"]},
                     "baseRef": {"type": "string", "description": "Local git revision the worktree is pinned at. Defaults to HEAD."},
                 }),
@@ -551,7 +560,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_send_message",
-            "Send a follow-up message to a thread. mode queue (default) waits for the current turn; steer interrupts the active turn and redirects it.",
+            FOLLOW_UP_DISPATCH_DESCRIPTION,
             schema(
                 json!({
                     "threadId": {"type": "string"},
@@ -562,7 +571,11 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                         "items": {"type": "string"},
                         "description": "IDs of original human messages in this coordinator conversation. Omit only when delegating the current human turn. Synara forwards their canonical text and attachments.",
                     },
-                    "mode": {"type": "string", "enum": ["queue", "steer"]},
+                    "mode": {
+                        "type": "string",
+                        "enum": FOLLOW_UP_MODES,
+                        "description": FOLLOW_UP_MODE_DESCRIPTION,
+                    },
                 }),
                 &["threadId", "message"],
             ),
@@ -2350,6 +2363,22 @@ fn deterministic_thread_id(request_id: &str) -> String {
     )
 }
 
+fn interaction_mode_for_gateway_target(
+    provider: Option<&str>,
+    options: Option<&Value>,
+) -> &'static str {
+    if provider == Some("opencode")
+        && options
+            .and_then(|value| value.get("agent"))
+            .and_then(Value::as_str)
+            == Some("plan")
+    {
+        "plan"
+    } else {
+        "default"
+    }
+}
+
 fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let request_id = arg_str(args, "requestId").ok_or("Missing required argument: requestId")?;
     let thread_id = deterministic_thread_id(&format!("gateway:{request_id}"));
@@ -2470,17 +2499,19 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         "title": title,
         "createdAt": now,
     });
-    if let Some(caller) = caller_thread {
-        let obj = create.as_object_mut().unwrap();
-        obj.insert("creationSource".into(), json!("synara_mcp"));
-        obj.insert("sourceThreadId".into(), json!(caller));
-    }
-    if let Some((path, _branch)) = &worktree {
-        let obj = create.as_object_mut().unwrap();
-        obj.insert("envMode".into(), json!("worktree"));
-        obj.insert("worktreePath".into(), json!(path));
-        obj.insert("workingDirectory".into(), json!(path));
-    }
+    let caller_runtime_mode = caller_thread.and_then(|t| {
+        conn.query_row(
+            "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
+            [t],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+    let runtime_mode = match caller_runtime_mode.as_deref() {
+        Some(mode) if !mode.is_empty() && mode != "auto" => mode.to_string(),
+        _ => "approval-required".to_string(),
+    };
     // The engine consumes a modelSelection object (upstream ThreadCreatedPayload);
     // the flat provider/model gateway arguments are conveniences over it.
     // "claude" is accepted as the friendly alias of the upstream provider key.
@@ -2492,6 +2523,25 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         }
     });
     let model = arg_str(args, "model");
+    let options = args.get("options").filter(|v| v.is_object()).cloned();
+    let interaction_mode =
+        interaction_mode_for_gateway_target(provider.as_deref(), options.as_ref());
+    {
+        let obj = create.as_object_mut().unwrap();
+        obj.insert("runtimeMode".into(), json!(runtime_mode));
+        obj.insert("interactionMode".into(), json!(interaction_mode));
+    }
+    if let Some(caller) = caller_thread {
+        let obj = create.as_object_mut().unwrap();
+        obj.insert("creationSource".into(), json!("synara_mcp"));
+        obj.insert("sourceThreadId".into(), json!(caller));
+    }
+    if let Some((path, _branch)) = &worktree {
+        let obj = create.as_object_mut().unwrap();
+        obj.insert("envMode".into(), json!("worktree"));
+        obj.insert("worktreePath".into(), json!(path));
+        obj.insert("workingDirectory".into(), json!(path));
+    }
     if provider.is_some() || model.is_some() {
         let mut selection = serde_json::Map::new();
         if let Some(p) = provider {
@@ -2499,6 +2549,9 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
         }
         if let Some(m) = model {
             selection.insert("model".into(), json!(m));
+        }
+        if let Some(opts) = options {
+            selection.insert("options".into(), json!(opts));
         }
         create
             .as_object_mut()
@@ -2520,8 +2573,11 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
                 "createdAt": crate::todo::iso_now_ms(),
                 "dispatchMode": "queue",
                 "dispatchOrigin": "agent",
+                "runtimeMode": runtime_mode,
+                "interactionMode": interaction_mode,
                 "message": {
                     "messageId": format!("gateway-mcp-{request_id}-message"),
+                    "role": "user",
                     "text": prompt,
                     "attachments": [],
                 },
@@ -2537,41 +2593,126 @@ fn create_thread_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value
     Ok(json!({"threadId": thread_id, "started": started}))
 }
 
+fn provider_supports_native_turn_steering(provider: &str, negotiated: Option<bool>) -> bool {
+    if provider == "antigravity" {
+        negotiated == Some(true)
+    } else {
+        matches!(provider, "codex" | "claudeAgent" | "pi")
+    }
+}
+
+fn resolve_follow_up_dispatch_mode(
+    requested: &str,
+    target_session_status: Option<&str>,
+    target_active_turn_id: Option<&str>,
+    target_session_provider: Option<&str>,
+    target_supports_native_turn_steering: Option<bool>,
+    target_model_provider: Option<&str>,
+    hub_follow_up: bool,
+    self_send: bool,
+) -> &'static str {
+    if requested == "steer" {
+        return "steer";
+    }
+    if requested == "queue" {
+        return "queue";
+    }
+    if hub_follow_up
+        || self_send
+        || target_session_status != Some("running")
+        || target_active_turn_id.is_none()
+    {
+        return "queue";
+    }
+    let provider = target_session_provider
+        .or(target_model_provider)
+        .unwrap_or("");
+    if provider_supports_native_turn_steering(provider, target_supports_native_turn_steering) {
+        "steer"
+    } else {
+        "queue"
+    }
+}
+
 fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
     let message = arg_str(args, "message").ok_or("Missing required argument: message")?;
     if message.trim().is_empty() {
         return Err("message must not be empty.".into());
     }
-    let mode = arg_str(args, "mode").unwrap_or_else(|| "queue".into());
-    if mode != "queue" && mode != "steer" {
-        return Err(format!("Unknown mode \"{mode}\": use queue or steer."));
+    let mode = arg_str(args, "mode").unwrap_or_else(|| DEFAULT_FOLLOW_UP_MODE.into());
+    if !FOLLOW_UP_MODES.contains(&mode.as_str()) {
+        return Err("Argument \"mode\" must be \"auto\", \"queue\" or \"steer\".".into());
     }
-    {
+    let (
+        runtime_mode,
+        interaction_mode,
+        model_provider,
+        session_status,
+        session_active_turn,
+        session_provider,
+        supports_native_turn_steering,
+    ) = {
         let conn = state_conn()?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")
             .map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT 1 FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
-            [&thread_id],
-            |_| Ok(()),
-        )
-        .map_err(|_| format!("Thread \"{thread_id}\" was not found."))?;
-        let target_env: Option<String> = conn
+        let (target_env, runtime_mode, interaction_mode, model_provider) = conn
             .query_row(
-                "SELECT env_mode FROM projection_threads WHERE thread_id = ?1",
+                "SELECT env_mode, runtime_mode, interaction_mode, \
+                 json_extract(model_selection_json, '$.provider') \
+                 FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
                 [&thread_id],
-                |r| r.get::<_, Option<String>>(0),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
             )
-            .ok()
-            .flatten();
+            .map_err(|_| format!("Thread \"{thread_id}\" was not found."))?;
+        let session = conn
+            .query_row(
+                "SELECT status, active_turn_id, provider_name, supports_native_turn_steering \
+                 FROM projection_thread_sessions WHERE thread_id = ?1",
+                [&thread_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            )
+            .ok();
+        let (session_status, session_active_turn, session_provider, supports_steering) =
+            match session {
+                Some((status, active_turn, provider, steering)) => (
+                    Some(status),
+                    active_turn,
+                    provider,
+                    steering.map(|value| value != 0),
+                ),
+                None => (None, None, None, None),
+            };
         let target_is_local = target_env.as_deref() != Some("worktree");
         let synbot_control =
             caller_thread.is_some_and(|caller| crate::bots::full_control_for(caller, &thread_id));
         if !synbot_control {
             assert_may_drive_local(&conn, caller_thread, target_is_local)?;
         }
-    }
+        (
+            runtime_mode,
+            interaction_mode,
+            model_provider,
+            session_status,
+            session_active_turn,
+            session_provider,
+            supports_steering,
+        )
+    };
     let is_coordinator = caller_thread.is_some_and(|caller| {
         state_conn().ok().is_some_and(|conn| {
             conn.query_row(
@@ -2611,13 +2752,24 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         Vec::new()
     };
     let source_present = !source_messages.is_empty();
+    let self_send = caller_thread.is_some_and(|caller| caller == thread_id.as_str());
+    let dispatch_mode = resolve_follow_up_dispatch_mode(
+        &mode,
+        session_status.as_deref(),
+        session_active_turn.as_deref(),
+        session_provider.as_deref(),
+        supports_native_turn_steering,
+        model_provider.as_deref(),
+        source_present,
+        self_send,
+    );
     let suffix = if source_present {
         crate::hub_work::stable_gateway_digest(
             &json!({
                 "sourceMessages": source_messages,
                 "targetThreadId": thread_id,
                 "message": message,
-                "dispatchMode": mode,
+                "dispatchMode": dispatch_mode,
             }),
             40,
         )
@@ -2639,7 +2791,7 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
             if replayed {
                 return Ok(json!({
                     "threadId": thread_id,
-                    "dispatched": mode,
+                    "dispatched": dispatch_mode,
                     "replayed": true,
                 }));
             }
@@ -2678,10 +2830,13 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         "commandId": followup_command_id,
         "threadId": thread_id,
         "createdAt": created_at,
-        "dispatchMode": mode,
+        "dispatchMode": dispatch_mode,
         "dispatchOrigin": "agent",
+        "runtimeMode": runtime_mode,
+        "interactionMode": interaction_mode,
         "message": {
             "messageId": message_id,
+            "role": "user",
             "text": text,
             "attachments": attachments,
         },
@@ -2727,7 +2882,7 @@ fn send_message_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     if let Some(caller) = caller_thread {
         crate::bots::note_control(caller, &thread_id, "message");
     }
-    Ok(json!({"threadId": thread_id, "dispatched": mode}))
+    Ok(json!({"threadId": thread_id, "dispatched": dispatch_mode}))
 }
 
 fn accepted_thread_receipt_time(thread_id: &str, command_id: &str) -> Option<String> {
@@ -3524,7 +3679,7 @@ fn create_threads_batch(args: &Value, caller_thread: Option<&str>) -> Result<Val
             }
         }
         if let Some(target) = item.get("target").and_then(Value::as_object) {
-            for key in ["provider", "model"] {
+            for key in ["provider", "model", "options"] {
                 if let Some(v) = target.get(key) {
                     item_args
                         .as_object_mut()
@@ -4723,5 +4878,646 @@ mod gateway_scope_tests {
         )
         .expect_err("invalid outcome must fail");
         assert!(err.contains("invalid verification outcome"));
+    }
+}
+
+#[cfg(test)]
+mod gateway_command_parity_tests {
+    use super::*;
+    use rusqlite::params;
+    use std::path::PathBuf;
+    use std::sync::MutexGuard;
+
+    struct TestState {
+        _guard: MutexGuard<'static, ()>,
+        home: PathBuf,
+        previous_home: Option<String>,
+    }
+
+    impl TestState {
+        fn new(tag: &str) -> Self {
+            let guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+                .lock()
+                .unwrap();
+            let previous_home = std::env::var("SYNARA_HOME").ok();
+            let home = std::env::temp_dir().join(format!(
+                "synara-gateway-parity-{}-{tag}-{}",
+                std::process::id(),
+                crate::orchestration_engine::uuid_v4()
+            ));
+            std::fs::create_dir_all(&home).unwrap();
+            unsafe {
+                std::env::set_var("SYNARA_HOME", &home);
+            }
+            crate::migrations::run_state_migrations().map_err(|e| e.0).unwrap();
+            Self {
+                _guard: guard,
+                home,
+                previous_home,
+            }
+        }
+
+        fn conn(&self) -> rusqlite::Connection {
+            crate::orchestration_engine::open_state_rw()
+                .map_err(|e| e.0)
+                .unwrap()
+        }
+    }
+
+    impl Drop for TestState {
+        fn drop(&mut self) {
+            match &self.previous_home {
+                Some(value) => unsafe {
+                    std::env::set_var("SYNARA_HOME", value);
+                },
+                None => unsafe {
+                    std::env::remove_var("SYNARA_HOME");
+                },
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn insert_thread(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        project_id: &str,
+        runtime_mode: &str,
+        interaction_mode: &str,
+    ) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, runtime_mode, \
+              interaction_mode, model_selection_json, env_mode) \
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, 'local')",
+            params![
+                thread_id,
+                project_id,
+                format!("Thread {thread_id}"),
+                now,
+                runtime_mode,
+                interaction_mode,
+                json!({"provider": "codex", "model": "fixture-model"}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_project(conn: &rusqlite::Connection, project_id: &str, root: &str) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES (?1, 'project', ?2, ?3, '[]', ?4, ?4)",
+            params![project_id, format!("Project {project_id}"), root, now],
+        )
+        .unwrap();
+    }
+
+    fn insert_session(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        status: &str,
+        provider_name: &str,
+        active_turn_id: &str,
+        runtime_mode: &str,
+    ) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                thread_id,
+                status,
+                provider_name,
+                active_turn_id,
+                now,
+                runtime_mode
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_source_message(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+    ) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, role, text, is_streaming, created_at, updated_at, \
+              dispatch_origin, attachments_json, source) \
+             VALUES (?1, ?2, 'user', ?3, 0, ?4, ?4, 'user', '[]', 'native')",
+            params![message_id, thread_id, text, now],
+        )
+        .unwrap();
+    }
+
+    fn insert_coordinator_config(
+        conn: &rusqlite::Connection,
+        project_id: &str,
+        coordinator_thread_id: &str,
+    ) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO project_agent_configs \
+             (project_id, coordinator_thread_id, coordinator_name, \
+              coordinator_model_selection_json, limits_json, capture_enabled, enabled, \
+              revision, created_at, updated_at) \
+             VALUES (?1, ?2, 'Coordinator', ?3, '{}', 0, 1, 1, ?4, ?4)",
+            params![
+                project_id,
+                coordinator_thread_id,
+                json!({"provider": "codex", "model": "fixture-model"}).to_string(),
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    fn thread_events(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+    ) -> Vec<(String, Value, String, Option<String>)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_type, payload_json, occurred_at, command_id \
+                 FROM orchestration_events WHERE stream_id = ?1 ORDER BY sequence",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([thread_id], |r| {
+                let event_type: String = r.get(0)?;
+                let raw: String = r.get(1)?;
+                let occurred_at: String = r.get(2)?;
+                let command_id: Option<String> = r.get(3)?;
+                Ok((
+                    event_type,
+                    serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null),
+                    occurred_at,
+                    command_id,
+                ))
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    fn turn_event(
+        events: &[(String, Value, String, Option<String>)],
+    ) -> &(String, Value, String, Option<String>) {
+        events
+            .iter()
+            .rev()
+            .find(|(event_type, payload, _, _)| {
+                matches!(
+                    event_type.as_str(),
+                    "thread.turn-start-requested" | "thread.turn-queued"
+                ) && payload.get("messageId").is_some()
+            })
+            .expect("turn event")
+    }
+
+    fn user_message_event(
+        events: &[(String, Value, String, Option<String>)],
+    ) -> &(String, Value, String, Option<String>) {
+        events
+            .iter()
+            .find(|(event_type, payload, _, _)| {
+                event_type == "thread.message-sent"
+                    && payload.get("role").and_then(Value::as_str) == Some("user")
+            })
+            .expect("user message event")
+    }
+
+    #[test]
+    fn follow_up_dispatch_policy_matches_upstream() {
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("codex"),
+                None,
+                Some("codex"),
+                false,
+                false,
+            ),
+            "steer"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("claudeAgent"),
+                None,
+                Some("claudeAgent"),
+                false,
+                false,
+            ),
+            "steer"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("opencode"),
+                None,
+                Some("opencode"),
+                false,
+                false,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("antigravity"),
+                None,
+                Some("antigravity"),
+                false,
+                false,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("antigravity"),
+                Some(true),
+                Some("antigravity"),
+                false,
+                false,
+            ),
+            "steer"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                None,
+                None,
+                Some("pi"),
+                false,
+                false,
+            ),
+            "steer"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("starting"),
+                Some("turn-live"),
+                Some("codex"),
+                None,
+                Some("codex"),
+                false,
+                false,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                None,
+                Some("codex"),
+                None,
+                Some("codex"),
+                false,
+                false,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("codex"),
+                None,
+                Some("codex"),
+                true,
+                false,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "auto",
+                Some("running"),
+                Some("turn-live"),
+                Some("codex"),
+                None,
+                Some("codex"),
+                false,
+                true,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "queue",
+                Some("running"),
+                Some("turn-live"),
+                Some("codex"),
+                None,
+                Some("codex"),
+                false,
+                false,
+            ),
+            "queue"
+        );
+        assert_eq!(
+            resolve_follow_up_dispatch_mode(
+                "steer",
+                Some("stopped"),
+                None,
+                Some("grok"),
+                None,
+                Some("grok"),
+                false,
+                false,
+            ),
+            "steer"
+        );
+    }
+
+    #[test]
+    fn send_message_emits_upstream_turn_start_shape_and_modes() {
+        let state = TestState::new("shape");
+        let conn = state.conn();
+        insert_thread(
+            &conn,
+            "target-thread",
+            "missing-project",
+            "approval-required",
+            "plan",
+        );
+        drop(conn);
+
+        let response = send_message_tool(
+            &json!({
+                "threadId": "target-thread",
+                "message": "hello",
+                "mode": "queue",
+            }),
+            None,
+        )
+        .expect("send message");
+        assert_eq!(response["threadId"], json!("target-thread"));
+        assert_eq!(response["dispatched"], json!("queue"));
+
+        let conn = state.conn();
+        let events = thread_events(&conn, "target-thread");
+        let message = user_message_event(&events);
+        let message_payload = &message.1;
+        let message_id = message_payload["messageId"].as_str().unwrap();
+        assert!(message_id.starts_with("agent:"));
+        assert!(message_id.ends_with(":message"));
+        assert_eq!(message_payload["role"], json!("user"));
+        assert_eq!(message_payload["text"], json!("hello"));
+        assert_eq!(message_payload["attachments"], json!([]));
+        assert_eq!(message_payload["dispatchMode"], json!("queue"));
+        assert_eq!(message_payload["dispatchOrigin"], json!("agent"));
+
+        let turn = turn_event(&events);
+        let turn_payload = &turn.1;
+        assert_eq!(turn_payload["messageId"], json!(message_id));
+        assert_eq!(turn_payload["dispatchMode"], json!("queue"));
+        assert_eq!(turn_payload["dispatchOrigin"], json!("agent"));
+        assert_eq!(turn_payload["runtimeMode"], json!("approval-required"));
+        assert_eq!(turn_payload["interactionMode"], json!("plan"));
+        let command_id = message.3.as_deref().expect("command id");
+        assert!(command_id.starts_with("agent:"));
+        assert!(command_id.ends_with(":send"));
+        let message_suffix = message_id
+            .strip_prefix("agent:")
+            .and_then(|value| value.strip_suffix(":message"))
+            .unwrap();
+        assert_eq!(command_id, format!("agent:{message_suffix}:send"));
+
+        let (status, accepted_at): (String, String) = conn
+            .query_row(
+                "SELECT status, accepted_at FROM orchestration_command_receipts \
+                 WHERE command_id = ?1",
+                [command_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "accepted");
+        assert_eq!(accepted_at, turn.2);
+        assert_eq!(turn_payload["createdAt"], json!(accepted_at));
+    }
+
+    #[test]
+    fn send_message_auto_resolves_live_steerable_target_to_steer() {
+        let state = TestState::new("auto");
+        let conn = state.conn();
+        insert_thread(
+            &conn,
+            "live-thread",
+            "missing-project",
+            "approval-required",
+            "default",
+        );
+        insert_session(
+            &conn,
+            "live-thread",
+            "running",
+            "codex",
+            "turn-live",
+            "approval-required",
+        );
+        insert_thread(
+            &conn,
+            "idle-thread",
+            "missing-project",
+            "approval-required",
+            "default",
+        );
+        drop(conn);
+
+        let live = send_message_tool(
+            &json!({"threadId": "live-thread", "message": "redirect now"}),
+            None,
+        )
+        .expect("send message");
+        assert_eq!(live["dispatched"], json!("steer"));
+        let conn = state.conn();
+        let live_events = thread_events(&conn, "live-thread");
+        let live_turn = turn_event(&live_events);
+        assert_eq!(live_turn.1["dispatchMode"], json!("steer"));
+        assert_eq!(live_turn.1["dispatchOrigin"], json!("agent"));
+
+        drop(conn);
+        let idle = send_message_tool(
+            &json!({"threadId": "idle-thread", "message": "wait for turn"}),
+            None,
+        )
+        .expect("send message");
+        assert_eq!(idle["dispatched"], json!("queue"));
+    }
+
+    #[test]
+    fn send_message_replays_and_preserves_identity_collisions() {
+        let state = TestState::new("collision");
+        let conn = state.conn();
+        insert_thread(
+            &conn,
+            "coordinator",
+            "missing-project",
+            "approval-required",
+            "default",
+        );
+        insert_thread(
+            &conn,
+            "child-thread",
+            "missing-project",
+            "approval-required",
+            "default",
+        );
+        insert_coordinator_config(&conn, "missing-project", "coordinator");
+        insert_source_message(&conn, "coordinator", "source-message", "Original constraints");
+        drop(conn);
+
+        let args = json!({
+            "threadId": "child-thread",
+            "message": "Continue this task",
+            "contextMessageIds": ["source-message"],
+        });
+        let first =
+            send_message_tool(&args, Some("coordinator")).expect("first follow-up dispatch");
+        assert_eq!(first["threadId"], json!("child-thread"));
+        assert_eq!(first["dispatched"], json!("queue"));
+        assert!(first.get("replayed").is_none());
+
+        let conn = state.conn();
+        let first_events = thread_events(&conn, "child-thread");
+        let message_id = user_message_event(&first_events).1["messageId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let event_count = first_events.len();
+        drop(conn);
+
+        let projected = send_message_tool(&args, Some("coordinator")).expect("projected replay");
+        assert_eq!(projected["dispatched"], json!("queue"));
+        assert_eq!(projected["replayed"], json!(true));
+        let conn = state.conn();
+        assert_eq!(thread_events(&conn, "child-thread").len(), event_count);
+
+        conn.execute(
+            "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            params!["child-thread", message_id],
+        )
+        .unwrap();
+        drop(conn);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let accepted_retry =
+            send_message_tool(&args, Some("coordinator")).expect("accepted receipt replay");
+        assert_eq!(accepted_retry["dispatched"], json!("queue"));
+        assert!(accepted_retry.get("replayed").is_none());
+        let conn = state.conn();
+        assert_eq!(thread_events(&conn, "child-thread").len(), event_count);
+        conn.execute(
+            "UPDATE projection_threads SET interaction_mode = 'plan' WHERE thread_id = 'child-thread'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let collision = send_message_tool(&args, Some("coordinator"))
+            .expect_err("changed interaction mode must collide");
+        assert!(
+            collision.contains("different command content"),
+            "unexpected error: {collision}"
+        );
+        let conn = state.conn();
+        assert_eq!(thread_events(&conn, "child-thread").len(), event_count);
+    }
+
+    #[test]
+    fn create_thread_propagates_runtime_and_interaction_mode() {
+        let state = TestState::new("create");
+        let conn = state.conn();
+        insert_project(&conn, "project-1", "C:\\synara-fixture");
+        insert_thread(
+            &conn,
+            "parent-thread",
+            "project-1",
+            "approval-required",
+            "default",
+        );
+        drop(conn);
+
+        let created = create_thread_tool(
+            &json!({
+                "requestId": "create-plan",
+                "projectId": "project-1",
+                "provider": "opencode",
+                "model": "fixture-model",
+                "options": {"agent": "plan"},
+            }),
+            Some("parent-thread"),
+        )
+        .expect("create thread");
+        let thread_id = created["threadId"].as_str().unwrap().to_string();
+        assert_eq!(created["started"], json!(false));
+
+        let conn = state.conn();
+        let events = thread_events(&conn, &thread_id);
+        let created_event = events
+            .iter()
+            .find(|(event_type, _, _, _)| event_type == "thread.created")
+            .expect("thread.created");
+        assert_eq!(created_event.1["runtimeMode"], json!("approval-required"));
+        assert_eq!(created_event.1["interactionMode"], json!("plan"));
+        assert_eq!(
+            created_event.1["modelSelection"]["options"]["agent"],
+            json!("plan")
+        );
+        assert_eq!(created_event.1["creationSource"], json!("synara_mcp"));
+        assert_eq!(created_event.1["sourceThreadId"], json!("parent-thread"));
+    }
+
+    #[test]
+    fn interaction_mode_for_gateway_target_matches_upstream() {
+        assert_eq!(
+            interaction_mode_for_gateway_target(
+                Some("opencode"),
+                Some(&json!({"agent": "plan"})),
+            ),
+            "plan"
+        );
+        assert_eq!(
+            interaction_mode_for_gateway_target(
+                Some("opencode"),
+                Some(&json!({"agent": "build"})),
+            ),
+            "default"
+        );
+        assert_eq!(
+            interaction_mode_for_gateway_target(
+                Some("codex"),
+                Some(&json!({"agent": "plan"})),
+            ),
+            "default"
+        );
+        assert_eq!(
+            interaction_mode_for_gateway_target(None, None),
+            "default"
+        );
     }
 }

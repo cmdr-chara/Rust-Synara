@@ -3019,7 +3019,7 @@ fn commit_events(
         params![
             command_id,
             last.thread_id,
-            iso_now_ms(),
+            last.occurred_at,
             sequence,
             last.agg_kind,
             fingerprint_version,
@@ -4182,7 +4182,7 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
         params![
             command_id,
             thread_id,
-            iso_now_ms(),
+            created_at,
             sequence,
             fingerprint_version,
             command_fingerprint
