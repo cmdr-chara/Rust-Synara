@@ -2311,31 +2311,65 @@ fn list_recent_commits(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
 }
 
 fn stash_info(cwd: &str) -> Result<Value, WsErr> {
-    require_repo(cwd)?;
-    let list = stdout(cwd, &["stash", "list"], "git stash failed")?;
-    let Some(first) = list.lines().next() else {
-        return Err(err("No stash entries found"));
-    };
-    let (stash_ref, message) = match first.split_once(':') {
-        Some((r, m)) => (r.trim().to_string(), m.trim().to_string()),
-        None => ("stash@{0}".to_string(), first.trim().to_string()),
-    };
-    let files_out = stdout(
+    let list_args = ["stash", "list", "-n", "1", "--format=%gd%x09%gs"];
+    let list = crate::git_pr::git_timed_output_required(
+        "GitCore.stashInfo.list",
         cwd,
-        &["stash", "show", "--name-only", &stash_ref],
-        "git stash show failed",
+        &list_args,
+        STASH_INFO_TIMEOUT,
+        None,
     )?;
-    let files: Vec<String> = files_out
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let stash_line = list.stdout.trim();
+    let (stash_ref, message) = match stash_line.find('\t') {
+        Some(index) => (
+            stash_line[..index].trim().to_string(),
+            stash_line[index + 1..].trim().to_string(),
+        ),
+        None => (
+            stash_line.trim().to_string(),
+            stash_line.trim().to_string(),
+        ),
+    };
+    if stash_ref.is_empty() || message.is_empty() {
+        return Err(crate::git_pr::git_command_error(
+            "GitCore.stashInfo",
+            cwd,
+            &list_args,
+            "No stash entry is available.",
+        ));
+    }
+
+    let branch = crate::git_pr::git_timed_output_required(
+        "GitCore.stashInfo.branch",
+        cwd,
+        &["branch", "--show-current"],
+        STASH_INFO_TIMEOUT,
+        None,
+    )
+    .ok()
+    .map(|output| output.stdout.trim().to_string())
+    .filter(|branch| !branch.is_empty());
+    let files_output = crate::git_pr::git_timed_output_required(
+        "GitCore.stashInfo.files",
+        cwd,
+        &[
+            "stash",
+            "show",
+            "--include-untracked",
+            "--name-only",
+            stash_ref.as_str(),
+        ],
+        STASH_INFO_TIMEOUT,
+        None,
+    )
+    .map(|output| output.stdout)
+    .unwrap_or_default();
     Ok(json!({
         "cwd": cwd,
-        "branch": current_branch(cwd),
+        "branch": branch,
         "stashRef": stash_ref,
         "message": message,
-        "files": files,
+        "files": parse_non_empty_line_list(&files_output),
     }))
 }
 
@@ -2402,6 +2436,8 @@ fn stage_files(cwd: &str, payload: &Value, unstage: bool) -> Result<Value, WsErr
 
 const STASH_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const STASH_MUTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const STASH_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const STASH_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn parse_non_empty_line_list(input: &str) -> Vec<String> {
     input
@@ -2566,19 +2602,16 @@ fn stash_and_checkout(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr
 }
 
 fn stash_drop(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
-    require_repo(cwd)?;
     let stash_ref = str_arg(payload, "stashRef")?;
-    if !stash_ref.starts_with("stash@{") {
-        return Err(err("invalid `stashRef`"));
-    }
-    let out = crate::git_pr::git_mutation_output(cwd, &["stash", "drop", stash_ref])
-        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
-    if !out.succeeded() {
-        return Err(err(format!(
-            "git stash drop failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("git failed")
-        )));
-    }
+    let _mutation_permit = acquire_repository_mutation(cwd)?;
+    let args = ["stash", "drop", stash_ref];
+    crate::git_pr::git_timed_output_required(
+        "GitCore.stashDrop",
+        cwd,
+        &args,
+        STASH_DROP_TIMEOUT,
+        Some("git stash drop failed"),
+    )?;
     Ok(None)
 }
 
@@ -3508,26 +3541,111 @@ mod checkout_stash_mutation_tests {
     }
 
     #[test]
-    fn stash_drop_handler_uses_mutation_capture_and_keeps_errors() {
+    fn stash_info_reports_top_stash_including_untracked_files() {
+        let repo = init_repo("stash-info");
+        let cwd = repo.to_str().unwrap();
+        std::fs::write(repo.join("a.txt"), "stashed changes\n").unwrap();
+        std::fs::write(repo.join("new-file.txt"), "new file\n").unwrap();
+        git(&repo, &["stash", "push", "-q", "-u", "-m", "test stash"]);
+
+        let info = handle("git.stashInfo", &json!({"cwd": cwd}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(info["cwd"], cwd);
+        assert_eq!(info["branch"], "main");
+        assert_eq!(info["stashRef"], "stash@{0}");
+        assert!(
+            info["message"].as_str().unwrap().contains("test stash"),
+            "{info}"
+        );
+        let files: Vec<&str> = info["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(files.contains(&"a.txt"), "{files:?}");
+        assert!(files.contains(&"new-file.txt"), "{files:?}");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stash_info_without_stash_reports_missing_stash_error() {
+        let repo = init_repo("stash-info-empty");
+        let cwd = repo.to_str().unwrap();
+
+        let error = handle("git.stashInfo", &json!({"cwd": cwd})).unwrap_err();
+        assert!(
+            error.0.starts_with(
+                "Git command failed in GitCore.stashInfo: git stash list -n 1 --format=%gd%x09%gs ("
+            ),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains(cwd), "{}", error.0);
+        assert!(
+            error.0.ends_with("No stash entry is available."),
+            "{}",
+            error.0
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stash_drop_uses_mutation_permit_and_git_errors() {
         let repo = init_repo("stash-drop");
         let cwd = repo.to_str().unwrap();
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
         git(&repo, &["stash", "push", "-q", "-m", "keep"]);
         assert_eq!(git(&repo, &["stash", "list"]).lines().count(), 1);
 
+        let missing = handle("git.stashDrop", &json!({"cwd": cwd, "stashRef": "  "}))
+            .unwrap_err();
+        assert_eq!(missing.0, "`stashRef` is required");
+
         let invalid = handle(
             "git.stashDrop",
             &json!({"cwd": cwd, "stashRef": "refs/stash"}),
         )
         .unwrap_err();
-        assert_eq!(invalid.0, "invalid `stashRef`");
+        assert!(
+            invalid
+                .0
+                .starts_with("Git command failed in GitCore.stashDrop: git stash drop refs/stash ("),
+            "{}",
+            invalid.0
+        );
+        assert_eq!(git(&repo, &["stash", "list"]).lines().count(), 1);
 
-        let result = handle(
-            "git.stashDrop",
-            &json!({"cwd": cwd, "stashRef": "stash@{0}"}),
-        )
-        .unwrap();
-        assert!(result.is_none());
+        let key = resolve_repository_mutation_key(cwd);
+        let permit = acquire_repository_mutation(cwd).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_cwd = cwd.to_string();
+        let dropper = std::thread::spawn(move || {
+            let result = handle(
+                "git.stashDrop",
+                &json!({"cwd": thread_cwd, "stashRef": "stash@{0}"}),
+            );
+            tx.send(result.is_ok()).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while repository_mutation_count_for_test(&key) != Some(2) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stashDrop never queued behind the held permit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "stashDrop bypassed the held mutation permit"
+        );
+        drop(permit);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        dropper.join().unwrap();
+        assert_eq!(repository_mutation_count_for_test(&key), None);
         assert!(git(&repo, &["stash", "list"]).trim().is_empty());
 
         let error = handle(
@@ -3536,10 +3654,13 @@ mod checkout_stash_mutation_tests {
         )
         .unwrap_err();
         assert!(
-            error.0.starts_with("git stash drop failed: "),
+            error
+                .0
+                .starts_with("Git command failed in GitCore.stashDrop: git stash drop stash@{0} ("),
             "{}",
             error.0
         );
+        assert!(error.0.contains(cwd), "{}", error.0);
 
         let _ = std::fs::remove_dir_all(&repo);
     }
