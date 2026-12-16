@@ -26,6 +26,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 enum KeyedLibraryLockKind {
     RootResolution,
     RootContents,
+    Project,
 }
 
 struct KeyedLibraryLockEntry {
@@ -76,11 +77,14 @@ fn keyed_library_locks(
         OnceLock::new();
     static ROOT_CONTENTS: OnceLock<Mutex<HashMap<String, Arc<KeyedLibraryLockEntry>>>> =
         OnceLock::new();
+    static PROJECTS: OnceLock<Mutex<HashMap<String, Arc<KeyedLibraryLockEntry>>>> =
+        OnceLock::new();
     match kind {
         KeyedLibraryLockKind::RootResolution => {
             ROOT_RESOLUTION.get_or_init(|| Mutex::new(HashMap::new()))
         }
         KeyedLibraryLockKind::RootContents => ROOT_CONTENTS.get_or_init(|| Mutex::new(HashMap::new())),
+        KeyedLibraryLockKind::Project => PROJECTS.get_or_init(|| Mutex::new(HashMap::new())),
     }
 }
 
@@ -130,6 +134,10 @@ fn acquire_library_root_lock(project_id: &str) -> KeyedLibraryLockPermit {
     )
 }
 
+fn acquire_project_lock(project_id: &str) -> KeyedLibraryLockPermit {
+    acquire_keyed_library_lock(KeyedLibraryLockKind::Project, project_id.to_string())
+}
+
 fn canonical_library_lock_key(root: &Path) -> String {
     let canonical = canonicalize_library_location(root);
     let text = canonical.to_string_lossy().to_string();
@@ -157,6 +165,22 @@ fn acquire_library_queue_locks(roots: &[&Path]) -> Vec<KeyedLibraryLockPermit> {
     keys.into_iter()
         .map(|key| acquire_keyed_library_lock(KeyedLibraryLockKind::RootContents, key))
         .collect()
+}
+
+fn provider_display_name(provider: &str) -> &str {
+    match provider {
+        "codex" => "Codex",
+        "claudeAgent" => "Claude",
+        "cursor" => "Cursor",
+        "devin" => "Devin",
+        "antigravity" => "Antigravity",
+        "grok" => "Grok",
+        "droid" => "Droid",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "omp" => "Oh My Pi",
+        other => other,
+    }
 }
 
 fn upstream_provider_unavailable_message(status: Option<&Value>, display: &str) -> Option<String> {
@@ -1935,11 +1959,39 @@ fn config_wire(conn: &Connection, project_id: &str) -> Result<Option<Value>, WsE
         v.and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null)
     };
+    let parse_non_null = |raw: Option<String>| -> Option<Value> {
+        raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|value| !value.is_null())
+    };
+    let coordinator_model_selection = match model_sel {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
+                mapped_service_error(
+                    "Failed to load project coordinator.",
+                    err("invalid coordinator model selection"),
+                )
+            })?;
+            crate::projects_provision::normalize_model_selection(&parsed).map_err(|error| {
+                mapped_service_error("Failed to load project coordinator.", error)
+            })?
+        }
+        None => {
+            return Err(mapped_service_error(
+                "Failed to load project coordinator.",
+                err("missing coordinator model selection"),
+            ))
+        }
+    };
+    let paused_automation_ids = paused_automation
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_array)
+        .unwrap_or_else(|| json!([]));
     let mut cfg = json!({
         "projectId": project_id,
         "coordinatorThreadId": coord_thread,
         "coordinatorName": coord_name,
-        "coordinatorModelSelection": j(model_sel),
+        "coordinatorModelSelection": coordinator_model_selection,
         "limits": j(limits),
         "captureEnabled": capture_enabled == 1,
         "enabled": enabled == 1,
@@ -1952,15 +2004,15 @@ fn config_wire(conn: &Connection, project_id: &str) -> Result<Option<Value>, WsE
         "libraryPushOnChange": library_push == 1,
         "pausedAt": paused_at,
         "archivedAt": archived_at,
-        "pausedAutomationIds": j(paused_automation),
+        "pausedAutomationIds": paused_automation_ids,
         "linkedProjectIds": linked_ids(conn, project_id),
     });
     let o = cfg.as_object_mut().unwrap();
-    if let Some(v) = provider_opts.filter(|s| !s.is_empty()) {
-        o.insert("coordinatorProviderOptions".into(), j(Some(v)));
+    if let Some(v) = parse_non_null(provider_opts) {
+        o.insert("coordinatorProviderOptions".into(), v);
     }
-    if let Some(v) = worker_routing.filter(|s| !s.is_empty()) {
-        o.insert("workerRouting".into(), j(Some(v)));
+    if let Some(v) = parse_non_null(worker_routing) {
+        o.insert("workerRouting".into(), v);
     }
     if let Some(v) = goal.filter(|s| !s.is_empty()) {
         o.insert("goal".into(), Value::String(v));
@@ -2152,7 +2204,7 @@ fn build_overview(
 ) -> Result<Value, WsErr> {
     let project_id = project_id.to_string();
     let cfg = config_wire(conn, &project_id)
-        .map_err(|_| err("Failed to load project coordinator."))?;
+        .map_err(|error| mapped_service_error("Failed to load project coordinator.", error))?;
     let links = linked_ids(conn, &project_id);
         let Some(config) = cfg else {
             return Ok(json!({
@@ -2862,6 +2914,40 @@ fn replay_task_receipt(
     }
 }
 
+fn resolve_group_coordinator_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<String, WsErr> {
+    let shell = conn
+        .query_row(
+            "SELECT kind, title, workspace_root FROM projection_projects \
+             WHERE project_id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| mapped_service_error("Failed to load project.", err(error.to_string())))?;
+    let Some((kind, title, wroot)) = shell else {
+        return Err(WsErr(
+            format!("Project \"{project_id}\" was not found."),
+            Some("not-found"),
+        ));
+    };
+    if !is_group_coordinator_host(kind.as_deref(), wroot.as_deref()) {
+        return Err(WsErr(
+            "The coordinator is only available on hubs.".into(),
+            Some("forbidden"),
+        ));
+    }
+    Ok(title)
+}
+
 fn require_hub_project(conn: &Connection, project_id: &str) -> Result<(), WsErr> {
     let shell = conn
         .query_row(
@@ -2870,7 +2956,7 @@ fn require_hub_project(conn: &Connection, project_id: &str) -> Result<(), WsErr>
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()
-        .map_err(|_| WsErr("Failed to load project.".into(), Some("invalid")))?;
+        .map_err(|error| mapped_service_error("Failed to load project.", err(error.to_string())))?;
     let Some((kind, wroot)) = shell else {
         return Err(WsErr(
             format!("Project \"{project_id}\" was not found."),
@@ -4173,7 +4259,6 @@ fn save_config(
     project_id: &str,
     c: &[Option<String>],
     expected_revision: Option<i64>,
-    error_msg: &'static str,
 ) -> Result<(), WsErr> {
     if expected_revision.is_none() {
         conn.execute(
@@ -4194,7 +4279,7 @@ fn save_config(
                 cfg_get(c, 20), cfg_get(c, 21), cfg_get(c, 22), cfg_get(c, 23),
             ],
         )
-        .map_err(|e| err(e.to_string()))?;
+        .map_err(|error| err(error.to_string()))?;
         return Ok(());
     }
     let changed = conn
@@ -4237,25 +4322,15 @@ fn save_config(
                 expected_revision.unwrap_or(0),
             ],
         )
-        .map_err(|e| err(e.to_string()))?;
+        .map_err(|error| err(error.to_string()))?;
     if changed != 1 {
-        return Err(err(error_msg));
+        return Err(err("revision mismatch"));
     }
     Ok(())
 }
 
 fn overview_for(conn: &Connection, project_id: &str) -> Result<Value, WsErr> {
-    // buildOverview inline against a read connection (same shape as get_overview).
-    let cfg_exists = config_row(conn, project_id)?.is_some();
-    if !cfg_exists {
-        return Ok(json!({
-            "projectId": project_id, "configured": false, "config": null,
-            "linkedProjectIds": linked_ids(conn, project_id), "goal": null,
-            "digest": null, "blockers": [], "recentOutcomes": [], "workers": [],
-            "hubWorkItems": [], "coordinatorStatus": "unconfigured",
-        }));
-    }
-    get_overview(&json!({"projectId": project_id}))
+    build_overview(conn, project_id, None)
 }
 
 fn list_enabled_automation_ids(conn: &Connection, project_id: &str) -> Vec<String> {
@@ -4365,8 +4440,8 @@ fn lifecycle_group(
                     &project_id,
                     &c,
                     cfg_get(&cfg, 9).and_then(|r| r.parse().ok()),
-                    fail_msg,
-                )?;
+                )
+                .map_err(|error| mapped_service_error(fail_msg, error))?;
                 let coord = cfg_get(&cfg, 0).unwrap_or_default();
                 if action == "pause" {
                     // interrupt live turns on member threads
@@ -4438,8 +4513,8 @@ fn lifecycle_group(
                     &project_id,
                     &c,
                     cfg_get(&cfg, 9).and_then(|r| r.parse().ok()),
-                    fail_msg,
-                )?;
+                )
+                .map_err(|error| mapped_service_error(fail_msg, error))?;
                 if action == "unarchive" {
                     let coord = cfg_get(&cfg, 0).unwrap_or_default();
                     if !coord.is_empty() {
@@ -5428,322 +5503,631 @@ pub(crate) fn forget_for_thread(args: &Value, caller_thread: &str) -> Result<Val
     Ok(result)
 }
 
-fn configure(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let request_id = payload["requestId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let conn = crate::orchestration_engine::open_state_rw()
-        .map_err(|_| err("Failed to save coordinator configuration."))?;
-    if let Some(r) = replay_receipt(&conn, &request_id, &project_id) {
-        return Ok(r);
+const CONFIGURE_COORDINATOR_NAME_MAX: usize = 160;
+const CONFIGURE_GOAL_MAX: usize = 8_000;
+const CONFIGURE_ICON_MAX: usize = 64;
+const CONFIGURE_ICON_COLOR_MAX: usize = 64;
+const CONFIGURE_COLOR_MAX: usize = 32;
+const CONFIGURE_USER_DISPLAY_NAME_MAX: usize = 120;
+const CONFIGURE_GREETING_MAX: usize = 2_000;
+const CONFIGURE_LIBRARY_REMOTE_URL_MAX: usize = 2_048;
+const CONFIGURE_IMPORTED_INSTRUCTIONS_MAX: usize = 256 * 1024;
+const NEW_HUB_MAX_CONCURRENT_WORKERS: i64 = 3;
+const PROVIDER_START_OPTION_KEYS: [&str; 10] = [
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "devin",
+    "antigravity",
+    "grok",
+    "droid",
+    "opencode",
+    "pi",
+    "omp",
+];
+
+#[derive(Clone)]
+struct ConfigureInput {
+    request_id: String,
+    project_id: String,
+    coordinator_name: Option<String>,
+    coordinator_model_selection: Value,
+    coordinator_provider_options: Option<Value>,
+    worker_routing: Option<Value>,
+    limits: Option<Value>,
+    capture_enabled: Option<bool>,
+    expected_revision: Option<i64>,
+    imported_instructions: Option<String>,
+    goal: Option<String>,
+    icon: Option<Option<String>>,
+    coordinator_icon: Option<Option<String>>,
+    coordinator_color: Option<Option<String>>,
+    auto_memory_enabled: Option<bool>,
+    user_display_name: Option<String>,
+    greeting: Option<String>,
+    library_path: Option<Option<String>>,
+    library_remote_url: Option<Option<String>>,
+    library_push_on_change: Option<bool>,
+}
+
+fn configure_optional_trimmed_string(
+    payload: &Value,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<String>, WsErr> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > max_chars {
+                return Err(err(format!("Invalid tool input: {key}")));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(err(format!("Invalid tool input: {key}"))),
     }
-    require_hub_project(&conn, &project_id)?;
-    let title: String = conn
-        .query_row(
-            "SELECT title FROM projection_projects WHERE project_id = ?1",
-            [&project_id],
-            |r| r.get(0),
-        )
-        .unwrap_or_default();
-    let existing =
-        config_row(&conn, &project_id).map_err(|_| err("Failed to load project coordinator."))?;
-    // provider enabled + installed
-    let provider = payload["coordinatorModelSelection"]["provider"]
-        .as_str()
-        .unwrap_or_default();
-    let display = match provider {
-        "codex" => "Codex",
-        "claudeAgent" => "Claude",
-        "cursor" => "Cursor",
-        "devin" => "Devin",
-        "antigravity" => "Antigravity",
-        "grok" => "Grok",
-        "droid" => "Droid",
-        "opencode" => "OpenCode",
-        "pi" => "Pi",
-        "omp" => "Oh My Pi",
-        other => other,
+}
+
+fn configure_optional_nullable_trimmed_string(
+    payload: &Value,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<Option<String>>, WsErr> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > max_chars {
+                return Err(err(format!("Invalid tool input: {key}")));
+            }
+            Ok(Some(Some(trimmed.to_string())))
+        }
+        Some(_) => Err(err(format!("Invalid tool input: {key}"))),
+    }
+}
+
+fn configure_optional_raw_string(
+    payload: &Value,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<String>, WsErr> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::String(raw)) if raw.chars().count() <= max_chars => Ok(Some(raw.clone())),
+        Some(_) => Err(err(format!("Invalid tool input: {key}"))),
+    }
+}
+
+fn configure_optional_bool(payload: &Value, key: &str) -> Result<Option<bool>, WsErr> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(err(format!("Invalid tool input: {key}"))),
+    }
+}
+
+fn normalize_configure_provider_options(raw: &Value, key: &str) -> Result<Value, WsErr> {
+    let Some(source) = raw.as_object() else {
+        return Err(err(format!("Invalid tool input: {key}")));
     };
-    let settings = crate::server_settings::current();
-    let pcfg = &settings["providers"][provider];
-    if pcfg.is_object() && pcfg["enabled"].as_bool() == Some(false) {
-        return Err(err(format!(
-            "{display} is disabled in Settings > Providers."
-        )));
-    }
-    let provider_status = crate::provider_cache::provider_statuses()
-        .into_iter()
-        .find(|status| status.get("provider").and_then(Value::as_str) == Some(provider));
-    if let Some(message) = upstream_provider_unavailable_message(provider_status.as_ref(), display) {
-        return Err(err(message));
-    }
-    let now = crate::todo::iso_now_ms();
-    let coordinator_name = payload["coordinatorName"]
-        .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| title.clone());
-    let mut coord_thread: Option<String> = None;
-    let mut automation_id: Option<String> = None;
-    let mut revision = 1i64;
-    let mut created_at = now.clone();
-    if let Some(e) = &existing {
-        if let Some(exp) = payload["expectedRevision"].as_i64() {
-            if exp
-                != cfg_get(e, 9)
-                    .and_then(|r| r.parse::<i64>().ok())
-                    .unwrap_or(0)
-            {
-                return Err(err("Coordinator settings changed. Reload and retry."));
+    let mut out = serde_json::Map::new();
+    for provider in PROVIDER_START_OPTION_KEYS {
+        if let Some(value) = source.get(provider) {
+            if !value.is_object() {
+                return Err(err(format!("Invalid tool input: {key}")));
             }
-        }
-        coord_thread = cfg_get(e, 0);
-        automation_id = cfg_get(e, 8);
-        revision = cfg_get(e, 9)
-            .and_then(|r| r.parse::<i64>().ok())
-            .unwrap_or(0)
-            + 1;
-        created_at = cfg_get(e, 10).unwrap_or_else(|| now.clone());
-    } else {
-        // adopt a pre-existing coordinator thread (title match)
-        coord_thread = conn
-            .query_row(
-                "SELECT thread_id FROM projection_threads WHERE project_id = ?1 AND deleted_at IS NULL \
-                 AND (title = ?2 OR title = ?3) LIMIT 1",
-                rusqlite::params![&project_id, &coordinator_name, format!("{title} Coordinator")],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| err(e.to_string()))?;
-        if coord_thread.is_none() {
-            let tid = crate::orchestration_engine::uuid_v4();
-            crate::orchestration_engine::handle(
-                "orchestration.dispatchCommand",
-                &json!({
-                    "type": "thread.create", "commandId": crate::orchestration_engine::uuid_v4(),
-                    "threadId": tid, "projectId": project_id, "title": coordinator_name,
-                    "modelSelection": payload["coordinatorModelSelection"],
-                    "runtimeMode": "approval-required", "interactionMode": "default",
-                    "envMode": "local", "branch": null, "worktreePath": null,
-                    "createdAt": now,
-                }),
-            )
-            .map_err(|_| err("Failed to create coordinator thread."))?;
-            coord_thread = Some(tid);
+            out.insert(provider.to_string(), value.clone());
         }
     }
-    if automation_id.is_none() {
-        if let Some(ct) = &coord_thread {
-            automation_id = conn
-                .query_row(
-                    "SELECT automation_id FROM automation_definitions \
-                     WHERE project_id = ?1 AND mode = 'heartbeat' \
-                     AND schedule_json LIKE '%\"project-event\"%' AND source_thread_id = ?2 LIMIT 1",
-                    rusqlite::params![&project_id, ct],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| err(e.to_string()))?;
-        }
+    Ok(Value::Object(out))
+}
+
+fn normalize_configure_worker_routing(raw: &Value) -> Result<Value, WsErr> {
+    let Some(source) = raw.as_object() else {
+        return Err(err("Invalid tool input: workerRouting"));
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(value) = source.get("modelSelection") {
+        let normalized = crate::projects_provision::normalize_model_selection(value)
+            .map_err(|_| err("Invalid tool input: workerRouting"))?;
+        out.insert("modelSelection".to_string(), normalized);
     }
-    // libraryPath must be absolute without '..' segments
-    if let Some(lp) = payload.get("libraryPath") {
-        if !lp.is_null() {
-            let v = lp.as_str().unwrap_or_default();
-            if !library_path_is_absolute(v) || v.split(['/', '\\']).any(|s| s == "..") {
-                return Err(err(
-                    "libraryPath must be an absolute path without '..' segments.",
-                ));
+    if let Some(value) = source.get("providerOptions") {
+        let normalized = normalize_configure_provider_options(value, "workerRouting")?;
+        out.insert("providerOptions".to_string(), normalized);
+    }
+    if let Some(value) = source.get("environment") {
+        match value.as_str() {
+            Some(mode) if matches!(mode, "local" | "worktree") => {
+                out.insert("environment".to_string(), json!(mode));
             }
+            _ => return Err(err("Invalid tool input: workerRouting")),
         }
     }
-    if let Some(remote) = payload.get("libraryRemoteUrl") {
-        if !remote.is_null() {
-            let remote = remote.as_str().unwrap_or_default();
-            if remote.trim().is_empty()
-                || remote.len() > 2048
-                || !valid_library_remote_url(remote)
+    if let Some(value) = source.get("runtimeMode") {
+        match value.as_str() {
+            Some(mode) if matches!(mode, "approval-required" | "full-access") => {
+                out.insert("runtimeMode".to_string(), json!(mode));
+            }
+            _ => return Err(err("Invalid tool input: workerRouting")),
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn parse_configure_input_inner(
+    payload: &Value,
+    apply_contract_defaults: bool,
+) -> Result<ConfigureInput, WsErr> {
+    let request_id = create_task_required_string(payload, "requestId", Some(256))?;
+    let project_id = create_task_required_string(payload, "projectId", None)?;
+    let coordinator_name = configure_optional_trimmed_string(
+        payload,
+        "coordinatorName",
+        CONFIGURE_COORDINATOR_NAME_MAX,
+    )?;
+    let model_selection_raw = payload
+        .get("coordinatorModelSelection")
+        .ok_or_else(|| err("Invalid tool input: coordinatorModelSelection"))?;
+    let coordinator_model_selection =
+        crate::projects_provision::normalize_model_selection(model_selection_raw)
+            .map_err(|_| err("Invalid tool input: coordinatorModelSelection"))?;
+    let coordinator_provider_options = match payload.get("coordinatorProviderOptions") {
+        None => None,
+        Some(value) => Some(normalize_configure_provider_options(
+            value,
+            "coordinatorProviderOptions",
+        )?),
+    };
+    let worker_routing = match payload.get("workerRouting") {
+        None => None,
+        Some(value) => Some(normalize_configure_worker_routing(value)?),
+    };
+    let mut limits = match payload.get("limits") {
+        None => None,
+        Some(value) => Some(
+            parse_project_agent_limits(value)
+                .ok_or_else(|| err("Invalid tool input: limits"))?,
+        ),
+    };
+    if apply_contract_defaults && limits.is_none() {
+        limits = Some(default_project_agent_limits());
+    }
+    let mut capture_enabled = configure_optional_bool(payload, "captureEnabled")?;
+    if apply_contract_defaults && capture_enabled.is_none() {
+        capture_enabled = Some(true);
+    }
+    let expected_revision = match payload.get("expectedRevision") {
+        None => None,
+        Some(_) => Some(update_goal_required_int(payload, "expectedRevision", 0)?),
+    };
+    let imported_instructions = configure_optional_raw_string(
+        payload,
+        "importedInstructions",
+        CONFIGURE_IMPORTED_INSTRUCTIONS_MAX,
+    )?;
+    let goal = configure_optional_raw_string(payload, "goal", CONFIGURE_GOAL_MAX)?;
+    let icon = configure_optional_nullable_trimmed_string(payload, "icon", CONFIGURE_ICON_MAX)?;
+    let coordinator_icon = configure_optional_nullable_trimmed_string(
+        payload,
+        "coordinatorIcon",
+        CONFIGURE_ICON_COLOR_MAX,
+    )?;
+    let coordinator_color = configure_optional_nullable_trimmed_string(
+        payload,
+        "coordinatorColor",
+        CONFIGURE_COLOR_MAX,
+    )?;
+    let auto_memory_enabled = configure_optional_bool(payload, "autoMemoryEnabled")?;
+    let user_display_name = configure_optional_trimmed_string(
+        payload,
+        "userDisplayName",
+        CONFIGURE_USER_DISPLAY_NAME_MAX,
+    )?;
+    let greeting =
+        configure_optional_trimmed_string(payload, "greeting", CONFIGURE_GREETING_MAX)?;
+    let library_path = configure_optional_nullable_trimmed_string(
+        payload,
+        "libraryPath",
+        usize::MAX,
+    )?;
+    let library_remote_url = match payload.get("libraryRemoteUrl") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > CONFIGURE_LIBRARY_REMOTE_URL_MAX
+                || !valid_library_remote_url(trimmed)
             {
                 return Err(err(
                     "The library remote URL must start with https:// or ssh:// or use git@host:path form.",
                 ));
             }
+            Some(Some(trimmed.to_string()))
+        }
+        Some(_) => return Err(err("Invalid tool input: libraryRemoteUrl")),
+    };
+    let library_push_on_change = configure_optional_bool(payload, "libraryPushOnChange")?;
+    Ok(ConfigureInput {
+        request_id,
+        project_id,
+        coordinator_name,
+        coordinator_model_selection,
+        coordinator_provider_options,
+        worker_routing,
+        limits,
+        capture_enabled,
+        expected_revision,
+        imported_instructions,
+        goal,
+        icon,
+        coordinator_icon,
+        coordinator_color,
+        auto_memory_enabled,
+        user_display_name,
+        greeting,
+        library_path,
+        library_remote_url,
+        library_push_on_change,
+    })
+}
+
+fn parse_configure_input(payload: &Value) -> Result<ConfigureInput, WsErr> {
+    parse_configure_input_inner(payload, true)
+}
+
+#[cfg(test)]
+fn parse_configure_service_input(payload: &Value) -> Result<ConfigureInput, WsErr> {
+    parse_configure_input_inner(payload, false)
+}
+
+fn new_hub_default_limits() -> Value {
+    let mut limits = default_project_agent_limits();
+    limits["maxConcurrentWorkers"] = json!(NEW_HUB_MAX_CONCURRENT_WORKERS);
+    limits
+}
+
+fn dispatch_orchestration_command(command: &Value) -> Result<Value, WsErr> {
+    crate::orchestration_engine::handle("orchestration.dispatchCommand", command)
+}
+
+fn configure_with_principal(
+    conn: &Connection,
+    input: &ConfigureInput,
+    principal: &ProjectAgentThreadPrincipal,
+) -> Result<Value, WsErr> {
+    let provider_settings = crate::server_settings::current();
+    let provider_statuses = crate::provider_cache::provider_statuses();
+    configure_with_principal_and_effects(
+        conn,
+        input,
+        principal,
+        &provider_settings,
+        &provider_statuses,
+        &dispatch_orchestration_command,
+    )
+}
+
+fn configure_with_principal_and_effects(
+    conn: &Connection,
+    input: &ConfigureInput,
+    principal: &ProjectAgentThreadPrincipal,
+    provider_settings: &Value,
+    provider_statuses: &[Value],
+    dispatch: &dyn Fn(&Value) -> Result<Value, WsErr>,
+) -> Result<Value, WsErr> {
+    let _project_permit = acquire_project_lock(&input.project_id);
+    if principal.kind != "user" {
+        return Err(WsErr(
+            "Only the user can configure Project Coordinator.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if let Some(existing_receipt) =
+        replay_task_receipt(conn, &input.request_id, &input.project_id)?
+    {
+        return Ok(existing_receipt);
+    }
+    let project_title = resolve_group_coordinator_project(conn, &input.project_id)?;
+    let existing = config_row(conn, &input.project_id)
+        .map_err(|error| mapped_service_error("Failed to load project coordinator.", error))?;
+    let provider = input
+        .coordinator_model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let display = provider_display_name(&provider);
+    let provider_config = &provider_settings["providers"][provider.as_str()];
+    if provider_config.is_object()
+        && provider_config.get("enabled").and_then(Value::as_bool) == Some(false)
+    {
+        return Err(WsErr(
+            format!("{display} is disabled in Settings > Providers."),
+            Some("invalid"),
+        ));
+    }
+    let provider_status = provider_statuses.iter().find(|status| {
+        status.get("provider").and_then(Value::as_str) == Some(provider.as_str())
+    });
+    if let Some(message) = upstream_provider_unavailable_message(provider_status, display) {
+        return Err(WsErr(message, Some("invalid")));
+    }
+    let now = crate::todo::iso_now_ms();
+    let coordinator_name = input
+        .coordinator_name
+        .clone()
+        .unwrap_or_else(|| project_title.clone());
+    let mut coord_thread: Option<String>;
+    let mut automation_id: Option<String> = None;
+    let mut revision = 1i64;
+    let mut created_at = now.clone();
+    if let Some(existing_config) = &existing {
+        let existing_revision = cfg_get(existing_config, 9)
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .unwrap_or(0);
+        if let Some(expected) = input.expected_revision {
+            if expected != existing_revision {
+                return Err(WsErr(
+                    "Coordinator settings changed. Reload and retry.".into(),
+                    Some("conflict"),
+                ));
+            }
+        }
+        coord_thread = cfg_get(existing_config, 0);
+        automation_id = cfg_get(existing_config, 8);
+        revision = existing_revision + 1;
+        created_at = cfg_get(existing_config, 10).unwrap_or_else(|| now.clone());
+    } else {
+        coord_thread = conn
+            .query_row(
+                "SELECT thread_id FROM projection_threads WHERE project_id = ?1 AND deleted_at IS NULL \
+                 AND (title = ?2 OR title = ?3) ORDER BY created_at ASC, thread_id ASC LIMIT 1",
+                rusqlite::params![
+                    &input.project_id,
+                    &coordinator_name,
+                    format!("{project_title} Coordinator")
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| {
+                mapped_service_error("Failed to list project threads.", err(error.to_string()))
+            })?;
+        if coord_thread.is_none() {
+            let thread_id = crate::orchestration_engine::uuid_v4();
+            let command = json!({
+                "type": "thread.create",
+                "commandId": crate::orchestration_engine::uuid_v4(),
+                "threadId": thread_id,
+                "projectId": input.project_id.clone(),
+                "title": coordinator_name.clone(),
+                "modelSelection": input.coordinator_model_selection.clone(),
+                "runtimeMode": "approval-required",
+                "interactionMode": "default",
+                "envMode": "local",
+                "branch": null,
+                "worktreePath": null,
+                "createdAt": now.clone(),
+            });
+            dispatch(&command).map_err(|error| {
+                mapped_service_error("Failed to create coordinator thread.", error)
+            })?;
+            coord_thread = Some(thread_id);
         }
     }
-    // merge per-field keep/replace/null-clears semantics
-    let pick = |key: &str, old: Option<String>| -> Option<String> {
-        match payload.get(key) {
-            None => old,
-            Some(v) if v.is_null() => None,
-            Some(v) => Some(v.to_string().trim_matches('"').to_string()),
+    if automation_id.is_none() {
+        if let Some(thread_id) = &coord_thread {
+            automation_id = conn
+                .query_row(
+                    "SELECT automation_id FROM automation_definitions \
+                     WHERE project_id = ?1 AND mode = 'heartbeat' \
+                     AND json_extract(schedule_json, '$.type') = 'project-event' \
+                     AND source_thread_id = ?2 LIMIT 1",
+                    rusqlite::params![&input.project_id, thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| {
+                    mapped_service_error(
+                        "Failed to load project heartbeat.",
+                        err(error.to_string()),
+                    )
+                })?;
         }
-    };
-    let pick_str = |key: &str, old: Option<String>| -> Option<String> {
-        match payload.get(key) {
-            None => old,
-            Some(v) if v.is_null() => None,
-            Some(v) => Some(v.as_str().unwrap_or_default().to_string()),
+    }
+    if let Some(Some(path)) = &input.library_path {
+        if !library_path_is_absolute(path) || path.split(['/', '\\']).any(|s| s == "..") {
+            return Err(WsErr(
+                "libraryPath must be an absolute path without '..' segments.".into(),
+                Some("invalid"),
+            ));
         }
+    }
+    let pick_existing = |index: usize| -> Option<String> {
+        existing.as_ref().and_then(|e| cfg_get(e, index))
     };
-    let old_limits = existing.as_ref().and_then(|e| cfg_get(e, 5));
-    let limits = match payload.get("limits") {
-        Some(v) => v.to_string(),
-        None => old_limits.unwrap_or_else(|| {
-            json!({"maxConcurrentWorkers":3,"maxNewWorkersPerTurn":8,"maxWorkerCreationsPerGoal":40,
-                   "maxAutomaticContinuationsPerGoal":20,"maxRepairRoundsPerTask":2})
-            .to_string()
-        }),
+    let existing_provider_options = pick_existing(3).filter(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "null"
+    });
+    let existing_worker_routing = pick_existing(4).filter(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "null"
+    });
+    let existing_goal = pick_existing(13);
+    let existing_icon = pick_existing(14)
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty());
+    let existing_coordinator_icon = pick_existing(15)
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty());
+    let existing_coordinator_color = pick_existing(16)
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty());
+    let existing_library_path = pick_existing(18).filter(|raw| !raw.is_empty());
+    let existing_library_remote = pick_existing(19).filter(|raw| !raw.is_empty());
+    let limits_json = match &input.limits {
+        Some(value) => value.to_string(),
+        None => pick_existing(5).unwrap_or_else(|| new_hub_default_limits().to_string()),
     };
+    let capture_enabled = input
+        .capture_enabled
+        .or_else(|| pick_existing(6).map(|value| value == "1"))
+        .unwrap_or(true);
+    let auto_memory_enabled = input
+        .auto_memory_enabled
+        .or_else(|| pick_existing(17).map(|value| value == "1"))
+        .unwrap_or(false);
+    let library_push_on_change = input
+        .library_push_on_change
+        .or_else(|| pick_existing(20).map(|value| value == "1"))
+        .unwrap_or(false);
+    let goal_value = match &input.goal {
+        Some(value) => Some(value.clone()),
+        None => existing_goal.filter(|raw| !raw.is_empty()),
+    };
+    let icon_value = match &input.icon {
+        Some(value) => value.clone(),
+        None => existing_icon,
+    };
+    let coordinator_icon_value = match &input.coordinator_icon {
+        Some(value) => value.clone(),
+        None => existing_coordinator_icon,
+    };
+    let coordinator_color_value = match &input.coordinator_color {
+        Some(value) => value.clone(),
+        None => existing_coordinator_color,
+    };
+    let library_path_value = match &input.library_path {
+        Some(value) => value.clone(),
+        None => existing_library_path.clone(),
+    };
+    let library_remote_value = match &input.library_remote_url {
+        Some(value) => value.clone(),
+        None => existing_library_remote,
+    };
+    let provider_options_value = match &input.coordinator_provider_options {
+        Some(value) => Some(value.to_string()),
+        None => existing_provider_options,
+    };
+    let worker_routing_value = match &input.worker_routing {
+        Some(value) => Some(value.to_string()),
+        None => existing_worker_routing,
+    };
+    let paused_automation_ids = pick_existing(23)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_array)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "[]".to_string());
     let mut c: Vec<Option<String>> = vec![None; 24];
     c[0] = coord_thread.clone();
     c[1] = Some(coordinator_name.clone());
-    c[2] = Some(payload["coordinatorModelSelection"].to_string());
-    c[3] = pick(
-        "coordinatorProviderOptions",
-        existing.as_ref().and_then(|e| cfg_get(e, 3)),
-    );
-    c[4] = pick(
-        "workerRouting",
-        existing.as_ref().and_then(|e| cfg_get(e, 4)),
-    );
-    c[5] = Some(limits);
-    c[6] = Some(
-        payload["captureEnabled"]
-            .as_bool()
-            .or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|e| cfg_get(e, 6).map(|v| v == "1"))
-            })
-            .map(|b| if b { "1" } else { "0" }.to_string())
-            .unwrap_or_else(|| "1".into()),
-    );
+    c[2] = Some(input.coordinator_model_selection.to_string());
+    c[3] = provider_options_value;
+    c[4] = worker_routing_value;
+    c[5] = Some(limits_json);
+    c[6] = Some(if capture_enabled { "1" } else { "0" }.to_string());
     c[7] = Some("1".into());
     c[8] = automation_id.clone();
     c[9] = Some(revision.to_string());
     c[10] = Some(created_at);
     c[11] = Some(now.clone());
     c[12] = None;
-    c[13] = pick_str("goal", existing.as_ref().and_then(|e| cfg_get(e, 13)));
-    c[14] = pick_str("icon", existing.as_ref().and_then(|e| cfg_get(e, 14)));
-    c[15] = pick_str(
-        "coordinatorIcon",
-        existing.as_ref().and_then(|e| cfg_get(e, 15)),
-    );
-    c[16] = pick_str(
-        "coordinatorColor",
-        existing.as_ref().and_then(|e| cfg_get(e, 16)),
-    );
+    c[13] = goal_value;
+    c[14] = icon_value;
+    c[15] = coordinator_icon_value;
+    c[16] = coordinator_color_value;
     c[17] = Some(
-        payload["autoMemoryEnabled"]
-            .as_bool()
-            .or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|e| cfg_get(e, 17).map(|v| v == "1"))
-            })
-            .map(|b| if b { "1" } else { "0" }.to_string())
-            .unwrap_or_else(|| "0".into()),
+        if auto_memory_enabled { "1" } else { "0" }.to_string(),
     );
-    c[18] = pick_str(
-        "libraryPath",
-        existing.as_ref().and_then(|e| cfg_get(e, 18)),
-    );
-    c[19] = pick_str(
-        "libraryRemoteUrl",
-        existing.as_ref().and_then(|e| cfg_get(e, 19)),
-    );
+    c[18] = library_path_value;
+    c[19] = library_remote_value;
     c[20] = Some(
-        payload["libraryPushOnChange"]
-            .as_bool()
-            .or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|e| cfg_get(e, 20).map(|v| v == "1"))
-            })
-            .map(|b| if b { "1" } else { "0" }.to_string())
-            .unwrap_or_else(|| "0".into()),
+        if library_push_on_change { "1" } else { "0" }.to_string(),
     );
-    c[21] = existing.as_ref().and_then(|e| cfg_get(e, 21));
-    c[22] = existing.as_ref().and_then(|e| cfg_get(e, 22));
-    c[23] = existing
-        .as_ref()
-        .and_then(|e| cfg_get(e, 23))
-        .or(Some("[]".into()));
-    let mut library_path_move: Option<(Option<String>, Option<String>)> = None;
-    if let Some(input_value) = payload.get("libraryPath") {
-        let input_library_path = if input_value.is_null() {
-            None
-        } else {
-            Some(input_value.as_str().unwrap_or_default().to_string())
-        };
-        let existing_library_path = existing.as_ref().and_then(|e| cfg_get(e, 18));
-        if input_value.is_null() || input_library_path != existing_library_path {
-            library_path_move = Some((existing_library_path, input_library_path));
+    c[21] = pick_existing(21);
+    c[22] = pick_existing(22);
+    c[23] = Some(paused_automation_ids);
+    let library_path_move = match &input.library_path {
+        None => None,
+        Some(input_library_path) => {
+            if *input_library_path == existing_library_path {
+                None
+            } else {
+                Some((existing_library_path, input_library_path.clone()))
+            }
         }
-    }
+    };
     let expected_revision = existing
         .as_ref()
-        .and_then(|e| cfg_get(e, 9).and_then(|r| r.parse().ok()));
+        .and_then(|e| cfg_get(e, 9).and_then(|raw| raw.parse().ok()));
     if let Some((existing_library_path, input_library_path)) = library_path_move {
-        let _root_permit = acquire_library_root_lock(&project_id);
-        let previous_root = resolve_library_root(&project_id, existing_library_path)?;
-        let next_root = resolve_library_root(&project_id, input_library_path)?;
-        validate_project_library_root(&next_root, &project_id, true)
-            .map_err(|_| err("Failed to validate the new library path."))?;
+        let _root_permit = acquire_library_root_lock(&input.project_id);
+        let previous_root = resolve_library_root(&input.project_id, existing_library_path)
+            .map_err(|error| {
+                mapped_service_error("Failed to resolve the current library.", error)
+            })?;
+        let next_root = resolve_library_root(&input.project_id, input_library_path)
+            .map_err(|error| mapped_service_error("Failed to resolve the new library.", error))?;
+        validate_project_library_root(&next_root, &input.project_id, true).map_err(|error| {
+            mapped_service_error("Failed to validate the new library path.", error)
+        })?;
         {
             let _queue_permits = acquire_library_queue_locks(&[&previous_root, &next_root]);
-            move_library_root(&previous_root, &next_root, &project_id)
-                .map_err(|error| err(format!("Could not move the hub library: {}", error.0)))?;
+            move_library_root(&previous_root, &next_root, &input.project_id).map_err(|error| {
+                WsErr(
+                    format!("Could not move the hub library: {}", error.0),
+                    Some("invalid"),
+                )
+            })?;
         }
-        save_config(
-            &conn,
-            &project_id,
-            &c,
-            expected_revision,
-            "Failed to save coordinator configuration.",
-        )?;
+        save_config(conn, &input.project_id, &c, expected_revision).map_err(|error| {
+            mapped_service_error("Failed to save coordinator configuration.", error)
+        })?;
     } else {
-        save_config(
-            &conn,
-            &project_id,
-            &c,
-            expected_revision,
-            "Failed to save coordinator configuration.",
-        )?;
+        save_config(conn, &input.project_id, &c, expected_revision).map_err(|error| {
+            mapped_service_error("Failed to save coordinator configuration.", error)
+        })?;
     }
-    // seed docs + digest when there are no document heads
     let head_count: i64 = conn
         .query_row(
             "SELECT COUNT(1) FROM project_agent_document_heads WHERE project_id = ?1",
-            [&project_id],
+            [&input.project_id],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .map_err(|error| {
+            mapped_service_error("Failed to list project documents.", err(error.to_string()))
+        })?;
     if head_count == 0 {
+        let imported_instructions = input
+            .imported_instructions
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty());
         for (path, content) in SEED_DOCUMENTS.iter().copied() {
             let content = if path == "instructions.md" {
-                payload["importedInstructions"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(content)
+                imported_instructions.unwrap_or(content)
             } else {
                 content
             };
-            write_system_document_at_revision(&conn, &project_id, path, 1, content, &now)?;
+            write_system_document_at_revision(
+                conn,
+                &input.project_id,
+                path,
+                1,
+                content,
+                &now,
+            )
+            .map_err(|error| {
+                mapped_service_error("Failed to materialize project document.", error)
+            })?;
         }
-        if payload["importedInstructions"]
-            .as_str()
-            .map(|s| !s.trim().is_empty())
-            == Some(true)
-        {
+        if imported_instructions.is_some() {
             append_activity_with_source(
-                &conn,
-                &project_id,
+                conn,
+                &input.project_id,
                 "document-written",
                 "user",
                 None,
@@ -5752,32 +6136,35 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
                 Some(json!({"path": "instructions.md"})),
                 "Imported existing project instructions without overwriting newer server content.",
                 &now,
-            )?;
+            )
+            .map_err(|error| {
+                mapped_service_error("Failed to record project activity.", error)
+            })?;
         }
-        // index project threads into thread_index
-        let threads = group_thread_ids(&conn, &project_id);
+        // index project threads into thread_index (existing approximation)
+        let threads = group_thread_ids(conn, &input.project_id);
         let excluded: std::collections::HashSet<String> = {
-            let mut s = std::collections::HashSet::new();
-            if let Ok(mut q) = conn.prepare(
+            let mut set = std::collections::HashSet::new();
+            if let Ok(mut query) = conn.prepare(
                 "SELECT thread_id FROM project_agent_thread_index WHERE project_id = ?1 AND excluded = 1",
             ) {
-                if let Ok(rows) = q.query_map([&project_id], |r| r.get::<_, String>(0)) {
-                    s = rows.flatten().collect();
+                if let Ok(rows) = query.query_map([&input.project_id], |r| r.get::<_, String>(0)) {
+                    set = rows.flatten().collect();
                 }
             }
-            s
+            set
         };
         let mut pending = 0i64;
         let mut summarized = 0i64;
-        for (i, (tid, archived)) in threads.iter().enumerate() {
-            let ex = excluded.contains(tid);
-            let covered = !ex && i < 20;
+        for (index, (thread_id, archived)) in threads.iter().enumerate() {
+            let is_excluded = excluded.contains(thread_id);
+            let covered = !is_excluded && index < 20;
             if covered {
                 summarized += 1;
-            } else if !ex {
+            } else if !is_excluded {
                 pending += 1;
             }
-            let status = if ex {
+            let status = if is_excluded {
                 "skipped"
             } else if covered {
                 "covered"
@@ -5789,8 +6176,12 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
                  (project_id, thread_id, excluded, archived, summary_status, last_updated_at, last_summarized_at) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 rusqlite::params![
-                    project_id, tid, if ex { 1 } else { 0 }, if *archived { 1 } else { 0 },
-                    status, now,
+                    input.project_id,
+                    thread_id,
+                    if is_excluded { 1 } else { 0 },
+                    if *archived { 1 } else { 0 },
+                    status,
+                    now,
                     if covered { Some(now.clone()) } else { None::<String> },
                 ],
             );
@@ -5802,62 +6193,71 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
               pending_thread_count, generation_state, generated_at, last_good_at, last_error) \
              VALUES (?1,'Coordinator is ready.','[]','[]',0,0,?2,?3,?4,'idle',?5,?5,NULL)",
             rusqlite::params![
-                project_id,
+                input.project_id,
                 if pending > 0 { "partial" } else { "none" },
                 summarized,
                 pending,
                 now,
             ],
         )
-        .map_err(|e| err(e.to_string()))?;
+        .map_err(|error| {
+            mapped_service_error(
+                "Failed to store initial digest.",
+                err(error.to_string()),
+            )
+        })?;
     }
-    // coordinator greeting (thread.messages.import, welcome id sha1-v5)
-    if let Some(ct) = &coord_thread {
-        let msg_id = welcome_message_id(ct);
-        let has_msg: i64 = conn
+    if let Some(thread_id) = &coord_thread {
+        let message_id = welcome_message_id(thread_id);
+        let has_message: i64 = conn
             .query_row(
                 "SELECT COUNT(1) FROM projection_messages WHERE message_id = ?1",
-                [msg_id.as_str()],
+                [message_id.as_str()],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
-        if has_msg == 0 {
-            let name = payload["userDisplayName"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    home_dir()
-                        .trim_end_matches(['/', '\\'])
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or("there")
-                        .to_string()
-                });
+            .map_err(|error| {
+                mapped_service_error("Failed to load coordinator thread.", err(error.to_string()))
+            })?;
+        if has_message == 0 {
+            let name = input.user_display_name.clone().unwrap_or_else(|| {
+                let home = home_dir();
+                let basename = home
+                    .trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("there")
+                    .trim();
+                if basename.is_empty() {
+                    "there".to_string()
+                } else {
+                    basename.to_string()
+                }
+            });
             let default_text = format!(
                 "Hi {name}, welcome to your new hub. I coordinate the work here: ask for whatever you need, and I'll either answer you directly or start threads to work on things in parallel.\n\nThreads do the work on their own. The Hub panel on the right shows which ones are working, which are done, and which need you. I'll keep an eye on what's running and post updates when something finishes or needs you. You can also ask me to change my instructions, add repositories, or send you scheduled updates."
             );
-            let text = payload
-                .get("greeting")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or(default_text);
-            let _ = crate::orchestration_engine::handle(
-                "orchestration.dispatchCommand",
-                &json!({
-                    "type": "thread.messages.import", "commandId": crate::orchestration_engine::uuid_v4(),
-                    "threadId": ct,
-                    "messages": [{"messageId": msg_id, "role": "assistant", "text": text,
-                                  "createdAt": now, "updatedAt": now}],
+            let text = input.greeting.clone().unwrap_or(default_text);
+            let command = json!({
+                "type": "thread.messages.import",
+                "commandId": crate::orchestration_engine::uuid_v4(),
+                "threadId": thread_id,
+                "messages": [{
+                    "messageId": message_id,
+                    "role": "assistant",
+                    "text": text,
                     "createdAt": now,
-                }),
-            );
+                    "updatedAt": now
+                }],
+                "createdAt": now,
+            });
+            dispatch(&command).map_err(|error| {
+                mapped_service_error("Failed to persist the coordinator greeting.", error)
+            })?;
         }
     }
-    // create heartbeat automation if missing
     if automation_id.is_none() {
-        if let Some(ct) = &coord_thread {
-            let aid = crate::orchestration_engine::uuid_v4();
+        if let Some(thread_id) = &coord_thread {
+            let automation = crate::orchestration_engine::uuid_v4();
             conn.execute(
                 "INSERT INTO automation_definitions \
                  (automation_id, project_id, source_thread_id, name, prompt, schedule_json, \
@@ -5868,59 +6268,79 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
                  VALUES (?1,?2,?3,?4,?5,?6,1,NULL,?7,'approval-required','default','auto',\
                   'heartbeat',?8,1,60,3600,'{\"type\":\"none\"}','coalesce','[]',0,?9,?9,1)",
                 rusqlite::params![
-                    aid, project_id, ct,
+                    automation,
+                    input.project_id,
+                    thread_id,
                     format!("{coordinator_name} events"),
                     PROJECT_BOT_HEARTBEAT_PROMPT,
-                    json!({"type":"project-event","projectId":project_id}).to_string(),
-                    payload["coordinatorModelSelection"].to_string(),
-                    ct,
+                    json!({"type": "project-event", "projectId": input.project_id}).to_string(),
+                    input.coordinator_model_selection.to_string(),
+                    thread_id,
                     now,
                 ],
             )
-            .map_err(|e| err(e.to_string()))?;
-            let mut c2 = c.clone();
-            c2[8] = Some(aid.clone());
-            c2[9] = Some((revision + 1).to_string());
-            c2[11] = Some(crate::todo::iso_now_ms());
-            let _ = save_config(
-                &conn,
-                &project_id,
-                &c2,
-                Some(revision),
-                "Failed to link project automation.",
+            .map_err(|error| {
+                mapped_service_error(
+                    "Failed to create project-event automation.",
+                    err(error.to_string()),
+                )
+            })?;
+            let mut linked = c.clone();
+            linked[8] = Some(automation.clone());
+            linked[9] = Some((revision + 1).to_string());
+            linked[11] = Some(crate::todo::iso_now_ms());
+            save_config(conn, &input.project_id, &linked, Some(revision)).map_err(|error| {
+                mapped_service_error("Failed to link project automation.", error)
+            })?;
+            automation_id = Some(automation);
+        }
+    }
+    ensure_project_bot_playbook(conn, &input.project_id).map_err(|error| {
+        mapped_service_error("Failed to refresh project bot playbook.", error)
+    })?;
+    let old_model = existing.as_ref().and_then(|e| cfg_get(e, 2));
+    let old_model_normalized = old_model.as_ref().and_then(|raw| {
+        serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|value| {
+                crate::projects_provision::normalize_model_selection(&value).ok()
+            })
+    });
+    let coordinator_model_changed = existing.is_some()
+        && old_model_normalized.as_ref() != Some(&input.coordinator_model_selection);
+    if coordinator_model_changed {
+        if let Some(thread_id) = &coord_thread {
+            let command = json!({
+                "type": "thread.meta.update",
+                "commandId": crate::orchestration_engine::uuid_v4(),
+                "threadId": thread_id,
+                "modelSelection": input.coordinator_model_selection.clone(),
+                "createdAt": now,
+            });
+            let _ = dispatch(&command);
+        }
+        if let Some(automation) = automation_id.as_deref() {
+            let _ = conn.execute(
+                "UPDATE automation_definitions SET model_selection_json = ?2, updated_at = ?3 \
+                 WHERE automation_id = ?1",
+                rusqlite::params![
+                    automation,
+                    input.coordinator_model_selection.to_string(),
+                    now
+                ],
             );
         }
     }
-    if let Some(aid) = automation_id.as_deref() {
-        conn.execute(
+    if let Some(automation) = automation_id.as_deref() {
+        let _ = conn.execute(
             "UPDATE automation_definitions SET prompt = ?2, updated_at = ?3 \
              WHERE automation_id = ?1 AND prompt <> ?2",
-            rusqlite::params![aid, PROJECT_BOT_HEARTBEAT_PROMPT, now],
-        )
-        .map_err(|e| err(e.to_string()))?;
-    }
-    ensure_project_bot_playbook(&conn, &project_id)?;
-    // model changed → rebind live thread
-    let old_model = existing.as_ref().and_then(|e| cfg_get(e, 2));
-    if old_model.is_some()
-        && old_model.as_deref() != Some(payload["coordinatorModelSelection"].to_string().as_str())
-    {
-        if let Some(ct) = &coord_thread {
-            let _ = crate::orchestration_engine::handle(
-                "orchestration.dispatchCommand",
-                &json!({
-                    "type": "thread.meta.update",
-                    "commandId": crate::orchestration_engine::uuid_v4(),
-                    "threadId": ct,
-                    "modelSelection": payload["coordinatorModelSelection"],
-                    "createdAt": now,
-                }),
-            );
-        }
+            rusqlite::params![automation, PROJECT_BOT_HEARTBEAT_PROMPT, now],
+        );
     }
     append_activity(
-        &conn,
-        &project_id,
+        conn,
+        &input.project_id,
         "config-updated",
         "user",
         None,
@@ -5932,10 +6352,35 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
             "Configured Project Coordinator."
         },
         &now,
-    )?;
-    let overview = overview_for(&conn, &project_id)?;
-    store_receipt(&conn, &request_id, &project_id, "configure", &overview);
+    )
+    .map_err(|error| mapped_service_error("Failed to record project activity.", error))?;
+    let overview = build_overview(conn, &input.project_id, None)?;
+    save_receipt_row(
+        conn,
+        &input.request_id,
+        &input.project_id,
+        "configure",
+        &overview,
+    )
+    .map_err(|error| {
+        mapped_service_error(
+            "Failed to persist request receipt.",
+            err(error.to_string()),
+        )
+    })?;
     Ok(overview)
+}
+
+fn configure(payload: &Value) -> Result<Value, WsErr> {
+    let input = parse_configure_input(payload)?;
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to save coordinator configuration."))?;
+    let principal = ProjectAgentThreadPrincipal {
+        kind: "user".to_string(),
+        project_id: String::new(),
+        task_id: None,
+    };
+    configure_with_principal(&conn, &input, &principal)
 }
 
 fn export_documents(payload: &Value) -> Result<Value, WsErr> {
@@ -14103,5 +14548,1405 @@ mod managed_thread_authority_tests {
                 .0,
             "Thread was not found."
         );
+    }
+}
+
+#[cfg(test)]
+mod configure_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn provider_settings() -> Value {
+        json!({
+            "providers": {
+                "codex": {"enabled": true},
+                "claudeAgent": {"enabled": true},
+                "cursor": {"enabled": true},
+                "devin": {"enabled": true},
+                "antigravity": {"enabled": true},
+                "grok": {"enabled": true},
+                "droid": {"enabled": true},
+                "opencode": {"enabled": true},
+                "pi": {"enabled": true},
+                "omp": {"enabled": true}
+            }
+        })
+    }
+
+    fn healthy_statuses() -> Vec<Value> {
+        vec![
+            json!({"provider": "codex", "available": true}),
+            json!({"provider": "claudeAgent", "available": true}),
+            json!({"provider": "grok", "available": true}),
+        ]
+    }
+
+    fn user_principal() -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: String::new(),
+            task_id: None,
+        }
+    }
+
+    fn principal(kind: &str, project_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: kind.to_string(),
+            project_id: project_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn configure_payload(hub_id: &str, request_id: &str) -> Value {
+        json!({
+            "requestId": request_id,
+            "projectId": hub_id,
+            "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+        })
+    }
+
+    fn error_of(result: Result<Value, WsErr>) -> (String, Option<&'static str>) {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(WsErr(message, code)) => (message, code),
+        }
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    struct ConfigureFixture {
+        conn: Connection,
+        hub_id: String,
+        dispatched: RefCell<Vec<Value>>,
+    }
+
+    impl ConfigureFixture {
+        fn new() -> Self {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                    workspace_root TEXT, deleted_at TEXT
+                );
+                CREATE TABLE project_agent_configs (
+                    project_id TEXT PRIMARY KEY, coordinator_thread_id TEXT NOT NULL,
+                    coordinator_name TEXT NOT NULL, coordinator_model_selection_json TEXT,
+                    coordinator_provider_options_json TEXT, worker_routing_json TEXT,
+                    limits_json TEXT, capture_enabled INTEGER NOT NULL, enabled INTEGER NOT NULL,
+                    automation_id TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, disabled_at TEXT, goal TEXT, icon TEXT,
+                    coordinator_icon TEXT, coordinator_color TEXT,
+                    auto_memory_enabled INTEGER NOT NULL, library_path TEXT,
+                    library_remote_url TEXT, library_push_on_change INTEGER NOT NULL,
+                    paused_at TEXT, archived_at TEXT, paused_automation_ids TEXT
+                );
+                CREATE TABLE project_agent_linked_projects (
+                    project_id TEXT NOT NULL, linked_project_id TEXT NOT NULL, created_at TEXT,
+                    PRIMARY KEY (project_id, linked_project_id)
+                );
+                CREATE TABLE project_agent_goals (
+                    goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                    authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                    acceptance_criteria TEXT, limits_json TEXT NOT NULL, status TEXT NOT NULL,
+                    continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                    authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_digests (
+                    project_id TEXT PRIMARY KEY, summary TEXT NOT NULL, focus_items_json TEXT NOT NULL,
+                    pinned_focus_json TEXT NOT NULL, coverage_from_sequence INTEGER NOT NULL,
+                    coverage_to_sequence INTEGER NOT NULL, historical_coverage TEXT NOT NULL,
+                    summarized_thread_count INTEGER NOT NULL, pending_thread_count INTEGER NOT NULL,
+                    generation_state TEXT NOT NULL, generated_at TEXT, last_good_at TEXT,
+                    last_error TEXT
+                );
+                CREATE TABLE project_agent_tasks (
+                    task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT NOT NULL,
+                    title TEXT NOT NULL, description TEXT, acceptance_criteria TEXT,
+                    status TEXT NOT NULL, assigned_thread_id TEXT, repair_count INTEGER NOT NULL,
+                    archived_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_task_dependencies (
+                    task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL, project_id TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_activity (
+                    activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                    kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                    goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_receipts (
+                    request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, operation TEXT NOT NULL,
+                    result_json TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_managed_workers (
+                    project_id TEXT NOT NULL, thread_id TEXT PRIMARY KEY, batch_id TEXT,
+                    request_id TEXT, title TEXT, task_id TEXT, settled_at TEXT,
+                    settle_outcome TEXT, waiting_since TEXT, stuck_kind TEXT, stuck_since TEXT,
+                    task_prompt TEXT, recovery_episode TEXT, recovery_step INTEGER NOT NULL,
+                    nudge_at TEXT, recoveries_used INTEGER NOT NULL, needs_you INTEGER NOT NULL,
+                    needs_you_at TEXT, active_turn_origin TEXT, active_turn_command_id TEXT,
+                    result_summary TEXT, result_at TEXT, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_document_heads (
+                    project_id TEXT NOT NULL, logical_path TEXT NOT NULL, revision INTEGER NOT NULL,
+                    content_hash TEXT, disk_hash TEXT, conflict_pending INTEGER NOT NULL,
+                    updated_at TEXT, PRIMARY KEY (project_id, logical_path)
+                );
+                CREATE TABLE project_agent_documents (
+                    revision_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, logical_path TEXT NOT NULL,
+                    revision INTEGER NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
+                    author_kind TEXT NOT NULL, author_thread_id TEXT, sources_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE project_agent_thread_index (
+                    project_id TEXT NOT NULL, thread_id TEXT NOT NULL, excluded INTEGER NOT NULL,
+                    archived INTEGER NOT NULL, summary_status TEXT NOT NULL,
+                    last_updated_at TEXT, last_summarized_at TEXT,
+                    PRIMARY KEY (project_id, thread_id)
+                );
+                CREATE TABLE project_agent_work_items (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    work_item_id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL,
+                    scope_key TEXT NOT NULL, task_index INTEGER NOT NULL, state TEXT NOT NULL,
+                    worker_thread_id TEXT, slot_held INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL, record_json TEXT NOT NULL,
+                    UNIQUE (project_id, scope_key, task_index)
+                );
+                CREATE TABLE projection_threads (
+                    thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, created_at TEXT,
+                    deleted_at TEXT, archived_at TEXT, pending_approval_count INTEGER,
+                    pending_user_input_count INTEGER, latest_turn_id TEXT
+                );
+                CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT);
+                CREATE TABLE projection_turns (
+                    turn_id TEXT PRIMARY KEY, thread_id TEXT, state TEXT, started_at TEXT,
+                    completed_at TEXT, requested_at TEXT
+                );
+                CREATE TABLE projection_messages (
+                    message_id TEXT PRIMARY KEY, role TEXT, text TEXT, created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE automation_definitions (
+                    automation_id TEXT PRIMARY KEY, project_id TEXT, source_thread_id TEXT,
+                    name TEXT, prompt TEXT, schedule_json TEXT, enabled INTEGER,
+                    next_run_at TEXT, model_selection_json TEXT, runtime_mode TEXT,
+                    interaction_mode TEXT, worktree_mode TEXT, mode TEXT, target_thread_id TEXT,
+                    stop_on_error INTEGER, minimum_interval_seconds INTEGER,
+                    max_runtime_seconds INTEGER, retry_policy_json TEXT, misfire_policy TEXT,
+                    acknowledged_risks_json TEXT, iteration_count INTEGER, created_at TEXT,
+                    updated_at TEXT, managed_by_project INTEGER, archived_at TEXT
+                );",
+            )
+            .unwrap();
+            let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+            let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+            let hub_root = groups.join(&hub_id);
+            conn.execute(
+                "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+                rusqlite::params![hub_id, hub_root.to_string_lossy()],
+            )
+            .unwrap();
+            Self {
+                conn,
+                hub_id,
+                dispatched: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn run(&self, payload: &Value, principal: &ProjectAgentThreadPrincipal) -> Result<Value, WsErr> {
+            self.run_with(payload, principal, &provider_settings(), &healthy_statuses())
+        }
+
+        fn run_with(
+            &self,
+            payload: &Value,
+            principal: &ProjectAgentThreadPrincipal,
+            settings: &Value,
+            statuses: &[Value],
+        ) -> Result<Value, WsErr> {
+            let input = parse_configure_service_input(payload)?;
+            let dispatch = |command: &Value| -> Result<Value, WsErr> {
+                self.dispatched.borrow_mut().push(command.clone());
+                Ok(json!({}))
+            };
+            configure_with_principal_and_effects(
+                &self.conn,
+                &input,
+                principal,
+                settings,
+                statuses,
+                &dispatch,
+            )
+        }
+
+        fn commands(&self) -> Vec<Value> {
+            self.dispatched.borrow().clone()
+        }
+
+        fn clear_commands(&self) {
+            self.dispatched.borrow_mut().clear();
+        }
+
+        fn config_row(&self) -> Vec<Option<String>> {
+            config_row(&self.conn, &self.hub_id).unwrap().unwrap()
+        }
+    }
+
+    impl Drop for ConfigureFixture {
+        fn drop(&mut self) {
+            let mirror = PathBuf::from(state_dir())
+                .join("project-context")
+                .join(&self.hub_id);
+            let _ = std::fs::remove_dir_all(mirror);
+        }
+    }
+
+    fn insert_projection_thread(
+        conn: &Connection,
+        thread_id: &str,
+        project_id: &str,
+        title: &str,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, project_id, title, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![thread_id, project_id, title, created_at],
+        )
+        .unwrap();
+    }
+
+    fn insert_heartbeat_automation(
+        conn: &Connection,
+        automation_id: &str,
+        project_id: &str,
+        source_thread_id: &str,
+        schedule: &Value,
+        prompt: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO automation_definitions \
+             (automation_id, project_id, source_thread_id, name, prompt, schedule_json, enabled, \
+              model_selection_json, runtime_mode, interaction_mode, worktree_mode, mode, \
+              target_thread_id, stop_on_error, minimum_interval_seconds, max_runtime_seconds, \
+              retry_policy_json, misfire_policy, acknowledged_risks_json, iteration_count, \
+              created_at, updated_at, managed_by_project) \
+             VALUES (?1,?2,?3,'events',?4,?5,1,?6,'approval-required','default','auto',\
+              'heartbeat',?3,1,60,3600,'{\"type\":\"none\"}','coalesce','[]',0,?7,?7,1)",
+            rusqlite::params![
+                automation_id,
+                project_id,
+                source_thread_id,
+                prompt,
+                schedule.to_string(),
+                json!({"provider": "codex", "model": "gpt-6-astra"}).to_string(),
+                "2026-01-01T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parse_configure_input_matches_contract_validation() {
+        let parsed = parse_configure_input(&json!({
+            "requestId": " req-1 ",
+            "projectId": " hub-1 ",
+            "coordinatorName": " Astra Bot ",
+            "coordinatorModelSelection": {"provider": "codex", "model": " gpt-6-astra "},
+            "coordinatorProviderOptions": {"codex": {"binaryPath": "/bin/codex"}, "extra": 1},
+            "workerRouting": {
+                "modelSelection": {"provider": "claudeAgent", "model": " claude-sonnet-5 "},
+                "providerOptions": {"claudeAgent": {"permissionMode": "default"}},
+                "environment": "worktree",
+                "runtimeMode": "full-access",
+                "extra": true
+            },
+            "limits": {
+                "maxConcurrentWorkers": 2,
+                "maxNewWorkersPerTurn": 3,
+                "maxWorkerCreationsPerGoal": 4,
+                "maxAutomaticContinuationsPerGoal": 5,
+                "maxRepairRoundsPerTask": 1,
+                "extra": true
+            },
+            "captureEnabled": false,
+            "expectedRevision": 2,
+            "importedInstructions": "  keep spacing  ",
+            "goal": " Ship hubs ",
+            "icon": " folder ",
+            "coordinatorIcon": null,
+            "coordinatorColor": " #ff0000 ",
+            "autoMemoryEnabled": true,
+            "userDisplayName": " Dilip ",
+            "greeting": " Welcome ",
+            "libraryPath": " /custom/library ",
+            "libraryRemoteUrl": " https://example.com/library.git ",
+            "libraryPushOnChange": true
+        }))
+        .unwrap();
+        assert_eq!(parsed.request_id, "req-1");
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.coordinator_name.as_deref(), Some("Astra Bot"));
+        assert_eq!(
+            parsed.coordinator_model_selection,
+            json!({"provider": "codex", "instanceId": "codex", "model": "gpt-6-astra"})
+        );
+        let provider_options = parsed.coordinator_provider_options.unwrap();
+        assert_eq!(provider_options["codex"]["binaryPath"], json!("/bin/codex"));
+        assert!(provider_options.get("extra").is_none());
+        let routing = parsed.worker_routing.unwrap();
+        assert_eq!(
+            routing,
+            json!({
+                "modelSelection": {
+                    "provider": "claudeAgent",
+                    "instanceId": "claudeAgent",
+                    "model": "claude-sonnet-5"
+                },
+                "providerOptions": {"claudeAgent": {"permissionMode": "default"}},
+                "environment": "worktree",
+                "runtimeMode": "full-access"
+            })
+        );
+        assert_eq!(parsed.limits, Some(json!({
+            "maxConcurrentWorkers": 2,
+            "maxNewWorkersPerTurn": 3,
+            "maxWorkerCreationsPerGoal": 4,
+            "maxAutomaticContinuationsPerGoal": 5,
+            "maxRepairRoundsPerTask": 1
+        })));
+        assert_eq!(parsed.capture_enabled, Some(false));
+        assert_eq!(parsed.expected_revision, Some(2));
+        assert_eq!(parsed.imported_instructions.as_deref(), Some("  keep spacing  "));
+        assert_eq!(parsed.goal.as_deref(), Some(" Ship hubs "));
+        assert_eq!(parsed.icon, Some(Some("folder".to_string())));
+        assert_eq!(parsed.coordinator_icon, Some(None));
+        assert_eq!(parsed.coordinator_color, Some(Some("#ff0000".to_string())));
+        assert_eq!(parsed.auto_memory_enabled, Some(true));
+        assert_eq!(parsed.user_display_name.as_deref(), Some("Dilip"));
+        assert_eq!(parsed.greeting.as_deref(), Some("Welcome"));
+        assert_eq!(parsed.library_path, Some(Some("/custom/library".to_string())));
+        assert_eq!(
+            parsed.library_remote_url,
+            Some(Some("https://example.com/library.git".to_string()))
+        );
+        assert_eq!(parsed.library_push_on_change, Some(true));
+
+        let minimal_payload = json!({
+            "requestId": "req-2",
+            "projectId": "hub-1",
+            "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"}
+        });
+        let minimal = parse_configure_input(&minimal_payload).unwrap();
+        assert_eq!(minimal.coordinator_name, None);
+        assert_eq!(minimal.limits, Some(default_project_agent_limits()));
+        assert_eq!(minimal.capture_enabled, Some(true));
+        assert_eq!(minimal.goal, None);
+        assert_eq!(minimal.icon, None);
+        assert_eq!(minimal.library_path, None);
+        assert_eq!(
+            minimal.coordinator_model_selection,
+            json!({"provider": "codex", "instanceId": "codex", "model": "gpt-6-astra"})
+        );
+        let service_minimal = parse_configure_service_input(&minimal_payload).unwrap();
+        assert_eq!(service_minimal.limits, None);
+        assert_eq!(service_minimal.capture_enabled, None);
+
+        let relative = parse_configure_input(&json!({
+            "requestId": "req-3",
+            "projectId": "hub-1",
+            "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+            "libraryPath": "relative/library",
+            "libraryRemoteUrl": null,
+            "icon": null
+        }))
+        .unwrap();
+        assert_eq!(relative.library_path, Some(Some("relative/library".to_string())));
+        assert_eq!(relative.library_remote_url, Some(None));
+        assert_eq!(relative.icon, Some(None));
+    }
+
+    #[test]
+    fn parse_configure_input_rejects_invalid_payloads() {
+        let base = json!({
+            "requestId": "req-1",
+            "projectId": "hub-1",
+            "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"}
+        });
+        for key in ["requestId", "projectId", "coordinatorModelSelection"] {
+            let mut missing = base.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(parse_configure_input(&missing).is_err(), "missing {key}");
+        }
+        let invalid_limits = json!({
+            "maxConcurrentWorkers": 1,
+            "maxNewWorkersPerTurn": 1,
+            "maxWorkerCreationsPerGoal": 1,
+            "maxAutomaticContinuationsPerGoal": 1,
+            "maxRepairRoundsPerTask": 1
+        });
+        let mut missing_limit = invalid_limits.clone();
+        missing_limit.as_object_mut().unwrap().remove("maxNewWorkersPerTurn");
+        let invalid_cases = vec![
+            json!({"requestId": "   "}),
+            json!({"requestId": "x".repeat(257)}),
+            json!({"requestId": null}),
+            json!({"projectId": "   "}),
+            json!({"projectId": 5}),
+            json!({"coordinatorName": "   "}),
+            json!({"coordinatorName": "x".repeat(161)}),
+            json!({"coordinatorName": null}),
+            json!({"coordinatorModelSelection": null}),
+            json!({"coordinatorModelSelection": []}),
+            json!({"coordinatorModelSelection": {"provider": "omp"}}),
+            json!({"coordinatorProviderOptions": null}),
+            json!({"coordinatorProviderOptions": []}),
+            json!({"coordinatorProviderOptions": {"codex": 5}}),
+            json!({"workerRouting": null}),
+            json!({"workerRouting": "local"}),
+            json!({"workerRouting": {"environment": "remote"}}),
+            json!({"workerRouting": {"runtimeMode": "auto"}}),
+            json!({"workerRouting": {"modelSelection": null}}),
+            json!({"limits": null}),
+            json!({"limits": {}}),
+            json!({"limits": missing_limit}),
+            json!({"captureEnabled": null}),
+            json!({"captureEnabled": "true"}),
+            json!({"expectedRevision": null}),
+            json!({"expectedRevision": -1}),
+            json!({"expectedRevision": 1.5}),
+            json!({"expectedRevision": "1"}),
+            json!({"importedInstructions": null}),
+            json!({"importedInstructions": "x".repeat(256 * 1024 + 1)}),
+            json!({"goal": null}),
+            json!({"goal": "x".repeat(8_001)}),
+            json!({"icon": ""}),
+            json!({"icon": "   "}),
+            json!({"icon": "x".repeat(65)}),
+            json!({"icon": 5}),
+            json!({"coordinatorIcon": ""}),
+            json!({"coordinatorColor": "x".repeat(33)}),
+            json!({"autoMemoryEnabled": null}),
+            json!({"autoMemoryEnabled": 1}),
+            json!({"userDisplayName": "   "}),
+            json!({"userDisplayName": "x".repeat(121)}),
+            json!({"greeting": "   "}),
+            json!({"greeting": "x".repeat(2_001)}),
+            json!({"libraryPath": ""}),
+            json!({"libraryPath": "   "}),
+            json!({"libraryPath": 5}),
+            json!({"libraryRemoteUrl": "ftp://example.com/lib.git"}),
+            json!({"libraryRemoteUrl": "-uhttps://example.com/lib.git"}),
+            json!({"libraryRemoteUrl": "https://example.com/lib with spaces.git"}),
+            json!({"libraryRemoteUrl": format!("https://example.com/{}", "x".repeat(2_048))}),
+            json!({"libraryRemoteUrl": 5}),
+            json!({"libraryPushOnChange": null}),
+            json!({"libraryPushOnChange": "yes"}),
+        ];
+        for patch in invalid_cases {
+            let mut payload = base.clone();
+            let object = payload.as_object_mut().unwrap();
+            for (key, value) in patch.as_object().unwrap() {
+                object.insert(key.clone(), value.clone());
+            }
+            assert!(
+                parse_configure_input(&payload).is_err(),
+                "expected rejection for {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn configure_enforces_principal_then_replays_receipt_before_access() {
+        let fixture = ConfigureFixture::new();
+        let prior = json!({"projectId": fixture.hub_id, "configured": true, "prior": true});
+        save_receipt_row(&fixture.conn, "req-replay", &fixture.hub_id, "configure", &prior)
+            .unwrap();
+        fixture
+            .conn
+            .execute("DELETE FROM projection_projects", [])
+            .unwrap();
+        let payload = configure_payload(&fixture.hub_id, "req-replay");
+        let disabled = json!({"providers": {"codex": {"enabled": false}}});
+        let unavailable = vec![json!({"provider": "codex", "available": false})];
+
+        for kind in ["coordinator", "worker", "group-member", "unmanaged"] {
+            assert_eq!(
+                error_of(fixture.run_with(
+                    &payload,
+                    &principal(kind, &fixture.hub_id),
+                    &disabled,
+                    &unavailable,
+                )),
+                (
+                    "Only the user can configure Project Coordinator.".to_string(),
+                    Some("forbidden")
+                ),
+                "expected rejection for {kind}"
+            );
+        }
+        assert_eq!(
+            fixture
+                .run_with(&payload, &user_principal(), &disabled, &unavailable)
+                .unwrap(),
+            prior
+        );
+        assert!(fixture.commands().is_empty());
+        assert_eq!(count_rows(&fixture.conn, "project_agent_configs"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 0);
+    }
+
+    #[test]
+    fn configure_checks_project_then_config_then_provider_health_in_order() {
+        let fixture = ConfigureFixture::new();
+        let missing_id = format!("missing-{}", crate::orchestration_engine::uuid_v4());
+        let disabled = json!({"providers": {"codex": {"enabled": false}}});
+        let payload = configure_payload(&missing_id, "req-missing");
+        assert_eq!(
+            error_of(fixture.run(&payload, &user_principal())),
+            (
+                format!("Project \"{missing_id}\" was not found."),
+                Some("not-found")
+            )
+        );
+
+        let ordinary_id = format!("ordinary-{}", crate::orchestration_engine::uuid_v4());
+        fixture
+            .conn
+            .execute(
+                "INSERT INTO projection_projects VALUES (?1,'project','Ordinary',?2,NULL)",
+                rusqlite::params![ordinary_id, std::env::temp_dir().to_string_lossy()],
+            )
+            .unwrap();
+        assert_eq!(
+            error_of(fixture.run(
+                &configure_payload(&ordinary_id, "req-ordinary"),
+                &user_principal()
+            )),
+            (
+                "The coordinator is only available on hubs.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let payload = configure_payload(&fixture.hub_id, "req-disabled");
+        assert_eq!(
+            error_of(fixture.run_with(
+                &payload,
+                &user_principal(),
+                &disabled,
+                &healthy_statuses()
+            )),
+            (
+                "Codex is disabled in Settings > Providers.".to_string(),
+                Some("invalid")
+            )
+        );
+
+        fixture
+            .conn
+            .execute("DROP TABLE project_agent_configs", [])
+            .unwrap();
+        assert_eq!(
+            error_of(fixture.run_with(
+                &payload,
+                &user_principal(),
+                &disabled,
+                &healthy_statuses()
+            )),
+            (
+                "Failed to load project coordinator.".to_string(),
+                Some("invalid")
+            )
+        );
+
+        let fixture = ConfigureFixture::new();
+        let payload = configure_payload(&fixture.hub_id, "req-unavailable");
+        assert_eq!(
+            error_of(fixture.run_with(
+                &payload,
+                &user_principal(),
+                &provider_settings(),
+                &[json!({
+                    "provider": "codex",
+                    "available": false,
+                    "message": "Codex CLI (`codex`) is not installed or not on PATH."
+                })]
+            )),
+            (
+                "Codex CLI (`codex`) is not installed or not on PATH.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(
+            error_of(fixture.run_with(
+                &payload,
+                &user_principal(),
+                &provider_settings(),
+                &[json!({"provider": "codex", "available": false})]
+            )),
+            (
+                "Codex is not installed or not on PATH.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&fixture.conn, "project_agent_configs"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_receipts"), 0);
+    }
+
+    #[test]
+    fn configure_first_setup_persists_defaults_and_replays() {
+        let fixture = ConfigureFixture::new();
+        let payload = json!({
+            "requestId": "req-group-1",
+            "projectId": fixture.hub_id,
+            "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+            "userDisplayName": "Dilip",
+            "goal": "Ship hubs",
+            "icon": "folder",
+            "autoMemoryEnabled": true
+        });
+        let overview = fixture.run(&payload, &user_principal()).unwrap();
+        assert_eq!(overview["configured"], json!(true));
+        assert_eq!(overview["projectId"], json!(fixture.hub_id));
+        assert_eq!(overview["linkedProjectIds"], json!([]));
+        assert_eq!(overview["goal"], Value::Null);
+        assert_eq!(overview["digest"]["summary"], json!("Coordinator is ready."));
+        assert_eq!(overview["digest"]["historicalCoverage"], json!("none"));
+        assert_eq!(overview["blockers"], json!([]));
+        assert_eq!(overview["workers"], json!([]));
+        assert_eq!(overview["hubWorkItems"], json!([]));
+        assert_eq!(overview["coordinatorStatus"], json!("idle"));
+        assert_eq!(overview["recentOutcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(overview["recentOutcomes"][0]["kind"], json!("config-updated"));
+        assert_eq!(overview["recentOutcomes"][0]["actorKind"], json!("user"));
+        assert_eq!(overview["recentOutcomes"][0]["actorThreadId"], Value::Null);
+        assert_eq!(overview["recentOutcomes"][0]["source"], Value::Null);
+        assert_eq!(
+            overview["recentOutcomes"][0]["summary"],
+            json!("Configured Project Coordinator.")
+        );
+
+        let config = &overview["config"];
+        assert_eq!(config["projectId"], json!(fixture.hub_id));
+        assert_eq!(config["coordinatorName"], json!("Hub"));
+        assert_eq!(
+            config["coordinatorModelSelection"],
+            json!({"provider": "codex", "instanceId": "codex", "model": "gpt-6-astra"})
+        );
+        assert_eq!(
+            config["limits"],
+            json!({
+                "maxConcurrentWorkers": 3,
+                "maxNewWorkersPerTurn": 8,
+                "maxWorkerCreationsPerGoal": 40,
+                "maxAutomaticContinuationsPerGoal": 20,
+                "maxRepairRoundsPerTask": 2
+            })
+        );
+        assert_eq!(config["captureEnabled"], json!(true));
+        assert_eq!(config["enabled"], json!(true));
+        assert_eq!(config["revision"], json!(2));
+        assert_eq!(config["disabledAt"], Value::Null);
+        assert_eq!(config["goal"], json!("Ship hubs"));
+        assert_eq!(config["icon"], json!("folder"));
+        assert_eq!(config["autoMemoryEnabled"], json!(true));
+        assert_eq!(config["libraryPushOnChange"], json!(false));
+        assert_eq!(config["pausedAt"], Value::Null);
+        assert_eq!(config["archivedAt"], Value::Null);
+        assert_eq!(config["pausedAutomationIds"], json!([]));
+        assert_eq!(config["linkedProjectIds"], json!([]));
+        assert!(config.get("coordinatorProviderOptions").is_none());
+        assert!(config.get("workerRouting").is_none());
+        assert!(config.get("libraryPath").is_none());
+        assert!(config.get("libraryRemoteUrl").is_none());
+        let thread_id = config["coordinatorThreadId"].as_str().unwrap().to_string();
+        let automation_id = config["automationId"].as_str().unwrap().to_string();
+        assert!(!thread_id.is_empty());
+        assert!(!automation_id.is_empty());
+
+        let commands = fixture.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["type"], json!("thread.create"));
+        assert_eq!(commands[0]["threadId"], json!(thread_id));
+        assert_eq!(commands[0]["projectId"], json!(fixture.hub_id));
+        assert_eq!(commands[0]["title"], json!("Hub"));
+        assert_eq!(
+            commands[0]["modelSelection"],
+            json!({"provider": "codex", "instanceId": "codex", "model": "gpt-6-astra"})
+        );
+        assert_eq!(commands[0]["runtimeMode"], json!("approval-required"));
+        assert_eq!(commands[0]["interactionMode"], json!("default"));
+        assert_eq!(commands[0]["envMode"], json!("local"));
+        assert_eq!(commands[0]["branch"], Value::Null);
+        assert_eq!(commands[0]["worktreePath"], Value::Null);
+        assert_eq!(commands[1]["type"], json!("thread.messages.import"));
+        assert_eq!(commands[1]["threadId"], json!(thread_id));
+        let message = &commands[1]["messages"][0];
+        assert_eq!(message["messageId"], json!(welcome_message_id(&thread_id)));
+        assert_eq!(message["role"], json!("assistant"));
+        assert!(
+            message["text"]
+                .as_str()
+                .unwrap()
+                .contains("Hi Dilip, welcome to your new hub.")
+        );
+
+        assert_eq!(count_rows(&fixture.conn, "project_agent_document_heads"), 9);
+        let instructions: String = fixture
+            .conn
+            .query_row(
+                "SELECT content FROM project_agent_document_heads h \
+                 JOIN project_agent_documents d ON d.project_id = h.project_id \
+                   AND d.logical_path = h.logical_path AND d.revision = h.revision \
+                 WHERE h.project_id = ?1 AND h.logical_path = 'instructions.md'",
+                [&fixture.hub_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(instructions, "# Instructions\n\n");
+        let automation: (String, String, String, i64) = fixture
+            .conn
+            .query_row(
+                "SELECT source_thread_id, prompt, schedule_json, enabled FROM automation_definitions \
+                 WHERE automation_id = ?1",
+                [&automation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(automation.0, thread_id);
+        assert_eq!(automation.1, PROJECT_BOT_HEARTBEAT_PROMPT);
+        assert_eq!(
+            serde_json::from_str::<Value>(&automation.2).unwrap(),
+            json!({"type": "project-event", "projectId": fixture.hub_id})
+        );
+        assert_eq!(automation.3, 1);
+
+        let receipt: (String, String) = fixture
+            .conn
+            .query_row(
+                "SELECT operation, result_json FROM project_agent_receipts WHERE request_id = ?1",
+                ["req-group-1"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(receipt.0, "configure");
+        assert_eq!(serde_json::from_str::<Value>(&receipt.1).unwrap(), overview);
+
+        let activity: (i64, String, String, String) = fixture
+            .conn
+            .query_row(
+                "SELECT sequence, actor_kind, summary, created_at FROM project_agent_activity \
+                 WHERE project_id = ?1",
+                [&fixture.hub_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(activity.0, 1);
+        assert_eq!(activity.1, "user");
+        assert_eq!(activity.2, "Configured Project Coordinator.");
+        assert!(!activity.3.is_empty());
+
+        let revision_before_replay = config["revision"].as_i64().unwrap();
+        fixture.clear_commands();
+        let replayed = fixture.run(&payload, &user_principal()).unwrap();
+        assert_eq!(replayed, overview);
+        assert!(fixture.commands().is_empty());
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 1);
+        assert_eq!(
+            fixture.config_row()[9].as_deref(),
+            Some(revision_before_replay.to_string().as_str())
+        );
+
+        fixture
+            .conn
+            .execute(
+                "INSERT INTO projection_messages (message_id, role, text, created_at, updated_at) \
+                 VALUES (?1, 'assistant', 'existing', '2026-01-01', '2026-01-01')",
+                [welcome_message_id(&thread_id)],
+            )
+            .unwrap();
+        fixture.clear_commands();
+        let updated = fixture
+            .run(
+                &configure_payload(&fixture.hub_id, "req-group-2"),
+                &user_principal(),
+            )
+            .unwrap();
+        assert_eq!(updated["config"]["coordinatorThreadId"], json!(thread_id));
+        assert_eq!(updated["config"]["automationId"], json!(automation_id));
+        assert_eq!(
+            updated["config"]["revision"],
+            json!(revision_before_replay + 1)
+        );
+        assert_eq!(updated["config"]["coordinatorName"], json!("Hub"));
+        assert_eq!(updated["recentOutcomes"][0]["summary"], json!("Updated Project Coordinator settings."));
+        assert!(fixture
+            .commands()
+            .iter()
+            .all(|command| command["type"] != json!("thread.create")));
+        assert!(fixture
+            .commands()
+            .iter()
+            .all(|command| command["type"] != json!("thread.messages.import")));
+        assert!(fixture
+            .commands()
+            .iter()
+            .all(|command| command["type"] != json!("thread.meta.update")));
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 2);
+    }
+
+    #[test]
+    fn configure_adopts_reusable_coordinator_thread_and_heartbeat_automation() {
+        let fixture = ConfigureFixture::new();
+        insert_projection_thread(
+            &fixture.conn,
+            "coord-existing",
+            &fixture.hub_id,
+            "Hub Coordinator",
+            "2026-01-01T00:00:00.000Z",
+        );
+        insert_heartbeat_automation(
+            &fixture.conn,
+            "auto-wrong-schedule",
+            &fixture.hub_id,
+            "coord-existing",
+            &json!({"type": "interval", "intervalSeconds": 60}),
+            "untouched",
+        );
+        insert_heartbeat_automation(
+            &fixture.conn,
+            "auto-existing",
+            &fixture.hub_id,
+            "coord-existing",
+            &json!({"type": "project-event", "projectId": fixture.hub_id}),
+            "old prompt",
+        );
+
+        let payload = configure_payload(&fixture.hub_id, "req-adopt");
+        let overview = fixture.run(&payload, &user_principal()).unwrap();
+        assert_eq!(
+            overview["config"]["coordinatorThreadId"],
+            json!("coord-existing")
+        );
+        assert_eq!(overview["config"]["automationId"], json!("auto-existing"));
+        assert_eq!(overview["config"]["revision"], json!(1));
+        let commands = fixture.commands();
+        assert!(commands
+            .iter()
+            .all(|command| command["type"] != json!("thread.create")));
+        let prompt: String = fixture
+            .conn
+            .query_row(
+                "SELECT prompt FROM automation_definitions WHERE automation_id = 'auto-existing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prompt, PROJECT_BOT_HEARTBEAT_PROMPT);
+        let wrong_prompt: String = fixture
+            .conn
+            .query_row(
+                "SELECT prompt FROM automation_definitions WHERE automation_id = 'auto-wrong-schedule'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wrong_prompt, "untouched");
+    }
+
+    #[test]
+    fn configure_merges_null_clears_defaults_lifecycle_and_expected_revision() {
+        let fixture = ConfigureFixture::new();
+        let custom_library = std::env::temp_dir().join(format!(
+            "synara-configure-library-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let custom_library_text = custom_library.to_string_lossy().to_string();
+        let custom_limits = json!({
+            "maxConcurrentWorkers": 2,
+            "maxNewWorkersPerTurn": 3,
+            "maxWorkerCreationsPerGoal": 4,
+            "maxAutomaticContinuationsPerGoal": 5,
+            "maxRepairRoundsPerTask": 1
+        });
+        let first = fixture
+            .run(
+                &json!({
+                    "requestId": "req-merge-1",
+                    "projectId": fixture.hub_id,
+                    "coordinatorName": "First",
+                    "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+                    "coordinatorProviderOptions": {"codex": {"binaryPath": "/bin/codex"}},
+                    "workerRouting": {"environment": "local", "runtimeMode": "full-access"},
+                    "limits": custom_limits,
+                    "captureEnabled": false,
+                    "goal": "Ship hubs",
+                    "icon": "folder",
+                    "coordinatorIcon": "star",
+                    "coordinatorColor": "#112233",
+                    "autoMemoryEnabled": true,
+                    "libraryPath": custom_library_text,
+                    "libraryRemoteUrl": "https://example.com/library.git",
+                    "libraryPushOnChange": true,
+                    "importedInstructions": "  imported instructions  "
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        assert_eq!(first["config"]["coordinatorName"], json!("First"));
+        assert_eq!(first["config"]["limits"], custom_limits);
+        assert_eq!(first["config"]["captureEnabled"], json!(false));
+        assert_eq!(
+            first["config"]["coordinatorProviderOptions"],
+            json!({"codex": {"binaryPath": "/bin/codex"}})
+        );
+        assert_eq!(
+            first["config"]["workerRouting"],
+            json!({"environment": "local", "runtimeMode": "full-access"})
+        );
+        assert_eq!(first["config"]["libraryPath"], json!(custom_library_text));
+        assert_eq!(
+            first["config"]["libraryRemoteUrl"],
+            json!("https://example.com/library.git")
+        );
+        assert_eq!(first["config"]["libraryPushOnChange"], json!(true));
+        assert_eq!(first["config"]["autoMemoryEnabled"], json!(true));
+        assert_eq!(first["config"]["revision"], json!(2));
+        let first_thread = first["config"]["coordinatorThreadId"].as_str().unwrap().to_string();
+        let first_automation = first["config"]["automationId"].as_str().unwrap().to_string();
+        let imported: String = fixture
+            .conn
+            .query_row(
+                "SELECT content FROM project_agent_documents WHERE project_id = ?1 \
+                 AND logical_path = 'instructions.md' AND revision = 1",
+                [&fixture.hub_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(imported, "  imported instructions  ");
+        assert_eq!(first["recentOutcomes"].as_array().unwrap().len(), 2);
+        assert_eq!(first["recentOutcomes"][0]["kind"], json!("config-updated"));
+        assert_eq!(first["recentOutcomes"][1]["kind"], json!("document-written"));
+        assert_eq!(
+            first["recentOutcomes"][1]["source"],
+            json!({"path": "instructions.md"})
+        );
+
+        fixture
+            .conn
+            .execute(
+                "UPDATE project_agent_configs SET paused_at = '2026-02-01T00:00:00.000Z', \
+                 archived_at = '2026-02-02T00:00:00.000Z', \
+                 paused_automation_ids = '[\"auto-x\"]', \
+                 disabled_at = '2026-01-05T00:00:00.000Z' WHERE project_id = ?1",
+                [&fixture.hub_id],
+            )
+            .unwrap();
+
+        fixture.clear_commands();
+        let second = fixture
+            .run(
+                &json!({
+                    "requestId": "req-merge-2",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+                    "expectedRevision": 2,
+                    "importedInstructions": "replacement ignored"
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        let second_config = &second["config"];
+        assert_eq!(second_config["coordinatorName"], json!("Hub"));
+        assert_eq!(second_config["coordinatorThreadId"], json!(first_thread));
+        assert_eq!(second_config["automationId"], json!(first_automation));
+        assert_eq!(second_config["revision"], json!(3));
+        assert_eq!(second_config["limits"], custom_limits);
+        assert_eq!(second_config["captureEnabled"], json!(false));
+        assert_eq!(second_config["goal"], json!("Ship hubs"));
+        assert_eq!(second_config["icon"], json!("folder"));
+        assert_eq!(second_config["coordinatorIcon"], json!("star"));
+        assert_eq!(second_config["coordinatorColor"], json!("#112233"));
+        assert_eq!(
+            second_config["coordinatorProviderOptions"],
+            json!({"codex": {"binaryPath": "/bin/codex"}})
+        );
+        assert_eq!(
+            second_config["workerRouting"],
+            json!({"environment": "local", "runtimeMode": "full-access"})
+        );
+        assert_eq!(second_config["autoMemoryEnabled"], json!(true));
+        assert_eq!(second_config["libraryPath"], json!(custom_library_text));
+        assert_eq!(
+            second_config["libraryRemoteUrl"],
+            json!("https://example.com/library.git")
+        );
+        assert_eq!(second_config["libraryPushOnChange"], json!(true));
+        assert_eq!(second_config["pausedAt"], json!("2026-02-01T00:00:00.000Z"));
+        assert_eq!(second_config["archivedAt"], json!("2026-02-02T00:00:00.000Z"));
+        assert_eq!(second_config["pausedAutomationIds"], json!(["auto-x"]));
+        assert_eq!(second_config["disabledAt"], Value::Null);
+        let instructions_after: String = fixture
+            .conn
+            .query_row(
+                "SELECT content FROM project_agent_documents WHERE project_id = ?1 \
+                 AND logical_path = 'instructions.md' ORDER BY revision DESC LIMIT 1",
+                [&fixture.hub_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(instructions_after, "  imported instructions  ");
+        assert!(fixture
+            .commands()
+            .iter()
+            .all(|command| command["type"] != json!("thread.create")));
+        assert_eq!(
+            count_rows(
+                &fixture.conn,
+                "project_agent_activity"
+            ),
+            3
+        );
+
+        let mismatch_activity = count_rows(&fixture.conn, "project_agent_activity");
+        let mismatch_updated_at = fixture.config_row()[11].clone();
+        fixture.clear_commands();
+        assert_eq!(
+            error_of(fixture.run(
+                &json!({
+                    "requestId": "req-merge-conflict",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+                    "expectedRevision": 2
+                }),
+                &user_principal()
+            )),
+            (
+                "Coordinator settings changed. Reload and retry.".to_string(),
+                Some("conflict")
+            )
+        );
+        assert_eq!(fixture.config_row()[9].as_deref(), Some("3"));
+        assert_eq!(fixture.config_row()[11], mismatch_updated_at);
+        assert_eq!(
+            count_rows(&fixture.conn, "project_agent_activity"),
+            mismatch_activity
+        );
+        assert!(fixture.commands().is_empty());
+        let conflict_receipt = fixture
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_agent_receipts WHERE request_id = 'req-merge-conflict'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(conflict_receipt, 0);
+
+        let cleared = fixture
+            .run(
+                &json!({
+                    "requestId": "req-merge-3",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+                    "expectedRevision": 3,
+                    "icon": null,
+                    "coordinatorIcon": null,
+                    "coordinatorColor": null,
+                    "libraryPath": null,
+                    "libraryRemoteUrl": null
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        let cleared_config = &cleared["config"];
+        assert_eq!(cleared_config["revision"], json!(4));
+        assert!(cleared_config.get("icon").is_none());
+        assert!(cleared_config.get("coordinatorIcon").is_none());
+        assert!(cleared_config.get("coordinatorColor").is_none());
+        assert!(cleared_config.get("libraryPath").is_none());
+        assert!(cleared_config.get("libraryRemoteUrl").is_none());
+        assert_eq!(cleared_config["goal"], json!("Ship hubs"));
+        assert_eq!(cleared_config["libraryPushOnChange"], json!(true));
+        assert_eq!(cleared_config["limits"], custom_limits);
+        assert_eq!(cleared_config["captureEnabled"], json!(false));
+        assert_eq!(cleared_config["autoMemoryEnabled"], json!(true));
+        assert_eq!(
+            cleared_config["coordinatorProviderOptions"],
+            json!({"codex": {"binaryPath": "/bin/codex"}})
+        );
+        assert_eq!(
+            cleared_config["workerRouting"],
+            json!({"environment": "local", "runtimeMode": "full-access"})
+        );
+        assert_eq!(cleared_config["pausedAt"], json!("2026-02-01T00:00:00.000Z"));
+        assert_eq!(cleared_config["archivedAt"], json!("2026-02-02T00:00:00.000Z"));
+        assert_eq!(cleared_config["pausedAutomationIds"], json!(["auto-x"]));
+        let row = fixture.config_row();
+        assert_eq!(row[14], None);
+        assert_eq!(row[15], None);
+        assert_eq!(row[16], None);
+        assert_eq!(row[18], None);
+        assert_eq!(row[19], None);
+        assert_eq!(row[13].as_deref(), Some("Ship hubs"));
+        let _ = std::fs::remove_dir_all(custom_library);
+    }
+
+    #[test]
+    fn configure_rejects_relative_and_parent_library_paths() {
+        let fixture = ConfigureFixture::new();
+        for bad_path in ["relative/library", "/tmp/../library"] {
+            let result = fixture.run(
+                &json!({
+                    "requestId": format!("req-bad-{bad_path}"),
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+                    "libraryPath": bad_path
+                }),
+                &user_principal(),
+            );
+            assert_eq!(
+                error_of(result),
+                (
+                    "libraryPath must be an absolute path without '..' segments.".to_string(),
+                    Some("invalid")
+                ),
+                "path {bad_path}"
+            );
+        }
+        assert_eq!(count_rows(&fixture.conn, "project_agent_configs"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 0);
+    }
+
+    #[test]
+    fn configure_model_change_rebinds_normalized_thread_only_when_changed() {
+        let fixture = ConfigureFixture::new();
+        let first = fixture
+            .run(
+                &configure_payload(&fixture.hub_id, "req-model-1"),
+                &user_principal(),
+            )
+            .unwrap();
+        let thread_id = first["config"]["coordinatorThreadId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let automation_id = first["config"]["automationId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        fixture
+            .conn
+            .execute(
+                "UPDATE project_agent_configs SET coordinator_model_selection_json = \
+                 '{\"provider\":\"codex\",\"model\":\"gpt-6-astra\"}' WHERE project_id = ?1",
+                [&fixture.hub_id],
+            )
+            .unwrap();
+        fixture.clear_commands();
+        let unchanged = fixture
+            .run(
+                &json!({
+                    "requestId": "req-model-2",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "codex", "model": "gpt-6-astra"},
+                    "expectedRevision": 2
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        assert_eq!(unchanged["config"]["revision"], json!(3));
+        assert!(fixture
+            .commands()
+            .iter()
+            .all(|command| command["type"] != json!("thread.meta.update")));
+
+        fixture.clear_commands();
+        let next_model = json!({"provider": "claudeAgent", "model": "claude-sonnet-5"});
+        let changed = fixture
+            .run(
+                &json!({
+                    "requestId": "req-model-3",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": next_model,
+                    "expectedRevision": 3
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        assert_eq!(
+            changed["config"]["coordinatorModelSelection"],
+            json!({
+                "provider": "claudeAgent",
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5"
+            })
+        );
+        assert_eq!(changed["config"]["revision"], json!(4));
+        let commands = fixture.commands();
+        let meta = commands
+            .iter()
+            .find(|command| command["type"] == json!("thread.meta.update"))
+            .expect("expected thread.meta.update");
+        assert_eq!(meta["threadId"], json!(thread_id));
+        assert_eq!(
+            meta["modelSelection"],
+            json!({
+                "provider": "claudeAgent",
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5"
+            })
+        );
+        assert!(commands
+            .iter()
+            .all(|command| command["type"] != json!("thread.session.stop")));
+        assert!(commands
+            .iter()
+            .all(|command| command["type"] != json!("thread.create")));
+        let stored_model: String = fixture
+            .conn
+            .query_row(
+                "SELECT model_selection_json FROM automation_definitions WHERE automation_id = ?1",
+                [&automation_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored_model).unwrap(),
+            json!({
+                "provider": "claudeAgent",
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5"
+            })
+        );
+    }
+
+    #[test]
+    fn configure_maps_config_save_and_receipt_persistence_failures() {
+        let fixture = ConfigureFixture::new();
+        fixture
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_config_insert BEFORE INSERT ON project_agent_configs \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            error_of(fixture.run(
+                &configure_payload(&fixture.hub_id, "req-save-fail"),
+                &user_principal()
+            )),
+            (
+                "Failed to save coordinator configuration.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&fixture.conn, "project_agent_configs"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_receipts"), 0);
+        assert!(fixture.commands().iter().all(|command| {
+            command["type"] != json!("thread.messages.import")
+        }));
+
+        let fixture = ConfigureFixture::new();
+        fixture
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_config_update BEFORE UPDATE ON project_agent_configs \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            error_of(fixture.run(
+                &configure_payload(&fixture.hub_id, "req-link-fail"),
+                &user_principal()
+            )),
+            (
+                "Failed to link project automation.".to_string(),
+                Some("invalid")
+            )
+        );
+        let row = fixture.config_row();
+        assert_eq!(row[8], None);
+        assert_eq!(row[9].as_deref(), Some("1"));
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 0);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_receipts"), 0);
+
+        let fixture = ConfigureFixture::new();
+        fixture
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_receipt_insert BEFORE INSERT ON project_agent_receipts \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            error_of(fixture.run(
+                &configure_payload(&fixture.hub_id, "req-receipt-fail"),
+                &user_principal()
+            )),
+            (
+                "Failed to persist request receipt.".to_string(),
+                Some("invalid")
+            )
+        );
+        assert_eq!(count_rows(&fixture.conn, "project_agent_configs"), 1);
+        assert_eq!(count_rows(&fixture.conn, "project_agent_activity"), 1);
+        assert!(!fixture.commands().is_empty());
+    }
+
+    #[test]
+    fn project_lock_is_fifo_and_drops_unused_entries() {
+        let key = format!(
+            "synara-project-lock-test-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let first = acquire_project_lock(&key);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for index in 1..=2usize {
+            let key = key.clone();
+            let order = Arc::clone(&order);
+            threads.push(std::thread::spawn(move || {
+                let _permit = acquire_project_lock(&key);
+                lock_recover(&order).push(index);
+            }));
+            let expected_ticket = index as u64;
+            while lock_recover(&first.entry.state).next_ticket <= expected_ticket {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "queued project lock waiters did not register"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(lock_recover(&order).is_empty());
+        drop(first);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*lock_recover(&order), vec![1, 2]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while keyed_library_locks(KeyedLibraryLockKind::Project)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&key)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unused project lock was not dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

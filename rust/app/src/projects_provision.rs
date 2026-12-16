@@ -1234,7 +1234,7 @@ fn normalized_model_options(provider: &str, raw: Option<&Value>) -> Result<Optio
     Ok(Some(Value::Object(out)))
 }
 
-fn normalize_model_selection(raw: &Value) -> Result<Value, WsErr> {
+pub(crate) fn normalize_model_selection(raw: &Value) -> Result<Value, WsErr> {
     let Some(source) = raw.as_object() else {
         return Err(model_selection_error());
     };
