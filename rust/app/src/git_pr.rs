@@ -2161,12 +2161,74 @@ fn git_default_read_output(cwd: &str, args: &[&str]) -> Result<BoundedGitOutput,
     git_bounded_output(cwd, args, DEFAULT_MAX_OUTPUT_BYTES)
 }
 
-fn git_read_output_with_timeout(
+pub(crate) fn git_read_output_with_timeout(
     cwd: &str,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Result<BoundedGitOutput, WsErr> {
     git_bounded_output_with_timeout(cwd, args, DEFAULT_MAX_OUTPUT_BYTES, timeout)
+}
+
+pub(crate) fn git_command_error(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    detail: &str,
+) -> WsErr {
+    err(format!(
+        "Git command failed in {operation}: git {} ({cwd}) - {detail}",
+        args.join(" ")
+    ))
+}
+
+fn git_command_timed_out_error(operation: &str, cwd: &str, args: &[&str]) -> WsErr {
+    let command = format!("git {}", args.join(" "));
+    git_command_error(operation, cwd, args, &format!("{command} timed out."))
+}
+
+/// Run `git` with upstream `executeGit` semantics for allowNonZeroExit: timeout
+/// and spawn failures are errors, while a non-zero exit is returned to the
+/// caller to inspect.
+pub(crate) fn git_timed_output(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<BoundedGitOutput, WsErr> {
+    match git_read_output_with_timeout(cwd, args, timeout) {
+        Ok(output) if output.timed_out => Err(git_command_timed_out_error(operation, cwd, args)),
+        Ok(output) => Ok(output),
+        Err(error) => Err(git_command_error(
+            operation,
+            cwd,
+            args,
+            &format!("{} - failed to spawn.", error.0),
+        )),
+    }
+}
+
+/// Run `git` and require exit code 0, producing the upstream GitCommandError
+/// message with either trimmed stderr, a fallback detail, or the code form.
+pub(crate) fn git_timed_output_required(
+    operation: &str,
+    cwd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    fallback_error: Option<&str>,
+) -> Result<BoundedGitOutput, WsErr> {
+    let output = git_timed_output(operation, cwd, args, timeout)?;
+    if output.code == 0 {
+        return Ok(output);
+    }
+    let stderr = output.stderr.trim();
+    let detail = if !stderr.is_empty() {
+        stderr.to_string()
+    } else if let Some(fallback) = fallback_error {
+        fallback.to_string()
+    } else {
+        format!("git {} failed: code={}", args.join(" "), output.code)
+    };
+    Err(git_command_error(operation, cwd, args, &detail))
 }
 
 fn resolve_pr_template_tree_id(cwd: &str, treeish: &str) -> Option<String> {
@@ -4542,14 +4604,181 @@ fn checkout_detached(cwd: &str, refspec: &str) -> Result<(), WsErr> {
     Ok(())
 }
 
-fn checkout_branch(cwd: &str, branch: &str) -> Result<(), WsErr> {
-    let out = git_mutation_output(cwd, &["checkout", branch])
-        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
-    if !out.succeeded() {
-        return Err(err(format!(
-            "git checkout failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("git failed")
-        )));
+const CHECKOUT_REF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const CHECKOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn parse_tracking_branch_by_upstream_ref(stdout: &str, upstream_ref: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        let (branch_name_raw, upstream_branch_raw) =
+            trimmed_line.split_once('\t').unwrap_or((trimmed_line, ""));
+        let branch_name = branch_name_raw.trim();
+        let upstream_branch = upstream_branch_raw.trim();
+        if branch_name.is_empty() || upstream_branch.is_empty() {
+            continue;
+        }
+        if upstream_branch == upstream_ref {
+            return Some(branch_name.to_string());
+        }
+    }
+    None
+}
+
+fn derive_local_branch_name_from_remote_ref(branch_name: &str) -> Option<String> {
+    let separator_index = branch_name.find('/')?;
+    if separator_index == 0 || separator_index == branch_name.len() - 1 {
+        return None;
+    }
+    let local_branch = branch_name[separator_index + 1..].trim();
+    (!local_branch.is_empty()).then(|| local_branch.to_string())
+}
+
+fn capture_dirty_worktree_files(stderr: &str, head: &str, tail: &str) -> Option<Vec<String>> {
+    let start = stderr.find(head)?;
+    let after_head = &stderr[start + head.len()..];
+    let after_operation = after_head
+        .strip_prefix("checkout:")
+        .or_else(|| after_head.strip_prefix("merge:"))?;
+    let after_whitespace = after_operation.trim_start();
+    let end = after_whitespace.find(tail)?;
+    let files: Vec<String> = after_whitespace[..end]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!files.is_empty()).then_some(files)
+}
+
+fn parse_dirty_worktree_files(stderr: &str) -> Option<Vec<String>> {
+    capture_dirty_worktree_files(
+        stderr,
+        "Your local changes to the following files would be overwritten by ",
+        "Please commit your changes or stash them",
+    )
+    .or_else(|| {
+        capture_dirty_worktree_files(
+            stderr,
+            "The following untracked working tree files would be overwritten by ",
+            "Please move or remove them",
+        )
+    })
+}
+
+/// Upstream `GitCore.resolveCheckoutBranchArgs`: resolve local/tracking/remote
+/// checkout arguments before invoking git.
+pub(crate) fn resolve_checkout_branch_args(
+    cwd: &str,
+    branch: &str,
+) -> Result<Vec<String>, WsErr> {
+    let local_ref = format!("refs/heads/{branch}");
+    let local_args = ["show-ref", "--verify", "--quiet", local_ref.as_str()];
+    let local_output = git_timed_output(
+        "GitCore.checkoutBranch.localInputExists",
+        cwd,
+        &local_args,
+        CHECKOUT_REF_TIMEOUT,
+    )?;
+    let local_input_exists = local_output.code == 0;
+
+    let remote_ref = format!("refs/remotes/{branch}");
+    let remote_args = ["show-ref", "--verify", "--quiet", remote_ref.as_str()];
+    let remote_output = git_timed_output(
+        "GitCore.checkoutBranch.remoteExists",
+        cwd,
+        &remote_args,
+        CHECKOUT_REF_TIMEOUT,
+    )?;
+    let remote_exists = remote_output.code == 0;
+
+    let local_tracking_branch = if remote_exists {
+        let tracking_args = [
+            "for-each-ref",
+            "--format=%(refname:short)\t%(upstream:short)",
+            "refs/heads",
+        ];
+        let tracking_output = git_timed_output(
+            "GitCore.checkoutBranch.localTrackingBranch",
+            cwd,
+            &tracking_args,
+            CHECKOUT_REF_TIMEOUT,
+        )?;
+        if tracking_output.code == 0 {
+            parse_tracking_branch_by_upstream_ref(&tracking_output.stdout, branch)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let local_tracked_branch_candidate = derive_local_branch_name_from_remote_ref(branch);
+    let local_tracked_branch_target_exists = if remote_exists {
+        match local_tracked_branch_candidate.as_deref() {
+            Some(candidate) => {
+                let target_ref = format!("refs/heads/{candidate}");
+                let target_args = ["show-ref", "--verify", "--quiet", target_ref.as_str()];
+                let target_output = git_timed_output(
+                    "GitCore.checkoutBranch.localTrackedBranchTargetExists",
+                    cwd,
+                    &target_args,
+                    CHECKOUT_REF_TIMEOUT,
+                )?;
+                target_output.code == 0
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let checkout_args = if local_input_exists {
+        vec!["checkout".to_string(), branch.to_string()]
+    } else if remote_exists && local_tracking_branch.is_none() && local_tracked_branch_target_exists {
+        vec!["checkout".to_string(), branch.to_string()]
+    } else if remote_exists && local_tracking_branch.is_none() {
+        vec![
+            "checkout".to_string(),
+            "--track".to_string(),
+            branch.to_string(),
+        ]
+    } else if let Some(local_tracking_branch) = local_tracking_branch {
+        vec!["checkout".to_string(), local_tracking_branch]
+    } else {
+        vec!["checkout".to_string(), branch.to_string()]
+    };
+
+    Ok(checkout_args)
+}
+
+/// Upstream `GitCore.checkoutBranch`: resolve arguments, run the checkout with
+/// a finite timeout, and translate dirty-worktree failures.
+pub(crate) fn checkout_branch(cwd: &str, branch: &str) -> Result<(), WsErr> {
+    let checkout_args = resolve_checkout_branch_args(cwd, branch)?;
+    let arg_refs: Vec<&str> = checkout_args.iter().map(String::as_str).collect();
+    let operation = "GitCore.checkoutBranch.checkout";
+    let output = git_timed_output(operation, cwd, &arg_refs, CHECKOUT_TIMEOUT)?;
+    if output.code != 0 {
+        if let Some(conflicting_files) = parse_dirty_worktree_files(&output.stderr) {
+            let file_list = conflicting_files
+                .iter()
+                .map(|file| format!("  - {file}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(err(format!(
+                "Uncommitted changes block checkout to {branch}:\n{file_list}"
+            )));
+        }
+        let stderr = output.stderr.trim();
+        let detail = if stderr.is_empty() {
+            "git checkout failed"
+        } else {
+            stderr
+        };
+        return Err(git_command_error(operation, cwd, &arg_refs, detail));
     }
     Ok(())
 }
@@ -6557,7 +6786,14 @@ mod checkout_stash_mutation_tests {
             "feature"
         );
         let error = checkout_branch(cwd, "missing-branch").unwrap_err();
-        assert!(error.0.starts_with("git checkout failed: "), "{}", error.0);
+        assert!(
+            error
+                .0
+                .starts_with("Git command failed in GitCore.checkoutBranch.checkout: "),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("missing-branch"), "{}", error.0);
 
         let head = read_head_ref(cwd).unwrap();
         checkout_detached(cwd, &head).unwrap();
@@ -6603,5 +6839,45 @@ mod checkout_stash_mutation_tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn checkout_resolution_parsers_match_upstream() {
+        assert_eq!(
+            parse_tracking_branch_by_upstream_ref(
+                "feature\torigin/feature\nother\torigin/other\n",
+                "origin/feature"
+            ),
+            Some("feature".to_string())
+        );
+        assert_eq!(
+            parse_tracking_branch_by_upstream_ref("feature\t\n", "origin/feature"),
+            None
+        );
+        assert_eq!(
+            derive_local_branch_name_from_remote_ref("origin/feature"),
+            Some("feature".to_string())
+        );
+        assert_eq!(
+            derive_local_branch_name_from_remote_ref("origin/feature/topic"),
+            Some("feature/topic".to_string())
+        );
+        assert_eq!(derive_local_branch_name_from_remote_ref("feature"), None);
+        assert_eq!(derive_local_branch_name_from_remote_ref("origin/"), None);
+
+        let dirty = "error: Your local changes to the following files would be overwritten by checkout:\n\ta.txt\n\tb.txt\nPlease commit your changes or stash them before you switch branches.\nAborting";
+        assert_eq!(
+            parse_dirty_worktree_files(dirty),
+            Some(vec!["a.txt".to_string(), "b.txt".to_string()])
+        );
+        let untracked = "error: The following untracked working tree files would be overwritten by merge:\n\tnew.txt\nPlease move or remove them before you merge.\nAborting";
+        assert_eq!(
+            parse_dirty_worktree_files(untracked),
+            Some(vec!["new.txt".to_string()])
+        );
+        assert_eq!(
+            parse_dirty_worktree_files("fatal: invalid reference: missing"),
+            None
+        );
     }
 }

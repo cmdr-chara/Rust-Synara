@@ -2400,17 +2400,63 @@ fn stage_files(cwd: &str, payload: &Value, unstage: bool) -> Result<Value, WsErr
     Ok(json!({"ok": true}))
 }
 
+const STASH_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const STASH_MUTATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn parse_non_empty_line_list(input: &str) -> Vec<String> {
+    input
+        .trim()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_stash_entries(input: &str) -> Vec<(String, String)> {
+    parse_non_empty_line_list(input)
+        .into_iter()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let stash_ref = parts.next()?;
+            let hash = parts.next()?;
+            Some((stash_ref.to_string(), hash.to_string()))
+        })
+        .collect()
+}
+
+fn list_stash_entries(cwd: &str, operation: &str) -> Result<Vec<(String, String)>, WsErr> {
+    let args = ["stash", "list", "--format=%gd %H"];
+    let output = crate::git_pr::git_timed_output_required(
+        operation,
+        cwd,
+        &args,
+        STASH_LIST_TIMEOUT,
+        None,
+    )?;
+    Ok(parse_stash_entries(&output.stdout))
+}
+
+fn drop_stash_by_hash(cwd: &str, hash: &str) -> Result<(), WsErr> {
+    let entries = list_stash_entries(cwd, "GitCore.dropStashByHash.list")?;
+    let Some((stash_ref, _)) = entries.into_iter().find(|(_, entry_hash)| entry_hash == hash) else {
+        return Ok(());
+    };
+    let args = ["stash", "drop", stash_ref.as_str()];
+    crate::git_pr::git_timed_output_required(
+        "GitCore.dropStashByHash.drop",
+        cwd,
+        &args,
+        STASH_LIST_TIMEOUT,
+        Some("git stash drop failed"),
+    )?;
+    Ok(())
+}
+
 fn checkout(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
-    require_repo(cwd)?;
+    let _mutation_permit = acquire_repository_mutation(cwd)?;
     let branch = str_arg(payload, "branch")?;
-    let out = crate::git_pr::git_mutation_output(cwd, &["checkout", branch])
-        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
-    if !out.succeeded() {
-        return Err(err(format!(
-            "git checkout failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("git failed")
-        )));
-    }
+    crate::git_pr::checkout_branch(cwd, branch)?;
     Ok(None)
 }
 
@@ -2439,25 +2485,84 @@ fn create_branch(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
 }
 
 fn stash_and_checkout(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
-    require_repo(cwd)?;
+    let _mutation_permit = acquire_repository_mutation(cwd)?;
     let branch = str_arg(payload, "branch")?;
-    let out = crate::git_pr::git_mutation_output(cwd, &["stash", "push", "--include-untracked"])
-        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
-    if !out.succeeded() {
-        return Err(err(format!(
-            "git stash failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("git failed")
-        )));
+    let stash_before = list_stash_entries(cwd, "GitCore.stashAndCheckout.stashListBefore")?;
+
+    let stash_message = format!("synara: stash before switching to {branch}");
+    let push_args = ["stash", "push", "-u", "-m", stash_message.as_str()];
+    crate::git_pr::git_timed_output_required(
+        "GitCore.stashAndCheckout.stashPush",
+        cwd,
+        &push_args,
+        STASH_MUTATION_TIMEOUT,
+        Some("git stash failed"),
+    )?;
+
+    let stash_after = list_stash_entries(cwd, "GitCore.stashAndCheckout.stashListAfter")?;
+    let stash_before_hashes: std::collections::HashSet<&str> = stash_before
+        .iter()
+        .map(|(_, hash)| hash.as_str())
+        .collect();
+    let created_stash = stash_after
+        .iter()
+        .find(|(_, hash)| !stash_before_hashes.contains(hash.as_str()))
+        .cloned()
+        .or_else(|| {
+            (stash_after.len() > stash_before.len())
+                .then(|| stash_after.first().cloned())
+                .flatten()
+        });
+
+    if let Err(checkout_error) = crate::git_pr::checkout_branch(cwd, branch) {
+        if let Some((_, hash)) = &created_stash {
+            let apply_args = ["stash", "apply", hash.as_str()];
+            let restore_output = crate::git_pr::git_timed_output(
+                "GitCore.stashAndCheckout.restoreAfterCheckoutFailure.apply",
+                cwd,
+                &apply_args,
+                STASH_MUTATION_TIMEOUT,
+            )?;
+            if restore_output.code == 0 {
+                let _ = drop_stash_by_hash(cwd, hash);
+            }
+        }
+        return Err(checkout_error);
     }
-    let out = crate::git_pr::git_mutation_output(cwd, &["checkout", branch])
-        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
-    if !out.succeeded() {
-        return Err(err(format!(
-            "git checkout failed: {}",
-            out.stderr.trim().lines().next().unwrap_or("git failed")
-        )));
+
+    let Some((_, hash)) = created_stash else {
+        return Ok(None);
+    };
+    let apply_args = ["stash", "apply", hash.as_str()];
+    let apply_output = crate::git_pr::git_timed_output(
+        "GitCore.stashAndCheckout.stashApply",
+        cwd,
+        &apply_args,
+        STASH_MUTATION_TIMEOUT,
+    )?;
+    if apply_output.code == 0 {
+        let _ = drop_stash_by_hash(cwd, &hash);
+        return Ok(None);
     }
-    Ok(None)
+
+    let _ = crate::git_pr::git_timed_output(
+        "GitCore.stashAndCheckout.abortConflictedApply",
+        cwd,
+        &["reset", "--hard"],
+        STASH_MUTATION_TIMEOUT,
+    );
+    let _ = crate::git_pr::git_timed_output(
+        "GitCore.stashAndCheckout.cleanConflictedApply",
+        cwd,
+        &["clean", "-fd"],
+        STASH_MUTATION_TIMEOUT,
+    );
+    Err(crate::git_pr::git_command_error(
+        "GitCore.stashAndCheckout.stashApply",
+        cwd,
+        &apply_args,
+        "Stash could not be applied. Your changes are still saved in the stash.",
+    ))
 }
 
 fn stash_drop(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
@@ -3128,7 +3233,7 @@ mod checkout_stash_mutation_tests {
     }
 
     #[test]
-    fn checkout_handler_uses_mutation_capture_and_keeps_errors() {
+    fn checkout_handler_resolves_local_remote_and_tracking_branches() {
         let repo = init_repo("checkout");
         let cwd = repo.to_str().unwrap();
         git(&repo, &["branch", "feature"]);
@@ -3144,23 +3249,143 @@ mod checkout_stash_mutation_tests {
         )
         .unwrap_err();
         assert!(
-            error.0.starts_with("git checkout failed: "),
+            error
+                .0
+                .starts_with("Git command failed in GitCore.checkoutBranch.checkout: "),
             "{}",
             error.0
         );
         assert!(error.0.contains("missing-branch"), "{}", error.0);
+        assert!(error.0.contains(cwd), "{}", error.0);
         assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "feature");
+
+        let remote = temp_path("checkout-remote");
+        git(&remote, &["init", "--bare"]);
+        let remote_repo = init_repo("checkout-remote-repo");
+        let remote_cwd = remote_repo.to_str().unwrap();
+        git(
+            &remote_repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&remote_repo, &["push", "-q", "-u", "origin", "main"]);
+        git(&remote_repo, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(remote_repo.join("feature.txt"), "feature\n").unwrap();
+        git(&remote_repo, &["add", "-A"]);
+        git(&remote_repo, &["commit", "-q", "-m", "feature"]);
+        let feature_sha = git(&remote_repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&remote_repo, &["push", "-q", "-u", "origin", "feature"]);
+        git(&remote_repo, &["checkout", "-q", "main"]);
+        git(&remote_repo, &["branch", "-D", "feature"]);
+
+        // Remote-tracking branch with no local branch or local tracking branch
+        // uses `--track` and lets git derive the local branch name.
+        handle(
+            "git.checkout",
+            &json!({"cwd": remote_cwd, "branch": "origin/feature"}),
+        )
+        .unwrap();
+        assert_eq!(
+            git(&remote_repo, &["branch", "--show-current"]).trim(),
+            "feature"
+        );
+        assert_eq!(
+            git(&remote_repo, &["config", "--get", "branch.feature.merge"])
+                .trim(),
+            "refs/heads/feature"
+        );
+
+        // A local branch already tracking the remote ref checks out that local branch.
+        git(&remote_repo, &["checkout", "-q", "main"]);
+        handle(
+            "git.checkout",
+            &json!({"cwd": remote_cwd, "branch": "origin/feature"}),
+        )
+        .unwrap();
+        assert_eq!(
+            git(&remote_repo, &["branch", "--show-current"]).trim(),
+            "feature"
+        );
+
+        // Without tracking, an existing local target makes --track conflict, so
+        // upstream falls back to checking out the remote ref (detached HEAD).
+        git(&remote_repo, &["branch", "--unset-upstream"]);
+        git(&remote_repo, &["checkout", "-q", "main"]);
+        handle(
+            "git.checkout",
+            &json!({"cwd": remote_cwd, "branch": "origin/feature"}),
+        )
+        .unwrap();
+        assert_eq!(git(&remote_repo, &["branch", "--show-current"]).trim(), "");
+        assert_eq!(
+            git(&remote_repo, &["rev-parse", "HEAD"]).trim(),
+            feature_sha
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&remote_repo);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn checkout_handler_reports_dirty_worktree_conflicts() {
+        let repo = init_repo("checkout-dirty");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["branch", "other"]);
+        git(&repo, &["checkout", "-q", "other"]);
+        std::fs::write(repo.join("a.txt"), "other content\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "other change"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("a.txt"), "conflicting local\n").unwrap();
+
+        let error =
+            handle("git.checkout", &json!({"cwd": cwd, "branch": "other"})).unwrap_err();
+        assert_eq!(
+            error.0,
+            "Uncommitted changes block checkout to other:\n  - a.txt"
+        );
+        assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "main");
 
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
-    fn stash_and_checkout_stashes_untracked_then_checks_out() {
+    fn checkout_handler_reports_untracked_overwrite_conflicts() {
+        let repo = init_repo("checkout-untracked");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["branch", "other"]);
+        git(&repo, &["checkout", "-q", "other"]);
+        std::fs::write(repo.join("b.txt"), "tracked on other\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "other untracked file"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("b.txt"), "local untracked\n").unwrap();
+
+        let error =
+            handle("git.checkout", &json!({"cwd": cwd, "branch": "other"})).unwrap_err();
+        assert_eq!(
+            error.0,
+            "Uncommitted changes block checkout to other:\n  - b.txt"
+        );
+        assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "main");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stash_and_checkout_restores_changes_and_drops_only_its_stash() {
         let repo = init_repo("stash-checkout");
         let cwd = repo.to_str().unwrap();
         git(&repo, &["branch", "feature"]);
-        std::fs::write(repo.join("untracked.txt"), "u\n").unwrap();
+        git(&repo, &["checkout", "-q", "feature"]);
+        std::fs::write(repo.join("feature.txt"), "feature\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "feature"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("kept.txt"), "existing stash\n").unwrap();
+        git(&repo, &["stash", "push", "-q", "-u", "-m", "pre-existing stash"]);
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "u\n").unwrap();
 
         let result = handle(
             "git.stashAndCheckout",
@@ -3169,29 +3394,115 @@ mod checkout_stash_mutation_tests {
         .unwrap();
         assert!(result.is_none());
         assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "feature");
-        assert!(!repo.join("untracked.txt").exists());
-        let show = git(
-            &repo,
-            &["stash", "show", "--include-untracked", "--name-only", "stash@{0}"],
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "changed\n"
         );
-        assert!(show.contains("untracked.txt"), "{show}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("untracked.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "u\n"
+        );
+        let stash_list = git(&repo, &["stash", "list"]);
+        assert!(stash_list.contains("pre-existing stash"), "{stash_list}");
+        assert!(
+            !stash_list.contains("synara: stash before switching to feature"),
+            "{stash_list}"
+        );
+        assert_eq!(stash_list.lines().count(), 1, "{stash_list}");
 
-        std::fs::write(repo.join("a.txt"), "second\n").unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stash_and_checkout_restores_and_drops_stash_after_checkout_failure() {
+        let repo = init_repo("stash-checkout-fail");
+        let cwd = repo.to_str().unwrap();
+        std::fs::write(repo.join("a.txt"), "local change\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "u\n").unwrap();
+
         let error = handle(
             "git.stashAndCheckout",
             &json!({"cwd": cwd, "branch": "missing-branch"}),
         )
         .unwrap_err();
         assert!(
-            error.0.starts_with("git checkout failed: "),
+            error
+                .0
+                .starts_with("Git command failed in GitCore.checkoutBranch.checkout: "),
+            "{}",
+            error.0
+        );
+        assert!(error.0.contains("missing-branch"), "{}", error.0);
+        assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "main");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "local change\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("untracked.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "u\n"
+        );
+        assert!(git(&repo, &["stash", "list"]).trim().is_empty());
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn stash_and_checkout_conflicted_reapply_resets_tree_and_keeps_stash() {
+        let repo = init_repo("stash-conflict");
+        let cwd = repo.to_str().unwrap();
+        git(&repo, &["branch", "conflicting"]);
+        git(&repo, &["checkout", "-q", "conflicting"]);
+        std::fs::write(repo.join("a.txt"), "conflicting content\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "conflicting change"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("a.txt"), "local edits that will conflict\n").unwrap();
+
+        let error = handle(
+            "git.stashAndCheckout",
+            &json!({"cwd": cwd, "branch": "conflicting"}),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .0
+                .starts_with("Git command failed in GitCore.stashAndCheckout.stashApply: git stash apply "),
+            "{}",
+            error.0
+        );
+        assert!(
+            error.0.contains(&format!(
+                "({cwd}) - Stash could not be applied. Your changes are still saved in the stash."
+            )),
             "{}",
             error.0
         );
         assert_eq!(
-            git(&repo, &["stash", "list"]).lines().count(),
-            2,
-            "stash push ran before the failed checkout"
+            git(&repo, &["branch", "--show-current"]).trim(),
+            "conflicting"
         );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "conflicting content\n"
+        );
+        assert_eq!(git(&repo, &["status", "--short"]).trim(), "");
+        let stash_list = git(&repo, &["stash", "list"]);
+        assert!(
+            stash_list.contains("synara: stash before switching to conflicting"),
+            "{stash_list}"
+        );
+        assert_eq!(stash_list.lines().count(), 1, "{stash_list}");
 
         let _ = std::fs::remove_dir_all(&repo);
     }
