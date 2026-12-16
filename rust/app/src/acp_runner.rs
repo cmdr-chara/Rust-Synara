@@ -1466,9 +1466,125 @@ pub(crate) fn apply_assistant_delivery_mode_for_steer(
     Ok(())
 }
 
+const ACP_REASONING_LATE_CHAR_CAP: usize = 24_000;
+
+struct AcpReasoningState {
+    buf: String,
+    segment: usize,
+    open: bool,
+    late_buf: String,
+    terminal_status: String,
+}
+
+/// Live and late reasoning segments for one ACP turn. Terminal reasoning rows
+/// are settled at the turn boundary; late thought text is held for the next
+/// lifecycle boundary or process exit instead of reopening a settled row.
+pub(crate) struct AcpReasoningTracker {
+    thread_id: String,
+    turn_id: String,
+    state: Mutex<AcpReasoningState>,
+}
+
+impl AcpReasoningTracker {
+    pub(crate) fn new(thread_id: &str, turn_id: &str) -> Self {
+        Self {
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            state: Mutex::new(AcpReasoningState {
+                buf: String::new(),
+                segment: 0,
+                open: false,
+                late_buf: String::new(),
+                terminal_status: "completed".to_string(),
+            }),
+        }
+    }
+
+    fn push_chunk(&self, conn: &Connection, text: &str) -> Result<bool, WsErr> {
+        let mut state = self.state.lock().map_err(|_| err("reasoning lock"))?;
+        if !state.open {
+            state.segment += 1;
+            state.buf.clear();
+            state.open = true;
+        }
+        state.buf.push_str(text);
+        if state.buf.trim().is_empty() {
+            return Ok(false);
+        }
+        let item_id = format!("acp-reasoning-{}", state.segment);
+        let buf = state.buf.clone();
+        upsert_reasoning_activity(
+            conn,
+            &self.thread_id,
+            &self.turn_id,
+            &item_id,
+            &buf,
+            "inProgress",
+        )
+    }
+
+    fn close_segment(&self, conn: &Connection, status: &str) -> Result<bool, WsErr> {
+        let mut state = self.state.lock().map_err(|_| err("reasoning lock"))?;
+        state.terminal_status = if status == "failed" {
+            "failed".to_string()
+        } else {
+            "completed".to_string()
+        };
+        if !state.open || state.buf.trim().is_empty() {
+            state.open = false;
+            state.buf.clear();
+            return Ok(false);
+        }
+        let item_id = format!("acp-reasoning-{}", state.segment);
+        let buf = std::mem::take(&mut state.buf);
+        state.open = false;
+        let wrote = upsert_reasoning_activity(
+            conn,
+            &self.thread_id,
+            &self.turn_id,
+            &item_id,
+            &buf,
+            status,
+        )?;
+        Ok(wrote)
+    }
+
+    fn push_late_chunk(&self, text: &str) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let used = state.late_buf.chars().count();
+        let remaining = ACP_REASONING_LATE_CHAR_CAP.saturating_sub(used);
+        if remaining == 0 {
+            return;
+        }
+        state.late_buf.extend(text.chars().take(remaining));
+    }
+
+    fn settle_late(&self, conn: &Connection) -> Result<bool, WsErr> {
+        let mut state = self.state.lock().map_err(|_| err("reasoning lock"))?;
+        let late = std::mem::take(&mut state.late_buf);
+        let Some(detail) = readable_reasoning_detail(&late) else {
+            return Ok(false);
+        };
+        state.segment += 1;
+        let item_id = format!("acp-reasoning-{}", state.segment);
+        let status = state.terminal_status.clone();
+        upsert_reasoning_activity(
+            conn,
+            &self.thread_id,
+            &self.turn_id,
+            &item_id,
+            &detail,
+            &status,
+        )
+    }
+}
+
 struct LateAcpAssistant {
     session_id: String,
     tracker: Arc<AssistantTextTracker>,
+    reasoning: Option<Arc<AcpReasoningTracker>>,
 }
 
 /// Finalized ACP turns whose late `session/update` notifications still belong
@@ -1481,6 +1597,7 @@ pub(crate) fn register_late_acp_assistant(
     thread_id: &str,
     session_id: &str,
     tracker: Arc<AssistantTextTracker>,
+    reasoning: Option<Arc<AcpReasoningTracker>>,
 ) {
     if let Ok(mut map) = LATE_ACP_ASSISTANTS.lock() {
         map.insert(
@@ -1488,6 +1605,7 @@ pub(crate) fn register_late_acp_assistant(
             LateAcpAssistant {
                 session_id: session_id.to_string(),
                 tracker,
+                reasoning,
             },
         );
     }
@@ -1504,19 +1622,25 @@ pub(crate) fn settle_late_acp_assistants_for_thread(
     thread_id: &str,
     attachments_dir: &std::path::Path,
 ) -> Result<bool, WsErr> {
-    let tracker = LATE_ACP_ASSISTANTS
-        .lock()
-        .ok()
-        .and_then(|map| map.get(thread_id).map(|entry| entry.tracker.clone()));
-    let Some(tracker) = tracker else {
+    let entry = LATE_ACP_ASSISTANTS.lock().ok().and_then(|map| {
+        map.get(thread_id)
+            .map(|entry| (entry.tracker.clone(), entry.reasoning.clone()))
+    });
+    let Some((tracker, reasoning)) = entry else {
         return Ok(false);
     };
-    tracker.finish_with_conn(conn, attachments_dir)
+    let settled_assistant = tracker.finish_with_conn(conn, attachments_dir)?;
+    let settled_reasoning = match reasoning {
+        Some(reasoning) => reasoning.settle_late(conn)?,
+        None => false,
+    };
+    Ok(settled_assistant || settled_reasoning)
 }
 
 fn apply_late_acp_update(
     conn: &Connection,
     tracker: &AssistantTextTracker,
+    reasoning: Option<&AcpReasoningTracker>,
     update: &Value,
     runtime_sequence: i64,
 ) -> bool {
@@ -1536,6 +1660,16 @@ fn apply_late_acp_update(
             };
             tracker.push_chunk(text, &iso_now_ms(), runtime_sequence);
             tracker.flush_pending_with_conn(conn);
+            true
+        }
+        "agent_thought_chunk" => {
+            let Some(text) = update.pointer("/content/text").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(reasoning) = reasoning else {
+                return false;
+            };
+            reasoning.push_late_chunk(text);
             true
         }
         _ => false,
@@ -1559,46 +1693,45 @@ fn route_late_acp_notification(v: &Value) -> bool {
         .get("sessionUpdate")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !matches!(kind, "agent_message_chunk" | "tool_call" | "tool_call_update") {
+    if !matches!(
+        kind,
+        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+    ) {
         return false;
     }
-    let tracker = LATE_ACP_ASSISTANTS.lock().ok().and_then(|map| {
+    let entry = LATE_ACP_ASSISTANTS.lock().ok().and_then(|map| {
         map.values()
             .find(|entry| entry.session_id == session_id)
-            .map(|entry| entry.tracker.clone())
+            .map(|entry| (entry.tracker.clone(), entry.reasoning.clone()))
     });
-    let Some(tracker) = tracker else {
+    let Some((tracker, reasoning)) = entry else {
         return false;
     };
     let Ok(conn) = open_state_rw() else {
         return true;
     };
     let sequence = next_provider_runtime_sequence();
-    apply_late_acp_update(&conn, &tracker, update, sequence);
+    apply_late_acp_update(&conn, &tracker, reasoning.as_deref(), update, sequence);
     true
 }
 
 fn settle_all_late_acp_assistants_for_exit() {
-    let entries: Vec<(String, Arc<AssistantTextTracker>)> = LATE_ACP_ASSISTANTS
+    let thread_ids: Vec<String> = LATE_ACP_ASSISTANTS
         .lock()
         .ok()
-        .map(|map| {
-            map.iter()
-                .map(|(thread_id, entry)| (thread_id.clone(), entry.tracker.clone()))
-                .collect()
-        })
+        .map(|map| map.keys().cloned().collect())
         .unwrap_or_default();
-    let Ok(conn) = open_state_rw() else {
-        clear_late_acp_assistants_for_thread_if_any();
-        return;
-    };
-    let attachments_dir = crate::provider_attachments::attachments_dir();
-    for (thread_id, tracker) in entries {
-        if let Err(e) = tracker.finish_with_conn(&conn, &attachments_dir) {
-            eprintln!(
-                "acp_runner: late assistant settle failed for {thread_id}: {}",
-                e.0
-            );
+    if let Ok(conn) = open_state_rw() {
+        let attachments_dir = crate::provider_attachments::attachments_dir();
+        for thread_id in &thread_ids {
+            if let Err(e) =
+                settle_late_acp_assistants_for_thread(&conn, thread_id, &attachments_dir)
+            {
+                eprintln!(
+                    "acp_runner: late assistant settle failed for {thread_id}: {}",
+                    e.0
+                );
+            }
         }
     }
     clear_late_acp_assistants_for_thread_if_any();
@@ -1788,9 +1921,34 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Readable reasoning excludes HTML comment-only scaffolding. Empty and
+/// comment-only boundaries stay hidden like upstream's reasoning projection.
+pub(crate) fn readable_reasoning_detail(value: &str) -> Option<String> {
+    let mut stripped = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("<!--") {
+        if let Some(end) = rest[start + 4..].find("-->") {
+            stripped.push_str(&rest[..start]);
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            stripped.push_str(rest);
+            rest = "";
+            break;
+        }
+    }
+    stripped.push_str(rest);
+    if stripped.trim().is_empty() {
+        None
+    } else {
+        Some(value.trim().to_string())
+    }
+}
+
 /// Stable reasoning row shared by providers that stream thought deltas. The
 /// activity id is deterministic for one provider reasoning item, so updates
-/// rewrite one row instead of appending hundreds of fragments.
+/// rewrite one row instead of appending hundreds of fragments. Interruption or
+/// failure is final, a delayed delta must not reopen a completed row, and a
+/// repeat of the stored payload emits no duplicate activity event.
 pub(crate) fn upsert_reasoning_activity(
     conn: &Connection,
     thread_id: &str,
@@ -1798,27 +1956,55 @@ pub(crate) fn upsert_reasoning_activity(
     item_id: &str,
     detail: &str,
     status: &str,
-) -> Result<(), WsErr> {
+) -> Result<bool, WsErr> {
     let cap = if status == "inProgress" {
         4_000
     } else {
         24_000
     };
+    let activity_id = format!("reasoning-{thread_id}-{turn_id}-{item_id}");
+    let payload = json!({
+        "itemType": "reasoning",
+        "status": status,
+        "detail": truncate_chars(detail, cap),
+        "data": {"toolCallId": item_id},
+    });
+    let existing_payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM projection_thread_activities WHERE activity_id = ?1",
+            params![activity_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| err(format!("activity lookup: {e}")))?;
+    if let Some(raw) = existing_payload {
+        if let Ok(existing) = serde_json::from_str::<Value>(&raw) {
+            let existing_status = existing
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if existing_status == "failed" {
+                return Ok(false);
+            }
+            if existing_status == "completed" && status != "completed" {
+                return Ok(false);
+            }
+            if existing == payload {
+                return Ok(false);
+            }
+        }
+    }
     upsert_activity(
         conn,
-        &format!("reasoning-{thread_id}-{turn_id}-{item_id}"),
+        &activity_id,
         thread_id,
         turn_id,
         "info",
         "task.progress",
         "Reasoning trace",
-        &json!({
-            "itemType": "reasoning",
-            "status": status,
-            "detail": truncate_chars(detail, cap),
-            "data": {"toolCallId": item_id},
-        }),
-    )
+        &payload,
+    )?;
+    Ok(true)
 }
 
 /// Stop a running turn for the thread: send `session/cancel`, so the session
@@ -7097,9 +7283,8 @@ fn run_turn(
             Some(&session_id),
         )?;
 
-        let mut reasoning_buf = String::new();
-        let mut reasoning_segment = 0usize;
-        let mut reasoning_open = false;
+        let reasoning = Arc::new(AcpReasoningTracker::new(thread_id, &turn_id));
+        let reasoning_stream = reasoning.clone();
         let mut last_flush = std::time::Instant::now();
         let tid = thread_id.to_string();
         let t_id = turn_id.clone();
@@ -7153,19 +7338,10 @@ fn run_turn(
                 }
                 match kind {
                     "agent_message_chunk" => {
-                        if reasoning_open && !reasoning_buf.is_empty() {
-                            if let Ok(c) = open_state_rw() {
-                                let item_id = format!("acp-reasoning-{reasoning_segment}");
-                                let _ = upsert_reasoning_activity(
-                                    &c,
-                                    &tid,
-                                    &t_id,
-                                    &item_id,
-                                    &reasoning_buf,
-                                    "completed",
-                                );
+                        if let Ok(c) = open_state_rw() {
+                            if let Err(e) = reasoning_stream.close_segment(&c, "completed") {
+                                eprintln!("acp_runner: reasoning activity failed: {}", e.0);
                             }
-                            reasoning_open = false;
                         }
                         if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
                             text_tracker.push_chunk(t, &iso_now_ms(), runtime_sequence);
@@ -7175,27 +7351,13 @@ fn run_turn(
                         }
                     }
                     "agent_thought_chunk" => {
-                        if !reasoning_open {
-                            reasoning_segment += 1;
-                            reasoning_buf.clear();
-                            reasoning_open = true;
-                        }
-                        if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
-                            reasoning_buf.push_str(t);
-                        }
-                        if !reasoning_buf.is_empty() {
-                            if let Ok(c) = open_state_rw() {
-                                let item_id = format!("acp-reasoning-{reasoning_segment}");
-                                if let Err(e) = upsert_reasoning_activity(
-                                    &c,
-                                    &tid,
-                                    &t_id,
-                                    &item_id,
-                                    &reasoning_buf,
-                                    "inProgress",
-                                ) {
-                                    eprintln!("acp_runner: reasoning activity failed: {}", e.0);
-                                }
+                        let text = update
+                            .pointer("/content/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if let Ok(c) = open_state_rw() {
+                            if let Err(e) = reasoning_stream.push_chunk(&c, text) {
+                                eprintln!("acp_runner: reasoning activity failed: {}", e.0);
                             }
                         }
                     }
@@ -7376,7 +7538,16 @@ fn run_turn(
             Ok(result) => result,
             Err(error) => {
                 // Session exit/error still flushes the buffered or pending
-                // assistant text before the turn is marked errored.
+                // assistant text and settles reasoning as failed before the
+                // turn is marked errored.
+                if let Ok(conn) = open_state_rw()
+                    && let Err(settle_error) = reasoning_stream.close_segment(&conn, "failed")
+                {
+                    eprintln!(
+                        "acp_runner: reasoning settle failed on error: {}",
+                        settle_error.0
+                    );
+                }
                 if let Err(settle_error) = text_tracker.finish() {
                     eprintln!(
                         "acp_runner: final settle failed on error: {}",
@@ -7429,18 +7600,17 @@ fn run_turn(
                 }
             }
         }
-        if reasoning_open && !reasoning_buf.is_empty() {
-            if let Ok(c) = open_state_rw() {
-                let item_id = format!("acp-reasoning-{reasoning_segment}");
-                let _ = upsert_reasoning_activity(
-                    &c,
-                    &tid,
-                    &t_id,
-                    &item_id,
-                    &reasoning_buf,
-                    "completed",
-                );
-            }
+        let cancelled_result = cancelled.load(Ordering::SeqCst)
+            || result.get("stopReason").and_then(Value::as_str) == Some("cancelled");
+        let reasoning_status = if cancelled_result {
+            "failed"
+        } else {
+            "completed"
+        };
+        if let Ok(conn) = open_state_rw()
+            && let Err(settle_error) = reasoning.close_segment(&conn, reasoning_status)
+        {
+            eprintln!("acp_runner: reasoning settle failed: {}", settle_error.0);
         }
         if let Err(e) = text_tracker.finish() {
             eprintln!("acp_runner: final settle failed: {}", e.0);
@@ -7448,7 +7618,12 @@ fn run_turn(
         // Hold this finalized tracker for late provider notifications until
         // the next turn lifecycle boundary or process drop settles them.
         if !session_id_out.is_empty() {
-            register_late_acp_assistant(thread_id, &session_id_out, text_tracker.clone());
+            register_late_acp_assistant(
+                thread_id,
+                &session_id_out,
+                text_tracker.clone(),
+                Some(reasoning.clone()),
+            );
         }
         for late in rpc.take_buffered_notifications() {
             let _ = route_late_acp_notification(&late);
@@ -8593,6 +8768,17 @@ mod tests {
                 starts_new_turn INTEGER NOT NULL DEFAULT 0,
                 async_user_input_json TEXT,
                 PRIMARY KEY (thread_id, message_id)
+            );
+            CREATE TABLE projection_thread_activities (
+                activity_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                tone TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                sequence INTEGER
             );",
         )
         .unwrap();
@@ -9440,7 +9626,7 @@ mod tests {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": " Tail."}
         });
-        assert!(apply_late_acp_update(&conn, &tracker, &update, 532));
+        assert!(apply_late_acp_update(&conn, &tracker, None, &update, 532));
         assert_eq!(message_sent_payloads(&conn).len(), 2);
         assert_eq!(
             message_row(&conn, "late-route").unwrap(),
@@ -9448,7 +9634,7 @@ mod tests {
         );
 
         let key = "late-acp-route-thread-test";
-        register_late_acp_assistant(key, "late-acp-session-test", tracker.clone());
+        register_late_acp_assistant(key, "late-acp-session-test", tracker.clone(), None);
         assert!(settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
         clear_late_acp_assistants_for_thread(key);
         let payloads = message_sent_payloads(&conn);
@@ -9482,5 +9668,160 @@ mod tests {
         // Guard removal means a later steer no longer touches the tracker.
         apply_assistant_delivery_mode_for_steer(&conn, key, "streaming").unwrap();
         let _ = attachments_dir;
+    }
+
+    fn activity_payload(
+        conn: &Connection,
+        activity_id: &str,
+    ) -> Option<(Value, String, i64)> {
+        conn.query_row(
+            "SELECT payload_json, created_at, sequence FROM projection_thread_activities \
+             WHERE activity_id = ?1",
+            params![activity_id],
+            |row| {
+                let raw: String = row.get(0)?;
+                Ok((
+                    serde_json::from_str(&raw).unwrap(),
+                    row.get(1)?,
+                    row.get(2)?,
+                ))
+            },
+        )
+        .ok()
+    }
+
+    fn activity_event_count(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM orchestration_events \
+             WHERE event_type = 'thread.activity-appended'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reasoning_activity_refuses_reopen_and_deduplicates_terminal_events() {
+        let conn = assistant_completion_test_conn();
+        assert!(upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-1", "First.", "inProgress",
+        )
+        .unwrap());
+        assert_eq!(activity_event_count(&conn), 1);
+        let (_, created_at, sequence) =
+            activity_payload(&conn, "reasoning-thread-turn-item-1").unwrap();
+
+        assert!(upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-1", "Done.", "completed",
+        )
+        .unwrap());
+        assert_eq!(activity_event_count(&conn), 2);
+
+        // A delayed delta must not reopen the completed row.
+        assert!(!upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-1", "Late delta.", "inProgress",
+        )
+        .unwrap());
+        assert_eq!(activity_event_count(&conn), 2);
+        let (payload, row_created_at, row_sequence) =
+            activity_payload(&conn, "reasoning-thread-turn-item-1").unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(payload["detail"], "Done.");
+        assert_eq!(row_created_at, created_at);
+        assert_eq!(row_sequence, sequence);
+
+        // Repeating the same payload emits no duplicate activity event.
+        assert!(!upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-1", "Done.", "completed",
+        )
+        .unwrap());
+        assert_eq!(activity_event_count(&conn), 2);
+
+        // A completed snapshot refines the detail without moving the row.
+        assert!(upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-1", "Done refined.", "completed",
+        )
+        .unwrap());
+        assert_eq!(activity_event_count(&conn), 3);
+        let (payload, row_created_at, row_sequence) =
+            activity_payload(&conn, "reasoning-thread-turn-item-1").unwrap();
+        assert_eq!(payload["detail"], "Done refined.");
+        assert_eq!(row_created_at, created_at);
+        assert_eq!(row_sequence, sequence);
+
+        // Failure is final even against a later completion.
+        assert!(upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-2", "Broken.", "failed",
+        )
+        .unwrap());
+        assert!(!upsert_reasoning_activity(
+            &conn, "thread", "turn", "item-2", "Recovered.", "completed",
+        )
+        .unwrap());
+        assert_eq!(
+            activity_payload(&conn, "reasoning-thread-turn-item-2")
+                .unwrap()
+                .0["status"],
+            "failed"
+        );
+    }
+
+    #[test]
+    fn acp_late_reasoning_chunk_is_held_and_settles_once_at_boundary() {
+        let conn = assistant_completion_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let reasoning = Arc::new(AcpReasoningTracker::new("thread", "turn"));
+        let tracker = Arc::new(AssistantTextTracker::new(
+            false,
+            "thread",
+            "late-reasoning",
+            "turn",
+        ));
+        assert!(reasoning.push_chunk(&conn, "First thought.").unwrap());
+        assert!(reasoning.close_segment(&conn, "completed").unwrap());
+        let events_before_late = activity_event_count(&conn);
+        let first = activity_payload(&conn, "reasoning-thread-turn-acp-reasoning-1").unwrap();
+        assert_eq!(first.0["status"], "completed");
+        assert_eq!(first.0["detail"], "First thought.");
+
+        let update = json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": " Late thought."}
+        });
+        assert!(apply_late_acp_update(
+            &conn,
+            &tracker,
+            Some(&reasoning),
+            &update,
+            701
+        ));
+        // Held late text neither reopens nor duplicates the settled row.
+        assert_eq!(activity_event_count(&conn), events_before_late);
+        assert_eq!(
+            activity_payload(&conn, "reasoning-thread-turn-acp-reasoning-1").unwrap(),
+            first
+        );
+
+        let key = "late-acp-reasoning-thread-test";
+        register_late_acp_assistant(
+            key,
+            "late-acp-reasoning-session",
+            tracker.clone(),
+            Some(reasoning.clone()),
+        );
+        assert!(settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
+        assert_eq!(activity_event_count(&conn), events_before_late + 1);
+        let second = activity_payload(&conn, "reasoning-thread-turn-acp-reasoning-2").unwrap();
+        assert_eq!(second.0["status"], "completed");
+        assert_eq!(second.0["detail"], "Late thought.");
+        assert_eq!(
+            activity_payload(&conn, "reasoning-thread-turn-acp-reasoning-1").unwrap(),
+            first
+        );
+
+        // Settling again is a no-op.
+        assert!(!settle_late_acp_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
+        assert_eq!(activity_event_count(&conn), events_before_late + 1);
+        clear_late_acp_assistants_for_thread(key);
     }
 }

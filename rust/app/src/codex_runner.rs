@@ -10,7 +10,7 @@
 //! are routed through pending approval interactions outside full-access,
 //! while long-lived process parking and collaboration modes remain later slices.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 
 use crate::acp_runner::{
     AssistantTextTracker, append_activity, err, next_provider_runtime_sequence,
-    session_set_event, set_session, set_turn_state, turn_start_delivery_mode,
+    readable_reasoning_detail, session_set_event, set_session, set_turn_state,
+    turn_start_delivery_mode, upsert_reasoning_activity,
 };
 use crate::orchestration_engine::{open_state_rw, uuid_v4};
 use crate::todo::{WsErr, iso_now_ms};
@@ -1020,10 +1021,242 @@ fn finish_codex_assistant_message(
     tracker.finish_with_conn_and_fallback(conn, attachments_dir, fallback_text)
 }
 
+const CODEX_REASONING_SUMMARY_CHAR_CAP: usize = 8_000;
+const CODEX_REASONING_SUMMARY_PART_CAP: usize = 24;
+
+fn codex_event_item_id(params: &Value) -> Option<String> {
+    let nonempty = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    for key in ["itemId", "item_id"] {
+        if let Some(id) = nonempty(params.get(key)) {
+            return Some(id);
+        }
+        if let Some(id) = nonempty(params.get("msg").and_then(|msg| msg.get(key))) {
+            return Some(id);
+        }
+    }
+    if let Some(item) = params.get("item").filter(|value| value.is_object()) {
+        for key in ["id", "itemId", "item_id", "callId", "call_id"] {
+            if let Some(id) = nonempty(item.get(key)) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(msg) = params.get("msg") {
+        for key in ["id", "callId", "call_id"] {
+            if let Some(id) = nonempty(msg.get(key)) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn codex_reasoning_summary_delta(params: &Value) -> Option<(String, i64, String)> {
+    let delta = params
+        .get("delta")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("text").and_then(Value::as_str))
+        .or_else(|| params.pointer("/content/text").and_then(Value::as_str))
+        .or_else(|| {
+            params
+                .get("msg")
+                .and_then(|msg| msg.get("delta"))
+                .and_then(Value::as_str)
+        })
+        .filter(|value| !value.is_empty())?;
+    let item_id = codex_event_item_id(params)?;
+    let summary_index = params
+        .get("summaryIndex")
+        .or_else(|| params.get("summary_index"))
+        .or_else(|| {
+            params.get("msg").and_then(|msg| {
+                msg.get("summary_index")
+                    .or_else(|| msg.get("summaryIndex"))
+            })
+        })
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Some((item_id, summary_index, delta.to_string()))
+}
+
+fn codex_reasoning_item_detail(params: &Value) -> Option<String> {
+    let source = codex_item_source(params);
+    match source.get("summary") {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(Value::Array(_)) => {
+            codex_joined_content_text(source.get("summary").unwrap_or(&Value::Null))
+        }
+        _ => None,
+    }
+}
+
+fn codex_reasoning_completion_status(params: &Value) -> &'static str {
+    let status = codex_item_source(params)
+        .get("status")
+        .and_then(Value::as_str);
+    if matches!(status, Some("failed" | "declined")) {
+        "failed"
+    } else {
+        "completed"
+    }
+}
+
+struct CodexReasoningTracker {
+    thread_id: String,
+    turn_id: String,
+    buffered_summary: Mutex<HashMap<String, BTreeMap<i64, String>>>,
+}
+
+fn joined_codex_summary(parts: &BTreeMap<i64, String>) -> Option<String> {
+    let joined = parts
+        .values()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    readable_reasoning_detail(&joined)
+}
+
+impl CodexReasoningTracker {
+    fn new(thread_id: &str, turn_id: &str) -> Self {
+        Self {
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            buffered_summary: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn push_summary_delta(&self, item_id: &str, summary_index: i64, delta: &str) {
+        if summary_index < 0
+            || summary_index as usize >= CODEX_REASONING_SUMMARY_PART_CAP
+            || delta.is_empty()
+        {
+            return;
+        }
+        let Ok(mut map) = self.buffered_summary.lock() else {
+            return;
+        };
+        let parts = map.entry(item_id.to_string()).or_default();
+        let other_chars: usize = parts
+            .iter()
+            .filter(|(index, _)| **index != summary_index)
+            .map(|(_, text)| text.chars().count())
+            .sum();
+        let part_limit = CODEX_REASONING_SUMMARY_CHAR_CAP.saturating_sub(other_chars);
+        if part_limit == 0 {
+            return;
+        }
+        let existing = parts.get(&summary_index).cloned().unwrap_or_default();
+        let used = existing.chars().count();
+        if used >= part_limit {
+            return;
+        }
+        let remaining = part_limit - used;
+        let mut next = existing;
+        next.extend(delta.chars().take(remaining));
+        parts.insert(summary_index, next);
+    }
+
+    fn take_buffered_summary(&self, item_id: &str) -> Option<String> {
+        let mut map = self.buffered_summary.lock().ok()?;
+        let parts = map.remove(item_id)?;
+        joined_codex_summary(&parts)
+    }
+
+    fn upsert_item(
+        &self,
+        conn: &Connection,
+        item_id: &str,
+        detail: &str,
+        status: &str,
+    ) -> Result<bool, WsErr> {
+        upsert_reasoning_activity(
+            conn,
+            &self.thread_id,
+            &self.turn_id,
+            item_id,
+            detail,
+            status,
+        )
+    }
+
+    fn settle_buffers(&self, conn: &Connection, status: &str) -> Result<bool, WsErr> {
+        let drained: Vec<(String, Option<String>)> = {
+            let Ok(mut map) = self.buffered_summary.lock() else {
+                return Ok(false);
+            };
+            let keys: Vec<String> = map.keys().cloned().collect();
+            keys.into_iter()
+                .filter_map(|key| map.remove(&key).map(|parts| (key, joined_codex_summary(&parts))))
+                .collect()
+        };
+        let mut wrote = false;
+        for (item_id, detail) in drained {
+            if let Some(detail) = detail
+                && self.upsert_item(conn, &item_id, &detail, status)?
+            {
+                wrote = true;
+            }
+        }
+        Ok(wrote)
+    }
+}
+
+fn apply_codex_reasoning_runtime_event(
+    conn: &Connection,
+    reasoning: &CodexReasoningTracker,
+    method: &str,
+    params: &Value,
+) -> Result<bool, WsErr> {
+    match method {
+        "item/reasoning/summaryTextDelta" => {
+            let Some((item_id, summary_index, delta)) = codex_reasoning_summary_delta(params)
+            else {
+                return Ok(false);
+            };
+            reasoning.push_summary_delta(&item_id, summary_index, &delta);
+            Ok(true)
+        }
+        "item/completed" => {
+            let item_type = codex_item_type_from_params(params)
+                .map(codex_canonical_item_type)
+                .unwrap_or("unknown");
+            if item_type != "reasoning" {
+                return Ok(false);
+            }
+            let Some(item_id) = codex_event_item_id(params) else {
+                return Ok(false);
+            };
+            let buffered = reasoning.take_buffered_summary(&item_id);
+            let detail = codex_reasoning_item_detail(params)
+                .and_then(|value| readable_reasoning_detail(&value))
+                .or(buffered);
+            let Some(detail) = detail else {
+                return Ok(false);
+            };
+            let status = codex_reasoning_completion_status(params);
+            reasoning.upsert_item(conn, &item_id, &detail, status)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 struct LateCodexAssistant {
     provider_turn_id: String,
     tracker: Arc<AssistantTextTracker>,
     completion_text: Option<String>,
+    reasoning: Arc<CodexReasoningTracker>,
+    terminal_status: String,
 }
 
 /// Finalized Codex turns that can still receive late runtime events. Buffered
@@ -1061,6 +1294,8 @@ fn register_late_codex_assistant(
     provider_turn_id: &str,
     tracker: Arc<AssistantTextTracker>,
     completion_text: Option<String>,
+    reasoning: Arc<CodexReasoningTracker>,
+    terminal_status: &str,
 ) {
     if let Ok(mut map) = LATE_CODEX_ASSISTANTS.lock() {
         map.insert(
@@ -1069,6 +1304,8 @@ fn register_late_codex_assistant(
                 provider_turn_id: provider_turn_id.to_string(),
                 tracker,
                 completion_text,
+                reasoning,
+                terminal_status: terminal_status.to_string(),
             },
         );
     }
@@ -1086,10 +1323,16 @@ fn settle_late_codex_assistants_for_thread(
     attachments_dir: &std::path::Path,
 ) -> Result<bool, WsErr> {
     let entry = LATE_CODEX_ASSISTANTS.lock().ok().and_then(|map| {
-        map.get(thread_id)
-            .map(|entry| (entry.tracker.clone(), entry.completion_text.clone()))
+        map.get(thread_id).map(|entry| {
+            (
+                entry.tracker.clone(),
+                entry.completion_text.clone(),
+                entry.reasoning.clone(),
+                entry.terminal_status.clone(),
+            )
+        })
     });
-    let Some((tracker, completion_text)) = entry else {
+    let Some((tracker, completion_text, reasoning, terminal_status)) = entry else {
         return Ok(false);
     };
     let fallback_text = if codex_assistant_message_has_text(conn, thread_id, tracker.message_id())?
@@ -1098,7 +1341,10 @@ fn settle_late_codex_assistants_for_thread(
     } else {
         completion_text
     };
-    tracker.finish_with_conn_and_fallback(conn, attachments_dir, fallback_text.as_deref())
+    let settled_assistant =
+        tracker.finish_with_conn_and_fallback(conn, attachments_dir, fallback_text.as_deref())?;
+    let settled_reasoning = reasoning.settle_buffers(conn, &terminal_status)?;
+    Ok(settled_assistant || settled_reasoning)
 }
 
 fn settle_all_late_codex_assistants_for_exit() {
@@ -1139,6 +1385,8 @@ fn try_apply_codex_late_runtime_event(
     }
     let interesting = method == "item/agentMessage/delta"
         || method == "item/completed"
+        || method == "item/reasoning/summaryTextDelta"
+        || method == "item/reasoning/textDelta"
         || codex_is_row_making_event(method, params);
     if !interesting {
         return Ok(false);
@@ -1149,10 +1397,11 @@ fn try_apply_codex_late_runtime_event(
                 entry.provider_turn_id.clone(),
                 entry.tracker.clone(),
                 entry.completion_text.clone(),
+                entry.reasoning.clone(),
             )
         })
     });
-    let Some((provider_turn_id, tracker, mut completion_text)) = entry else {
+    let Some((provider_turn_id, tracker, mut completion_text, reasoning)) = entry else {
         return Ok(false);
     };
     if let Some(turn_id) = codex_event_turn_id(params)
@@ -1162,6 +1411,14 @@ fn try_apply_codex_late_runtime_event(
         return Ok(false);
     }
     let attachments_dir = crate::provider_attachments::attachments_dir();
+    if matches!(
+        method,
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" | "item/completed"
+    ) {
+        // Codex raw reasoning content is not user-visible; summary deltas are
+        // held until their item completion or the next lifecycle boundary.
+        let _ = apply_codex_reasoning_runtime_event(conn, &reasoning, method, params);
+    }
     apply_codex_assistant_runtime_event(
         conn,
         &tracker,
@@ -2647,6 +2904,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &assistant_msg_id,
         &turn_id,
     ));
+    let codex_reasoning = Arc::new(CodexReasoningTracker::new(thread_id, &turn_id));
     let turn_runtime_mode: String = conn
         .query_row(
             "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -3008,6 +3266,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     runtime_sequence,
                     child_owned,
                 );
+                if !child_owned
+                    && let Err(error) =
+                        apply_codex_reasoning_runtime_event(&conn, &codex_reasoning, method, params)
+                {
+                    eprintln!("codex_runner: reasoning event failed: {}", error.0);
+                }
             }
             if method == "account/rateLimits/updated" {
                 let now_ms = std::time::SystemTime::now()
@@ -3164,6 +3428,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             }
         }
         let attachments_dir = crate::provider_attachments::attachments_dir();
+        let terminal_status = if matches!(&terminal, Ok(reason) if *reason == "completed") {
+            "completed"
+        } else {
+            "failed"
+        };
+        if let Err(error) = codex_reasoning.settle_buffers(&conn, terminal_status) {
+            eprintln!("codex_runner: final reasoning settle failed: {}", error.0);
+        }
         if let Err(error) = finish_codex_assistant_message(
             &conn,
             &assistant_text,
@@ -3181,6 +3453,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             &provider_turn_id,
             assistant_text.clone(),
             completion_text.clone(),
+            codex_reasoning.clone(),
+            terminal_status,
         );
         for late in rpc.take_buffered_notifications() {
             let method = late
@@ -4088,6 +4362,17 @@ exec python3 '{}' \"$@\"
                 starts_new_turn INTEGER NOT NULL DEFAULT 0,
                 async_user_input_json TEXT,
                 PRIMARY KEY (thread_id, message_id)
+            );
+            CREATE TABLE projection_thread_activities (
+                activity_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                turn_id TEXT,
+                tone TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                sequence INTEGER
             );",
         )
         .unwrap();
@@ -4697,7 +4982,14 @@ exec python3 '{}' \"$@\"
             )
             .unwrap()
         );
-        super::register_late_codex_assistant(key, "provider-turn-1", tracker.clone(), None);
+        super::register_late_codex_assistant(
+            key,
+            "provider-turn-1",
+            tracker.clone(),
+            None,
+            std::sync::Arc::new(super::CodexReasoningTracker::new("thread", "turn")),
+            "completed",
+        );
 
         // A foreign turn id is rejected and leaves the row untouched.
         assert!(
@@ -4770,6 +5062,222 @@ exec python3 '{}' \"$@\"
             !super::settle_late_codex_assistants_for_thread(&conn, key, &attachments_dir).unwrap()
         );
         assert_eq!(assistant_delivery_test_payloads(&conn).len(), 6);
+        super::clear_late_codex_assistants_for_thread(key);
+    }
+
+    fn reasoning_activity_row(
+        conn: &rusqlite::Connection,
+        activity_id: &str,
+    ) -> Option<(serde_json::Value, String, i64)> {
+        conn.query_row(
+            "SELECT payload_json, created_at, sequence FROM projection_thread_activities \
+             WHERE activity_id = ?1",
+            rusqlite::params![activity_id],
+            |row| {
+                let raw: String = row.get(0)?;
+                Ok((
+                    serde_json::from_str(&raw).unwrap(),
+                    row.get(1)?,
+                    row.get(2)?,
+                ))
+            },
+        )
+        .ok()
+    }
+
+    fn activity_event_count(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM orchestration_events \
+             WHERE event_type = 'thread.activity-appended'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn codex_reasoning_buffers_summary_until_item_completion() {
+        let conn = assistant_delivery_test_conn();
+        let reasoning = super::CodexReasoningTracker::new("thread", "turn");
+        super::apply_codex_reasoning_runtime_event(
+            &conn,
+            &reasoning,
+            "item/reasoning/summaryTextDelta",
+            &json!({"itemId": "reasoning-1", "summaryIndex": 0, "delta": "**Inspect"}),
+        )
+        .unwrap();
+        super::apply_codex_reasoning_runtime_event(
+            &conn,
+            &reasoning,
+            "item/reasoning/summaryTextDelta",
+            &json!({"itemId": "reasoning-1", "summaryIndex": 0, "delta": " the protocol**\n\n<!-- -->"}),
+        )
+        .unwrap();
+        super::apply_codex_reasoning_runtime_event(
+            &conn,
+            &reasoning,
+            "item/reasoning/summaryTextDelta",
+            &json!({"itemId": "reasoning-1", "summaryIndex": 1, "delta": "**Update the adapter**\n\n<!-- -->"}),
+        )
+        .unwrap();
+        assert_eq!(activity_event_count(&conn), 0);
+        assert!(reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-1").is_none());
+        // Raw reasoning content is not user-visible for Codex.
+        assert!(
+            !super::apply_codex_reasoning_runtime_event(
+                &conn,
+                &reasoning,
+                "item/reasoning/textDelta",
+                &json!({"itemId": "reasoning-1", "delta": "hidden"}),
+            )
+            .unwrap()
+        );
+
+        assert!(
+            super::apply_codex_reasoning_runtime_event(
+                &conn,
+                &reasoning,
+                "item/completed",
+                &json!({"item": {"id": "reasoning-1", "type": "reasoning", "status": "completed"}}),
+            )
+            .unwrap()
+        );
+        let (payload, _, _) =
+            reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-1").unwrap();
+        assert_eq!(payload["status"], "completed");
+        assert_eq!(
+            payload["detail"],
+            "**Inspect the protocol**\n\n<!-- -->\n\n**Update the adapter**\n\n<!-- -->"
+        );
+        assert_eq!(activity_event_count(&conn), 1);
+
+        // Repeating the completed snapshot emits no duplicate activity event.
+        super::apply_codex_reasoning_runtime_event(
+            &conn,
+            &reasoning,
+            "item/completed",
+            &json!({"item": {"id": "reasoning-1", "type": "reasoning", "status": "completed"}}),
+        )
+        .unwrap();
+        assert_eq!(activity_event_count(&conn), 1);
+    }
+
+    #[test]
+    fn codex_late_reasoning_held_until_boundary_refines_without_duplicate_rows() {
+        let conn = assistant_delivery_test_conn();
+        let attachments_dir = std::env::temp_dir();
+        let reasoning = std::sync::Arc::new(super::CodexReasoningTracker::new("thread", "turn"));
+        super::apply_codex_reasoning_runtime_event(
+            &conn,
+            &reasoning,
+            "item/reasoning/summaryTextDelta",
+            &json!({"itemId": "reasoning-1", "summaryIndex": 0, "delta": "Initial"}),
+        )
+        .unwrap();
+        super::apply_codex_reasoning_runtime_event(
+            &conn,
+            &reasoning,
+            "item/completed",
+            &json!({"item": {"id": "reasoning-1", "type": "reasoning", "status": "completed"}}),
+        )
+        .unwrap();
+        let events_before_late = activity_event_count(&conn);
+        let initial = reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-1").unwrap();
+        assert_eq!(initial.0["detail"], "Initial");
+
+        let key = "codex-late-reasoning-test";
+        let tracker = std::sync::Arc::new(crate::acp_runner::AssistantTextTracker::new(
+            false, "thread", "late-reasoning", "turn",
+        ));
+        super::register_late_codex_assistant(
+            key,
+            "provider-turn-1",
+            tracker,
+            None,
+            reasoning.clone(),
+            "completed",
+        );
+
+        // A late summary delta after the terminal event stays held.
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/reasoning/summaryTextDelta",
+                &json!({"turnId": "provider-turn-1", "itemId": "reasoning-1", "summaryIndex": 0, "delta": " Late"}),
+                611,
+            )
+            .unwrap()
+        );
+        assert_eq!(activity_event_count(&conn), events_before_late);
+        assert_eq!(
+            reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-1").unwrap(),
+            initial
+        );
+
+        // A late item completion claims the held delta and refines the row.
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/completed",
+                &json!({"turnId": "provider-turn-1", "item": {"id": "reasoning-1", "type": "reasoning", "status": "completed"}}),
+                612,
+            )
+            .unwrap()
+        );
+        assert_eq!(activity_event_count(&conn), events_before_late + 1);
+        let refined = reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-1").unwrap();
+        assert_eq!(refined.0["detail"], "Late");
+        assert_eq!(refined.1, initial.1);
+        assert_eq!(refined.2, initial.2);
+
+        // Failure is final even against a late completion.
+        assert!(
+            reasoning
+                .upsert_item(&conn, "reasoning-2", "Broken", "failed")
+                .unwrap()
+        );
+        let events_before_failed_late = activity_event_count(&conn);
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/completed",
+                &json!({"turnId": "provider-turn-1", "item": {
+                    "id": "reasoning-2", "type": "reasoning", "status": "completed",
+                    "summary": "Recovered"
+                }}),
+                613,
+            )
+            .unwrap()
+        );
+        assert_eq!(activity_event_count(&conn), events_before_failed_late);
+        assert_eq!(
+            reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-2")
+                .unwrap()
+                .0["detail"],
+            "Broken"
+        );
+
+        // Held late summary text settles once at the next lifecycle boundary.
+        assert!(
+            super::try_apply_codex_late_runtime_event(
+                &conn,
+                key,
+                "item/reasoning/summaryTextDelta",
+                &json!({"turnId": "provider-turn-1", "itemId": "reasoning-3", "summaryIndex": 0, "delta": "Held boundary"}),
+                614,
+            )
+            .unwrap()
+        );
+        assert!(super::settle_late_codex_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
+        let settled = reasoning_activity_row(&conn, "reasoning-thread-turn-reasoning-3").unwrap();
+        assert_eq!(settled.0["status"], "completed");
+        assert_eq!(settled.0["detail"], "Held boundary");
+        let events_after_settle = activity_event_count(&conn);
+        assert!(!super::settle_late_codex_assistants_for_thread(&conn, key, &attachments_dir).unwrap());
+        assert_eq!(activity_event_count(&conn), events_after_settle);
         super::clear_late_codex_assistants_for_thread(key);
     }
 }
