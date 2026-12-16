@@ -473,6 +473,243 @@ fn project_exists(conn: &Connection, project_id: &str) -> Result<(), WsErr> {
     Ok(())
 }
 
+const FAST_INTERVAL_ACKNOWLEDGED_MINIMUM_SECONDS: i64 = 1;
+
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_risk(acknowledged_risks: &[String], risk: &str) -> bool {
+    acknowledged_risks.iter().any(|acknowledged| acknowledged == risk)
+}
+
+fn risk_acknowledgement_error(
+    runtime_mode: &str,
+    worktree_mode: &str,
+    acknowledged_risks: &[String],
+) -> Option<&'static str> {
+    if runtime_mode == "full-access" && !has_risk(acknowledged_risks, "full-access") {
+        return Some("Automation full-access mode requires an explicit acknowledgement.");
+    }
+    if worktree_mode == "local" && !has_risk(acknowledged_risks, "local-checkout") {
+        return Some("Automation local checkout mode requires an explicit acknowledgement.");
+    }
+    None
+}
+
+fn effective_minimum_interval_seconds(
+    minimum_interval_seconds: i64,
+    acknowledged_risks: &[String],
+) -> i64 {
+    if has_risk(acknowledged_risks, "fast-interval")
+        && minimum_interval_seconds == MINIMUM_INTERVAL_SECONDS
+    {
+        FAST_INTERVAL_ACKNOWLEDGED_MINIMUM_SECONDS
+    } else {
+        minimum_interval_seconds
+    }
+}
+
+fn fast_interval_policy_error(
+    schedule: &Value,
+    enabled: bool,
+    max_iterations: Option<i64>,
+    acknowledged_risks: &[String],
+    now: &str,
+) -> Result<Option<String>, String> {
+    let spacing_seconds =
+        crate::automation_schedule::compute_schedule_spacing_seconds(schedule, now)?;
+    let Some(spacing_seconds) = spacing_seconds else {
+        return Ok(None);
+    };
+    if spacing_seconds >= MINIMUM_INTERVAL_SECONDS {
+        return Ok(None);
+    }
+    if !has_risk(acknowledged_risks, "fast-interval") {
+        return Ok(Some(format!(
+            "Automation schedule must run at least {MINIMUM_INTERVAL_SECONDS} seconds apart."
+        )));
+    }
+    let exceeds_fast_iteration_cap = max_iterations
+        .map(|max| max > FAST_INTERVAL_MAX_ITERATIONS)
+        .unwrap_or(true);
+    if enabled && exceeds_fast_iteration_cap {
+        return Ok(Some(format!(
+            "Fast interval automations must set max iterations to {FAST_INTERVAL_MAX_ITERATIONS} runs or fewer."
+        )));
+    }
+    Ok(None)
+}
+
+fn validate_schedule_policy(
+    schedule: &Value,
+    enabled: bool,
+    max_iterations: Option<i64>,
+    minimum_interval_seconds: i64,
+    acknowledged_risks: &[String],
+    now: &str,
+) -> Result<(), WsErr> {
+    let spacing_seconds =
+        crate::automation_schedule::compute_schedule_spacing_seconds(schedule, now)
+            .map_err(err)?;
+    if let Some(message) =
+        fast_interval_policy_error(schedule, enabled, max_iterations, acknowledged_risks, now)
+            .map_err(err)?
+    {
+        return Err(err(message));
+    }
+    let minimum_interval_seconds =
+        effective_minimum_interval_seconds(minimum_interval_seconds, acknowledged_risks);
+    if let Some(spacing_seconds) = spacing_seconds
+        && spacing_seconds < minimum_interval_seconds
+    {
+        return Err(err(format!(
+            "Automation schedule must run at least {minimum_interval_seconds} seconds apart."
+        )));
+    }
+    let next_run_at = crate::automation_schedule::compute_next_run_at(schedule, now, None)
+        .map_err(err)?;
+    let schedule_type = schedule.get("type").and_then(Value::as_str).unwrap_or("");
+    if enabled
+        && schedule_type != "manual"
+        && schedule_type != "project-event"
+        && next_run_at.is_none()
+    {
+        return Err(err("Automation schedule must have a future run time."));
+    }
+    Ok(())
+}
+
+fn validate_execution_policies(retry_policy: &Value) -> Result<(), WsErr> {
+    let policy_type = retry_policy
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    if policy_type == "none" {
+        Ok(())
+    } else {
+        Err(err("Automation retry policies are not supported yet."))
+    }
+}
+
+fn validate_risk_acknowledgements(
+    runtime_mode: &str,
+    worktree_mode: &str,
+    acknowledged_risks: &[String],
+) -> Result<(), WsErr> {
+    match risk_acknowledgement_error(runtime_mode, worktree_mode, acknowledged_risks) {
+        Some(message) => Err(err(message)),
+        None => Ok(()),
+    }
+}
+
+fn validate_dedicated_provider_update(
+    conn: &Connection,
+    current: &Value,
+    updated_mode: &str,
+    updated_provider: &str,
+) -> Result<(), WsErr> {
+    let current_mode = current.get("mode").and_then(Value::as_str).unwrap_or("");
+    let current_provider = current
+        .get("modelSelection")
+        .and_then(|selection| selection.get("provider"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if current_mode != "dedicated"
+        || updated_mode != "dedicated"
+        || current_provider == updated_provider
+    {
+        return Ok(());
+    }
+    let automation_id = current
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let active_runs: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM automation_runs \
+             WHERE automation_id = ?1 \
+               AND status IN ('pending', 'claimed', 'running', 'waiting-for-approval')",
+            params![automation_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| err(e.to_string()))?;
+    if active_runs > 0 {
+        return Err(err(
+            "A dedicated automation cannot change providers while a run is active.",
+        ));
+    }
+    let Some(target_thread_id) = current.get("targetThreadId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let thread_row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT model_selection_json, latest_turn_id FROM projection_threads \
+             WHERE thread_id = ?1 AND deleted_at IS NULL",
+            params![target_thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some((model_selection_json, latest_turn_id)) = thread_row else {
+        return Err(err(
+            "The dedicated automation's task was not found. Create a new automation to use another provider.",
+        ));
+    };
+    let session_provider = conn
+        .query_row(
+            "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![target_thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?
+        .flatten()
+        .filter(|provider| !provider.trim().is_empty());
+    let has_turn = latest_turn_id
+        .as_deref()
+        .is_some_and(|turn| !turn.is_empty())
+        || conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id <> '')",
+                params![target_thread_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| err(e.to_string()))?
+            != 0;
+    let bound_provider = session_provider.or_else(|| {
+        if !has_turn {
+            return None;
+        }
+        model_selection_json
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|selection| {
+                selection
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+    });
+    if let Some(bound_provider) = bound_provider {
+        if bound_provider != updated_provider {
+            return Err(err(format!(
+                "This dedicated automation continues a task bound to \"{bound_provider}\". Keep that provider or create a new automation."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn create(payload: &Value) -> Result<Value, WsErr> {
     if payload["schedule"]["type"].as_str() == Some("project-event") {
         return Err(err(
@@ -483,52 +720,145 @@ fn create(payload: &Value) -> Result<Value, WsErr> {
     let project_id = payload["projectId"].as_str().unwrap_or_default();
     project_exists(&conn, project_id)?;
     let now = crate::todo::iso_now_ms();
+    let schedule = payload
+        .get("schedule")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_iterations = payload.get("maxIterations").and_then(Value::as_i64);
+    let minimum_interval_seconds = payload
+        .get("minimumIntervalSeconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(MINIMUM_INTERVAL_SECONDS);
+    let acknowledged_risks = string_array(payload.get("acknowledgedRisks"));
+    let runtime_mode = payload
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .unwrap_or("approval-required");
+    let worktree_mode = payload
+        .get("worktreeMode")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let retry_policy = match payload.get("retryPolicy") {
+        Some(value) if value.is_object() => value.clone(),
+        _ => json!({"type": "none"}),
+    };
+    validate_schedule_policy(
+        &schedule,
+        enabled,
+        max_iterations,
+        minimum_interval_seconds,
+        &acknowledged_risks,
+        &now,
+    )?;
+    validate_execution_policies(&retry_policy)?;
+    validate_risk_acknowledgements(runtime_mode, worktree_mode, &acknowledged_risks)?;
     let id = crate::orchestration_engine::uuid_v4();
-    let stop_after = payload["stopAfterConsecutiveFailures"]
-        .as_i64()
-        .unwrap_or(3);
+    let stop_after = match payload.get("stopAfterConsecutiveFailures") {
+        None => Some(3),
+        Some(Value::Null) => None,
+        Some(value) => value.as_i64(),
+    };
+    let max_runtime_seconds = match payload.get("maxRuntimeSeconds") {
+        None => Some(3600),
+        Some(Value::Null) => None,
+        Some(value) => value.as_i64(),
+    };
     // A created automation must become fireable: compute the first occurrence
     // from its schedule. Manual/project-event schedules yield no next run.
     let initial_next_run: Option<String> =
-        crate::automation_schedule::compute_next_run_at(&payload["schedule"], &now, None)
-            .unwrap_or(None);
+        crate::automation_schedule::compute_next_run_at(&schedule, &now, None)
+            .map_err(err)?;
+    let notification_policy = payload
+        .get("notificationPolicy")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
+    let heartbeat_cooldown_seconds = payload
+        .get("heartbeatCooldownSeconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(60);
+    let completion_policy = payload
+        .get("completionPolicy")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "none"}));
+    let risks_json = Value::Array(
+        acknowledged_risks
+            .iter()
+            .map(|risk| json!(risk))
+            .collect(),
+    )
+    .to_string();
+    let model_selection_json = payload
+        .get("modelSelection")
+        .cloned()
+        .unwrap_or(Value::Null)
+        .to_string();
+    let provider_options_json = payload
+        .get("providerOptions")
+        .cloned()
+        .unwrap_or(Value::Null)
+        .to_string();
     conn.execute(
         "INSERT INTO automation_definitions \
          (automation_id, project_id, source_thread_id, name, prompt, schedule_json, \
           enabled, next_run_at, model_selection_json, provider_options_json, \
           runtime_mode, interaction_mode, worktree_mode, mode, target_thread_id, \
-          proposal_state, max_iterations, stop_after_consecutive_failures, \
-          stop_on_error, minimum_interval_seconds, max_runtime_seconds, \
-          retry_policy_json, misfire_policy, acknowledged_risks_json, \
-          completion_policy_json, completion_policy_version, completion_policy_updated_at, \
-          iteration_count, managed_by_project, created_at, updated_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?25,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,'{\"type\":\"none\"}',1,?24,0,0,?24,?24)",
+          proposal_state, notification_policy, heartbeat_cooldown_seconds, \
+          max_iterations, stop_after_consecutive_failures, stop_on_error, \
+          minimum_interval_seconds, max_runtime_seconds, retry_policy_json, \
+          misfire_policy, acknowledged_risks_json, completion_policy_json, \
+          completion_policy_version, completion_policy_updated_at, iteration_count, \
+          managed_by_project, created_at, updated_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18, \
+                 ?19,?20,?21,?22,?23,?24,?25,?26,?27,1,?28,0,0,?28,?28)",
         rusqlite::params![
             id,
             project_id,
-            payload["sourceThreadId"].as_str(),
-            payload["name"].as_str().unwrap_or("Automation"),
-            payload["prompt"].as_str().unwrap_or_default(),
-            payload["schedule"].to_string(),
-            if payload["enabled"].as_bool().unwrap_or(true) { 1 } else { 0 },
-            payload["modelSelection"].to_string(),
-            payload["providerOptions"].to_string(),
-            payload["runtimeMode"].as_str().unwrap_or("approval-required"),
-            payload["interactionMode"].as_str().unwrap_or("default"),
-            payload["worktreeMode"].as_str().unwrap_or("auto"),
-            payload["mode"].as_str().unwrap_or("standalone"),
-            payload["targetThreadId"].as_str(),
-            payload["proposalState"].as_str(),
-            payload["maxIterations"].as_i64(),
+            payload.get("sourceThreadId").and_then(Value::as_str),
+            payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Automation"),
+            payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            schedule.to_string(),
+            if enabled { 1 } else { 0 },
+            initial_next_run,
+            model_selection_json,
+            provider_options_json,
+            runtime_mode,
+            payload
+                .get("interactionMode")
+                .and_then(Value::as_str)
+                .unwrap_or("default"),
+            worktree_mode,
+            payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("standalone"),
+            payload.get("targetThreadId").and_then(Value::as_str),
+            payload.get("proposalState").and_then(Value::as_str),
+            notification_policy,
+            heartbeat_cooldown_seconds,
+            max_iterations,
             stop_after,
             1,
-            payload["minimumIntervalSeconds"].as_i64().unwrap_or(60),
-            payload["maxRuntimeSeconds"].as_i64().unwrap_or(3600),
-            payload["retryPolicy"].to_string(),
-            payload["misfirePolicy"].as_str().unwrap_or("coalesce"),
-            payload["acknowledgedRisks"].to_string(),
+            minimum_interval_seconds,
+            max_runtime_seconds,
+            retry_policy.to_string(),
+            payload
+                .get("misfirePolicy")
+                .and_then(Value::as_str)
+                .unwrap_or("coalesce"),
+            risks_json,
+            completion_policy.to_string(),
             now,
-            initial_next_run,
         ],
     )
     .map_err(|e| err(e.to_string()))?;
@@ -555,7 +885,90 @@ fn update(payload: &Value) -> Result<Value, WsErr> {
         .unwrap_or_default();
     let conn = open_state_rw().map_err(|_| err("Failed to update automation."))?;
     let existing = load_definition(&conn, id)?;
+    if existing.get("proposalState").and_then(Value::as_str) == Some("pending") {
+        return Err(err(
+            "Pending automation proposals must be accepted or dismissed first.",
+        ));
+    }
     let now = crate::todo::iso_now_ms();
+    let schedule = match payload.get("schedule") {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => existing.get("schedule").cloned().unwrap_or(Value::Null),
+    };
+    let enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            existing
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+    let max_iterations = if payload.get("maxIterations").is_some() {
+        payload.get("maxIterations").and_then(Value::as_i64)
+    } else {
+        existing.get("maxIterations").and_then(Value::as_i64)
+    };
+    let minimum_interval_seconds = if payload.get("minimumIntervalSeconds").is_some() {
+        payload
+            .get("minimumIntervalSeconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(MINIMUM_INTERVAL_SECONDS)
+    } else {
+        existing
+            .get("minimumIntervalSeconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(MINIMUM_INTERVAL_SECONDS)
+    };
+    let acknowledged_risks = if payload
+        .get("acknowledgedRisks")
+        .is_some_and(|value| !value.is_null())
+    {
+        string_array(payload.get("acknowledgedRisks"))
+    } else {
+        string_array(existing.get("acknowledgedRisks"))
+    };
+    let runtime_mode = payload
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .or_else(|| existing.get("runtimeMode").and_then(Value::as_str))
+        .unwrap_or("approval-required");
+    let worktree_mode = payload
+        .get("worktreeMode")
+        .and_then(Value::as_str)
+        .or_else(|| existing.get("worktreeMode").and_then(Value::as_str))
+        .unwrap_or("auto");
+    let retry_policy = match payload.get("retryPolicy") {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => existing
+            .get("retryPolicy")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "none"})),
+    };
+    validate_schedule_policy(
+        &schedule,
+        enabled,
+        max_iterations,
+        minimum_interval_seconds,
+        &acknowledged_risks,
+        &now,
+    )?;
+    validate_execution_policies(&retry_policy)?;
+    validate_risk_acknowledgements(runtime_mode, worktree_mode, &acknowledged_risks)?;
+    let updated_mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .or_else(|| existing.get("mode").and_then(Value::as_str))
+        .unwrap_or("standalone");
+    let updated_model_selection = match payload.get("modelSelection") {
+        Some(value) if value.is_object() => value,
+        _ => existing.get("modelSelection").unwrap_or(&Value::Null),
+    };
+    let updated_provider = updated_model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    validate_dedicated_provider_update(&conn, &existing, updated_mode, updated_provider)?;
     // apply provided fields only
     let sets: Vec<(&str, Value)> = [
         ("name", payload.get("name").cloned()),
@@ -697,6 +1110,23 @@ fn resolve_proposal(payload: &Value) -> Result<Value, WsErr> {
     }
     let accepted = resolution == "accepted";
     let now = crate::todo::iso_now_ms();
+    if accepted {
+        let acknowledged_risks = string_array(def.get("acknowledgedRisks"));
+        let max_iterations = def.get("maxIterations").and_then(Value::as_i64);
+        let minimum_interval_seconds = def
+            .get("minimumIntervalSeconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(MINIMUM_INTERVAL_SECONDS);
+        let schedule = def.get("schedule").cloned().unwrap_or(Value::Null);
+        validate_schedule_policy(
+            &schedule,
+            true,
+            max_iterations,
+            minimum_interval_seconds,
+            &acknowledged_risks,
+            &now,
+        )?;
+    }
     let changed = conn
         .execute(
             "UPDATE automation_definitions SET enabled = ?2, proposal_state = ?3, \
@@ -1112,89 +1542,6 @@ pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) ->
     }
 }
 
-fn effective_minimum_interval_seconds(definition: &AutomationDefinitionData) -> i64 {
-    if definition
-        .acknowledged_risks
-        .iter()
-        .any(|risk| risk == "fast-interval")
-        && definition.minimum_interval_seconds == MINIMUM_INTERVAL_SECONDS
-    {
-        1
-    } else {
-        definition.minimum_interval_seconds
-    }
-}
-
-fn fast_interval_policy_error(
-    definition: &AutomationDefinitionData,
-    now: &str,
-    enabled: bool,
-) -> Result<Option<String>, String> {
-    let spacing = crate::automation_schedule::compute_schedule_spacing_seconds(
-        &definition.schedule,
-        now,
-    )?;
-    let Some(spacing_seconds) = spacing else {
-        return Ok(None);
-    };
-    if spacing_seconds >= MINIMUM_INTERVAL_SECONDS {
-        return Ok(None);
-    }
-    if !definition
-        .acknowledged_risks
-        .iter()
-        .any(|risk| risk == "fast-interval")
-    {
-        return Ok(Some(format!(
-            "Automation schedule must run at least {MINIMUM_INTERVAL_SECONDS} seconds apart."
-        )));
-    }
-    let exceeds_fast_iteration_cap = definition
-        .max_iterations
-        .map_or(true, |max| max > FAST_INTERVAL_MAX_ITERATIONS);
-    if enabled && exceeds_fast_iteration_cap {
-        return Ok(Some(format!(
-            "Fast interval automations must set max iterations to {FAST_INTERVAL_MAX_ITERATIONS} runs or fewer."
-        )));
-    }
-    Ok(None)
-}
-
-fn validate_schedule_policy(
-    definition: &AutomationDefinitionData,
-    now: &str,
-) -> Result<(), String> {
-    let spacing = crate::automation_schedule::compute_schedule_spacing_seconds(
-        &definition.schedule,
-        now,
-    )?;
-    if let Some(error) = fast_interval_policy_error(definition, now, true)? {
-        return Err(error);
-    }
-    let minimum = effective_minimum_interval_seconds(definition);
-    if let Some(spacing_seconds) = spacing
-        && spacing_seconds < minimum
-    {
-        return Err(format!(
-            "Automation schedule must run at least {minimum} seconds apart."
-        ));
-    }
-    let next_run_at = crate::automation_schedule::compute_next_run_at(
-        &definition.schedule,
-        now,
-        None,
-    )?;
-    let schedule_type = definition
-        .schedule
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !matches!(schedule_type, "manual" | "project-event") && next_run_at.is_none() {
-        return Err("Automation schedule must have a future run time.".to_string());
-    }
-    Ok(())
-}
-
 /// Upstream `restartExhaustedBoundedDefinition`: a manual run on an exhausted
 /// bounded loop restarts the loop, preserving failure-disabled definitions.
 pub(crate) fn restart_exhausted_bounded_definition(
@@ -1230,7 +1577,15 @@ pub(crate) fn restart_exhausted_bounded_definition(
     let can_become_enabled = if matches!(schedule_type, "manual" | "project-event")
         || computed_next_run_at.is_some()
     {
-        validate_schedule_policy(definition, now).is_ok()
+        validate_schedule_policy(
+            &definition.schedule,
+            true,
+            definition.max_iterations,
+            definition.minimum_interval_seconds,
+            &definition.acknowledged_risks,
+            now,
+        )
+        .is_ok()
     } else {
         false
     };

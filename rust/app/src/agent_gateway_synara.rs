@@ -321,11 +321,18 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                     "name": {"type": "string"},
                     "prompt": {"type": "string"},
                     "mode": {"type": "string", "enum": ["heartbeat", "standalone", "dedicated"]},
+                    "target": {"type": "object"},
+                    "schedule": {"type": "object"},
                     "everyMinutes": {"type": "number", "description": "Interval shorthand, default 5."},
                     "targetThreadId": {"type": "string", "description": "Heartbeat only; defaults to the caller thread."},
                     "projectId": {"type": "string", "description": "Standalone/dedicated; defaults to the caller's project."},
                     "worktreeMode": {"type": "string", "enum": ["auto", "local", "worktree"]},
-                    "maxIterations": {"type": "number", "minimum": 1},
+                    "notificationPolicy": {"type": "string", "enum": ["all", "failed-runs-only"]},
+                    "completionPolicy": {"type": "object"},
+                    "heartbeatCooldownSeconds": {"type": "number", "minimum": 0},
+                    "maxIterations": {"type": ["number", "null"], "minimum": 1},
+                    "stopAfterConsecutiveFailures": {"type": ["number", "null"], "minimum": 1},
+                    "fastInterval": {"type": "boolean"},
                     "enabled": {"type": "boolean"},
                 }),
                 &["name", "prompt"],
@@ -339,6 +346,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                     "automationId": {"type": "string"},
                     "name": {"type": "string"},
                     "prompt": {"type": "string"},
+                    "target": {"type": "object"},
                     "schedule": {"type": "object"},
                     "enabled": {"type": "boolean"},
                     "maxIterations": {"type": ["number", "null"]},
@@ -1625,6 +1633,22 @@ fn read_kanban_board(args: &Value) -> Result<Value, String> {
 const AUTOMATION_VIEW_DEFAULT_RUNS: i64 = 5;
 const AUTOMATION_VIEW_MAX_RUNS: i64 = 50;
 const DEFAULT_AUTOMATION_STOP_CONFIDENCE_THRESHOLD: f64 = 0.8;
+const DEFAULT_AUTOMATION_HEARTBEAT_COOLDOWN_SECONDS: f64 = 60.0;
+const DEFAULT_AUTOMATION_HEARTBEAT_MAX_ITERATIONS: i64 = 50;
+const DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS: i64 = 10;
+const DEFAULT_AUTOMATION_STOP_AFTER_CONSECUTIVE_FAILURES: i64 = 3;
+const AUTOMATION_PROVIDER_KINDS: &[&str] = &[
+    "codex",
+    "claudeAgent",
+    "cursor",
+    "antigravity",
+    "grok",
+    "droid",
+    "opencode",
+    "pi",
+    "devin",
+    "omp",
+];
 
 fn missing_arg(name: &str) -> String {
     format!("Missing required argument \"{name}\".")
@@ -1696,6 +1720,104 @@ fn read_required_nullable_positive_integer(args: &Value, key: &str) -> Result<Op
             Ok(Some(number as i64))
         }
     }
+}
+
+fn read_optional_nullable_positive_integer(
+    args: &Value,
+    key: &str,
+) -> Result<Option<Option<i64>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(_) => read_required_nullable_positive_integer(args, key).map(Some),
+    }
+}
+
+fn read_worktree_mode(args: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = read_string_arg(args, "worktreeMode", false)? else {
+        return Ok(None);
+    };
+    if !matches!(raw.as_str(), "auto" | "local" | "worktree") {
+        return Err(
+            "Argument \"worktreeMode\" must be \"auto\", \"local\", or \"worktree\".".into(),
+        );
+    }
+    Ok(Some(raw))
+}
+
+fn read_mode(args: &Value) -> Result<String, String> {
+    let raw = read_string_arg(args, "mode", false)?.unwrap_or_else(|| "heartbeat".into());
+    if !matches!(raw.as_str(), "heartbeat" | "standalone" | "dedicated") {
+        return Err(
+            "Argument \"mode\" must be \"heartbeat\", \"standalone\", or \"dedicated\".".into(),
+        );
+    }
+    Ok(raw)
+}
+
+fn read_model_selection_arg(args: &Value, key: &str) -> Result<Option<Value>, String> {
+    let Some(raw) = read_record_arg(args, key)? else {
+        return Ok(None);
+    };
+    let provider = read_string_arg(raw, "provider", true)?.unwrap_or_default();
+    if !AUTOMATION_PROVIDER_KINDS.contains(&provider.as_str()) {
+        return Err(format!(
+            "Unknown provider \"{provider}\". Supported providers: {}.",
+            AUTOMATION_PROVIDER_KINDS.join(", ")
+        ));
+    }
+    let instance_id = read_string_arg(raw, "instanceId", false)?;
+    let model = read_string_arg(raw, "model", true)?.unwrap_or_default();
+    let options = read_record_arg(raw, "options")?;
+    let mut selection = serde_json::Map::new();
+    selection.insert("provider".into(), json!(provider));
+    if let Some(instance_id) = instance_id {
+        selection.insert("instanceId".into(), json!(instance_id));
+    }
+    selection.insert("model".into(), json!(model));
+    if let Some(options) = options {
+        selection.insert("options".into(), options.clone());
+    }
+    Ok(Some(Value::Object(selection)))
+}
+
+#[derive(Clone, Debug)]
+struct AutomationThreadShell {
+    project_id: String,
+    runtime_mode: String,
+    interaction_mode: String,
+    env_mode: Option<String>,
+    model_selection: Value,
+}
+
+fn load_automation_thread_shell(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<AutomationThreadShell, String> {
+    conn.query_row(
+        "SELECT project_id, runtime_mode, interaction_mode, env_mode, model_selection_json \
+         FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+        [thread_id],
+        |row| {
+            let model_selection_json: Option<String> = row.get(4)?;
+            let model_selection = model_selection_json
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or(Value::Null);
+            Ok(AutomationThreadShell {
+                project_id: row.get(0)?,
+                runtime_mode: row
+                    .get::<_, Option<String>>(1)?
+                    .unwrap_or_else(|| "full-access".to_string()),
+                interaction_mode: row
+                    .get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| "default".to_string()),
+                env_mode: row.get(3)?,
+                model_selection,
+            })
+        },
+    )
+    .map_err(|_| format!("Thread \"{thread_id}\" was not found."))
 }
 
 fn read_notification_policy(args: &Value, required: bool) -> Result<Option<String>, String> {
@@ -1973,115 +2095,213 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
     let caller_shell = match caller_thread {
-        Some(caller) => Some(load_thread_authority_shell(&conn, caller)?),
+        Some(caller) => Some(load_automation_thread_shell(&conn, caller)?),
         None => None,
     };
-    let name = arg_str(args, "name").ok_or("Missing required argument: name")?;
-    let prompt = arg_str(args, "prompt").ok_or("Missing required argument: prompt")?;
-    let mode = arg_str(args, "mode").unwrap_or_else(|| "heartbeat".into());
-    if !matches!(mode.as_str(), "heartbeat" | "standalone" | "dedicated") {
-        return Err("Argument \"mode\" must be \"heartbeat\", \"standalone\", or \"dedicated\".".into());
+    let name = read_string_arg(args, "name", true)?.unwrap_or_default();
+    let prompt = read_string_arg(args, "prompt", true)?.unwrap_or_default();
+    let mode = read_mode(args)?;
+    let explicit_schedule = decode_schedule(args)?;
+    if explicit_schedule.is_some() && args.get("everyMinutes").is_some() {
+        return Err("Arguments \"schedule\" and \"everyMinutes\" are mutually exclusive.".into());
     }
-    if mode == "heartbeat" {
-        if args.get("target").is_some() {
-            return Err(
-                "Argument \"target\" cannot be combined with mode \"heartbeat\": a heartbeat continues its target thread and keeps that thread's provider and model."
-                    .into(),
-            );
+    let every_minutes = read_number_arg(args, "everyMinutes")?.unwrap_or(5.0).max(1.0);
+    let schedule = explicit_schedule.unwrap_or_else(|| {
+        json!({"type": "interval", "everySeconds": (every_minutes * 60.0).round() as i64})
+    });
+    let fast_interval = read_boolean_arg(args, "fastInterval")?.unwrap_or(false);
+    let now = crate::todo::iso_now_ms();
+    let schedule_spacing_seconds =
+        crate::automation_schedule::compute_schedule_spacing_seconds(&schedule, &now)?;
+    let fast_schedule = schedule_spacing_seconds.is_some_and(|seconds| seconds < 60);
+    if fast_schedule && !fast_interval {
+        return Err(
+            "Sub-minute schedules require explicit \"fastInterval\": true acknowledgement.".into(),
+        );
+    }
+    let max_iterations = match read_optional_nullable_positive_integer(args, "maxIterations")? {
+        Some(value) => value,
+        None if fast_schedule => Some(DEFAULT_AUTOMATION_FAST_INTERVAL_MAX_ITERATIONS),
+        None if matches!(mode.as_str(), "heartbeat" | "dedicated") => {
+            Some(DEFAULT_AUTOMATION_HEARTBEAT_MAX_ITERATIONS)
         }
+        None => None,
+    };
+    let stop_after = match read_optional_nullable_positive_integer(
+        args,
+        "stopAfterConsecutiveFailures",
+    )? {
+        Some(value) => value,
+        None => Some(DEFAULT_AUTOMATION_STOP_AFTER_CONSECUTIVE_FAILURES),
+    };
+    let completion_policy =
+        decode_completion_policy(args, false)?.unwrap_or_else(|| json!({"type": "none"}));
+    let notification_policy = read_notification_policy(args, false)?
+        .unwrap_or_else(|| "all".to_string());
+    let enabled = read_boolean_arg(args, "enabled")?.unwrap_or(true);
+    let explicit_target = read_model_selection_arg(args, "target")?;
+    let default_cooldown_seconds = match schedule_spacing_seconds {
+        None => DEFAULT_AUTOMATION_HEARTBEAT_COOLDOWN_SECONDS,
+        Some(spacing) => (spacing.min(60).max(0)) as f64,
+    };
+    let heartbeat_cooldown_seconds = read_number_arg(args, "heartbeatCooldownSeconds")?
+        .unwrap_or(default_cooldown_seconds);
+    if heartbeat_cooldown_seconds.fract() != 0.0 || heartbeat_cooldown_seconds < 0.0 {
+        return Err("Argument \"heartbeatCooldownSeconds\" must be a non-negative integer.".into());
+    }
+
+    let project_id: String;
+    let target_thread_id: Option<String>;
+    let worktree_mode: String;
+    let execution_shell: Option<AutomationThreadShell>;
+    if mode == "heartbeat" {
         if args.get("projectId").is_some() || args.get("worktreeMode").is_some() {
             return Err(
                 "Arguments \"projectId\" and \"worktreeMode\" cannot be combined with mode \"heartbeat\"."
                     .into(),
             );
         }
-    } else if args.get("targetThreadId").is_some() {
-        return Err("Argument \"targetThreadId\" is heartbeat-only.".into());
-    }
-    let every_minutes = args
-        .get("everyMinutes")
-        .and_then(Value::as_f64)
-        .unwrap_or(5.0)
-        .max(1.0);
-    let schedule =
-        json!({"type": "interval", "everySeconds": (every_minutes * 60.0).round() as i64});
-    let target_thread_id = if mode == "heartbeat" {
-        arg_str(args, "targetThreadId").or_else(|| caller_thread.map(str::to_string))
+        if explicit_target.is_some() {
+            return Err(
+                "Argument \"target\" cannot be combined with mode \"heartbeat\": a heartbeat continues its target thread and keeps that thread's provider and model."
+                    .into(),
+            );
+        }
+        let target_id = read_string_arg(args, "targetThreadId", false)?
+            .or_else(|| caller_thread.map(str::to_string))
+            .ok_or_else(|| "Could not resolve a project: pass projectId explicitly.".to_string())?;
+        let shell = if caller_thread == Some(target_id.as_str()) {
+            caller_shell
+                .clone()
+                .ok_or_else(|| "This tool requires a calling thread.".to_string())?
+        } else {
+            let shell = load_automation_thread_shell(&conn, &target_id)?;
+            if caller_thread != Some(target_id.as_str()) {
+                assert_caller_may_drive_thread(&conn, caller_thread, &target_id)?;
+            }
+            shell
+        };
+        project_id = shell.project_id.clone();
+        target_thread_id = Some(target_id);
+        worktree_mode = if shell.env_mode.as_deref() == Some("worktree") {
+            "worktree".to_string()
+        } else {
+            "local".to_string()
+        };
+        execution_shell = Some(shell);
     } else {
-        None
-    };
-    if mode == "heartbeat" {
-        if let Some(target) = target_thread_id.as_deref() {
-            if caller_thread != Some(target) {
-                assert_caller_may_drive_thread(&conn, caller_thread, target)?;
+        if args.get("targetThreadId").is_some() {
+            return Err("Argument \"targetThreadId\" is heartbeat-only.".into());
+        }
+        let requested_project_id = read_string_arg(args, "projectId", false)?;
+        if let (Some(requested), Some(caller)) =
+            (requested_project_id.as_deref(), caller_shell.as_ref())
+        {
+            if requested != caller.project_id {
+                return Err(format!(
+                    "Automations with mode \"{mode}\" must belong to the caller's project."
+                ));
             }
         }
-    }
-    let project_id = if mode == "heartbeat" {
-        target_thread_id
-            .as_deref()
-            .and_then(|target| thread_project(&conn, target))
-            .ok_or("Could not resolve a project: pass projectId explicitly.")?
-    } else {
-        match arg_str(args, "projectId") {
-            Some(requested_project_id) => {
-                if let Some(caller) = caller_thread {
-                    let caller_project = caller_project_id(&conn, caller)
-                        .ok_or_else(|| format!("Thread \"{caller}\" was not found."))?;
-                    if requested_project_id != caller_project {
-                        return Err(format!(
-                            "Automations with mode \"{mode}\" must belong to the caller's project."
-                        ));
-                    }
+        project_id = match requested_project_id {
+            Some(requested) => requested,
+            None => caller_shell
+                .as_ref()
+                .map(|caller| caller.project_id.clone())
+                .ok_or_else(|| {
+                    "Could not resolve a project: pass projectId explicitly.".to_string()
+                })?,
+        };
+        target_thread_id = None;
+        let requested_worktree_mode = read_worktree_mode(args)?;
+        let caller_is_worktree = caller_shell
+            .as_ref()
+            .is_some_and(|caller| caller.env_mode.as_deref() == Some("worktree"));
+        if caller_is_worktree && requested_worktree_mode.as_deref() == Some("local") {
+            return Err(
+                "A worktree-isolated caller cannot create an automation on the shared local checkout."
+                    .into(),
+            );
+        }
+        worktree_mode = if requested_worktree_mode.as_deref() == Some("auto")
+            && caller_is_worktree
+        {
+            "worktree".to_string()
+        } else {
+            requested_worktree_mode.unwrap_or_else(|| {
+                if caller_is_worktree {
+                    "worktree".to_string()
+                } else {
+                    "local".to_string()
                 }
-                requested_project_id
-            }
-            None => caller_thread
-                .and_then(|thread| caller_project_id(&conn, thread))
-                .ok_or("Could not resolve a project: pass projectId explicitly.")?,
-        }
-    };
-    if mode != "heartbeat" {
-        if let Some(requested_worktree_mode) = arg_str(args, "worktreeMode") {
-            if !matches!(requested_worktree_mode.as_str(), "auto" | "local" | "worktree") {
-                return Err(
-                    "Argument \"worktreeMode\" must be \"auto\", \"local\", or \"worktree\".".into(),
-                );
-            }
-            if requested_worktree_mode == "local"
-                && caller_shell
-                    .as_ref()
-                    .is_some_and(|(_, env_mode)| env_mode.as_deref() == Some("worktree"))
-            {
-                return Err(
-                    "A worktree-isolated caller cannot create an automation on the shared local checkout."
-                        .into(),
-                );
-            }
-        }
+            })
+        };
+        execution_shell = caller_shell.clone();
     }
+    let execution_shell = execution_shell.unwrap_or_else(|| AutomationThreadShell {
+        project_id: project_id.clone(),
+        runtime_mode: "approval-required".to_string(),
+        interaction_mode: "default".to_string(),
+        env_mode: None,
+        model_selection: Value::Null,
+    });
+    let model_selection =
+        explicit_target.unwrap_or_else(|| execution_shell.model_selection.clone());
+    let runtime_mode = execution_shell.runtime_mode.clone();
+    let interaction_mode = if execution_shell.interaction_mode == "plan" {
+        "plan"
+    } else {
+        "default"
+    };
+    let caller_env_mode = caller_shell
+        .as_ref()
+        .and_then(|caller| caller.env_mode.as_deref());
+    let mut acknowledged_risks: Vec<&str> = Vec::new();
+    if runtime_mode == "full-access" {
+        acknowledged_risks.push("full-access");
+    }
+    if worktree_mode == "local"
+        || (worktree_mode == "auto" && caller_env_mode != Some("worktree"))
+    {
+        acknowledged_risks.push("local-checkout");
+    }
+    if fast_schedule {
+        acknowledged_risks.push("fast-interval");
+    }
+
     let mut payload = serde_json::Map::new();
     payload.insert("projectId".into(), json!(project_id));
     payload.insert("name".into(), json!(name));
     payload.insert("prompt".into(), json!(prompt));
     payload.insert("schedule".into(), schedule);
     payload.insert("mode".into(), json!(mode));
+    payload.insert("enabled".into(), json!(enabled));
+    payload.insert("modelSelection".into(), model_selection);
+    payload.insert("runtimeMode".into(), json!(runtime_mode));
+    payload.insert("interactionMode".into(), json!(interaction_mode));
+    payload.insert("worktreeMode".into(), json!(worktree_mode));
+    payload.insert("notificationPolicy".into(), json!(notification_policy));
+    payload.insert("completionPolicy".into(), completion_policy);
     payload.insert(
-        "enabled".into(),
-        json!(args.get("enabled").and_then(Value::as_bool).unwrap_or(true)),
+        "heartbeatCooldownSeconds".into(),
+        json!(heartbeat_cooldown_seconds as i64),
     );
+    payload.insert(
+        "maxIterations".into(),
+        max_iterations.map(|value| json!(value)).unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "stopAfterConsecutiveFailures".into(),
+        stop_after.map(|value| json!(value)).unwrap_or(Value::Null),
+    );
+    payload.insert("acknowledgedRisks".into(), json!(acknowledged_risks));
     if let Some(t) = target_thread_id {
         payload.insert("targetThreadId".into(), json!(t));
     }
     if let Some(t) = caller_thread {
         payload.insert("sourceThreadId".into(), json!(t));
     }
-    if let Some(w) = arg_str(args, "worktreeMode") {
-        payload.insert("worktreeMode".into(), json!(w));
-    }
-    if let Some(m) = args.get("maxIterations").and_then(Value::as_i64) {
-        payload.insert("maxIterations".into(), json!(m));
-    }
+    drop(conn);
     crate::automation::handle("automation.create", &Value::Object(payload)).map_err(|e| e.0)
 }
 
@@ -2142,6 +2362,12 @@ fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         read_required_nullable_positive_integer(args, "stopAfterConsecutiveFailures")?;
     let notification_policy = read_notification_policy(args, true)?
         .ok_or_else(|| missing_arg("notificationPolicy"))?;
+    let explicit_target = read_model_selection_arg(args, "target")?;
+    if explicit_target.is_some() && definition.mode == "heartbeat" {
+        return Err(format!(
+            "Automation \"{automation_id}\" is a heartbeat that continues its target thread and cannot switch providers or models."
+        ));
+    }
     let name = read_string_arg(args, "name", true)?.unwrap_or_default();
     let prompt = read_string_arg(args, "prompt", true)?.unwrap_or_default();
     let mut payload = serde_json::Map::new();
@@ -2161,6 +2387,9 @@ fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     payload.insert("notificationPolicy".into(), json!(notification_policy));
     payload.insert("completionPolicy".into(), completion_policy);
     payload.insert("acknowledgedRisks".into(), json!(acknowledged_risks));
+    if let Some(target) = explicit_target {
+        payload.insert("modelSelection".into(), target);
+    }
     drop(conn);
     let updated = crate::automation::handle("automation.update", &Value::Object(payload))
         .map_err(|e| e.0)?;
@@ -6835,7 +7064,7 @@ mod gateway_command_parity_tests {
              VALUES (?1,?2,?3,?4,'fixture prompt', \
               '{\"type\":\"interval\",\"everySeconds\":300}',1, \
               '{\"provider\":\"codex\",\"model\":\"fixture-model\"}', \
-              'approval-required','default','local',?5,?6,1,60,'{\"type\":\"none\"}','coalesce','[]',0,?7,?8,?8)",
+              'approval-required','default','local',?5,?6,1,60,'{\"type\":\"none\"}','coalesce','[\"local-checkout\"]',0,?7,?8,?8)",
             params![
                 automation_id,
                 project_id,
@@ -7860,7 +8089,7 @@ mod gateway_command_parity_tests {
                 "confidenceThreshold": 0.8
             })
         );
-        assert_eq!(definition["acknowledgedRisks"], json!(["fast-interval"]));
+        assert_eq!(definition["acknowledgedRisks"], json!(["local-checkout", "fast-interval"]));
         assert_eq!(definition["completionPolicyVersion"], json!(1));
         assert_eq!(definition["maxIterations"], json!(10));
         assert_eq!(definition["stopAfterConsecutiveFailures"], json!(2));
@@ -7911,7 +8140,7 @@ mod gateway_command_parity_tests {
         assert_eq!(row.3, 1);
         assert_eq!(
             serde_json::from_str::<Value>(&row.4).unwrap(),
-            json!(["fast-interval"])
+            json!(["local-checkout", "fast-interval"])
         );
         assert_eq!(row.5, Some(2));
         assert_eq!(row.6, Some(10));
@@ -7938,7 +8167,7 @@ mod gateway_command_parity_tests {
         assert_eq!(again["definition"]["completionPolicyVersion"], json!(1));
         assert_eq!(
             again["definition"]["acknowledgedRisks"],
-            json!(["fast-interval"])
+            json!(["local-checkout", "fast-interval"])
         );
         let slowed = update_automation(
             &json!({
@@ -7963,8 +8192,710 @@ mod gateway_command_parity_tests {
         assert_eq!(slowed["definition"]["completionPolicyVersion"], json!(2));
         assert_eq!(
             slowed["definition"]["acknowledgedRisks"],
-            json!(["fast-interval"])
+            json!(["local-checkout", "fast-interval"])
         );
+    }
+
+    #[test]
+    fn automation_create_tool_completion_notification_and_fast_interval_arguments() {
+        let state = TestState::new("automation-create-tool-args");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        drop(conn);
+
+        let detailed = create_automation(
+            &json!({
+                "name": "Detailed",
+                "prompt": "Check builds.",
+                "mode": "standalone",
+                "schedule": {"type": "interval", "everySeconds": 300},
+                "worktreeMode": "worktree",
+                "notificationPolicy": "failed-runs-only",
+                "completionPolicy": {"type": "ai-evaluated", "stopWhen": "the build is green"},
+                "heartbeatCooldownSeconds": 7,
+                "maxIterations": 4,
+                "stopAfterConsecutiveFailures": null,
+                "target": {"provider": "claudeAgent", "model": "claude-sonnet-5"},
+                "enabled": true
+            }),
+            Some("caller"),
+        )
+        .expect("create with completion and notification policy");
+        assert_eq!(detailed["mode"], json!("standalone"));
+        assert_eq!(detailed["worktreeMode"], json!("worktree"));
+        assert_eq!(detailed["notificationPolicy"], json!("failed-runs-only"));
+        assert_eq!(
+            detailed["completionPolicy"],
+            json!({
+                "type": "ai-evaluated",
+                "stopWhen": "the build is green",
+                "confidenceThreshold": 0.8
+            })
+        );
+        assert_eq!(detailed["completionPolicyVersion"], json!(1));
+        assert_eq!(detailed["maxIterations"], json!(4));
+        assert_eq!(detailed["stopAfterConsecutiveFailures"], Value::Null);
+        assert_eq!(detailed["heartbeatCooldownSeconds"], json!(7));
+        assert_eq!(detailed["acknowledgedRisks"], json!([]));
+        assert_eq!(
+            detailed["modelSelection"],
+            json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})
+        );
+        assert_eq!(detailed["runtimeMode"], json!("approval-required"));
+        assert_eq!(detailed["interactionMode"], json!("default"));
+
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "Fast",
+                    "prompt": "Check fast.",
+                    "mode": "standalone",
+                    "schedule": {"type": "interval", "everySeconds": 15}
+                }),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Sub-minute schedules require explicit \"fastInterval\": true acknowledgement."
+        );
+        let fast = create_automation(
+            &json!({
+                "name": "Fast",
+                "prompt": "Check fast.",
+                "mode": "standalone",
+                "schedule": {"type": "interval", "everySeconds": 15},
+                "fastInterval": true
+            }),
+            Some("caller"),
+        )
+        .expect("create fast interval with acknowledgement");
+        assert_eq!(fast["maxIterations"], json!(10));
+        assert_eq!(fast["heartbeatCooldownSeconds"], json!(15));
+        assert_eq!(
+            fast["acknowledgedRisks"],
+            json!(["local-checkout", "fast-interval"])
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "Fast uncapped",
+                    "prompt": "Check fast.",
+                    "mode": "standalone",
+                    "schedule": {"type": "interval", "everySeconds": 15},
+                    "fastInterval": true,
+                    "maxIterations": 25
+                }),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Fast interval automations must set max iterations to 10 runs or fewer."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "Past once",
+                    "prompt": "Check once.",
+                    "mode": "standalone",
+                    "schedule": {"type": "once", "runAt": "2000-01-01T00:00:00.000Z"}
+                }),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Automation schedule must have a future run time."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "Ambiguous",
+                    "prompt": "x",
+                    "schedule": {"type": "interval", "everySeconds": 300},
+                    "everyMinutes": 5
+                }),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Arguments \"schedule\" and \"everyMinutes\" are mutually exclusive."
+        );
+        let conn = state.conn();
+        insert_thread(&conn, "elevated-caller", "p", "full-access", "default");
+        drop(conn);
+        let elevated = create_automation(
+            &json!({"name": "Elevated", "prompt": "Check"}),
+            Some("elevated-caller"),
+        )
+        .expect("create full-access heartbeat");
+        assert_eq!(elevated["runtimeMode"], json!("full-access"));
+        assert_eq!(
+            elevated["acknowledgedRisks"],
+            json!(["full-access", "local-checkout"])
+        );
+        assert_eq!(elevated["maxIterations"], json!(50));
+        assert_eq!(elevated["stopAfterConsecutiveFailures"], json!(3));
+    }
+
+    #[test]
+    fn automation_create_service_enforces_schedule_and_risk_policies() {
+        let state = TestState::new("automation-create-policy");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        drop(conn);
+
+        let payload = |schedule: Value, extra: Value| -> Value {
+            let mut value = json!({
+                "projectId": "p",
+                "name": "Policy",
+                "prompt": "Check",
+                "schedule": schedule,
+                "mode": "standalone",
+                "enabled": true,
+                "worktreeMode": "worktree",
+                "acknowledgedRisks": []
+            });
+            if let Some(extra) = extra.as_object() {
+                let target = value.as_object_mut().unwrap();
+                for (key, item) in extra {
+                    target.insert(key.clone(), item.clone());
+                }
+            }
+            value
+        };
+        let create_result =
+            |value: Value| crate::automation::handle("automation.create", &value).map_err(|e| e.0);
+
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 15}),
+                json!({})
+            ))
+            .unwrap_err(),
+            "Automation schedule must run at least 60 seconds apart."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 15}),
+                json!({"acknowledgedRisks": ["fast-interval"], "maxIterations": 25})
+            ))
+            .unwrap_err(),
+            "Fast interval automations must set max iterations to 10 runs or fewer."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 15}),
+                json!({"acknowledgedRisks": ["fast-interval"], "maxIterations": null})
+            ))
+            .unwrap_err(),
+            "Fast interval automations must set max iterations to 10 runs or fewer."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 15}),
+                json!({"acknowledgedRisks": ["fast-interval"]})
+            ))
+            .unwrap_err(),
+            "Fast interval automations must set max iterations to 10 runs or fewer."
+        );
+        let capped = create_result(payload(
+            json!({"type": "interval", "everySeconds": 15}),
+            json!({"acknowledgedRisks": ["fast-interval"], "maxIterations": 10}),
+        ))
+        .expect("fast interval capped at ten runs");
+        assert_eq!(capped["maxIterations"], json!(10));
+        assert_eq!(capped["acknowledgedRisks"], json!(["fast-interval"]));
+
+        let paused = create_result(payload(
+            json!({"type": "interval", "everySeconds": 15}),
+            json!({
+                "acknowledgedRisks": ["fast-interval"],
+                "maxIterations": null,
+                "enabled": false
+            }),
+        ))
+        .expect("pausing a legacy fast interval remains possible");
+        assert_eq!(paused["enabled"], json!(false));
+        assert_eq!(paused["maxIterations"], Value::Null);
+
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 90}),
+                json!({"minimumIntervalSeconds": 120})
+            ))
+            .unwrap_err(),
+            "Automation schedule must run at least 120 seconds apart."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 30}),
+                json!({
+                    "acknowledgedRisks": ["fast-interval"],
+                    "maxIterations": 10,
+                    "minimumIntervalSeconds": 120
+                })
+            ))
+            .unwrap_err(),
+            "Automation schedule must run at least 120 seconds apart."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "once", "runAt": "2000-01-01T00:00:00.000Z"}),
+                json!({})
+            ))
+            .unwrap_err(),
+            "Automation schedule must have a future run time."
+        );
+        let past_disabled = create_result(payload(
+            json!({"type": "once", "runAt": "2000-01-01T00:00:00.000Z"}),
+            json!({"enabled": false}),
+        ))
+        .expect("disabled one-shot schedule does not need a future run");
+        assert_eq!(past_disabled["enabled"], json!(false));
+
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 300}),
+                json!({"runtimeMode": "full-access"})
+            ))
+            .unwrap_err(),
+            "Automation full-access mode requires an explicit acknowledgement."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 300}),
+                json!({
+                    "runtimeMode": "full-access",
+                    "worktreeMode": "local",
+                    "acknowledgedRisks": ["full-access"]
+                })
+            ))
+            .unwrap_err(),
+            "Automation local checkout mode requires an explicit acknowledgement."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 300}),
+                json!({"worktreeMode": "local"})
+            ))
+            .unwrap_err(),
+            "Automation local checkout mode requires an explicit acknowledgement."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 300}),
+                json!({
+                    "retryPolicy": {"type": "fixed", "maxAttempts": 3, "delaySeconds": 30}
+                })
+            ))
+            .unwrap_err(),
+            "Automation retry policies are not supported yet."
+        );
+        assert_eq!(
+            create_result(payload(
+                json!({"type": "interval", "everySeconds": 15}),
+                json!({"runtimeMode": "full-access"})
+            ))
+            .unwrap_err(),
+            "Automation schedule must run at least 60 seconds apart."
+        );
+    }
+
+    #[test]
+    fn automation_update_schedule_and_risk_policy_validation_matches_upstream() {
+        let state = TestState::new("automation-update-policy");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "auto-fast",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "auto-pause",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "auto-once",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "auto-risk",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "auto-proposal",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            Some("pending"),
+        );
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?1, max_iterations = 3, \
+             acknowledged_risks_json = ?2 WHERE automation_id = 'auto-fast'",
+            params![
+                json!({"type": "interval", "everySeconds": 15}).to_string(),
+                json!(["local-checkout", "fast-interval"]).to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?1, max_iterations = NULL, \
+             acknowledged_risks_json = ?2 WHERE automation_id = 'auto-pause'",
+            params![
+                json!({"type": "interval", "everySeconds": 15}).to_string(),
+                json!(["local-checkout", "fast-interval"]).to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE automation_definitions SET worktree_mode = 'auto', \
+             acknowledged_risks_json = '[]' WHERE automation_id = 'auto-risk'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE automation_definitions SET schedule_json = ?1, enabled = 0, \
+             acknowledged_risks_json = ?2 WHERE automation_id = 'auto-proposal'",
+            params![
+                json!({"type": "once", "runAt": "2000-01-01T00:00:00.000Z"}).to_string(),
+                json!(["local-checkout"]).to_string(),
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let update = |id: &str, schedule: Value, enabled: bool, max_iterations: Value| -> Value {
+            json!({
+                "automationId": id,
+                "name": "Policy",
+                "prompt": "Check",
+                "schedule": schedule,
+                "enabled": enabled,
+                "maxIterations": max_iterations,
+                "stopAfterConsecutiveFailures": 3,
+                "notificationPolicy": "all",
+                "completionPolicy": {"type": "none"}
+            })
+        };
+
+        assert_eq!(
+            update_automation(
+                &update(
+                    "auto-fast",
+                    json!({"type": "interval", "everySeconds": 15}),
+                    true,
+                    Value::Null,
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Fast interval automations must set max iterations to 10 runs or fewer."
+        );
+        let paused = update_automation(
+            &update(
+                "auto-pause",
+                json!({"type": "interval", "everySeconds": 15}),
+                false,
+                Value::Null,
+            ),
+            Some("caller"),
+        )
+        .expect("pausing legacy fast loop");
+        assert_eq!(paused["definition"]["enabled"], json!(false));
+        assert_eq!(paused["definition"]["maxIterations"], Value::Null);
+        assert_eq!(
+            update_automation(
+                &update(
+                    "auto-pause",
+                    json!({"type": "interval", "everySeconds": 15}),
+                    true,
+                    Value::Null,
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Fast interval automations must set max iterations to 10 runs or fewer."
+        );
+        assert_eq!(
+            update_automation(
+                &update(
+                    "auto-once",
+                    json!({"type": "once", "runAt": "2000-01-01T00:00:00.000Z"}),
+                    true,
+                    Value::Null,
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Automation schedule must have a future run time."
+        );
+        let switch_error = crate::automation::handle(
+            "automation.update",
+            &json!({"automationId": "auto-risk", "enabled": false, "worktreeMode": "local"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            switch_error.0,
+            "Automation local checkout mode requires an explicit acknowledgement."
+        );
+        let resolve_error = crate::automation::handle(
+            "automation.resolveProposal",
+            &json!({"automationId": "auto-proposal", "resolution": "accepted"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            resolve_error.0,
+            "Automation schedule must have a future run time."
+        );
+    }
+
+    #[test]
+    fn automation_update_target_and_dedicated_provider_validation_matches_upstream() {
+        let state = TestState::new("automation-update-target");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_thread(&conn, "target", "p", "approval-required", "default");
+        insert_thread(&conn, "turn-target", "p", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "auto-heartbeat",
+            "p",
+            Some("caller"),
+            Some("target"),
+            "heartbeat",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "auto-standalone",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "ded-active",
+            "p",
+            Some("caller"),
+            None,
+            "dedicated",
+            None,
+        );
+        insert_automation_run(
+            &conn,
+            "run-ded-active",
+            "ded-active",
+            "p",
+            "caller",
+            None,
+            None,
+            "running",
+            "2026-12-16T00:00:00.000Z",
+        );
+        insert_automation_definition(
+            &conn,
+            "ded-missing-thread",
+            "p",
+            Some("caller"),
+            Some("ghost"),
+            "dedicated",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "ded-session",
+            "p",
+            Some("caller"),
+            Some("target"),
+            "dedicated",
+            None,
+        );
+        insert_session(&conn, "target", "stopped", "codex", "", "approval-required");
+        insert_automation_definition(
+            &conn,
+            "ded-turn",
+            "p",
+            Some("caller"),
+            Some("turn-target"),
+            "dedicated",
+            None,
+        );
+        insert_projection_turn(&conn, "turn-target", "turn-ded-1", None, "completed");
+        insert_automation_definition(
+            &conn,
+            "ded-new",
+            "p",
+            Some("caller"),
+            None,
+            "dedicated",
+            None,
+        );
+        drop(conn);
+
+        let update_args = |id: &str, target: Option<Value>| -> Value {
+            let mut args = json!({
+                "automationId": id,
+                "name": "Monitor",
+                "prompt": "Check",
+                "schedule": {"type": "interval", "everySeconds": 300},
+                "enabled": true,
+                "maxIterations": null,
+                "stopAfterConsecutiveFailures": 3,
+                "notificationPolicy": "all",
+                "completionPolicy": {"type": "none"}
+            });
+            if let Some(target) = target {
+                args.as_object_mut()
+                    .unwrap()
+                    .insert("target".into(), target);
+            }
+            args
+        };
+        assert_eq!(
+            update_automation(
+                &update_args(
+                    "auto-heartbeat",
+                    Some(json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})),
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Automation \"auto-heartbeat\" is a heartbeat that continues its target thread and cannot switch providers or models."
+        );
+        assert_eq!(
+            update_automation(
+                &update_args(
+                    "auto-standalone",
+                    Some(json!({"provider": "bogus", "model": "x"})),
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Unknown provider \"bogus\". Supported providers: codex, claudeAgent, cursor, antigravity, grok, droid, opencode, pi, devin, omp."
+        );
+        assert_eq!(
+            update_automation(
+                &update_args("auto-standalone", Some(json!({"provider": "codex"}))),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Missing required argument \"model\"."
+        );
+        assert_eq!(
+            update_automation(
+                &update_args("auto-standalone", Some(json!("not-an-object"))),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "Argument \"target\" must be an object."
+        );
+        let target = json!({
+            "provider": "codex",
+            "model": "gpt-5-codex",
+            "options": {"reasoningEffort": "high"}
+        });
+        let targeted = update_automation(
+            &update_args("auto-standalone", Some(target.clone())),
+            Some("caller"),
+        )
+        .expect("standalone target update");
+        assert_eq!(targeted["definition"]["modelSelection"], target);
+        let preserved = update_automation(&update_args("auto-standalone", None), Some("caller"))
+            .expect("omitted target preserves stored selection");
+        assert_eq!(preserved["definition"]["modelSelection"], target);
+
+        assert_eq!(
+            update_automation(
+                &update_args(
+                    "ded-active",
+                    Some(json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})),
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "A dedicated automation cannot change providers while a run is active."
+        );
+        assert_eq!(
+            update_automation(
+                &update_args(
+                    "ded-missing-thread",
+                    Some(json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})),
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "The dedicated automation's task was not found. Create a new automation to use another provider."
+        );
+        assert_eq!(
+            update_automation(
+                &update_args(
+                    "ded-session",
+                    Some(json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})),
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "This dedicated automation continues a task bound to \"codex\". Keep that provider or create a new automation."
+        );
+        let same_provider = update_automation(
+            &update_args(
+                "ded-session",
+                Some(json!({"provider": "codex", "model": "gpt-5-codex"})),
+            ),
+            Some("caller"),
+        )
+        .expect("dedicated model change on the same provider");
+        assert_eq!(
+            same_provider["definition"]["modelSelection"],
+            json!({"provider": "codex", "model": "gpt-5-codex"})
+        );
+        assert_eq!(same_provider["definition"]["targetThreadId"], json!("target"));
+        assert_eq!(
+            update_automation(
+                &update_args(
+                    "ded-turn",
+                    Some(json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})),
+                ),
+                Some("caller"),
+            )
+            .unwrap_err(),
+            "This dedicated automation continues a task bound to \"codex\". Keep that provider or create a new automation."
+        );
+        let fresh_dedicated = update_automation(
+            &update_args(
+                "ded-new",
+                Some(json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})),
+            ),
+            Some("caller"),
+        )
+        .expect("dedicated automation without an owned task may change provider");
+        assert_eq!(
+            fresh_dedicated["definition"]["modelSelection"],
+            json!({"provider": "claudeAgent", "model": "claude-sonnet-5"})
+        );
+        assert_eq!(fresh_dedicated["definition"]["targetThreadId"], Value::Null);
     }
 
 }
