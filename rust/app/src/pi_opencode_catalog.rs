@@ -8,9 +8,10 @@
 //! matching upstream's "user registrations still win" ordering.
 //!
 //! Everything fetched is public metadata: no credentials are read, written,
-//! or replayed — `auth.json` is only ever probed for the presence of the
-//! `opencode` key, never its value, and `models.json` provider `apiKey`
-//! configuration is inspected only to mirror upstream configured-auth gating.
+//! or replayed — `auth.json` credentials are inspected only for the upstream
+//! Pi 1.4.0 configured-auth decision (credential type and key resolvability,
+//! never a usable key value), and `models.json` provider `apiKey` references
+//! are resolved only to the same boolean gate.
 
 use crate::acp_runner::err;
 use crate::todo::WsErr;
@@ -211,13 +212,82 @@ fn fetch_json(url: &str) -> Result<Value, WsErr> {
     })
 }
 
-fn opencode_auth_present(agent_dir: &std::path::Path) -> bool {
-    // Presence of the key only — the value is a credential and never read.
-    std::fs::read_to_string(agent_dir.join("auth.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|v| v.get("opencode").map(|_| true))
-        .unwrap_or(false)
+/// Match Pi 1.4.0 `AuthStorage.read` for one provider: a BOM-tolerant parse of
+/// `auth.json` returning the stored credential untouched. A malformed or
+/// missing snapshot behaves like the SDK's fail-closed reload (no credential).
+fn stored_auth_credential(agent_dir: &std::path::Path, provider: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(agent_dir.join("auth.json")).ok()?;
+    let parsed: Value = serde_json::from_str(strip_bom(&text)).ok()?;
+    parsed.as_object()?.get(provider).cloned()
+}
+
+/// JavaScript truthiness for a stored credential: the SDK treats `null`,
+/// `false`, `0`, and `""` exactly like a missing entry.
+fn credential_is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn credential_env_value(credential: &Value, name: &str) -> Option<String> {
+    credential
+        .get("env")
+        .and_then(Value::as_object)
+        .and_then(|env| env.get(name))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Upstream `resolveConfigValue` truthiness for a stored `api_key`: `$NAME`
+/// interpolation consults the credential's `env` map first and then the
+/// effective environment, and the whole value must resolve. Command values are
+/// treated as configured without execution so credentials are never run here.
+fn auth_key_resolves(
+    raw: &str,
+    credential: &Value,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    if raw.starts_with('!') {
+        return true;
+    }
+    let env_names = config_value_env_var_names(raw);
+    if env_names.is_empty() {
+        return !raw.is_empty();
+    }
+    env_names.iter().all(|name| {
+        credential_env_value(credential, name)
+            .or_else(|| env_value(name).filter(|value| !value.is_empty()))
+            .is_some()
+    })
+}
+
+/// Match upstream `composeApiKeyAuth.check` with a stored credential: a
+/// non-empty `key` wins, otherwise resolution falls back to the provider's
+/// built-in `OPENCODE_API_KEY` lookup. Only `oauth` is handled separately.
+fn stored_credential_configured(
+    credential: &Value,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let api_key_type = credential.get("type").and_then(Value::as_str) == Some("api_key");
+    match credential.get("key") {
+        None => opencode_env_configured(env_value),
+        Some(Value::String(raw)) => {
+            if api_key_type {
+                auth_key_resolves(raw, credential, env_value) || opencode_env_configured(env_value)
+            } else {
+                !raw.is_empty() || opencode_env_configured(env_value)
+            }
+        }
+        // `AuthStorage.read` resolves a defined `api_key.key` and throws for a
+        // non-string, so an unusable key fails closed instead of reaching env.
+        Some(_) if api_key_type => false,
+        Some(value) => credential_is_truthy(value) || opencode_env_configured(env_value),
+    }
 }
 
 fn strip_bom(content: &str) -> &str {
@@ -914,27 +984,74 @@ fn configured_provider_api_key_present(
         .all(|name| env_value(name).is_some_and(|value| !value.trim().is_empty()))
 }
 
-fn models_provider_api_key_configured(
+fn opencode_env_configured(env_value: &dyn Fn(&str) -> Option<String>) -> bool {
+    env_value("OPENCODE_API_KEY").is_some_and(|value| !value.trim().is_empty())
+}
+
+/// The effective `models.json` provider `apiKey`, mirroring Pi 1.4.0
+/// `composeModelProvider`. A composition failure discards the `models.json`
+/// overlay and keeps the built-in provider, so its `apiKey` cannot gate auth;
+/// for a schema-valid provider the only reachable failure is `oauth` without
+/// `baseUrl`.
+fn models_provider_api_key(agent_dir: &std::path::Path) -> Option<String> {
+    let existing = read_models_json(agent_dir);
+    let provider = existing.pointer("/providers/opencode")?.as_object()?;
+    if provider.get("oauth").and_then(Value::as_str) == Some("radius")
+        && provider.get("baseUrl").and_then(Value::as_str).is_none()
+    {
+        return None;
+    }
+    provider
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Upstream `composeApiKeyAuth.check` without a stored credential: a
+/// `models.json` `apiKey` owns the provider, so a missing referenced variable
+/// does not fall back to `OPENCODE_API_KEY`; only an absent key does.
+fn configured_auth_without_credential(
     agent_dir: &std::path::Path,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    let existing = read_models_json(agent_dir);
-    existing
-        .pointer("/providers/opencode/apiKey")
-        .and_then(Value::as_str)
-        .is_some_and(|api_key| configured_provider_api_key_present(api_key, env_value))
+    match models_provider_api_key(agent_dir) {
+        Some(api_key) => configured_provider_api_key_present(&api_key, env_value),
+        None => opencode_env_configured(env_value),
+    }
 }
 
-/// Match upstream `runtime.hasConfiguredAuth("opencode")`: a stored `auth.json`
-/// entry, `OPENCODE_API_KEY` in the effective environment, or a provider
-/// `apiKey` configured in `models.json` all count as configured auth.
+fn opencode_radius_oauth_configured(agent_dir: &std::path::Path) -> bool {
+    read_models_json(agent_dir)
+        .pointer("/providers/opencode")
+        .and_then(Value::as_object)
+        .is_some_and(|provider| {
+            provider.get("oauth").and_then(Value::as_str) == Some("radius")
+                && provider.get("baseUrl").and_then(Value::as_str).is_some()
+        })
+}
+
+/// Match upstream `runtime.hasConfiguredAuth("opencode")`, which is the Pi
+/// 1.4.0 `checkAuth` result rather than key presence:
+/// - a stored `oauth` credential only counts when the provider composes an
+///   OAuth flow (opencode itself has none; `models.json` `oauth: "radius"` adds
+///   one) and never falls back to the environment;
+/// - any other stored credential counts by its own `key` (resolving `$NAME`
+///   references) and otherwise by `OPENCODE_API_KEY`;
+/// - with no stored credential, a `models.json` `apiKey` is authoritative, else
+///   the built-in `OPENCODE_API_KEY` lookup applies.
 fn opencode_configured_auth_present(
     agent_dir: &std::path::Path,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    opencode_auth_present(agent_dir)
-        || env_value("OPENCODE_API_KEY").is_some_and(|value| !value.trim().is_empty())
-        || models_provider_api_key_configured(agent_dir, env_value)
+    match stored_auth_credential(agent_dir, "opencode") {
+        Some(credential) if credential_is_truthy(&credential) => {
+            if credential.get("type").and_then(Value::as_str) == Some("oauth") {
+                return opencode_radius_oauth_configured(agent_dir);
+            }
+            stored_credential_configured(&credential, env_value)
+        }
+        _ => configured_auth_without_credential(agent_dir, env_value),
+    }
 }
 
 const BUILTIN_OPENCODE_CHAT_APIS: [&str; 4] = [
@@ -1400,7 +1517,11 @@ mod tests {
     fn user_entries_win_merge() {
         let dir = std::env::temp_dir().join(format!("pi-catalog-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         std::fs::write(
             dir.join("models.json"),
             r#"{"providers": {"opencode": {"models": [{"id": "user-model", "api": "openai-responses", "baseUrl": "https://opencode.ai/zen/v1"}]}, "other": {"models": []}}}"#,
@@ -1436,7 +1557,11 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("pi-catalog-test-foreign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         let original = r#"{"providers": {"opencode": {"models": [{"id": "custom", "api": "openai-responses", "baseUrl": "https://my-proxy.example.com/v1"}]}}}"#;
         std::fs::write(dir.join("models.json"), original).unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
@@ -1466,7 +1591,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
             *c = Some(Cache {
                 models: vec![valid_model("catalog-model")],
@@ -1495,7 +1624,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
             *c = Some(Cache {
                 models: vec![valid_model("catalog-model")],
@@ -1520,7 +1653,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         let original = r#"{"providers": {"opencode": {"api": "openai-responses", "models": [{"id": "user-model", "name": "Custom", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}]}}}"#;
         std::fs::write(dir.join("models.json"), original).unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
@@ -1556,7 +1693,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         std::fs::write(
             dir.join("models.json"),
             r#"{"providers": {"opencode": {"api": "unsupported-protocol"}}}"#,
@@ -1590,7 +1731,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         let allowed_cases = [
             r#"{"providers": {"opencode": {"models": [{"id": "custom", "baseUrl": "https://opencode.ai/zen/v1"}]}}}"#,
             r#"{"providers": {"opencode": {"models": [{"id": "custom"}]}}}"#,
@@ -1632,7 +1777,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
             *c = Some(Cache {
                 models: vec![valid_model("catalog-model")],
@@ -1673,7 +1822,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         if let Ok(mut c) = PUBLIC_CATALOG.lock() {
             *c = Some(Cache {
                 models: vec![valid_model("user-model"), valid_model("catalog-model")],
@@ -2123,7 +2276,11 @@ mod tests {
             crate::orchestration_engine::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "redacted"}}"#,
+        )
+        .unwrap();
         let original = "\u{feff}{
             // custom endpoint
             \"providers\": {
@@ -2158,7 +2315,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let malformed = r#"{"providers":{"opencode":{"apiKey":"synthetic-key""#;
         std::fs::write(dir.join("models.json"), malformed).unwrap();
-        assert!(!models_provider_api_key_configured(&dir, &|_| None));
+        assert!(!configured_auth_without_credential(&dir, &|_| None));
         refresh_pi_opencode_catalog_for_environment(&dir, &[]);
         assert_eq!(
             std::fs::read_to_string(dir.join("models.json")).unwrap(),
@@ -2200,7 +2357,7 @@ mod tests {
         let invalid =
             r#"{"providers":{"opencode":{"apiKey":"synthetic-key","models":[{"name":"missing-id"}]}}}"#;
         std::fs::write(dir.join("models.json"), invalid).unwrap();
-        assert!(!models_provider_api_key_configured(&dir, &|_| None));
+        assert!(!configured_auth_without_credential(&dir, &|_| None));
         refresh_pi_opencode_catalog_for_environment(&dir, &[]);
         assert_eq!(
             std::fs::read_to_string(dir.join("models.json")).unwrap(),
@@ -2239,7 +2396,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let invalid = r#"{"providers":{"opencode":{"apiKey":"synthetic-key","models":[{"id":"invalid-shape-model","api":"openai-responses","baseUrl":"https://opencode.ai/zen/v1"}]},"broken":[]}}"#;
         std::fs::write(dir.join("models.json"), invalid).unwrap();
-        assert!(!models_provider_api_key_configured(&dir, &|_| None));
+        assert!(!configured_auth_without_credential(&dir, &|_| None));
         refresh_pi_opencode_catalog_for_environment(&dir, &[]);
         assert_eq!(
             std::fs::read_to_string(dir.join("models.json")).unwrap(),
@@ -2567,5 +2724,291 @@ mod tests {
                 "expected compat rejection for {case}"
             );
         }
+    }
+
+    fn temp_auth_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn env_with(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn auth_json_credentials_match_pi_1_4_0_configured_auth() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let dir = temp_auth_dir("pi-catalog-auth-shapes");
+
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+
+        // A well-formed api_key credential owns the provider, including a
+        // BOM-prefixed file like the SDK's stripBom.
+        for content in [
+            r#"{"opencode": {"type": "api_key", "key": "synthetic"}}"#,
+            "\u{feff}{\"opencode\": {\"type\": \"api_key\", \"key\": \"synthetic\"}}",
+        ] {
+            std::fs::write(dir.join("auth.json"), content).unwrap();
+            assert!(opencode_configured_auth_present(&dir, &no_env), "{content}");
+        }
+
+        // Empty, missing, or unresolved keys fall back to OPENCODE_API_KEY.
+        for content in [
+            r#"{"opencode": {"type": "api_key", "key": ""}}"#,
+            r#"{"opencode": {"type": "api_key"}}"#,
+            r#"{"opencode": {"type": "api_key", "key": "${PI_CATALOG_MISSING_KEY}"}}"#,
+        ] {
+            std::fs::write(dir.join("auth.json"), content).unwrap();
+            assert!(
+                !opencode_configured_auth_present(&dir, &no_env),
+                "{content}"
+            );
+            assert!(
+                opencode_configured_auth_present(
+                    &dir,
+                    &env_with(&[("OPENCODE_API_KEY", "synthetic")])
+                ),
+                "{content}"
+            );
+        }
+
+        // `$NAME` references resolve through the credential env map first.
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "${PI_CATALOG_ENV_KEY}", "env": {"PI_CATALOG_ENV_KEY": "from-auth-env"}}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+
+        // A stored oauth credential never falls back to the environment;
+        // opencode only gains an OAuth flow through models.json radius config.
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 1}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(
+            &dir,
+            &env_with(&[("OPENCODE_API_KEY", "synthetic")])
+        ));
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"oauth": "radius", "baseUrl": "https://radius.example"}}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+
+        // oauth without baseUrl fails composition, so the built-in api-key
+        // provider is used and the oauth credential does not count.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"oauth": "radius"}}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        let _ = std::fs::remove_file(dir.join("models.json"));
+
+        // Entries without a key follow the SDK's key-then-env path instead of
+        // counting on presence alone.
+        for content in [
+            r#"{"opencode": "redacted"}"#,
+            r#"{"opencode": {}}"#,
+            r#"{"opencode": {"type": "other"}}"#,
+        ] {
+            std::fs::write(dir.join("auth.json"), content).unwrap();
+            assert!(
+                !opencode_configured_auth_present(&dir, &no_env),
+                "{content}"
+            );
+            assert!(
+                opencode_configured_auth_present(
+                    &dir,
+                    &env_with(&[("OPENCODE_API_KEY", "synthetic")])
+                ),
+                "{content}"
+            );
+        }
+
+        // JS-falsy entries are indistinguishable from no stored credential.
+        for content in [r#"{"opencode": null}"#, r#"{"opencode": false}"#] {
+            std::fs::write(dir.join("auth.json"), content).unwrap();
+            assert!(
+                !opencode_configured_auth_present(&dir, &no_env),
+                "{content}"
+            );
+            assert!(
+                opencode_configured_auth_present(
+                    &dir,
+                    &env_with(&[("OPENCODE_API_KEY", "synthetic")])
+                ),
+                "{content}"
+            );
+        }
+
+        // Malformed snapshots fail closed to the environment path.
+        std::fs::write(dir.join("auth.json"), "{\"opencode\": ").unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert!(opencode_configured_auth_present(
+            &dir,
+            &env_with(&[("OPENCODE_API_KEY", "synthetic")])
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_json_api_key_precedence_matches_pi_1_4_0() {
+        let no_env = |_: &str| -> Option<String> { None };
+        let only_opencode_env = env_with(&[("OPENCODE_API_KEY", "synthetic")]);
+        let dir = temp_auth_dir("pi-catalog-auth-precedence");
+
+        // A configured models.json key is authoritative: an unresolved
+        // reference does not fall back to OPENCODE_API_KEY.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"apiKey": "${PI_CATALOG_MODELS_KEY}"}}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert!(!opencode_configured_auth_present(&dir, &only_opencode_env));
+        assert!(opencode_configured_auth_present(
+            &dir,
+            &env_with(&[("PI_CATALOG_MODELS_KEY", "synthetic")])
+        ));
+        // `ctx.env` treats a whitespace-only value as absent.
+        assert!(!opencode_configured_auth_present(
+            &dir,
+            &env_with(&[("PI_CATALOG_MODELS_KEY", "   ")])
+        ));
+
+        // Command and literal keys count without resolution.
+        for api_key in ["!opencode-config-key", "synthetic-key"] {
+            let config = json!({"providers": {"opencode": {"apiKey": api_key}}});
+            std::fs::write(dir.join("models.json"), config.to_string()).unwrap();
+            assert!(opencode_configured_auth_present(&dir, &no_env), "{api_key}");
+        }
+
+        // An invalid models.json fails closed to an empty config, so the
+        // built-in environment lookup applies again.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"apiKey": ""}}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert!(opencode_configured_auth_present(&dir, &only_opencode_env));
+
+        // A stored credential owns the provider, so its key decides even when
+        // models.json configures an unresolved reference or no key at all.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"apiKey": "${PI_CATALOG_MISSING}"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key", "key": "stored"}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "api_key"}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+
+        // A composition failure discards the models.json overlay, including a
+        // configured apiKey, and keeps the built-in environment lookup.
+        let _ = std::fs::remove_file(dir.join("auth.json"));
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"oauth": "radius", "apiKey": "${PI_CATALOG_MISSING}"}}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &no_env));
+        assert!(opencode_configured_auth_present(&dir, &only_opencode_env));
+
+        // With baseUrl the radius overlay composes: the configured key is
+        // authoritative and the stored oauth credential counts.
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers": {"opencode": {"oauth": "radius", "baseUrl": "https://radius.example", "apiKey": "${PI_CATALOG_MISSING}"}}}"#,
+        )
+        .unwrap();
+        assert!(!opencode_configured_auth_present(&dir, &only_opencode_env));
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 1}}"#,
+        )
+        .unwrap();
+        assert!(opencode_configured_auth_present(&dir, &no_env));
+
+        // Whitespace-only OPENCODE_API_KEY is absent for the built-in lookup.
+        let _ = std::fs::remove_file(dir.join("auth.json"));
+        let _ = std::fs::remove_file(dir.join("models.json"));
+        assert!(!opencode_configured_auth_present(
+            &dir,
+            &env_with(&[("OPENCODE_API_KEY", "   ")])
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presence_only_auth_entry_no_longer_triggers_a_catalog_merge() {
+        let dir = temp_auth_dir("pi-catalog-auth-gate");
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"opencode": {"type": "oauth", "access": "a", "refresh": "r", "expires": 1}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"other":{"models":[]}}}"#,
+        )
+        .unwrap();
+        if let Ok(mut cache) = PUBLIC_CATALOG.lock() {
+            *cache = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        assert!(read_models_json(&dir)
+            .pointer("/providers/opencode")
+            .is_none());
+
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "synthetic".to_string())],
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            r#"{"providers":{"other":{"models":[]}}}"#
+        );
+
+        // Removing the oauth credential makes the environment key apply.
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[("OPENCODE_API_KEY".to_string(), "synthetic".to_string())],
+        );
+        assert!(read_models_json(&dir)
+            .pointer("/providers/opencode/models")
+            .is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
