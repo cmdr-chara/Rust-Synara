@@ -477,6 +477,40 @@ enum PiSkillMode {
     Agents,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiResourceType {
+    Extensions,
+    Skills,
+    Prompts,
+    Themes,
+}
+
+impl PiResourceType {
+    const ALL: [Self; 4] = [
+        Self::Extensions,
+        Self::Skills,
+        Self::Prompts,
+        Self::Themes,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Extensions => "extensions",
+            Self::Skills => "skills",
+            Self::Prompts => "prompts",
+            Self::Themes => "themes",
+        }
+    }
+
+    fn matches_file_name(self, name: &str) -> bool {
+        match self {
+            Self::Extensions => name.ends_with(".ts") || name.ends_with(".js"),
+            Self::Skills | Self::Prompts => name.ends_with(".md"),
+            Self::Themes => name.ends_with(".json"),
+        }
+    }
+}
+
 fn trim_defined(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -1398,9 +1432,12 @@ fn pi_settings_record(path: &Path) -> Option<serde_json::Map<String, Value>> {
     value.as_object().cloned()
 }
 
-fn pi_settings_skill_entries(record: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
+fn pi_settings_resource_entries(
+    record: Option<&serde_json::Map<String, Value>>,
+    resource_type: PiResourceType,
+) -> Vec<String> {
     record
-        .and_then(|settings| settings.get("skills"))
+        .and_then(|settings| settings.get(resource_type.key()))
         .and_then(Value::as_array)
         .map(|entries| {
             entries
@@ -1649,6 +1686,163 @@ fn collect_pi_skill_files(root: &Path, mode: PiSkillMode) -> Vec<PathBuf> {
     out
 }
 
+fn collect_pi_files_in(
+    dir: &Path,
+    root: &Path,
+    resource_type: PiResourceType,
+    ignore_rules: &mut Vec<PiIgnoreRule>,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    pi_add_ignore_rules(dir, root, ignore_rules);
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if name_text.starts_with('.') || name_text == "node_modules" {
+            continue;
+        }
+        let full = dir.join(&name);
+        let Ok(metadata) = fs::metadata(&full) else {
+            continue;
+        };
+        let relative = pi_relative_posix(root, &full);
+        if metadata.is_dir() {
+            if pi_is_ignored(ignore_rules, &relative, name_text.as_ref(), true) {
+                continue;
+            }
+            collect_pi_files_in(&full, root, resource_type, ignore_rules, out);
+        } else if metadata.is_file()
+            && resource_type.matches_file_name(&name_text)
+            && !pi_is_ignored(ignore_rules, &relative, name_text.as_ref(), false)
+        {
+            out.push(full);
+        }
+    }
+}
+
+fn pi_resolve_extension_entries(dir: &Path) -> Option<Vec<PathBuf>> {
+    let manifest = pi_read_pi_manifest(dir);
+    if let Some(entries) = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("extensions"))
+        .and_then(pi_manifest_entries)
+        .filter(|entries| !entries.is_empty())
+    {
+        let mut resolved = Vec::new();
+        for entry in entries {
+            let candidate = Path::new(&entry);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                dir.join(candidate)
+            };
+            let normalized = pi_lexical_normalize(&joined);
+            if normalized.exists() {
+                resolved.push(normalized);
+            }
+        }
+        if !resolved.is_empty() {
+            return Some(resolved);
+        }
+    }
+    let index_ts = dir.join("index.ts");
+    if index_ts.exists() {
+        return Some(vec![index_ts]);
+    }
+    let index_js = dir.join("index.js");
+    if index_js.exists() {
+        return Some(vec![index_js]);
+    }
+    None
+}
+
+fn collect_pi_auto_extension_entries(dir: &Path) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    if !dir.exists() {
+        return entries;
+    }
+    if let Some(root_entries) = pi_resolve_extension_entries(dir) {
+        return root_entries;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return entries;
+    };
+    let mut ignore_rules = Vec::new();
+    pi_add_ignore_rules(dir, dir, &mut ignore_rules);
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if name_text.starts_with('.') || name_text == "node_modules" {
+            continue;
+        }
+        let full = dir.join(&name);
+        let Ok(metadata) = fs::metadata(&full) else {
+            continue;
+        };
+        let relative = pi_relative_posix(dir, &full);
+        if pi_is_ignored(&ignore_rules, &relative, name_text.as_ref(), metadata.is_dir()) {
+            continue;
+        }
+        if metadata.is_file() && PiResourceType::Extensions.matches_file_name(&name_text) {
+            entries.push(full);
+        } else if metadata.is_dir() {
+            if let Some(resolved_entries) = pi_resolve_extension_entries(&full) {
+                entries.extend(resolved_entries);
+            }
+        }
+    }
+    entries
+}
+
+fn collect_pi_auto_file_entries(dir: &Path, resource_type: PiResourceType) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    if !dir.exists() {
+        return entries;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return entries;
+    };
+    let mut ignore_rules = Vec::new();
+    pi_add_ignore_rules(dir, dir, &mut ignore_rules);
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if name_text.starts_with('.') || name_text == "node_modules" {
+            continue;
+        }
+        let full = dir.join(&name);
+        let Ok(metadata) = fs::metadata(&full) else {
+            continue;
+        };
+        if !metadata.is_file()
+            || !resource_type.matches_file_name(&name_text)
+            || pi_is_ignored(&ignore_rules, &name_text, name_text.as_ref(), false)
+        {
+            continue;
+        }
+        entries.push(full);
+    }
+    entries
+}
+
+fn collect_pi_resource_files(dir: &Path, resource_type: PiResourceType) -> Vec<PathBuf> {
+    match resource_type {
+        PiResourceType::Skills => collect_pi_skill_files(dir, PiSkillMode::Pi),
+        PiResourceType::Extensions => collect_pi_auto_extension_entries(dir),
+        PiResourceType::Prompts | PiResourceType::Themes => {
+            let mut out = Vec::new();
+            if !dir.exists() {
+                return out;
+            }
+            let mut ignore_rules = Vec::new();
+            collect_pi_files_in(dir, dir, resource_type, &mut ignore_rules, &mut out);
+            out
+        }
+    }
+}
+
 fn extract_pi_frontmatter_block(markdown: &str) -> Option<String> {
     let stripped = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
@@ -1770,13 +1964,15 @@ impl PiSkillAccumulator {
     }
 }
 
-fn pi_add_local_skill_resources(
-    accumulator: &mut PiSkillAccumulator,
+fn pi_collect_local_resource_files(
     entries: &[String],
+    resource_type: PiResourceType,
     base_dir: &Path,
     home_dir: &Path,
-    rank: i32,
-) -> Result<(), PiPathError> {
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut plain: Vec<&str> = Vec::new();
     let mut patterns: Vec<String> = Vec::new();
     for entry in entries {
@@ -1795,15 +1991,56 @@ fn pi_add_local_skill_resources(
         if metadata.is_file() {
             all_files.push(resolved);
         } else if metadata.is_dir() {
-            all_files.extend(collect_pi_skill_files(&resolved, PiSkillMode::Pi));
+            all_files.extend(collect_pi_resource_files(&resolved, resource_type));
         }
     }
     let enabled = pi_apply_patterns(&all_files, &patterns, base_dir, home_dir)?;
-    for file in all_files {
-        let is_enabled = enabled.contains(&file);
-        accumulator.add(file, "local", rank, is_enabled);
+    Ok(all_files
+        .into_iter()
+        .map(|file| {
+            let is_enabled = enabled.contains(&file);
+            (file, is_enabled)
+        })
+        .collect())
+}
+
+struct PiAutoResourceRoot {
+    path: PathBuf,
+    scope: &'static str,
+    base_dir: PathBuf,
+}
+
+fn pi_auto_resource_roots(
+    cwd: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+    resource_type: PiResourceType,
+) -> Vec<PiAutoResourceRoot> {
+    let mut roots = Vec::new();
+    if project_trusted {
+        let project_base = cwd.join(".pi");
+        roots.push(PiAutoResourceRoot {
+            path: project_base.join(resource_type.key()),
+            scope: "project",
+            base_dir: project_base,
+        });
     }
-    Ok(())
+    roots.push(PiAutoResourceRoot {
+        path: agent_dir.join(resource_type.key()),
+        scope: "user",
+        base_dir: agent_dir.to_path_buf(),
+    });
+    roots
+}
+
+fn pi_auto_resource_files(path: &Path, resource_type: PiResourceType) -> Vec<PathBuf> {
+    match resource_type {
+        PiResourceType::Extensions => collect_pi_auto_extension_entries(path),
+        PiResourceType::Prompts | PiResourceType::Themes => {
+            collect_pi_auto_file_entries(path, resource_type)
+        }
+        PiResourceType::Skills => collect_pi_skill_files(path, PiSkillMode::Pi),
+    }
 }
 
 fn pi_skill_resources(
@@ -1824,8 +2061,6 @@ fn pi_skill_resources(
     } else {
         None
     };
-    let global_entries = pi_settings_skill_entries(global_settings.as_ref());
-    let project_entries = pi_settings_skill_entries(project_settings.as_ref());
 
     let mut accumulator = PiSkillAccumulator::new();
     pi_package_skill_resources(
@@ -1838,32 +2073,64 @@ fn pi_skill_resources(
         environment,
         &mut accumulator,
     )?;
-    if project_trusted {
-        pi_add_local_skill_resources(
-            &mut accumulator,
-            &project_entries,
-            &project_base,
-            &home_path,
-            0,
-        )?;
-    }
-    pi_add_local_skill_resources(
-        &mut accumulator,
-        &global_entries,
-        &global_base,
-        &home_path,
-        2,
-    )?;
-    for root in pi_auto_skill_roots(&cwd_path, &home_path, &agent_path, project_trusted) {
-        let overrides = if root.scope == "project" {
-            &project_entries
+    for resource_type in PiResourceType::ALL {
+        let global_entries = pi_settings_resource_entries(global_settings.as_ref(), resource_type);
+        let project_entries = if project_trusted {
+            pi_settings_resource_entries(project_settings.as_ref(), resource_type)
         } else {
-            &global_entries
+            Vec::new()
         };
-        for file in collect_pi_skill_files(&root.path, root.mode) {
-            let enabled =
-                pi_is_enabled_by_overrides(&file, overrides, &root.base_dir, &home_path)?;
-            accumulator.add(file, "auto", root.rank, enabled);
+        if project_trusted {
+            let entries = pi_collect_local_resource_files(
+                &project_entries,
+                resource_type,
+                &project_base,
+                &home_path,
+            )?;
+            if resource_type == PiResourceType::Skills {
+                for (file, enabled) in entries {
+                    accumulator.add(file, "local", 0, enabled);
+                }
+            }
+        }
+        let entries = pi_collect_local_resource_files(
+            &global_entries,
+            resource_type,
+            &global_base,
+            &home_path,
+        )?;
+        if resource_type == PiResourceType::Skills {
+            for (file, enabled) in entries {
+                accumulator.add(file, "local", 2, enabled);
+            }
+            for root in pi_auto_skill_roots(&cwd_path, &home_path, &agent_path, project_trusted) {
+                let overrides = if root.scope == "project" {
+                    &project_entries
+                } else {
+                    &global_entries
+                };
+                for file in collect_pi_skill_files(&root.path, root.mode) {
+                    let enabled =
+                        pi_is_enabled_by_overrides(&file, overrides, &root.base_dir, &home_path)?;
+                    accumulator.add(file, "auto", root.rank, enabled);
+                }
+            }
+        } else {
+            for root in pi_auto_resource_roots(
+                &cwd_path,
+                &agent_path,
+                project_trusted,
+                resource_type,
+            ) {
+                let overrides = if root.scope == "project" {
+                    &project_entries
+                } else {
+                    &global_entries
+                };
+                for file in pi_auto_resource_files(&root.path, resource_type) {
+                    pi_is_enabled_by_overrides(&file, overrides, &root.base_dir, &home_path)?;
+                }
+            }
         }
     }
 
@@ -3549,7 +3816,10 @@ fn pi_expand_package_glob(pattern: &str, root: &Path) -> Vec<PathBuf> {
     matches
 }
 
-fn pi_collect_package_files_from_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+fn pi_collect_package_files_from_paths(
+    paths: &[PathBuf],
+    resource_type: PiResourceType,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for path in paths {
         let Ok(metadata) = fs::metadata(path) else {
@@ -3558,13 +3828,17 @@ fn pi_collect_package_files_from_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
         if metadata.is_file() {
             files.push(path.clone());
         } else if metadata.is_dir() {
-            files.extend(collect_pi_skill_files(path, PiSkillMode::Pi));
+            files.extend(collect_pi_resource_files(path, resource_type));
         }
     }
     files
 }
 
-fn pi_collect_files_from_manifest_entries(entries: &[String], root: &Path) -> Vec<PathBuf> {
+fn pi_collect_files_from_manifest_entries(
+    entries: &[String],
+    root: &Path,
+    resource_type: PiResourceType,
+) -> Vec<PathBuf> {
     let mut resolved = Vec::new();
     for entry in entries {
         if pi_package_is_override_pattern(entry) {
@@ -3585,15 +3859,16 @@ fn pi_collect_files_from_manifest_entries(entries: &[String], root: &Path) -> Ve
             }
         }
     }
-    pi_collect_package_files_from_paths(&resolved)
+    pi_collect_package_files_from_paths(&resolved, resource_type)
 }
 
 fn pi_manifest_enabled_files(
     entries: &[String],
     root: &Path,
     home_dir: &Path,
+    resource_type: PiResourceType,
 ) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
-    let all_files = pi_collect_files_from_manifest_entries(entries, root);
+    let all_files = pi_collect_files_from_manifest_entries(entries, root, resource_type);
     let patterns: Vec<String> = entries
         .iter()
         .filter(|entry| pi_package_is_override_pattern(entry))
@@ -3607,56 +3882,64 @@ fn pi_manifest_enabled_files(
         .collect())
 }
 
-fn pi_collect_manifest_skill_files(
+fn pi_collect_manifest_files(
     package_root: &Path,
+    resource_type: PiResourceType,
     home_dir: &Path,
 ) -> Result<Vec<PathBuf>, PiPathError> {
     let manifest = pi_read_pi_manifest(package_root);
     let entries = manifest
         .as_ref()
-        .and_then(|manifest| manifest.get("skills"))
+        .and_then(|manifest| manifest.get(resource_type.key()))
         .and_then(pi_manifest_entries);
     if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
-        return Ok(pi_manifest_enabled_files(&entries, package_root, home_dir)?
-            .into_iter()
-            .map(|(file, _)| file)
-            .collect());
+        return Ok(pi_manifest_enabled_files(
+            &entries,
+            package_root,
+            home_dir,
+            resource_type,
+        )?
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect());
     }
-    let dir = package_root.join("skills");
+    let dir = package_root.join(resource_type.key());
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    Ok(collect_pi_skill_files(&dir, PiSkillMode::Pi))
+    Ok(collect_pi_resource_files(&dir, resource_type))
 }
 
-fn pi_package_default_skill_files(
+fn pi_package_default_files(
     package_root: &Path,
+    resource_type: PiResourceType,
     home_dir: &Path,
 ) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
     let manifest = pi_read_pi_manifest(package_root);
     if let Some(entries) = manifest
         .as_ref()
-        .and_then(|manifest| manifest.get("skills"))
+        .and_then(|manifest| manifest.get(resource_type.key()))
         .and_then(pi_manifest_entries)
     {
-        return pi_manifest_enabled_files(&entries, package_root, home_dir);
+        return pi_manifest_enabled_files(&entries, package_root, home_dir, resource_type);
     }
-    let dir = package_root.join("skills");
+    let dir = package_root.join(resource_type.key());
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    Ok(collect_pi_skill_files(&dir, PiSkillMode::Pi)
+    Ok(collect_pi_resource_files(&dir, resource_type)
         .into_iter()
         .map(|file| (file, true))
         .collect())
 }
 
-fn pi_package_filter_skill_files(
+fn pi_package_filter_files(
     package_root: &Path,
     user_patterns: &[String],
+    resource_type: PiResourceType,
     home_dir: &Path,
 ) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
-    let all_files = pi_collect_manifest_skill_files(package_root, home_dir)?;
+    let all_files = pi_collect_manifest_files(package_root, resource_type, home_dir)?;
     if user_patterns.is_empty() {
         return Ok(all_files
             .into_iter()
@@ -3714,16 +3997,72 @@ fn pi_apply_autoload_disabled_patterns(
     Ok(result)
 }
 
-fn pi_package_delta_skill_files(
+fn pi_package_delta_files(
     package_root: &Path,
     user_patterns: &[String],
+    resource_type: PiResourceType,
     home_dir: &Path,
 ) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
     if user_patterns.is_empty() {
         return Ok(Vec::new());
     }
-    let all_files = pi_collect_manifest_skill_files(package_root, home_dir)?;
+    let all_files = pi_collect_manifest_files(package_root, resource_type, home_dir)?;
     pi_apply_autoload_disabled_patterns(&all_files, user_patterns, package_root, home_dir)
+}
+
+fn pi_collect_package_resources(
+    package_root: &Path,
+    filter: Option<&Value>,
+    resource_type: PiResourceType,
+    home_dir: &Path,
+) -> Result<Vec<(PathBuf, bool)>, PiPathError> {
+    if let Some(filter) = filter {
+        let autoload_false = filter.get("autoload").and_then(Value::as_bool) == Some(false);
+        let patterns = filter
+            .get(resource_type.key())
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            });
+        if autoload_false {
+            pi_package_delta_files(
+                package_root,
+                patterns.as_deref().unwrap_or(&[]),
+                resource_type,
+                home_dir,
+            )
+        } else if let Some(patterns) = patterns {
+            pi_package_filter_files(package_root, &patterns, resource_type, home_dir)
+        } else {
+            pi_package_default_files(package_root, resource_type, home_dir)
+        }
+    } else {
+        let manifest = pi_read_pi_manifest(package_root);
+        if let Some(manifest) = manifest {
+            match manifest
+                .get(resource_type.key())
+                .and_then(pi_manifest_entries)
+            {
+                Some(entries) => {
+                    pi_manifest_enabled_files(&entries, package_root, home_dir, resource_type)
+                }
+                None => Ok(Vec::new()),
+            }
+        } else {
+            let dir = package_root.join(resource_type.key());
+            if dir.exists() {
+                Ok(collect_pi_resource_files(&dir, resource_type)
+                    .into_iter()
+                    .map(|file| (file, true))
+                    .collect())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
 }
 
 fn pi_collect_package_skill_resources(
@@ -3733,56 +4072,19 @@ fn pi_collect_package_skill_resources(
     home_dir: &Path,
     accumulator: &mut PiSkillAccumulator,
 ) -> Result<(), PiPathError> {
-    let entries: Vec<(PathBuf, bool)> = if let Some(filter) = filter {
-        let autoload_false = filter.get("autoload").and_then(Value::as_bool) == Some(false);
-        let patterns = filter
-            .get("skills")
-            .and_then(Value::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| entry.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
-        if autoload_false {
-            pi_package_delta_skill_files(
-                package_root,
-                patterns.as_deref().unwrap_or(&[]),
-                home_dir,
-            )?
-        } else if let Some(patterns) = patterns {
-            pi_package_filter_skill_files(package_root, &patterns, home_dir)?
-        } else {
-            pi_package_default_skill_files(package_root, home_dir)?
-        }
-    } else {
-        let manifest = pi_read_pi_manifest(package_root);
-        if let Some(manifest) = manifest {
-            match manifest.get("skills").and_then(pi_manifest_entries) {
-                Some(entries) => {
-                    pi_manifest_enabled_files(&entries, package_root, home_dir)?
-                }
-                None => Vec::new(),
-            }
-        } else {
-            let dir = package_root.join("skills");
-            if dir.exists() {
-                collect_pi_skill_files(&dir, PiSkillMode::Pi)
-                    .into_iter()
-                    .map(|file| (file, true))
-                    .collect()
-            } else {
-                Vec::new()
+    for resource_type in PiResourceType::ALL {
+        let entries =
+            pi_collect_package_resources(package_root, filter, resource_type, home_dir)?;
+        if resource_type == PiResourceType::Skills {
+            for (file, enabled) in entries {
+                accumulator.add(
+                    file,
+                    source_label.to_string(),
+                    PI_PACKAGE_RESOURCE_RANK,
+                    enabled,
+                );
             }
         }
-    };
-    for (file, enabled) in entries {
-        accumulator.add(
-            file,
-            source_label.to_string(),
-            PI_PACKAGE_RESOURCE_RANK,
-            enabled,
-        );
     }
     Ok(())
 }
@@ -7482,6 +7784,243 @@ exit 0
             &environment,
         )
         .expect_err("malformed file URL percent encoding must fail discovery");
+        assert_eq!(error, "URI malformed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_file_url_errors_propagate_from_prompt_theme_extension_settings() {
+        let root = test_root("pi-resource-file-urls");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+        fs::create_dir_all(agent_dir.join("prompts")).expect("create prompts dir");
+        fs::write(agent_dir.join("prompts").join("note.md"), "Prompt body").expect("write prompt");
+        fs::create_dir_all(agent_dir.join("themes")).expect("create themes dir");
+        fs::write(agent_dir.join("themes").join("theme.json"), "{}").expect("write theme");
+        fs::create_dir_all(agent_dir.join("extensions")).expect("create extensions dir");
+        fs::write(agent_dir.join("extensions").join("ext.ts"), "").expect("write extension");
+
+        let environment = pi_test_environment(&fake_bin);
+        let invalid_source = if cfg!(windows) {
+            "file:///C:/bad%2Fpath".to_string()
+        } else {
+            "file:///tmp/bad%2Fpath".to_string()
+        };
+        let invalid_error = if cfg!(windows) {
+            "File URL path must not include encoded \\ or / characters"
+        } else {
+            "File URL path must not include encoded / characters"
+        };
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "prompts": ["prompts/note.md"],
+                "themes": ["themes/theme.json"],
+                "extensions": ["extensions/ext.ts"],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write valid resource settings");
+        let skills = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("valid prompt, theme, and extension entries still load");
+        assert!(pi_skill_names(&skills).is_empty());
+
+        for key in ["prompts", "themes", "extensions"] {
+            let mut settings = serde_json::Map::new();
+            settings.insert(key.to_string(), json!([invalid_source]));
+            settings.insert("defaultProjectTrust".to_string(), json!("always"));
+            fs::write(
+                agent_dir.join("settings.json"),
+                Value::Object(settings).to_string(),
+            )
+            .expect("write invalid resource settings");
+            let error = native_pi_skills_with_environment(
+                &cwd.to_string_lossy(),
+                &home,
+                &agent_dir,
+                &environment,
+            )
+            .expect_err("malformed resource entry must fail discovery");
+            assert_eq!(error, invalid_error, "resource type {key}");
+        }
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "prompts": ["prompts", format!("!{invalid_source}")],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write invalid prompt pattern settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed prompt pattern must fail discovery");
+        assert_eq!(error, invalid_error);
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "prompts": [format!("!{invalid_source}")],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write invalid auto override settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed auto override pattern must fail discovery");
+        assert_eq!(error, invalid_error);
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "themes": ["file:///bad%ZZ"],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write malformed percent settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed theme percent encoding must fail discovery");
+        assert_eq!(error, "URI malformed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_file_url_errors_propagate_from_package_resource_paths() {
+        let root = test_root("pi-package-resource-file-urls");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        let package_root = root.join("local-package");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&fake_bin).expect("create bin");
+        write_package_manifest(
+            &package_root,
+            json!({"name": "local-package", "version": "1.0.0"}),
+        );
+        fs::create_dir_all(package_root.join("prompts")).expect("create package prompts dir");
+        fs::write(package_root.join("prompts").join("hello.md"), "Prompt")
+            .expect("write package prompt");
+        fs::create_dir_all(package_root.join("themes")).expect("create package themes dir");
+        fs::write(package_root.join("themes").join("theme.json"), "{}")
+            .expect("write package theme");
+        fs::create_dir_all(package_root.join("extensions")).expect("create package extensions dir");
+        fs::write(package_root.join("extensions").join("ext.ts"), "")
+            .expect("write package extension");
+
+        let environment = pi_test_environment(&fake_bin);
+        let invalid_source = if cfg!(windows) {
+            "file:///C:/bad%2Fpath".to_string()
+        } else {
+            "file:///tmp/bad%2Fpath".to_string()
+        };
+        let invalid_error = if cfg!(windows) {
+            "File URL path must not include encoded \\ or / characters"
+        } else {
+            "File URL path must not include encoded / characters"
+        };
+
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": [{
+                    "source": package_root.to_string_lossy(),
+                    "prompts": [format!("!{invalid_source}")]
+                }],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write package filter settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed package prompt filter must fail discovery");
+        assert_eq!(error, invalid_error);
+
+        write_package_manifest(
+            &package_root,
+            json!({
+                "name": "local-package",
+                "version": "1.0.0",
+                "pi": {"prompts": ["prompts/hello.md", format!("!{invalid_source}")]}
+            }),
+        );
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": [package_root.to_string_lossy()],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write manifest package settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed package manifest pattern must fail discovery");
+        assert_eq!(error, invalid_error);
+
+        write_package_manifest(
+            &package_root,
+            json!({"name": "local-package", "version": "1.0.0"}),
+        );
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": [{
+                    "source": package_root.to_string_lossy(),
+                    "themes": ["file:///bad%ZZ"]
+                }],
+                "defaultProjectTrust": "always"
+            })
+            .to_string(),
+        )
+        .expect("write malformed package theme filter settings");
+        let error = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect_err("malformed package theme filter must fail discovery");
         assert_eq!(error, "URI malformed");
         let _ = fs::remove_dir_all(&root);
     }
