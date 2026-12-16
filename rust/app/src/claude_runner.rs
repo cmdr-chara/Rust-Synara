@@ -190,6 +190,142 @@ impl ClaudeContextUsageState {
     }
 }
 
+/// Port of upstream `ClaudeRequestUsage`: counts request snapshots within a
+/// Claude turn so repeated delivery of the same API response is not counted
+/// twice, while later output increases for that response still are. The
+/// previous settled turn is retained so its already-settled tail stays ignored.
+#[derive(Clone, Default)]
+struct ClaudeRequestUsage {
+    requests: HashMap<String, f64>,
+    previous_requests: HashMap<String, f64>,
+    cache_reads: HashMap<String, f64>,
+}
+
+impl ClaudeRequestUsage {
+    fn settle_turn(&mut self) {
+        self.cache_reads.clear();
+        if self.requests.is_empty() {
+            return;
+        }
+        self.previous_requests = std::mem::take(&mut self.requests);
+    }
+
+    fn add(&mut self, message_id: &str, tokens: f64, cache_read_tokens: f64) -> f64 {
+        if self.previous_requests.contains_key(message_id) {
+            return 0.0;
+        }
+        let previous = self.requests.get(message_id).copied().unwrap_or(0.0);
+        if tokens <= previous {
+            return 0.0;
+        }
+        self.requests.insert(message_id.to_string(), tokens);
+        let existing_cache = self.cache_reads.get(message_id).copied().unwrap_or(0.0);
+        self.cache_reads.insert(
+            message_id.to_string(),
+            tokens.min(existing_cache.max(cache_read_tokens)),
+        );
+        tokens - previous
+    }
+
+    #[allow(dead_code)]
+    fn unsettled_cache_read_tokens(&self) -> f64 {
+        self.cache_reads.values().sum()
+    }
+}
+
+/// Cumulative processed-token accounting carried by a live Claude session,
+/// ported from upstream `ClaudeSessionContext` (`processedTokenTotal`,
+/// `processedTokenResultBaseline`, `processedTokenBaselineKnown`).
+#[derive(Clone)]
+struct ClaudeTokenAccounting {
+    processed_token_total: f64,
+    processed_token_result_baseline: f64,
+    baseline_known: bool,
+    request_usage: ClaudeRequestUsage,
+}
+
+impl Default for ClaudeTokenAccounting {
+    fn default() -> Self {
+        Self {
+            processed_token_total: 0.0,
+            processed_token_result_baseline: 0.0,
+            baseline_known: true,
+            request_usage: ClaudeRequestUsage::default(),
+        }
+    }
+}
+
+impl ClaudeTokenAccounting {
+    /// Add one assistant request snapshot and return the newly observed delta.
+    fn record_request_usage(
+        &mut self,
+        message_id: Option<&str>,
+        tokens: Option<f64>,
+        cache_read_tokens: f64,
+    ) -> f64 {
+        let Some(message_id) = message_id else {
+            return 0.0;
+        };
+        let Some(tokens) = tokens else {
+            return 0.0;
+        };
+        let added = self
+            .request_usage
+            .add(message_id, tokens, cache_read_tokens);
+        self.processed_token_total += added;
+        added
+    }
+
+    /// Fold a failed result leg that is retried in place (edge block or login
+    /// refresh). The token total stays monotonic and the leg is carried into
+    /// the turn's eventual settlement instead of advancing the result baseline.
+    fn fold_retried_leg(
+        &mut self,
+        leg: &ClaudeResultLeg,
+        retried_processed_tokens: &mut f64,
+        retried_cache_read_tokens: &mut f64,
+    ) {
+        self.processed_token_total = self.processed_token_total.max(
+            self.processed_token_result_baseline
+                + *retried_processed_tokens
+                + leg.processed_tokens.unwrap_or(0.0),
+        );
+        *retried_processed_tokens =
+            (self.processed_token_total - self.processed_token_result_baseline).max(0.0);
+        *retried_cache_read_tokens += leg.cache_read_tokens.unwrap_or(0.0);
+    }
+
+    /// Reconcile a settled result leg into the cumulative total. A completed
+    /// result may correct the estimate down; failed/interrupted results retain
+    /// the higher observed estimate. Advances the result baseline and settles
+    /// this turn's request counters.
+    fn settle_result(
+        &mut self,
+        completed: bool,
+        leg: &ClaudeResultLeg,
+        retried_processed_tokens: f64,
+    ) -> Option<f64> {
+        if let Some(result_processed) = leg.processed_tokens {
+            let reconciled = self.processed_token_result_baseline
+                + retried_processed_tokens
+                + result_processed;
+            self.processed_token_total = if completed {
+                reconciled
+            } else {
+                self.processed_token_total.max(reconciled)
+            };
+        }
+        let total_processed_tokens = if self.processed_token_total > 0.0 {
+            Some(self.processed_token_total)
+        } else {
+            leg.processed_tokens
+        };
+        self.processed_token_result_baseline = self.processed_token_total;
+        self.request_usage.settle_turn();
+        total_processed_tokens
+    }
+}
+
 /// A live Claude CLI parked after a clean result. The process owns the SDK
 /// session loop, hooks, queued input and control protocol; reusing it avoids
 /// the one-shot `--resume` restart cost and preserves native mid-turn input.
@@ -201,7 +337,8 @@ struct ParkedClaude {
     launch_key: String,
     fast_mode_signature: Option<String>,
     cache_observation: Option<Value>,
-    cache_request_usage_totals: HashMap<String, f64>,
+    token_accounting: ClaudeTokenAccounting,
+    last_known_token_usage: Option<Value>,
     base_permission_mode: Option<String>,
     spawn_permission_mode: String,
     first_turn_spawn_mode_authoritative: bool,
@@ -2105,6 +2242,211 @@ fn context_window_usage_is_reportable(payload: &Value) -> bool {
         || positive("totalProcessedTokens")
 }
 
+fn without_processed_token_total(mut snapshot: Value) -> Value {
+    if let Some(object) = snapshot.as_object_mut() {
+        object.remove("totalProcessedTokens");
+    }
+    snapshot
+}
+
+fn with_processed_token_total(mut snapshot: Value, total: f64) -> Value {
+    if let Some(object) = snapshot.as_object_mut() {
+        object.insert("totalProcessedTokens".to_string(), json_token_number(total));
+    }
+    snapshot
+}
+
+/// Port of upstream `mergeClaudeTokenUsageSnapshot`: keep the live context
+/// size from `previous` while lifting the cumulative processed-total estimate
+/// from the result/accumulated snapshot. Clamping applies to every context
+/// field; the processed total is monotonic across the merge.
+fn merge_claude_token_usage_snapshot(
+    previous: &Value,
+    accumulated: Option<&Value>,
+    context_window: Option<f64>,
+) -> Value {
+    let max_tokens = context_window.filter(|value| value.is_finite() && *value > 0.0);
+    let previous_used_tokens = previous
+        .get("usedTokens")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let used_tokens = match max_tokens {
+        Some(max_tokens) => previous_used_tokens.min(max_tokens),
+        None => previous_used_tokens,
+    };
+    let last_used_tokens = match previous.get("lastUsedTokens").and_then(Value::as_f64) {
+        Some(value) if value.is_finite() => match max_tokens {
+            Some(max_tokens) => value.min(max_tokens),
+            None => value,
+        },
+        _ => used_tokens,
+    };
+    let previous_total = previous
+        .get("totalProcessedTokens")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(previous_used_tokens);
+    let accumulated_total = accumulated
+        .and_then(|snapshot| {
+            snapshot
+                .get("totalProcessedTokens")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+                .or_else(|| {
+                    snapshot
+                        .get("usedTokens")
+                        .and_then(Value::as_f64)
+                        .filter(|value| value.is_finite())
+                })
+        })
+        .unwrap_or(0.0);
+    let total_processed_tokens = previous_total
+        .max(accumulated_total)
+        .max(used_tokens);
+
+    let mut merged = previous.as_object().cloned().unwrap_or_default();
+    merged.insert("usedTokens".to_string(), json_token_number(used_tokens));
+    merged.insert(
+        "lastUsedTokens".to_string(),
+        json_token_number(last_used_tokens),
+    );
+    if let Some(max_tokens) = max_tokens {
+        merged.insert("maxTokens".to_string(), json_token_number(max_tokens));
+    }
+    if total_processed_tokens > used_tokens {
+        merged.insert(
+            "totalProcessedTokens".to_string(),
+            json_token_number(total_processed_tokens),
+        );
+    } else {
+        merged.remove("totalProcessedTokens");
+    }
+    Value::Object(merged)
+}
+
+/// Port of upstream `claudeResultLegUsage`: what one SDK result reports for
+/// its main loop. A zeroed usage block is an explicit zero rather than unknown.
+struct ClaudeResultLeg {
+    snapshot: Option<Value>,
+    processed_tokens: Option<f64>,
+    cache_read_tokens: Option<f64>,
+}
+
+fn claude_result_leg_usage(usage: Option<&Value>, max_tokens: f64) -> ClaudeResultLeg {
+    let snapshot = normalize_claude_context_usage(usage, max_tokens);
+    let reported_zero_usage = usage.and_then(Value::as_object).is_some_and(|object| {
+        object.get("input_tokens").and_then(Value::as_f64) == Some(0.0)
+            && object.get("output_tokens").and_then(Value::as_f64) == Some(0.0)
+            && object
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                == 0.0
+            && object
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                == 0.0
+    });
+    let processed_tokens = snapshot
+        .as_ref()
+        .and_then(|payload| {
+            payload
+                .get("totalProcessedTokens")
+                .and_then(Value::as_f64)
+                .or_else(|| payload.get("usedTokens").and_then(Value::as_f64))
+        })
+        .or_else(|| reported_zero_usage.then_some(0.0));
+    let cache_read_tokens = if snapshot.is_some() {
+        usage
+            .and_then(|usage| usage.get("cache_read_input_tokens"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value.max(0.0).round())
+    } else {
+        None
+    };
+    ClaudeResultLeg {
+        snapshot,
+        processed_tokens,
+        cache_read_tokens,
+    }
+}
+
+/// Port of upstream completeTurn's usage-snapshot assembly. Context size comes
+/// from the live/last-known snapshot (merged with the result estimate), while
+/// accounting uses the reconciled cumulative total and carries the cache
+/// observation plus `tokenAccountingVersion: 1`.
+fn build_claude_turn_usage_snapshot(
+    token_usage_state: &str,
+    baseline_known: bool,
+    total_processed_tokens: Option<f64>,
+    result_snapshot: Option<&Value>,
+    last_known_token_usage: Option<&Value>,
+    live_context_usage: Option<&Value>,
+    context_window: Option<f64>,
+    cache_observation: Option<&Value>,
+) -> Option<Value> {
+    let accounted_accumulated = result_snapshot.map(|snapshot| {
+        if baseline_known {
+            if let Some(total) = total_processed_tokens {
+                return with_processed_token_total(snapshot.clone(), total);
+            }
+        }
+        without_processed_token_total(snapshot.clone())
+    });
+    let live_snapshot = live_context_usage
+        .and_then(|usage| {
+            snapshot_from_claude_context_usage(
+                usage,
+                if baseline_known {
+                    total_processed_tokens
+                } else {
+                    None
+                },
+            )
+        })
+        .filter(context_window_usage_is_reportable);
+    let last_good_usage =
+        live_snapshot.or_else(|| last_known_token_usage.cloned());
+    let merged = if token_usage_state != "current" {
+        if baseline_known && total_processed_tokens.is_some() {
+            Some(json!({"usedTokens": 0}))
+        } else {
+            None
+        }
+    } else if !baseline_known {
+        last_good_usage.or(accounted_accumulated)
+    } else if let Some(last_good_usage) = last_good_usage {
+        Some(merge_claude_token_usage_snapshot(
+            &last_good_usage,
+            accounted_accumulated.as_ref(),
+            context_window,
+        ))
+    } else {
+        accounted_accumulated
+    };
+    merged.map(|merged| {
+        let mut snapshot = without_processed_token_total(merged);
+        if let Some(object) = snapshot.as_object_mut() {
+            if let Some(cache) = cache_observation {
+                object.insert("claudeCache".to_string(), cache.clone());
+            }
+            object.insert("tokenAccountingVersion".to_string(), json!(1));
+            if baseline_known {
+                if let Some(total) = total_processed_tokens {
+                    object.insert(
+                        "totalProcessedTokens".to_string(),
+                        json_token_number(total),
+                    );
+                }
+            }
+        }
+        snapshot
+    })
+}
+
 fn rounded_token_count(value: Option<&Value>) -> Option<f64> {
     value
         .and_then(Value::as_f64)
@@ -3937,7 +4279,8 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                 launch_key,
                 fast_mode_signature: None,
                 cache_observation: None,
-                cache_request_usage_totals: HashMap::new(),
+                token_accounting: ClaudeTokenAccounting::default(),
+                last_known_token_usage: None,
                 base_permission_mode: prewarm_permission_mode.map(str::to_string),
                 spawn_permission_mode: spawn_permission_mode(prewarm_permission_mode),
                 first_turn_spawn_mode_authoritative: true,
@@ -4257,7 +4600,8 @@ fn run_turn(
         reader,
         mut session_id,
         initial_cache_observation,
-        initial_cache_request_usage_totals,
+        initial_token_accounting,
+        initial_last_known_token_usage,
         process_base_permission_mode,
         process_spawn_permission_mode,
         first_turn_spawn_mode_authoritative,
@@ -4273,7 +4617,8 @@ fn run_turn(
             parked.reader,
             parked.session_id.or_else(|| stored_session.clone()),
             parked.cache_observation,
-            parked.cache_request_usage_totals,
+            parked.token_accounting,
+            parked.last_known_token_usage,
             parked.base_permission_mode,
             parked.spawn_permission_mode,
             parked.first_turn_spawn_mode_authoritative,
@@ -4315,7 +4660,8 @@ fn run_turn(
             reader,
             stored_session.clone(),
             None,
-            HashMap::new(),
+            ClaudeTokenAccounting::default(),
+            None,
             configured_turn_permission_mode.map(str::to_string),
             spawn_permission_mode(configured_turn_permission_mode),
             true,
@@ -4407,17 +4753,18 @@ fn run_turn(
     let mut final_usage: Option<Value> = None;
     let mut latest_assistant_model: Option<String> = None;
     let mut latest_assistant_message_id: Option<String> = None;
-    let mut latest_assistant_usage: Option<Value> = None;
     let cache_process_id = child.id().to_string();
     let mut cache_request_started_at: Option<(String, String)> = None;
-    let mut cache_request_usage_totals = initial_cache_request_usage_totals;
+    let mut token_accounting = initial_token_accounting;
+    let mut last_known_token_usage = initial_last_known_token_usage;
+    let mut retried_processed_tokens = 0.0;
+    let mut retried_cache_read_tokens = 0.0;
     let mut cache_observation = if api_model_changed {
         claude_cache_for_model(initial_cache_observation, current_api_model.as_deref())
     } else {
         initial_cache_observation
     };
     let mut compaction_in_progress = false;
-    let mut compaction_boundary_observed = false;
     let mut token_usage_state = "current";
     let mut compaction_message_id: Option<String> = None;
     let mut streamed_text_in_msg = false;
@@ -4589,7 +4936,6 @@ fn run_turn(
                         );
                     } else if subtype == "compact_boundary" {
                         compaction_in_progress = false;
-                        compaction_boundary_observed = true;
                         compaction_message_id = None;
                         token_usage_state = "skip-compaction-call";
                         // A boundary discards the pre-compaction cache prefix;
@@ -4597,6 +4943,7 @@ fn run_turn(
                         // context as warm.
                         cache_observation = None;
                         cache_request_started_at = None;
+                        last_known_token_usage = None;
                         let _ = append_activity(
                             &conn,
                             thread_id,
@@ -4713,40 +5060,32 @@ fn run_turn(
                             .pointer("/message/usage")
                             .filter(|usage| usage.is_object())
                         {
-                            latest_assistant_usage = Some(usage.clone());
                             let usage_is_current = claude_usage_is_current_after_compaction(
                                 &mut token_usage_state,
                                 &mut compaction_message_id,
                                 &latest_assistant_message_id,
                             );
-                            let normalized_usage = normalize_claude_context_usage(
-                                Some(usage),
-                                context_usage_state
-                                    .effective_budget(&selected_settings, selected_model.as_deref()),
-                            );
+                            let max_tokens = context_usage_state
+                                .effective_budget(&selected_settings, selected_model.as_deref());
+                            let normalized_usage =
+                                normalize_claude_context_usage(Some(usage), max_tokens);
                             let request_total = normalized_usage.as_ref().and_then(|payload| {
                                 payload
                                     .get("totalProcessedTokens")
                                     .or_else(|| payload.get("usedTokens"))
                                     .and_then(Value::as_f64)
                             });
-                            let added_tokens = latest_assistant_message_id
-                                .as_deref()
-                                .zip(request_total)
-                                .map(|(message_id, total)| {
-                                    let previous = cache_request_usage_totals
-                                        .get(message_id)
-                                        .copied()
-                                        .unwrap_or(0.0);
-                                    if total > previous {
-                                        cache_request_usage_totals
-                                            .insert(message_id.to_string(), total);
-                                        total - previous
-                                    } else {
-                                        0.0
-                                    }
-                                })
+                            let cache_read_tokens = usage
+                                .get("cache_read_input_tokens")
+                                .and_then(Value::as_f64)
+                                .filter(|value| value.is_finite())
+                                .map(|value| value.max(0.0))
                                 .unwrap_or(0.0);
+                            let added_tokens = token_accounting.record_request_usage(
+                                latest_assistant_message_id.as_deref(),
+                                request_total,
+                                cache_read_tokens,
+                            );
                             if added_tokens > 0.0 && usage_is_current {
                                 let cache_reference_at = cache_request_started_at
                                     .as_ref()
@@ -4771,14 +5110,24 @@ fn run_turn(
                                 }
                             }
                             if usage_is_current {
-                                if let Some(mut payload) = normalized_usage {
+                                if let Some(normalized) = normalized_usage {
+                                    let mut payload = without_processed_token_total(normalized);
                                     if let Some(object) = payload.as_object_mut() {
                                         object.insert("provider".to_string(), json!("claudeAgent"));
                                         object.insert("tokenAccountingVersion".to_string(), json!(1));
+                                        if token_accounting.baseline_known {
+                                            object.insert(
+                                                "totalProcessedTokens".to_string(),
+                                                json_token_number(
+                                                    token_accounting.processed_token_total,
+                                                ),
+                                            );
+                                        }
                                         if let Some(cache) = cache_observation.as_ref() {
                                             object.insert("claudeCache".to_string(), cache.clone());
                                         }
                                     }
+                                    last_known_token_usage = Some(payload.clone());
                                     let _ = append_activity(
                                         &conn,
                                         thread_id,
@@ -5097,51 +5446,62 @@ fn run_turn(
                             is_edge_blocked_text(msg)
                                 && edge_attempt < edge_block_retry_delays_ms().len()
                         };
-                    let live_context_usage = if will_retry_edge {
-                        None
+                    if will_retry_edge {
+                        // Retried legs are folded into the turn's accounting
+                        // without advancing the result baseline, so the
+                        // eventual settlement stays monotonic and does not
+                        // double-count the failed leg.
+                        let max_tokens = context_usage_state
+                            .effective_budget(&selected_settings, selected_model.as_deref());
+                        let leg = claude_result_leg_usage(
+                            v.get("usage").filter(|value| value.is_object()),
+                            max_tokens,
+                        );
+                        token_accounting.fold_retried_leg(
+                            &leg,
+                            &mut retried_processed_tokens,
+                            &mut retried_cache_read_tokens,
+                        );
                     } else {
-                        read_claude_context_usage(
+                        let live_context_usage = read_claude_context_usage(
                             &stdin,
                             &reader,
                             &mut context_usage_state.control_enabled,
-                        )
-                    };
-                    if let Some(live_usage) = live_context_usage.as_ref() {
-                        context_usage_state.observe_live_context_usage(live_usage);
-                        if positive_json_number(live_usage.get("rawMaxTokens")).is_none() {
+                        );
+                        if let Some(live_usage) = live_context_usage.as_ref() {
+                            context_usage_state.observe_live_context_usage(live_usage);
+                            if positive_json_number(live_usage.get("rawMaxTokens")).is_none() {
+                                context_usage_state
+                                    .observe_result_context_window(v.get("modelUsage"));
+                            }
+                        } else {
                             context_usage_state.observe_result_context_window(v.get("modelUsage"));
                         }
-                    } else {
-                        context_usage_state.observe_result_context_window(v.get("modelUsage"));
-                    }
-                    let max_tokens = context_usage_state
-                        .effective_budget(&selected_settings, selected_model.as_deref());
-                    if token_usage_state == "current" {
-                        let mut usage_result = v.clone();
-                        if compaction_boundary_observed {
-                            if let Some(usage) = latest_assistant_usage.clone() {
-                                if let Some(object) = usage_result.as_object_mut() {
-                                    object.insert("usage".to_string(), usage);
-                                }
-                            }
-                        }
-                        let result_snapshot = normalize_claude_context_usage(
-                            usage_result.get("usage").filter(|value| value.is_object()),
+                        let max_tokens = context_usage_state
+                            .effective_budget(&selected_settings, selected_model.as_deref());
+                        let leg = claude_result_leg_usage(
+                            v.get("usage").filter(|value| value.is_object()),
                             max_tokens,
                         );
-                        let result_total_processed = result_snapshot.as_ref().and_then(|payload| {
-                            payload
-                                .get("totalProcessedTokens")
-                                .or_else(|| payload.get("usedTokens"))
-                                .and_then(Value::as_f64)
-                        });
-                        let live_snapshot = live_context_usage
-                            .as_ref()
-                            .and_then(|usage| {
-                                snapshot_from_claude_context_usage(usage, result_total_processed)
-                            })
-                            .filter(context_window_usage_is_reportable);
-                        if let Some(snapshot) = live_snapshot.or(result_snapshot) {
+                        let total_processed_tokens = token_accounting.settle_result(
+                            subtype == "success",
+                            &leg,
+                            retried_processed_tokens,
+                        );
+                        if token_usage_state == "skip-compaction-call" {
+                            token_usage_state = "awaiting-fresh-assistant";
+                        }
+                        let snapshot = build_claude_turn_usage_snapshot(
+                            token_usage_state,
+                            token_accounting.baseline_known,
+                            total_processed_tokens,
+                            leg.snapshot.as_ref(),
+                            last_known_token_usage.as_ref(),
+                            live_context_usage.as_ref(),
+                            Some(max_tokens),
+                            cache_observation.as_ref(),
+                        );
+                        if let Some(snapshot) = snapshot {
                             append_context_window_payload_activity(
                                 &conn,
                                 thread_id,
@@ -5150,27 +5510,6 @@ fn run_turn(
                                 cache_observation.as_ref(),
                             );
                         }
-                    } else {
-                        // The usage attached to the compaction summarization call
-                        // describes the discarded pre-compaction prefix. Upstream
-                        // keeps only accounting at turn end; until cumulative
-                        // processed-token accounting is ported, publish the reset
-                        // context size without a cumulative total.
-                        let _ = append_activity(
-                            &conn,
-                            thread_id,
-                            &turn_id,
-                            "info",
-                            "context-window.updated",
-                            "Context window updated",
-                            &json!({
-                                "usedTokens": 0,
-                                "lastUsedTokens": 0,
-                                "maxTokens": json_token_number(max_tokens),
-                                "provider": "claudeAgent",
-                                "tokenAccountingVersion": 1,
-                            }),
-                        );
                     }
                     // Results carry the fast mode state that actually served the
                     // request. Claude can refuse a requested speed, so publish
@@ -5241,7 +5580,8 @@ fn run_turn(
                 launch_key,
                 fast_mode_signature: last_fast_mode_signature.clone(),
                 cache_observation: cache_observation.clone(),
-                cache_request_usage_totals: cache_request_usage_totals.clone(),
+                token_accounting: token_accounting.clone(),
+                last_known_token_usage: last_known_token_usage.clone(),
                 base_permission_mode: process_base_permission_mode.clone(),
                 spawn_permission_mode: process_spawn_permission_mode.clone(),
                 first_turn_spawn_mode_authoritative: false,
@@ -6719,7 +7059,9 @@ for line in sys.stdin:
         let updated = updated
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .expect("context usage activity");
-        assert_eq!(updated["usedTokens"], serde_json::json!(1_000_000));
+        // The assistant request established the 7000-token context snapshot;
+        // the result's cumulative total is preserved without replacing it.
+        assert_eq!(updated["usedTokens"], serde_json::json!(7_000));
         assert_eq!(updated["totalProcessedTokens"], serde_json::json!(1_200_000));
         assert_eq!(updated["maxTokens"], serde_json::json!(1_000_000));
         assert_eq!(updated["provider"], serde_json::json!("claudeAgent"));
@@ -7150,6 +7492,237 @@ for line in sys.stdin:
         .expect("success response");
         assert_eq!(value["totalTokens"], serde_json::json!(1));
         assert!(enabled);
+    }
+
+    #[test]
+    fn merge_claude_token_usage_snapshot_preserves_context_and_lifts_total() {
+        let merged = super::merge_claude_token_usage_snapshot(
+            &serde_json::json!({
+                "usedTokens": 190_000,
+                "lastUsedTokens": 190_000,
+                "maxTokens": 200_000,
+            }),
+            Some(&serde_json::json!({
+                "usedTokens": 200_000,
+                "lastUsedTokens": 200_000,
+                "totalProcessedTokens": 535_000,
+                "maxTokens": 200_000,
+            })),
+            Some(200_000.0),
+        );
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "usedTokens": 190_000,
+                "lastUsedTokens": 190_000,
+                "totalProcessedTokens": 535_000,
+                "maxTokens": 200_000,
+            })
+        );
+
+        let clamped = super::merge_claude_token_usage_snapshot(
+            &serde_json::json!({
+                "usedTokens": 250_000,
+                "lastUsedTokens": 300_000,
+                "maxTokens": 1_000_000,
+            }),
+            None,
+            Some(200_000.0),
+        );
+        assert_eq!(clamped["usedTokens"], serde_json::json!(200_000));
+        assert_eq!(clamped["lastUsedTokens"], serde_json::json!(200_000));
+        assert_eq!(clamped["maxTokens"], serde_json::json!(200_000));
+        assert_eq!(clamped["totalProcessedTokens"], serde_json::json!(250_000));
+    }
+
+    #[test]
+    fn claude_request_usage_counts_response_growth_once_and_settles_turns() {
+        let mut accounting = super::ClaudeTokenAccounting::default();
+        assert_eq!(
+            accounting.record_request_usage(Some("msg_1"), Some(7_000.0), 3_000.0),
+            7_000.0
+        );
+        assert_eq!(accounting.processed_token_total, 7_000.0);
+        assert_eq!(
+            accounting.record_request_usage(Some("msg_1"), Some(7_000.0), 3_000.0),
+            0.0
+        );
+        assert_eq!(
+            accounting.record_request_usage(Some("msg_1"), Some(7_500.0), 3_000.0),
+            500.0
+        );
+        assert_eq!(accounting.processed_token_total, 7_500.0);
+        assert_eq!(accounting.request_usage.unsettled_cache_read_tokens(), 3_000.0);
+
+        accounting.request_usage.settle_turn();
+        assert_eq!(accounting.request_usage.unsettled_cache_read_tokens(), 0.0);
+        // The settled response tail stays ignored, even if delivery repeats it.
+        assert_eq!(
+            accounting.record_request_usage(Some("msg_1"), Some(9_999.0), 3_000.0),
+            0.0
+        );
+        assert_eq!(
+            accounting.record_request_usage(Some("msg_2"), Some(20.0), 0.0),
+            20.0
+        );
+        assert_eq!(accounting.processed_token_total, 7_520.0);
+    }
+
+    #[test]
+    fn claude_result_leg_usage_treats_zeroed_usage_as_explicit_zero() {
+        let zeroed = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"input_tokens": 0, "output_tokens": 0})),
+            200_000.0,
+        );
+        assert!(zeroed.snapshot.is_none());
+        assert_eq!(zeroed.processed_tokens, Some(0.0));
+        assert_eq!(zeroed.cache_read_tokens, None);
+
+        let usage = serde_json::json!({
+            "input_tokens": 4,
+            "cache_creation_input_tokens": 2_715,
+            "cache_read_input_tokens": 21_144,
+            "output_tokens": 679,
+        });
+        let leg = super::claude_result_leg_usage(Some(&usage), 200_000.0);
+        assert_eq!(leg.processed_tokens, Some(24_542.0));
+        assert_eq!(leg.cache_read_tokens, Some(21_144.0));
+        assert_eq!(
+            leg.snapshot.as_ref().and_then(|snapshot| snapshot["usedTokens"].as_f64()),
+            Some(24_542.0)
+        );
+    }
+
+    #[test]
+    fn claude_result_accounting_stays_monotonic_across_retried_legs() {
+        let mut accounting = super::ClaudeTokenAccounting::default();
+        let mut retried_processed = 0.0;
+        let mut retried_cache_reads = 0.0;
+        let first_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({
+                "input_tokens": 100,
+                "cache_read_input_tokens": 40,
+                "output_tokens": 20,
+            })),
+            1_000_000.0,
+        );
+        accounting.fold_retried_leg(
+            &first_leg,
+            &mut retried_processed,
+            &mut retried_cache_reads,
+        );
+        assert_eq!(accounting.processed_token_total, 160.0);
+        assert_eq!(retried_processed, 160.0);
+        assert_eq!(retried_cache_reads, 40.0);
+
+        let second_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"total_tokens": 60})),
+            1_000_000.0,
+        );
+        accounting.fold_retried_leg(
+            &second_leg,
+            &mut retried_processed,
+            &mut retried_cache_reads,
+        );
+        assert_eq!(accounting.processed_token_total, 220.0);
+        assert_eq!(retried_processed, 220.0);
+
+        let final_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"total_tokens": 140})),
+            1_000_000.0,
+        );
+        let total = accounting.settle_result(true, &final_leg, retried_processed);
+        assert_eq!(total, Some(360.0));
+        assert_eq!(accounting.processed_token_total, 360.0);
+        assert_eq!(accounting.processed_token_result_baseline, 360.0);
+    }
+
+    #[test]
+    fn claude_result_accounting_completed_can_correct_down_failed_retains_estimate() {
+        let mut completed = super::ClaudeTokenAccounting::default();
+        completed.record_request_usage(Some("msg_1"), Some(500.0), 0.0);
+        let lower_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"total_tokens": 300})),
+            1_000_000.0,
+        );
+        assert_eq!(
+            completed.settle_result(true, &lower_leg, 0.0),
+            Some(300.0)
+        );
+
+        let mut failed = super::ClaudeTokenAccounting::default();
+        failed.record_request_usage(Some("msg_1"), Some(500.0), 0.0);
+        let low_failed_leg = super::claude_result_leg_usage(
+            Some(&serde_json::json!({"total_tokens": 100})),
+            1_000_000.0,
+        );
+        assert_eq!(
+            failed.settle_result(false, &low_failed_leg, 0.0),
+            Some(500.0)
+        );
+        assert_eq!(failed.processed_token_result_baseline, 500.0);
+    }
+
+    #[test]
+    fn claude_turn_usage_snapshot_merges_live_context_and_carries_cache() {
+        let live = serde_json::json!({
+            "totalTokens": 220_000,
+            "maxTokens": 1_000_000,
+            "rawMaxTokens": 1_000_000,
+            "autoCompactThreshold": 200_000,
+            "isAutoCompactEnabled": true,
+            "apiUsage": {
+                "input_tokens": 10_000,
+                "output_tokens": 2_000,
+                "cache_creation_input_tokens": 5_000,
+                "cache_read_input_tokens": 105_000,
+            },
+        });
+        let result_snapshot = serde_json::json!({
+            "usedTokens": 1_000_000,
+            "lastUsedTokens": 1_000_000,
+            "totalProcessedTokens": 1_200_000,
+            "maxTokens": 1_000_000,
+        });
+        let cache = serde_json::json!({"model": "claude-opus-5"});
+        let snapshot = super::build_claude_turn_usage_snapshot(
+            "current",
+            true,
+            Some(535_000.0),
+            Some(&result_snapshot),
+            None,
+            Some(&live),
+            Some(200_000.0),
+            Some(&cache),
+        )
+        .expect("turn usage snapshot");
+        assert_eq!(snapshot["usedTokens"], serde_json::json!(200_000));
+        assert_eq!(snapshot["lastUsedTokens"], serde_json::json!(200_000));
+        assert_eq!(snapshot["totalProcessedTokens"], serde_json::json!(535_000));
+        assert_eq!(snapshot["tokenAccountingVersion"], serde_json::json!(1));
+        assert_eq!(snapshot["claudeCache"], cache);
+        assert_eq!(snapshot["compactsAutomatically"], serde_json::json!(true));
+
+        let accounting_only = super::build_claude_turn_usage_snapshot(
+            "awaiting-fresh-assistant",
+            true,
+            Some(350_000.0),
+            Some(&result_snapshot),
+            None,
+            Some(&live),
+            Some(200_000.0),
+            Some(&cache),
+        )
+        .expect("accounting-only snapshot");
+        assert_eq!(
+            accounting_only,
+            serde_json::json!({
+                "usedTokens": 0,
+                "tokenAccountingVersion": 1,
+                "totalProcessedTokens": 350_000,
+                "claudeCache": cache,
+            })
+        );
     }
 
 }
