@@ -41,55 +41,333 @@ fn opt_str(v: &Value) -> Option<String> {
 // repository identity
 // ---------------------------------------------------------------------------
 
-/// A repository string is GitLab when it carries three or more segments —
-/// `host/group/.../name`. Two segments is the GitHub `owner/name` form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitLabProjectRef {
+    pub(crate) host: String,
+    pub(crate) path: String,
+}
+
+fn host_without_port(host: &str) -> &str {
+    host.rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .map(|(base, _)| base)
+        .unwrap_or(host)
+}
+
+fn valid_host_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+fn normalize_host(host: &str) -> Option<String> {
+    let normalized = host.trim().to_lowercase();
+    let (base, port) = match normalized.rsplit_once(':') {
+        Some((base, port)) if !port.is_empty() && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit()) => {
+            (base, Some(port))
+        }
+        _ => (normalized.as_str(), None),
+    };
+    if base.is_empty() || !base.contains('.') {
+        return None;
+    }
+    if !base.split('.').all(valid_host_label) {
+        return None;
+    }
+    Some(match port {
+        Some(port) => format!("{base}:{port}"),
+        None => base.to_string(),
+    })
+}
+
+fn valid_path_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'.' | b'-')
+        })
+        && !segment.ends_with('.')
+}
+
+fn normalize_path(path: &str) -> Option<String> {
+    let trimmed = path
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string();
+    let trimmed = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".git") {
+        trimmed[..trimmed.len() - 4].to_string()
+    } else {
+        trimmed
+    };
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() < 2 || !segments.iter().all(|segment| valid_path_segment(segment)) {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn project_ref(host: Option<String>, path: Option<String>) -> Option<GitLabProjectRef> {
+    let host = host?;
+    let path = path?;
+    if matches!(host_without_port(&host), "github.com" | "www.github.com") {
+        return None;
+    }
+    Some(GitLabProjectRef { host, path })
+}
+
+fn decode_uri_component(input: &str) -> Option<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let input = input.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] != b'%' {
+            output.push(input[index]);
+            index += 1;
+            continue;
+        }
+        if index + 2 >= input.len() {
+            return None;
+        }
+        output.push((hex(input[index + 1])? << 4) | hex(input[index + 2])?);
+        index += 3;
+    }
+    String::from_utf8(output).ok()
+}
+
+/// Parse a git remote URL into the upstream GitLab project reference. HTTP(S),
+/// SSH, and scp-like syntax are accepted; whether the host is actually GitLab
+/// is decided separately through likely-host/authenticated-host checks.
+pub(crate) fn parse_gitlab_remote_url(url: &str) -> Option<GitLabProjectRef> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    static SCP_LIKE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[^@/\s]+@)?([^:/\s]+):([^\s]+)$").unwrap()
+    });
+    if let Some(captures) = SCP_LIKE.captures(trimmed) {
+        let path = captures.get(2)?.as_str();
+        if !path.starts_with('/') {
+            return project_ref(normalize_host(captures.get(1)?.as_str()), normalize_path(path));
+        }
+    }
+
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let protocol = parsed.scheme().to_ascii_lowercase();
+    let is_web = protocol == "https" || protocol == "http";
+    let is_ssh = matches!(protocol.as_str(), "ssh" | "git+ssh" | "ssh+git");
+    if !is_web && !is_ssh {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let host_name = parsed.host_str()?;
+    let host = if is_web {
+        match parsed.port() {
+            Some(port) => format!("{host_name}:{port}"),
+            None => host_name.to_string(),
+        }
+    } else {
+        host_name.to_string()
+    };
+    let path = decode_uri_component(parsed.path())?;
+    project_ref(normalize_host(&host), normalize_path(&path))
+}
+
+pub(crate) fn gitlab_repository_reference(project: &GitLabProjectRef) -> String {
+    format!("{}/{}", project.host, project.path)
+}
+
+pub(crate) fn parse_gitlab_repository_reference(reference: &str) -> Option<GitLabProjectRef> {
+    let trimmed = reference.trim();
+    let separator = trimmed.find('/')?;
+    if separator == 0 {
+        return None;
+    }
+    project_ref(
+        normalize_host(&trimmed[..separator]),
+        normalize_path(&trimmed[separator + 1..]),
+    )
+}
+
+pub(crate) fn is_likely_gitlab_host(host: &str) -> bool {
+    host_without_port(host.trim().to_lowercase().as_str())
+        .split('.')
+        .any(|label| label.starts_with("gitlab"))
+}
+
+/// A repository string is GitLab only when it is a valid upstream
+/// `host/namespace…/project` reference. GitHub `owner/repo` owners cannot
+/// contain a dot, so the forms stay unambiguous.
 pub fn is_gitlab_repo(repo: &str) -> bool {
-    repo.split('/').count() >= 3
+    parse_gitlab_repository_reference(repo).is_some()
 }
 
 /// Split a GitLab repository encoding into (host, project path).
 pub fn split_repo(repo: &str) -> Option<(String, String)> {
-    let mut parts = repo.split('/');
-    let host = parts.next()?;
-    let path = parts.collect::<Vec<_>>().join("/");
-    if host.is_empty() || path.is_empty() || !path.contains('/') {
-        return None;
-    }
-    Some((host.to_string(), path))
+    parse_gitlab_repository_reference(repo).map(|project| (project.host, project.path))
 }
 
-/// Parse a git remote URL into the GitLab repository encoding. Returns None
-/// for GitHub remotes and anything unparseable — callers fall back to the
-/// GitHub path or drop the remote.
-/// Handles `git@host:group/repo.git`, `ssh://git@host/group/repo`,
-/// `https://host/group/repo` (nested groups included) and credential-bearing
-/// https URLs.
+/// Backwards-compatible string form of `parse_gitlab_remote_url`.
 pub fn repo_from_gitlab_remote(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if trimmed.contains("github.com") {
-        return None;
-    }
-    // scp-like syntax: git@host:group/repo[.git]
-    if let Some(rest) = trimmed.strip_prefix("git@") {
-        let (host, path) = rest.split_once(':')?;
-        let path = path.split(['?', '#']).next().unwrap_or(path);
-        let path = path.trim_end_matches('/').trim_end_matches(".git");
-        if !host.is_empty() && path.split('/').count() >= 2 {
-            return Some(format!("{host}/{path}"));
+    parse_gitlab_remote_url(url).map(|project| gitlab_repository_reference(&project))
+}
+
+
+/// Apply the upstream `glab` process environment: user configuration and the
+/// keyring remain visible, while host/token/Git repository overrides are stripped.
+fn configure_glab_process(command: &mut Command, ceiling: &str, host: &str) {
+    const GLAB_ENV_OVERRIDES: &[&str] = &[
+        "API_PROTOCOL",
+        "CA_CERT",
+        "CI_JOB_TOKEN",
+        "CLIENT_CERT",
+        "CLIENT_KEY",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_DIR",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_WORK_TREE",
+        "GITLAB_ACCESS_TOKEN",
+        "GITLAB_API_HOST",
+        "GITLAB_CI",
+        "GITLAB_CLIENT_ID",
+        "GITLAB_HOST",
+        "GITLAB_REPO",
+        "GITLAB_TOKEN",
+        "GITLAB_URI",
+        "GLAB_API_PROTOCOL",
+        "GLAB_CA_CERT",
+        "GLAB_CLIENT_CERT",
+        "GLAB_CLIENT_CERT_PASSWORD",
+        "GLAB_CLIENT_KEY",
+        "GLAB_ENABLE_CI_AUTOLOGIN",
+        "GLAB_IS_OAUTH2",
+        "GLAB_NO_PROMPT",
+        "GLAB_PROXY",
+        "GLAB_SKIP_TLS_VERIFY",
+        "GL_HOST",
+        "JOB_TOKEN",
+        "NO_COLOR",
+        "NO_PROMPT",
+        "OAUTH_TOKEN",
+        "OAUTH2_EXPIRY_DATE",
+        "OAUTH2_REFRESH_TOKEN",
+        "REFRESH_TOKEN",
+        "SKIP_TLS_VERIFY",
+    ];
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        let blocked = key
+            .to_str()
+            .map(|key| {
+                let upper = key.to_ascii_uppercase();
+                GLAB_ENV_OVERRIDES.contains(&upper.as_str())
+            })
+            .unwrap_or(false);
+        if !blocked {
+            command.env(&key, &value);
         }
+    }
+    command
+        .env("GIT_CEILING_DIRECTORIES", ceiling)
+        .env("GITLAB_HOST", host)
+        .env("GLAB_NO_PROMPT", "true")
+        .env("NO_PROMPT", "true")
+        .env("NO_COLOR", "1");
+}
+
+fn isolated_glab_directory(host: &str) -> Option<(std::path::PathBuf, String)> {
+    let directory = std::env::temp_dir().join(format!(
+        "synara-glab-{}",
+        crate::os_random::uuid_v4()
+    ));
+    std::fs::create_dir(&directory).ok()?;
+    let directory = directory.canonicalize().unwrap_or(directory);
+    let ceiling = directory.parent()?.to_string_lossy().to_string();
+    #[cfg(windows)]
+    let delimiter = ';';
+    #[cfg(not(windows))]
+    let delimiter = ':';
+    if ceiling.contains(delimiter) {
+        let _ = std::fs::remove_dir(&directory);
         return None;
     }
-    // URL syntax: scheme://[user[:pass]@]host/group/repo
-    let after_scheme = trimmed.split("://").nth(1)?;
-    let after_auth = after_scheme.rsplit('@').next().unwrap_or(after_scheme);
-    let (host, path) = after_auth.split_once('/')?;
-    let host = host.split(':').next().unwrap_or(host); // strip port for identity
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
-    if host.is_empty() || path.split('/').count() < 2 {
-        return None;
+    let _ = host;
+    Some((directory, ceiling))
+}
+
+/// Upstream `glab auth status --hostname host`: only a successful, non-timed-out
+/// probe means the custom host is authenticated. Errors and missing `glab` are false.
+pub(crate) fn is_authenticated_gitlab_host(host: &str) -> bool {
+    let Some((cwd, ceiling)) = isolated_glab_directory(host) else {
+        return false;
+    };
+    let mut command = Command::new("glab");
+    command
+        .args(["auth", "status", "--hostname", host])
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_glab_process(&mut command, &ceiling, host);
+    let output = crate::process_command::run_command_capture_with_timeout(
+        command,
+        std::time::Duration::from_secs(10),
+        None,
+        Default::default(),
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+    output.is_ok_and(|output| output.code == 0 && !output.timed_out)
+}
+
+/// The first remote in preference order that points at GitLab: GitLab.com, a
+/// host named after GitLab, or another host `glab` is signed in to.
+pub(crate) fn resolve_gitlab_project_with<F>(
+    remote_urls: &[&str],
+    mut is_authenticated_host: F,
+) -> Option<GitLabProjectRef>
+where
+    F: FnMut(&str) -> bool,
+{
+    for url in remote_urls {
+        let Some(project) = parse_gitlab_remote_url(url) else {
+            continue;
+        };
+        if is_likely_gitlab_host(&project.host) || is_authenticated_host(&project.host) {
+            return Some(project);
+        }
     }
-    Some(format!("{host}/{path}"))
+    None
+}
+
+/// Resolve a workspace's preferred GitLab remote using the same remote
+/// preference order as upstream repository discovery. Discovery failures mean
+/// no GitLab source; the GitHub inventory owns reporting that repository error.
+pub(crate) fn resolve_gitlab_project_in_cwd(cwd: &str) -> Option<GitLabProjectRef> {
+    let remotes = crate::pull_requests::preferred_remotes(cwd).ok()?;
+    let urls: Vec<&str> = remotes
+        .iter()
+        .map(|remote| remote.configured_url.as_str())
+        .collect();
+    resolve_gitlab_project_with(&urls, is_authenticated_gitlab_host)
 }
 
 /// Resolve repositories for a working copy: GitHub remotes keep the legacy
@@ -488,21 +766,115 @@ mod tests {
         assert!(!is_gitlab_repo("owner/repo"));
     }
 
+    fn project(host: &str, path: &str) -> GitLabProjectRef {
+        GitLabProjectRef {
+            host: host.to_string(),
+            path: path.to_string(),
+        }
+    }
+
     #[test]
     fn parses_remote_urls() {
+        let accepted = [
+            ("git@gitlab.com:acme/app.git", project("gitlab.com", "acme/app")),
+            ("https://gitlab.com/acme/app.git", project("gitlab.com", "acme/app")),
+            ("https://gitlab.com/acme/app", project("gitlab.com", "acme/app")),
+            (
+                "git@gitlab.example.com:group/sub/team/app.git",
+                project("gitlab.example.com", "group/sub/team/app"),
+            ),
+            (
+                "https://gitlab.example.com/group/sub/app.git/",
+                project("gitlab.example.com", "group/sub/app"),
+            ),
+            (
+                "ssh://git@gitlab.example.com:2222/group/sub/app.git",
+                project("gitlab.example.com", "group/sub/app"),
+            ),
+            (
+                "https://git.example.com:8443/group/app.git",
+                project("git.example.com:8443", "group/app"),
+            ),
+            (
+                "https://oauth2:secret-token@GitLab.Example.com/Group/App.git",
+                project("gitlab.example.com", "Group/App"),
+            ),
+        ];
+        for (url, expected) in accepted {
+            assert_eq!(parse_gitlab_remote_url(url), Some(expected), "{url}");
+        }
+
+        for url in [
+            "",
+            "git@github.com:acme/app.git",
+            "https://github.com/acme/app.git",
+            "https://gitlab.com/app",
+            "file:///srv/git/app.git",
+            "/srv/git/app.git",
+            "C:\\repos\\app",
+            "git@local-alias:acme/app.git",
+            "https://gitlab.com/acme/../app",
+            "https://gitlab.com/acme/app?x=1",
+        ] {
+            assert_eq!(parse_gitlab_remote_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn validates_gitlab_hosts_and_references_like_upstream() {
+        assert!(is_likely_gitlab_host("gitlab.com"));
+        assert!(is_likely_gitlab_host("gitlab.example.com:8443"));
+        assert!(is_likely_gitlab_host("code.gitlab-ce.corp.net"));
+        assert!(!is_likely_gitlab_host("git.example.com"));
+        assert!(!is_likely_gitlab_host("bitbucket.org"));
+
+        let nested = project("gitlab.example.com", "group/sub/app");
+        let reference = gitlab_repository_reference(&nested);
+        assert_eq!(reference, "gitlab.example.com/group/sub/app");
+        assert_eq!(parse_gitlab_repository_reference(&reference), Some(nested));
+        assert!(is_gitlab_repo("gitlab.com/acme/app"));
+        assert!(is_gitlab_repo("git.example.com:8443/acme/app"));
+        assert!(!is_gitlab_repo("acme/app"));
+        assert!(!is_gitlab_repo("acme/app.js"));
+        assert!(!is_gitlab_repo("github.com/acme/app"));
+        assert!(!is_gitlab_repo("gitlab.com/app"));
+    }
+
+    #[test]
+    fn resolves_first_gitlab_project_in_remote_preference_order() {
+        let urls = [
+            "git@github.com:owner/app.git",
+            "https://git.example.com/group/custom.git",
+            "git@gitlab.example.com:group/later.git",
+        ];
+        let mut probed = Vec::new();
+        let resolved = resolve_gitlab_project_with(&urls, |host| {
+            probed.push(host.to_string());
+            host == "git.example.com"
+        });
         assert_eq!(
-            repo_from_gitlab_remote("git@gitlab.com:group/repo.git").as_deref(),
-            Some("gitlab.com/group/repo")
+            resolved,
+            Some(GitLabProjectRef {
+                host: "git.example.com".to_string(),
+                path: "group/custom".to_string(),
+            })
         );
+        assert_eq!(probed, vec!["git.example.com"]);
+    }
+
+    #[test]
+    fn likely_gitlab_hosts_do_not_need_an_auth_probe() {
+        let urls = ["ssh://git@gitlab.example.com:2222/group/app.git"];
+        let resolved = resolve_gitlab_project_with(&urls, |_| panic!("unexpected auth probe"));
         assert_eq!(
-            repo_from_gitlab_remote("https://gitlab.example.com/group/sub/repo").as_deref(),
-            Some("gitlab.example.com/group/sub/repo")
+            resolved,
+            Some(GitLabProjectRef {
+                host: "gitlab.example.com".to_string(),
+                path: "group/app".to_string(),
+            })
         );
-        assert_eq!(
-            repo_from_gitlab_remote("https://user:tok@gitlab.com/group/repo.git").as_deref(),
-            Some("gitlab.com/group/repo")
-        );
-        assert!(repo_from_gitlab_remote("git@github.com:owner/repo.git").is_none());
+        assert!(resolve_gitlab_project_with(&["git@local-alias:group/app.git"], |_| true).is_none());
+        assert!(resolve_gitlab_project_with(&["https://git.example.com/group/app.git"], |_| false).is_none());
     }
 
     #[test]

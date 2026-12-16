@@ -5553,6 +5553,7 @@ pub(crate) fn project_create(command: &Map<String, Value>) -> Result<Value, WsEr
     )
     .map_err(|e| err(format!("project projection insert: {e}")))?;
     crate::pull_requests::invalidate_repository_inventories();
+    crate::github_inbox::invalidate_gitlab_project_inventories();
     Ok(json!({ "sequence": seq }))
 }
 
@@ -5973,6 +5974,7 @@ fn project_meta_update(command: &Map<String, Value>) -> Result<Value, WsErr> {
         )?;
     }
     crate::pull_requests::invalidate_repository_inventories();
+    crate::github_inbox::invalidate_gitlab_project_inventories();
     Ok(json!({ "sequence": seq }))
 }
 
@@ -6023,6 +6025,7 @@ fn project_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     )
     .map_err(|e| err(e.to_string()))?;
     crate::pull_requests::invalidate_repository_inventories();
+    crate::github_inbox::invalidate_gitlab_project_inventories();
     Ok(json!({ "sequence": seq }))
 }
 

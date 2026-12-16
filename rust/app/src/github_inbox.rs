@@ -688,15 +688,17 @@ fn project_by_id(id: &str) -> Option<Project> {
 }
 
 fn validate_project_repository(project: &Project, input: &str) -> Result<String, WsErr> {
-    let repository = if crate::gitlab_mrs::is_gitlab_repo(input.trim()) {
-        let normalized = input.trim();
-        if crate::gitlab_mrs::split_repo(normalized).is_none() {
-            return Err(err("Invalid GitLab repository identity."));
+    if let Some(reference) = crate::gitlab_mrs::parse_gitlab_repository_reference(input.trim()) {
+        let repository = crate::gitlab_mrs::gitlab_repository_reference(&reference);
+        if resolve_gitlab_project_cached(project).is_some_and(|resolved| {
+            crate::gitlab_mrs::gitlab_repository_reference(&resolved)
+                .eq_ignore_ascii_case(&repository)
+        }) {
+            return Ok(repository);
         }
-        normalized.to_string()
-    } else {
-        crate::pull_requests::validate_repository(input)?
-    };
+        return Err(err("GitLab project does not belong to the selected project."));
+    }
+    let repository = crate::pull_requests::validate_repository(input)?;
     let inventory = crate::pull_requests::resolve_repositories_cached(&project.workspace_root)?;
     inventory
         .into_iter()
@@ -2035,6 +2037,41 @@ fn resolve_project_inventories(projects: &[Project]) -> Vec<Result<Vec<String>, 
     })
 }
 
+
+const GITLAB_PROJECT_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(5 * 60_000);
+const GITLAB_PROJECT_CACHE_CAPACITY: usize = 256;
+
+static GITLAB_PROJECT_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            GITLAB_PROJECT_CACHE_TTL,
+            GITLAB_PROJECT_CACHE_CAPACITY,
+        )
+    });
+
+pub(crate) fn invalidate_gitlab_project_inventories() {
+    GITLAB_PROJECT_CACHE.invalidate_where(|_| true);
+}
+
+fn resolve_gitlab_project_cached(project: &Project) -> Option<crate::gitlab_mrs::GitLabProjectRef> {
+    let value = GITLAB_PROJECT_CACHE
+        .get(&project.workspace_root, || {
+            Ok(
+                match crate::gitlab_mrs::resolve_gitlab_project_in_cwd(&project.workspace_root) {
+                    Some(reference) => json!({
+                        "host": reference.host,
+                        "path": reference.path,
+                    }),
+                    None => Value::Null,
+                },
+            )
+        })
+        .ok()?;
+    let host = value.get("host").and_then(Value::as_str)?.to_string();
+    let path = value.get("path").and_then(Value::as_str)?.to_string();
+    Some(crate::gitlab_mrs::GitLabProjectRef { host, path })
+}
+
 struct InboxSnapshotJob {
     repository: String,
     state: String,
@@ -2072,6 +2109,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
         for project in &projects {
             crate::pull_requests::invalidate_repository_inventory(&project.workspace_root);
         }
+        GITLAB_PROJECT_CACHE.invalidate_where(|_| true);
     }
     let include_upstreams = crate::server_settings::current()
         .get("githubInboxIncludeUpstreams")
@@ -2081,6 +2119,22 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let pin_rows = pin_rows();
     let pin_set = pins_from_rows(&pin_rows);
     let mut repo_projects: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
+    let mut gitlab_repo_projects: BTreeMap<String, (String, Vec<&Project>)> = BTreeMap::new();
+    let gitlab_references = run_indexed_jobs(projects.len(), 6, &|index| {
+        resolve_gitlab_project_cached(&projects[index])
+    });
+    for (project, reference) in projects.iter().zip(gitlab_references) {
+        if let Some(reference) = reference {
+            let repository = crate::gitlab_mrs::gitlab_repository_reference(&reference);
+            let key = repository.to_lowercase();
+            let (_, owners) = gitlab_repo_projects
+                .entry(key)
+                .or_insert_with(|| (repository, Vec::new()));
+            if !owners.iter().any(|owner| owner.id == project.id) {
+                owners.push(project);
+            }
+        }
+    }
     let mut repository_group_canonical: HashMap<String, String> = HashMap::new();
     let mut repository_keys_by_project: HashMap<String, HashSet<String>> = HashMap::new();
     let mut authoritative_inventory_projects: HashSet<String> = HashSet::new();
@@ -2103,17 +2157,13 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
                 } else {
                     &repos[..repos.len().min(1)]
                 };
-                if inbox_repos.is_empty() {
-                    errors.push(list_error(
-                        p,
-                        Value::Null,
-                        "No GitHub repository could be resolved for this project.".into(),
-                        "unavailable",
-                        Value::Null,
-                        false,
-                    ));
-                }
                 for repo in inbox_repos {
+                    // GitLab is resolved independently from the GitHub inventory:
+                    // a workspace can prefer a GitHub remote while still carrying a
+                    // GitLab remote, and upstream scans all preferred remotes for it.
+                    if crate::gitlab_mrs::is_gitlab_repo(repo) {
+                        continue;
+                    }
                     let key = repo.trim().to_lowercase();
                     let canonical = repository_group_canonical
                         .entry(key)
@@ -2185,51 +2235,54 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let mut rate_limited_empty_count = 0usize;
     let mut rate_limit_retry_at_ms = 0u64;
 
-    for (repo, owners) in &repo_projects {
+    for (_, (repo, owners)) in &gitlab_repo_projects {
         let cwd = &owners[0].workspace_root;
-        if crate::gitlab_mrs::is_gitlab_repo(repo) {
-            match crate::gitlab_mrs::list_issues(repo, state, sort, cwd) {
-                Ok((issues, truncated)) => {
-                    if !issues.is_empty() {
-                        has_gitlab_rows = true;
-                    }
-                    batches.push(json!({
-                        "repository": repo,
-                        "projectIds": owners.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
-                        "truncatedPullRequests": false,
-                        "truncatedIssues": truncated,
-                        "totalPullRequests": 0,
-                        "totalIssues": issues.len() as i64,
-                        "fetchedAt": now_iso(),
-                    }));
-                    let no_involvement = HashSet::new();
-                    for issue in &issues {
-                        let node = gitlab_issue_node(issue, repo);
-                        items.push(issue_entry(
-                            &node,
-                            repo,
-                            owners,
-                            "",
-                            &no_involvement,
-                            &pin_set,
-                        ));
-                    }
+        match crate::gitlab_mrs::list_issues(repo, state, sort, cwd) {
+            Ok((issues, truncated)) => {
+                if !issues.is_empty() {
+                    has_gitlab_rows = true;
                 }
-                Err(e) => {
-                    for p in owners {
-                        errors.push(list_error(
-                            p,
-                            json!(repo),
-                            e.0.clone(),
-                            "unavailable",
-                            Value::Null,
-                            false,
-                        ));
-                    }
+                batches.push(json!({
+                    "repository": repo,
+                    "projectIds": owners.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
+                    "truncatedPullRequests": false,
+                    "truncatedIssues": truncated,
+                    "totalPullRequests": 0,
+                    "totalIssues": issues.len() as i64,
+                    "fetchedAt": now_iso(),
+                }));
+                let no_involvement = HashSet::new();
+                // Upstream pins are GitHub-only; GitLab rows never carry them.
+                let no_pins = HashSet::new();
+                for issue in &issues {
+                    let node = gitlab_issue_node(issue, repo);
+                    items.push(issue_entry(
+                        &node,
+                        repo,
+                        owners,
+                        "",
+                        &no_involvement,
+                        &no_pins,
+                    ));
                 }
             }
-            continue;
+            Err(e) => {
+                for p in owners {
+                    errors.push(list_error(
+                        p,
+                        json!(repo),
+                        e.0.clone(),
+                        "unavailable",
+                        Value::Null,
+                        false,
+                    ));
+                }
+            }
         }
+    }
+
+    for (repo, owners) in &repo_projects {
+        let cwd = &owners[0].workspace_root;
         let load = snapshot_loads
             .remove(&repo.to_lowercase())
             .unwrap_or_else(|| panic!("missing inbox snapshot load for {repo}"));

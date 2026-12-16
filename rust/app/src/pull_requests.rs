@@ -301,8 +301,14 @@ fn find_project(project_id: &str) -> Result<Project, WsErr> {
     }
 }
 
-/// `resolveGitHubRepositories(cwd)`: branch remote → pushDefault → origin → sorted names.
-pub(crate) fn resolve_repositories(cwd: &str) -> Result<Vec<String>, WsErr> {
+pub(crate) struct PreferredRemote {
+    pub(crate) remote_name: String,
+    pub(crate) configured_url: String,
+}
+
+/// Configured remotes in upstream preference order: the branch's remote,
+/// `remote.pushDefault`, `origin`, then the rest by name.
+pub(crate) fn preferred_remotes(cwd: &str) -> Result<Vec<PreferredRemote>, WsErr> {
     let unavailable = || err("GitHub repository inventory is unavailable.".to_string());
     let branch_out = git(cwd, &["branch", "--show-current"]).map_err(|_| unavailable())?;
     if !branch_out.status.success() {
@@ -346,40 +352,45 @@ pub(crate) fn resolve_repositories(cwd: &str) -> Result<Vec<String>, WsErr> {
         }
     }
     let mut candidates: Vec<String> = Vec::new();
-    for c in [branch_remote, push_default, Some("origin".into())]
+    for candidate in [branch_remote, push_default, Some("origin".into())]
         .into_iter()
         .flatten()
     {
-        candidates.push(c);
+        candidates.push(candidate);
     }
     candidates.extend(urls.keys().cloned());
     let mut seen = HashSet::new();
-    let mut repos = Vec::new();
+    let mut remotes = Vec::new();
     for name in candidates {
-        if !seen.insert(name.clone()) || !urls.contains_key(&name) {
+        if !seen.insert(name.clone()) {
             continue;
         }
-        let mut repo = urls
-            .get(&name)
-            .and_then(|u| repo_from_remote_url(u))
-            .or_else(|| {
-                urls.get(&name)
-                    .and_then(|u| crate::gitlab_mrs::repo_from_gitlab_remote(u))
+        if let Some(configured_url) = urls.get(&name) {
+            remotes.push(PreferredRemote {
+                remote_name: name,
+                configured_url: configured_url.clone(),
             });
+        }
+    }
+    Ok(remotes)
+}
+
+/// `resolveGitHubRepositories(cwd)`: branch remote → pushDefault → origin → sorted names.
+pub(crate) fn resolve_repositories(cwd: &str) -> Result<Vec<String>, WsErr> {
+    let unavailable = || err("GitHub repository inventory is unavailable.".to_string());
+    let mut repos = Vec::new();
+    for remote in preferred_remotes(cwd)? {
+        let mut repo = repo_from_remote_url(&remote.configured_url);
         if repo.is_none() {
             // Alias expansion: `git remote get-url` resolves insteadOf/shortnames.
             // As upstream, a failed expansion makes the inventory non-authoritative
             // instead of silently dropping that remote.
-            let out = git(cwd, &["remote", "get-url", &name]).map_err(|_| unavailable())?;
+            let out = git(cwd, &["remote", "get-url", &remote.remote_name])
+                .map_err(|_| unavailable())?;
             if !out.status.success() {
                 return Err(unavailable());
             }
-            repo = repo_from_remote_url(&String::from_utf8_lossy(&out.stdout))
-                .or_else(|| {
-                    crate::gitlab_mrs::repo_from_gitlab_remote(&String::from_utf8_lossy(
-                        &out.stdout,
-                    ))
-                });
+            repo = repo_from_remote_url(&String::from_utf8_lossy(&out.stdout));
         }
         if let Some(r) = repo {
             repos.push(r);
@@ -434,7 +445,21 @@ pub(crate) fn invalidate_repository_inventories() {
 }
 
 /// `validateProjectRepository`: identity + membership in the project's remote inventory.
+/// GitLab access uses the independent upstream GitLab resolution rather than
+/// the GitHub inventory.
 fn validate_project_repository(project: &Project, repo: &str) -> Result<String, WsErr> {
+    if let Some(reference) = crate::gitlab_mrs::parse_gitlab_repository_reference(repo) {
+        let repository = crate::gitlab_mrs::gitlab_repository_reference(&reference);
+        if crate::gitlab_mrs::resolve_gitlab_project_in_cwd(&project.workspace_root)
+            .is_some_and(|resolved| {
+                crate::gitlab_mrs::gitlab_repository_reference(&resolved)
+                    .eq_ignore_ascii_case(&repository)
+            })
+        {
+            return Ok(repository);
+        }
+        return Err(err("GitLab project does not belong to the selected project."));
+    }
     let _ = validate_repository(repo)?;
     let repos = resolve_repositories_cached(&project.workspace_root)?;
     repos
