@@ -5800,17 +5800,10 @@ struct AutomationDefinitionState {
     schedule_json: String,
     next_run_at: Option<String>,
     model_selection_json: Option<String>,
-    runtime_mode: String,
-    interaction_mode: String,
-    worktree_mode: String,
-    mode: String,
-    target_thread_id: Option<String>,
     enabled: bool,
     disabled_reason: Option<String>,
     proposal_state: Option<String>,
     archived_at: Option<String>,
-    max_iterations: Option<i64>,
-    iteration_count: i64,
     updated_at: String,
 }
 
@@ -5820,9 +5813,7 @@ fn load_automation_definition_state(
 ) -> Result<Option<AutomationDefinitionState>, WsErr> {
     conn.query_row(
         "SELECT automation_id, project_id, prompt, schedule_json, next_run_at, \
-         model_selection_json, runtime_mode, interaction_mode, worktree_mode, mode, \
-         target_thread_id, enabled, disabled_reason, proposal_state, archived_at, \
-         max_iterations, COALESCE(iteration_count, 0), \
+         model_selection_json, enabled, disabled_reason, proposal_state, archived_at, \
          COALESCE(updated_at, created_at, '') \
          FROM automation_definitions WHERE automation_id = ?1",
         [automation_id],
@@ -5834,18 +5825,11 @@ fn load_automation_definition_state(
                 schedule_json: row.get(3)?,
                 next_run_at: row.get(4)?,
                 model_selection_json: row.get(5)?,
-                runtime_mode: row.get(6)?,
-                interaction_mode: row.get(7)?,
-                worktree_mode: row.get(8)?,
-                mode: row.get(9)?,
-                target_thread_id: row.get(10)?,
-                enabled: row.get::<_, i64>(11)? != 0,
-                disabled_reason: row.get(12)?,
-                proposal_state: row.get(13)?,
-                archived_at: row.get(14)?,
-                max_iterations: row.get(15)?,
-                iteration_count: row.get(16)?,
-                updated_at: row.get(17)?,
+                enabled: row.get::<_, i64>(6)? != 0,
+                disabled_reason: row.get(7)?,
+                proposal_state: row.get(8)?,
+                archived_at: row.get(9)?,
+                updated_at: row.get(10)?,
             })
         },
     )
@@ -6023,162 +6007,6 @@ fn assigned_worker_thread_ids(
         }
     }
     Ok(ids)
-}
-
-fn automation_permission_snapshot(definition: &AutomationDefinitionState, now: &str) -> Value {
-    let model_selection = definition
-        .model_selection_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .filter(|value| !value.is_null())
-        .unwrap_or_else(crate::orchestration_engine::default_model_selection);
-    let provider = model_selection
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("codex");
-    let mut capabilities = vec![json!("send-turn")];
-    if definition.worktree_mode != "local" {
-        capabilities.push(json!("create-worktree"));
-    }
-    if definition.runtime_mode == "full-access" {
-        capabilities.push(json!("full-access"));
-    }
-    json!({
-        "provider": provider,
-        "modelSelection": model_selection,
-        "runtimeMode": definition.runtime_mode,
-        "interactionMode": definition.interaction_mode,
-        "worktreeMode": if definition.worktree_mode.is_empty() { "auto" } else { definition.worktree_mode.as_str() },
-        "allowedCapabilities": capabilities,
-        "createdAt": now,
-    })
-}
-
-fn restart_exhausted_automation_loop(
-    conn: &Connection,
-    definition: &mut AutomationDefinitionState,
-    now: &str,
-) -> Result<(), WsErr> {
-    let Some(max_iterations) = definition.max_iterations else {
-        return Ok(());
-    };
-    if definition.iteration_count < max_iterations
-        || definition.disabled_reason.as_deref() == Some("failures")
-    {
-        return Ok(());
-    }
-    let schedule: Value = serde_json::from_str(&definition.schedule_json).unwrap_or(Value::Null);
-    let schedule_type = schedule.get("type").and_then(Value::as_str).unwrap_or("");
-    let (enabled, next_run_at) = if matches!(schedule_type, "manual" | "project-event") {
-        (true, None)
-    } else {
-        let computed =
-            crate::automation_schedule::compute_next_run_at_after(&schedule, now, now, None)
-                .ok()
-                .flatten();
-        let spacing_ok = crate::automation_schedule::compute_schedule_spacing_seconds(&schedule, now)
-            .ok()
-            .flatten()
-            .map(|spacing| spacing >= 60)
-            .unwrap_or(true);
-        let enabled = computed.is_some() && spacing_ok;
-        (enabled, computed.filter(|_| enabled))
-    };
-    conn.execute(
-        "UPDATE automation_definitions SET enabled = ?2, iteration_count = 0, \
-         consecutive_failure_count = CASE WHEN ?2 = 1 THEN 0 ELSE consecutive_failure_count END, \
-         disabled_reason = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_reason END, \
-         disabled_at = CASE WHEN ?2 = 1 THEN NULL ELSE disabled_at END, \
-         next_run_at = ?3, updated_at = ?4 WHERE automation_id = ?1",
-        rusqlite::params![
-            definition.id,
-            if enabled { 1 } else { 0 },
-            next_run_at,
-            now,
-        ],
-    )
-    .map_err(|error| err(error.to_string()))?;
-    definition.enabled = enabled;
-    definition.iteration_count = 0;
-    definition.next_run_at = next_run_at;
-    if enabled {
-        definition.disabled_reason = None;
-    }
-    Ok(())
-}
-
-fn run_automation_now_internal(
-    conn: &Connection,
-    automation_id: &str,
-    now: &str,
-) -> Result<(), WsErr> {
-    let mut definition = load_automation_definition_state(conn, automation_id)?
-        .ok_or_else(|| err("Automation was not found."))?;
-    require_mutable_automation(&definition)?;
-    if unresolved_automation_model_selection(&definition) {
-        return Err(err(
-            "Automation uses an unresolved legacy provider account. Select a configured provider account before enabling or running it.",
-        ));
-    }
-    if !definition.enabled && definition.disabled_reason.as_deref() == Some("failures") {
-        return Err(err("Re-enable the automation before running it again."));
-    }
-    if definition.mode == "heartbeat" && definition.target_thread_id.is_none() {
-        return Err(err(
-            "Heartbeat automation has no target thread to continue.",
-        ));
-    }
-    restart_exhausted_automation_loop(conn, &mut definition, now)?;
-    let continuation_thread_id = if definition.mode == "heartbeat" || definition.mode == "dedicated" {
-        definition.target_thread_id.clone()
-    } else {
-        None
-    };
-    let run_id = crate::orchestration_engine::uuid_v4();
-    let snapshot = automation_permission_snapshot(&definition, now).to_string();
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|error| err(error.to_string()))?;
-    let changed = tx
-        .execute(
-            "UPDATE automation_definitions SET iteration_count = iteration_count + 1, \
-             updated_at = ?2 WHERE automation_id = ?1 AND archived_at IS NULL \
-               AND (max_iterations IS NULL OR iteration_count < max_iterations)",
-            rusqlite::params![automation_id, now],
-        )
-        .map_err(|error| err(error.to_string()))?;
-    if changed != 1 {
-        return Err(err(
-            "Automation run capacity or iteration limit was reached.",
-        ));
-    }
-    tx.execute(
-        "INSERT INTO automation_runs \
-         (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, \
-          scheduled_for, deferred_until, claimed_by, claimed_at, lease_expires_at, \
-          started_at, finished_at, thread_create_command_id, turn_start_command_id, \
-          message_id, error, result_json, permission_snapshot_json, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, NULL, 'manual', 'pending', ?5, NULL, NULL, NULL, NULL, \
-                 NULL, NULL, ?6, ?7, ?8, NULL, NULL, ?9, ?5, ?5)",
-        rusqlite::params![
-            run_id,
-            automation_id,
-            definition.project_id,
-            continuation_thread_id,
-            now,
-            if continuation_thread_id.is_some() {
-                None::<String>
-            } else {
-                Some(format!("{run_id}-thread-create"))
-            },
-            format!("{run_id}-turn-start"),
-            format!("{run_id}-message"),
-            snapshot,
-        ],
-    )
-    .map_err(|error| err(error.to_string()))?;
-    tx.commit().map_err(|error| err(error.to_string()))?;
-    Ok(())
 }
 
 fn configure_with_principal(
@@ -6735,7 +6563,7 @@ fn configure_with_principal_and_effects(
             && !latest_archived
             && let Some(automation) = latest_automation_id.as_deref()
         {
-            let _ = run_automation_now_internal(conn, automation, &now);
+            let _ = crate::automation::run_now_on(conn, automation, &now);
         }
     }
     if let Some(automation) = latest_automation_id.as_deref() {
@@ -15126,7 +14954,9 @@ mod configure_tests {
                     deleted_at TEXT, archived_at TEXT, pending_approval_count INTEGER,
                     pending_user_input_count INTEGER, latest_turn_id TEXT
                 );
-                CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT);
+                CREATE TABLE projection_thread_sessions (
+                    thread_id TEXT PRIMARY KEY, active_turn_id TEXT, status TEXT
+                );
                 CREATE TABLE projection_turns (
                     turn_id TEXT PRIMARY KEY, thread_id TEXT, state TEXT, started_at TEXT,
                     completed_at TEXT, requested_at TEXT
@@ -15143,11 +14973,14 @@ mod configure_tests {
                     stop_on_error INTEGER, minimum_interval_seconds INTEGER,
                     max_runtime_seconds INTEGER, retry_policy_json TEXT, misfire_policy TEXT,
                     acknowledged_risks_json TEXT, iteration_count INTEGER NOT NULL DEFAULT 0,
-                    max_iterations INTEGER, consecutive_failure_count INTEGER NOT NULL DEFAULT 0,
+                    max_iterations INTEGER, stop_after_consecutive_failures INTEGER,
+                    consecutive_failure_count INTEGER NOT NULL DEFAULT 0,
                     heartbeat_cooldown_seconds INTEGER NOT NULL DEFAULT 60,
                     proposal_state TEXT, disabled_reason TEXT, disabled_at TEXT,
                     created_at TEXT, updated_at TEXT, managed_by_project INTEGER,
-                    archived_at TEXT
+                    archived_at TEXT, completion_policy_json TEXT,
+                    completion_policy_version INTEGER NOT NULL DEFAULT 0,
+                    completion_policy_updated_at TEXT
                 );
                 CREATE TABLE automation_runs (
                     run_id TEXT PRIMARY KEY, automation_id TEXT NOT NULL,
@@ -15159,6 +14992,9 @@ mod configure_tests {
                     turn_start_command_id TEXT, message_id TEXT, error TEXT,
                     result_json TEXT, permission_snapshot_json TEXT NOT NULL,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE automation_pending_completion_evaluations (
+                    run_id TEXT PRIMARY KEY, automation_id TEXT, thread_id TEXT, finished_at TEXT
                 );",
             )
             .unwrap();
@@ -15265,6 +15101,32 @@ mod configure_tests {
                 schedule.to_string(),
                 json!({"provider": "codex", "model": "gpt-6-astra"}).to_string(),
                 "2026-01-01T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_automation_run(
+        conn: &Connection,
+        run_id: &str,
+        automation_id: &str,
+        project_id: &str,
+        thread_id: Option<&str>,
+        status: &str,
+        now: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, trigger_type, status, \
+              scheduled_for, permission_snapshot_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'manual', ?5, ?6, '{}', ?6, ?6)",
+            rusqlite::params![
+                run_id,
+                automation_id,
+                project_id,
+                thread_id,
+                status,
+                now,
             ],
         )
         .unwrap();
@@ -16409,6 +16271,13 @@ mod configure_tests {
         );
 
         insert_managed_worker(&fixture.conn, &fixture.hub_id, "worker-1");
+        insert_projection_thread(
+            &fixture.conn,
+            &thread_id,
+            &fixture.hub_id,
+            "Hub",
+            "2026-01-01T00:00:00.000Z",
+        );
         fixture
             .run(
                 &json!({
@@ -17003,6 +16872,109 @@ mod configure_tests {
         assert_eq!(missing["configured"], json!(true));
         assert_eq!(count_rows(&fixture.conn, "automation_runs"), 0);
         assert_eq!(count_rows(&fixture.conn, "automation_definitions"), 0);
+    }
+
+    #[test]
+    fn configure_model_change_defers_run_now_behind_active_run() {
+        let fixture = ConfigureFixture::new();
+        let first = fixture
+            .run(
+                &configure_payload(&fixture.hub_id, "req-active-1"),
+                &user_principal(),
+            )
+            .unwrap();
+        let automation_id = first["config"]["automationId"].as_str().unwrap().to_string();
+        let thread_id = first["config"]["coordinatorThreadId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        insert_managed_worker(&fixture.conn, &fixture.hub_id, "worker-active");
+        insert_automation_run(
+            &fixture.conn,
+            "run-active",
+            &automation_id,
+            &fixture.hub_id,
+            Some(&thread_id),
+            "running",
+            "2026-02-01T00:00:00.000Z",
+        );
+        fixture
+            .run(
+                &json!({
+                    "requestId": "req-active-2",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "claudeAgent", "model": "claude-sonnet-5"},
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        let pending: (Option<String>, Option<String>) = fixture
+            .conn
+            .query_row(
+                "SELECT thread_id, deferred_until FROM automation_runs \
+                 WHERE automation_id = ?1 AND status = 'pending'",
+                [&automation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pending.0, None);
+        assert!(pending.1.is_some());
+        assert_eq!(count_rows(&fixture.conn, "automation_runs"), 2);
+    }
+
+    #[test]
+    fn configure_model_change_coalesces_onto_existing_pending_run() {
+        let fixture = ConfigureFixture::new();
+        let first = fixture
+            .run(
+                &configure_payload(&fixture.hub_id, "req-coal-1"),
+                &user_principal(),
+            )
+            .unwrap();
+        let automation_id = first["config"]["automationId"].as_str().unwrap().to_string();
+        let thread_id = first["config"]["coordinatorThreadId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        insert_managed_worker(&fixture.conn, &fixture.hub_id, "worker-coal");
+        insert_automation_run(
+            &fixture.conn,
+            "run-active",
+            &automation_id,
+            &fixture.hub_id,
+            Some(&thread_id),
+            "running",
+            "2026-02-01T00:00:00.000Z",
+        );
+        insert_automation_run(
+            &fixture.conn,
+            "run-pending",
+            &automation_id,
+            &fixture.hub_id,
+            None,
+            "pending",
+            "2026-02-01T00:00:00.000Z",
+        );
+        fixture
+            .run(
+                &json!({
+                    "requestId": "req-coal-2",
+                    "projectId": fixture.hub_id,
+                    "coordinatorModelSelection": {"provider": "claudeAgent", "model": "claude-sonnet-5"},
+                }),
+                &user_principal(),
+            )
+            .unwrap();
+        assert_eq!(count_rows(&fixture.conn, "automation_runs"), 2);
+        let pending_id: String = fixture
+            .conn
+            .query_row(
+                "SELECT run_id FROM automation_runs WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_id, "run-pending");
     }
 
     #[test]
