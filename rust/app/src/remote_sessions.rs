@@ -1,11 +1,11 @@
 //! Active remote session registry, the local subset of upstream
 //! remoteSessions/sessionRegistry.ts. Upstream also gates admission on a
-//! commercial-policy flag and an account-mediated admission guard; this port
-//! keeps those paid admission guard semantics while the public deployment
-//! billing policy poll and legacy HTTP sockets remain out of scope. The
-//! registry owns which devices hold live sessions, since when, until when, and
-//! the ability to drop them — individually, at credential expiry, or wholesale
-//! when trust or authorization changes.
+//! commercial-policy flag, a global deployment billing policy, and an
+//! account-mediated admission guard; this port keeps those admission
+//! semantics while legacy HTTP sockets remain out of scope. The registry owns
+//! which devices hold live sessions, since when, until when, and the ability
+//! to drop them — individually, at credential expiry, or wholesale when trust
+//! or authorization changes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,7 +69,6 @@ type GuardPrepare = Arc<dyn Fn() + Send + Sync>;
 /// remote session, and the freshness read admission should wait on first.
 #[derive(Clone)]
 pub struct AdmissionGuard {
-    #[allow(dead_code)]
     pub authority: String,
     pub available: GuardAvailable,
     pub prepare: Option<GuardPrepare>,
@@ -93,12 +92,42 @@ impl AdmissionGuard {
     }
 }
 
+/// The deployment-wide public billing policy registered by the policy poller:
+/// the account authority it speaks for, whether it currently enforces paid
+/// access, and the freshness read a policy-only decision waits on.
+#[derive(Clone)]
+pub struct GlobalBillingPolicy {
+    pub authority: String,
+    pub enforced: GuardAvailable,
+    pub ensure_fresh: Option<GuardPrepare>,
+}
+
+impl GlobalBillingPolicy {
+    pub fn new(
+        authority: impl Into<String>,
+        enforced: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            authority: authority.into(),
+            enforced: Arc::new(enforced),
+            ensure_fresh: None,
+        }
+    }
+
+    pub fn with_ensure_fresh(mut self, ensure_fresh: impl Fn() + Send + Sync + 'static) -> Self {
+        self.ensure_fresh = Some(Arc::new(ensure_fresh));
+        self
+    }
+}
+
 #[derive(Default)]
 struct RemoteAdmissionState {
     remote_billing_enforced: bool,
     billing_policy_revision: u64,
     next_guard_id: u64,
     admission_guard: Option<(u64, AdmissionGuard)>,
+    global_billing_policy: Option<(u64, GlobalBillingPolicy)>,
+    next_policy_id: u64,
 }
 
 fn remote_admission_state() -> &'static Mutex<RemoteAdmissionState> {
@@ -120,11 +149,24 @@ pub fn set_remote_billing_enforced(enforced: bool) {
     state.remote_billing_enforced = enforced;
 }
 
-pub fn remote_billing_enforced() -> bool {
-    admission_state().remote_billing_enforced
+fn policy_enforced(policy: &GlobalBillingPolicy) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (policy.enforced)())).unwrap_or(false)
 }
 
-#[allow(dead_code)]
+pub fn remote_billing_enforced() -> bool {
+    let (enforced, policy) = {
+        let state = admission_state();
+        (
+            state.remote_billing_enforced,
+            state
+                .global_billing_policy
+                .as_ref()
+                .map(|(_, policy)| policy.clone()),
+        )
+    };
+    enforced || policy.as_ref().is_some_and(policy_enforced)
+}
+
 pub fn billing_policy_revision() -> u64 {
     admission_state().billing_policy_revision
 }
@@ -154,11 +196,47 @@ pub fn register_admission_guard(guard: AdmissionGuard) -> AdmissionGuardRelease 
     AdmissionGuardRelease { id }
 }
 
+pub struct GlobalBillingPolicyRelease {
+    id: u64,
+}
+
+impl Drop for GlobalBillingPolicyRelease {
+    fn drop(&mut self) {
+        let (flag, policy) = {
+            let mut state = admission_state();
+            if !state
+                .global_billing_policy
+                .as_ref()
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                return;
+            }
+            let (_, policy) = state.global_billing_policy.take().unwrap();
+            (state.remote_billing_enforced, policy)
+        };
+        let enforced = flag || policy_enforced(&policy);
+        if enforced {
+            set_remote_billing_enforced(true);
+            close_all_with(
+                "Remote authorization unavailable",
+                REMOTE_SESSION_RESTART_CLOSE_CODE,
+            );
+        }
+    }
+}
+
+pub fn register_global_billing_policy(policy: GlobalBillingPolicy) -> GlobalBillingPolicyRelease {
+    let mut state = admission_state();
+    let id = state.next_policy_id;
+    state.next_policy_id = state.next_policy_id.wrapping_add(1);
+    state.global_billing_policy = Some((id, policy));
+    GlobalBillingPolicyRelease { id }
+}
+
 /// Billing enforcement is only effective when the current admission guard
-/// admits a paid lease. The local build has no global deployment policy, so the
-/// guard's own authority is the only authority that can admit.
+/// admits a paid lease for the registered deployment authority.
 pub fn can_admit_remote_session() -> bool {
-    let (enforced, guard) = {
+    let (enforced, guard, policy_authority) = {
         let state = admission_state();
         (
             state.remote_billing_enforced,
@@ -166,14 +244,27 @@ pub fn can_admit_remote_session() -> bool {
                 .admission_guard
                 .as_ref()
                 .map(|(_, guard)| guard.clone()),
+            state
+                .global_billing_policy
+                .as_ref()
+                .map(|(_, policy)| (policy.authority.clone(), policy.clone())),
         )
     };
+    let enforced = enforced
+        || policy_authority
+            .as_ref()
+            .is_some_and(|(_, policy)| policy_enforced(policy));
     if !enforced {
         return true;
     }
     let Some(guard) = guard else {
         return false;
     };
+    if let Some((authority, _)) = policy_authority {
+        if guard.authority != authority {
+            return false;
+        }
+    }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (guard.available)()))
         .unwrap_or(false)
 }
@@ -181,7 +272,6 @@ pub fn can_admit_remote_session() -> bool {
 /// Waits for any admission freshness read before a remote session or socket is
 /// admitted; it never rejects. Callers release the registry lock before
 /// invoking the closure so the poller can report policy changes safely.
-#[allow(dead_code)]
 pub fn prepare_remote_admission() {
     let prepare = {
         let state = admission_state();
@@ -193,6 +283,31 @@ pub fn prepare_remote_admission() {
     if let Some(prepare) = prepare {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare()));
     }
+    prepare_billing_policy();
+}
+
+/// Waits for the deployment billing policy's freshness read before a decision
+/// that can only be answered by that policy; it never rejects.
+pub fn prepare_billing_policy() {
+    let ensure_fresh = {
+        let state = admission_state();
+        state
+            .global_billing_policy
+            .as_ref()
+            .and_then(|(_, policy)| policy.ensure_fresh.clone())
+    };
+    if let Some(ensure_fresh) = ensure_fresh {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ensure_fresh()));
+    }
+}
+
+/// Whether any remote session is live. Legacy HTTP sockets are not part of
+/// this Rust host surface, so sessions are the complete set of open work.
+pub fn remote_connections_open() -> bool {
+    !registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_empty()
 }
 
 #[cfg(test)]

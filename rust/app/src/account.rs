@@ -35,6 +35,10 @@ fn account_dir() -> PathBuf {
     }
 }
 
+pub(crate) fn account_state_dir() -> PathBuf {
+    account_dir()
+}
+
 fn credentials_path() -> PathBuf {
     account_dir().join("account-credentials.json")
 }
@@ -84,6 +88,102 @@ pub(crate) fn read_session_file() -> Option<Value> {
     Some(value)
 }
 
+/// The linked host identity a billing-policy response must still match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteBillingPolicyExpectation {
+    pub account_url: String,
+    pub host_id: String,
+    pub owner_user_id: String,
+}
+
+fn account_file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn stored_policy_enforced(
+    value: &Value,
+    api_issuer: &str,
+    host_id: &str,
+    owner_user_id: &str,
+) -> Option<bool> {
+    let hint = value.get("remoteBillingPolicy")?;
+    if hint.get("apiIssuer")?.as_str()? != api_issuer {
+        return None;
+    }
+    if hint.get("hostId")?.as_str()? != host_id {
+        return None;
+    }
+    if hint.get("ownerUserId")?.as_str()? != owner_user_id {
+        return None;
+    }
+    hint.get("enforced")?.as_bool()
+}
+
+/// Merge only a policy response for the still-current host into the account
+/// file; never replace session tokens. Returns false when the linked host
+/// changed and the response must be ignored.
+pub(crate) fn record_remote_billing_policy(
+    expected: &RemoteBillingPolicyExpectation,
+    enforced: bool,
+) -> bool {
+    let _guard = account_file_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(mut current) = read_account_file() else {
+        return false;
+    };
+    let api_issuer = account_api_issuer(&expected.account_url);
+    let current_url = current
+        .get("accountUrl")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if account_api_issuer(current_url) != api_issuer
+        || current.get("hostId").and_then(Value::as_str) != Some(expected.host_id.as_str())
+        || current.get("hostOwnerUserId").and_then(Value::as_str)
+            != Some(expected.owner_user_id.as_str())
+    {
+        return false;
+    }
+    if stored_policy_enforced(
+        &current,
+        &api_issuer,
+        &expected.host_id,
+        &expected.owner_user_id,
+    ) == Some(enforced)
+    {
+        return true;
+    }
+    let Some(object) = current.as_object_mut() else {
+        return false;
+    };
+    object.insert(
+        "remoteBillingPolicy".into(),
+        json!({
+            "apiIssuer": api_issuer,
+            "hostId": expected.host_id,
+            "ownerUserId": expected.owner_user_id,
+            "enforced": enforced,
+        }),
+    );
+    write_account_file(&current).is_ok()
+}
+
+/// Restores the last authenticated commercial policy for the current linked
+/// host and issuing authority. Never a cached paid-access grant.
+pub(crate) fn stored_remote_billing_policy(account_url: &str) -> Option<bool> {
+    let value = read_account_file()?;
+    let host_id = value.get("hostId").and_then(Value::as_str)?;
+    let owner_user_id = value.get("hostOwnerUserId").and_then(Value::as_str)?;
+    value.get("hostKeyGeneration").and_then(Value::as_u64)?;
+    let record_url = value.get("accountUrl").and_then(Value::as_str)?;
+    let api_issuer = account_api_issuer(record_url);
+    if api_issuer != account_api_issuer(account_url) {
+        return None;
+    }
+    stored_policy_enforced(&value, &api_issuer, host_id, owner_user_id)
+}
+
 fn clear_user_session(mut value: Value) {
     if let Some(object) = value.as_object_mut() {
         for key in [
@@ -99,7 +199,7 @@ fn clear_user_session(mut value: Value) {
     let _ = write_account_file(&value);
 }
 
-fn configured_account_url() -> String {
+pub(crate) fn configured_account_url() -> String {
     std::env::var("SYNARA_ACCOUNT_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -273,6 +373,56 @@ impl AccountClient {
 
     pub(crate) fn get_public(&self, path: &str) -> Result<Value, AccountError> {
         self.get(path, None)
+    }
+
+    /// Reads the deployment billing flag from the public instance discovery
+    /// endpoint: unauthenticated, no redirect following (another authority's
+    /// policy is not this deployment's), no-store, and a tight timeout.
+    pub(crate) fn fetch_remote_billing_enforced(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<bool>, AccountError> {
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| AccountError {
+                status: 0,
+                code: "internal_error".into(),
+                message: error.to_string(),
+                organizations: Vec::new(),
+            })?;
+        let response = client
+            .get(format!("{}/api/v1/instance", self.base_url))
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .timeout(timeout)
+            .send()
+            .map_err(|error| AccountError {
+                status: if error.is_timeout() { 408 } else { 0 },
+                code: "internal_error".into(),
+                message: "Request to /api/v1/instance failed".into(),
+                organizations: Vec::new(),
+            })?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        if (200..300).contains(&status) {
+            return Ok(value.get("remoteBillingEnforced").and_then(Value::as_bool));
+        }
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("The account service request failed.")
+            .to_string();
+        Err(AccountError {
+            status,
+            code: value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("internal_error")
+                .to_string(),
+            message,
+            organizations: Vec::new(),
+        })
     }
 
     fn get(&self, path: &str, bearer: Option<&str>) -> Result<Value, AccountError> {

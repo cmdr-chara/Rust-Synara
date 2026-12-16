@@ -122,6 +122,7 @@ mod gitlab_mrs;
 mod pull_requests;
 mod remote_attachment_session;
 mod remote_authorization;
+mod remote_billing_policy;
 mod remote_client;
 mod remote_connections;
 mod remote_host_trust;
@@ -381,6 +382,9 @@ async fn main() {
         }
         auth_http::seed_bootstrap_credential();
         hosts::restore_desired_connections();
+        // Public deployment billing policy restores any persisted hint before
+        // host authorization starts polling.
+        remote_billing_policy::spawn_default();
         // Host authorization polling is inert without a complete account link
         // and host identity, so loopback-only installs never reach the account
         // service.

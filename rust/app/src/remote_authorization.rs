@@ -376,6 +376,7 @@ pub struct AuthorizationPoller {
     last_check_started_mono_ms: Option<u64>,
     last_check_settled_mono_ms: Option<u64>,
     billing_policy: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    billing_policy_at: Option<Arc<dyn Fn(bool, u64) + Send + Sync>>,
     refusals: u32,
     denial: Option<Denial>,
 }
@@ -403,6 +404,7 @@ impl AuthorizationPoller {
             last_check_started_mono_ms: None,
             last_check_settled_mono_ms: None,
             billing_policy: None,
+            billing_policy_at: None,
             refusals: 0,
             denial: None,
         }
@@ -430,11 +432,23 @@ impl AuthorizationPoller {
     /// Notifies the host connectivity layer when an authenticated snapshot or
     /// refusal establishes the deployment billing policy, matching upstream's
     /// `rememberBillingPolicy`.
+    #[allow(dead_code)]
     pub fn with_billing_policy(
         mut self,
         listener: impl Fn(bool) + Send + Sync + 'static,
     ) -> Self {
         self.billing_policy = Some(Arc::new(listener));
+        self
+    }
+
+    /// Like `with_billing_policy`, but also supplies the monotonic start of the
+    /// snapshot request that carried the flag, matching upstream's
+    /// `rememberBillingPolicy(enforced, requestedAt)`.
+    pub fn with_billing_policy_at(
+        mut self,
+        listener: impl Fn(bool, u64) + Send + Sync + 'static,
+    ) -> Self {
+        self.billing_policy_at = Some(Arc::new(listener));
         self
     }
 
@@ -564,6 +578,14 @@ impl AuthorizationPoller {
         }
     }
 
+    fn note_billing_policy_at(&self, enforced: bool, requested_at: u64) {
+        if let Some(listener) = &self.billing_policy_at {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(enforced, requested_at);
+            }));
+        }
+    }
+
     fn run_check(&mut self, now_ms: u64) -> CheckOutcome {
         if self.is_stopped() {
             return CheckOutcome::Failed;
@@ -571,15 +593,32 @@ impl AuthorizationPoller {
         let host_id = self.host_id.clone();
         let client = self.client.clone();
         let attempt_timeout = Duration::from_millis(self.config.attempt_timeout_ms);
+        let requested_at = Arc::new(AtomicU64::new(0));
+        let requested_at_slot = requested_at.clone();
+        let monotonic_now = self.monotonic_now.clone();
         let result = request_authorization_snapshot(
             attempt_timeout,
             || self.is_stopped(),
-            |timeout| client.fetch_authorization(&host_id, timeout),
+            |timeout| {
+                requested_at_slot.store((monotonic_now)(), Ordering::SeqCst);
+                client.fetch_authorization(&host_id, timeout)
+            },
         );
+        let requested_at = requested_at.load(Ordering::SeqCst);
         match result {
             Ok(authorization) => {
                 if let Some(enforced) = authorization.remote_billing_enforced {
                     self.note_billing_policy(enforced);
+                    self.note_billing_policy_at(enforced, requested_at);
+                } else {
+                    // The account service did not carry the policy flag: wait
+                    // for the deployment policy, and refuse to treat an
+                    // enforced deployment as unenforced.
+                    remote_sessions::prepare_billing_policy();
+                    if remote_sessions::remote_billing_enforced() {
+                        self.refusals = 0;
+                        return CheckOutcome::Failed;
+                    }
                 }
                 self.apply(&authorization);
                 // Any answer restores the normal cadence, including an
@@ -601,6 +640,7 @@ impl AuthorizationPoller {
             Err(error) => {
                 if error.is_subscription_required() || error.is_billing_unavailable() {
                     self.note_billing_policy(true);
+                    self.note_billing_policy_at(true, requested_at);
                 }
                 let unverified_paid_cutover =
                     error.is_billing_unavailable() && !self.last_lease_was_paid();
@@ -972,6 +1012,7 @@ impl AuthorizationTrust for LiveAuthorizationTrust {
 
 struct LinkedHost {
     host_id: String,
+    owner_user_id: String,
     key_generation: u64,
     account_url: String,
     api_issuer: String,
@@ -1002,6 +1043,7 @@ fn linked_host() -> Option<LinkedHost> {
     crate::host_identity::read_host_identity(&identity_path).ok()??;
     Some(LinkedHost {
         host_id,
+        owner_user_id: owner,
         key_generation,
         api_issuer: crate::account::account_api_issuer(&account_url),
         account_url,
@@ -1103,6 +1145,7 @@ pub fn spawn_if_linked() {
     static ADMISSION_GUARD: OnceLock<crate::remote_sessions::AdmissionGuardRelease> =
         OnceLock::new();
     let api_issuer = link.api_issuer.clone();
+    let account_url = link.account_url.clone();
     let client = Arc::new(LiveAccountAuthorizationClient {
         account_url: link.account_url,
         api_issuer: link.api_issuer,
@@ -1112,18 +1155,44 @@ pub fn spawn_if_linked() {
     });
     let trust = Arc::new(LiveAuthorizationTrust);
     let host_id = link.host_id;
+    let owner_user_id = link.owner_user_id;
     let active: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(|| !crate::remote_sessions::list().is_empty());
     let poller =
-        AuthorizationPoller::new(host_id, client, trust, PollConfig::default())
+        AuthorizationPoller::new(host_id.clone(), client, trust, PollConfig::default())
             .with_active(active)
-            .with_billing_policy(|enforced| {
-                crate::remote_sessions::set_remote_billing_enforced(enforced);
-                if enforced && !crate::remote_sessions::can_admit_remote_session() {
-                    crate::remote_sessions::close_all_with(
-                        "Remote billing policy requires authorization",
-                        REMOTE_SESSION_RESTART_CLOSE_CODE,
+            .with_billing_policy_at({
+                let expected = crate::account::RemoteBillingPolicyExpectation {
+                    account_url: account_url.clone(),
+                    host_id: host_id.clone(),
+                    owner_user_id: owner_user_id.clone(),
+                };
+                move |enforced, requested_at| {
+                    let saved =
+                        crate::account::record_remote_billing_policy(&expected, enforced);
+                    if !saved {
+                        // The linked host changed during remote authorization.
+                        return;
+                    }
+                    if enforced {
+                        crate::remote_sessions::set_remote_billing_enforced(true);
+                        if !crate::remote_sessions::can_admit_remote_session() {
+                            crate::remote_sessions::close_all_with(
+                                "Remote billing policy requires authorization",
+                                REMOTE_SESSION_RESTART_CLOSE_CODE,
+                            );
+                        }
+                    }
+                    let _ = crate::remote_billing_policy::record_remote_billing_policy_hint(
+                        &crate::account::account_state_dir(),
+                        &expected.account_url,
+                        enforced,
+                        None,
+                        Some(requested_at),
                     );
+                    if !enforced {
+                        crate::remote_sessions::set_remote_billing_enforced(false);
+                    }
                 }
             });
     let wake = poller.wake_handle();
