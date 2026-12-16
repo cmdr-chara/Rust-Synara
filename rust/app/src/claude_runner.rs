@@ -586,6 +586,227 @@ fn claude_turn_completed_accounting(
     Value::Object(payload)
 }
 
+/// Assistant-frame error diagnostics captured for the active turn, ported
+/// from upstream `ClaudeTurnState.assistantError`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClaudeAssistantError {
+    code: String,
+    message: String,
+    http_status: Option<u16>,
+}
+
+fn is_js_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Upstream `claudeApiErrorStatus`: Claude Code prefixes API failures with
+/// "API Error: <status>"; keep only the first well-formed status.
+fn claude_api_error_status(text: &str) -> Option<u16> {
+    const NEEDLE: &str = "API Error: ";
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(offset) = text[search_from..].find(NEEDLE) {
+        let position = search_from + offset;
+        search_from = position + 1;
+        let preceding_ok = position == 0 || !is_js_word_byte(bytes[position - 1]);
+        let digits_start = position + NEEDLE.len();
+        if !preceding_ok || digits_start + 3 > bytes.len() {
+            continue;
+        }
+        let d0 = bytes[digits_start];
+        let d1 = bytes[digits_start + 1];
+        let d2 = bytes[digits_start + 2];
+        if !(d0.is_ascii_digit() && d1.is_ascii_digit() && d2.is_ascii_digit()) {
+            continue;
+        }
+        let following_ok =
+            digits_start + 3 == bytes.len() || !is_js_word_byte(bytes[digits_start + 3]);
+        if !following_ok {
+            continue;
+        }
+        let status =
+            (d0 - b'0') as u16 * 100 + (d1 - b'0') as u16 * 10 + (d2 - b'0') as u16;
+        return (100..=599).contains(&status).then_some(status);
+    }
+    None
+}
+
+fn claude_assistant_error_message(error: &str) -> &'static str {
+    match error {
+        "authentication_failed" => {
+            "Claude is not authenticated. Run `claude auth login --claudeai`, then retry."
+        }
+        "oauth_org_not_allowed" => {
+            "Claude authentication succeeded, but this organization does not allow Claude Code."
+        }
+        "account_on_hold" => {
+            "The active Claude account is on hold. Resolve the account issue, then retry."
+        }
+        "verification_required" => {
+            "Claude requires organization verification for this account. Complete it, then retry."
+        }
+        "billing_error" => {
+            "Claude billing or subscription access failed. Check the active Claude account, then retry."
+        }
+        "rate_limit" => "Claude rate limit reached. Wait briefly, then retry.",
+        "overloaded" => "Claude is temporarily overloaded. Retry in a moment.",
+        "invalid_request" => "Claude rejected the request as invalid.",
+        "model_not_found" => "The selected Claude model is unavailable for this account.",
+        "server_error" => "Claude returned a server error. Retry in a moment.",
+        "max_output_tokens" => {
+            "Claude reached the maximum output length before completing the turn."
+        }
+        "unknown" => "Claude failed to complete the turn.",
+        "cloud_credential_error" => {
+            "Claude could not use the cloud provider credentials. Check or refresh them, then retry."
+        }
+        _ => "Claude failed to complete the turn.",
+    }
+}
+
+fn claude_edge_blocked_message(retries: usize) -> String {
+    let retried = if retries > 0 {
+        format!(
+            ", still blocked after {retries} automatic {}",
+            if retries == 1 { "retry" } else { "retries" }
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Anthropic's Cloudflare edge temporarily blocked the request (HTTP 403){retried}. Your Claude login is fine; send a message to continue."
+    )
+}
+
+fn sanitize_claude_display_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+    let filtered: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| {
+            let normalized = line.trim().to_lowercase();
+            !(normalized.starts_with("[ede_diagnostic]")
+                && normalized.contains("result_type=")
+                && normalized.contains("stop_reason="))
+        })
+        .collect();
+    if filtered.is_empty()
+        && lines
+            .iter()
+            .any(|line| line.trim().to_lowercase().starts_with("[ede_diagnostic]"))
+    {
+        return String::new();
+    }
+    filtered.join("\n")
+}
+
+fn extract_claude_text_content(value: &Value) -> String {
+    match value {
+        Value::String(text) => sanitize_claude_display_text(text),
+        Value::Array(entries) => entries
+            .iter()
+            .map(extract_claude_text_content)
+            .collect::<Vec<_>>()
+            .join(""),
+        Value::Object(object) => {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                sanitize_claude_display_text(text)
+            } else if let Some(content) = object.get("content") {
+                extract_claude_text_content(content)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn claude_assistant_error(
+    error: &str,
+    message_text: &str,
+    edge_block_retries: usize,
+) -> ClaudeAssistantError {
+    let edge_blocked = error == "authentication_failed" && is_edge_blocked_text(message_text);
+    let http_status = if edge_blocked {
+        Some(403)
+    } else {
+        claude_api_error_status(message_text)
+    };
+    if edge_blocked {
+        ClaudeAssistantError {
+            code: "edge_blocked".to_string(),
+            message: claude_edge_blocked_message(edge_block_retries),
+            http_status: Some(403),
+        }
+    } else {
+        ClaudeAssistantError {
+            code: error.to_string(),
+            message: claude_assistant_error_message(error).to_string(),
+            http_status,
+        }
+    }
+}
+
+fn claude_assistant_error_from_frame(
+    frame: &Value,
+    edge_block_retries: usize,
+) -> Option<ClaudeAssistantError> {
+    let error = frame
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let message_text = frame
+        .pointer("/message/content")
+        .map(extract_claude_text_content)
+        .unwrap_or_default();
+    Some(claude_assistant_error(
+        error,
+        &message_text,
+        edge_block_retries,
+    ))
+}
+
+struct ClaudeTurnCompletionDiagnostics<'a> {
+    assistant_error: Option<&'a ClaudeAssistantError>,
+    failed: bool,
+    usage_windows: &'a Value,
+    now_ms: i64,
+}
+
+/// Completion payload plus upstream `completeTurn` diagnostics: assistant
+/// error code/status when attributable and turn-local rate-limit reset
+/// metadata on a failed `rate_limit` turn.
+fn claude_turn_completed_payload(
+    accounting: &mut ClaudeTokenAccounting,
+    result: Option<&Value>,
+    main_loop_tokens: f64,
+    main_loop_cache_read_tokens: f64,
+    diagnostics: &ClaudeTurnCompletionDiagnostics<'_>,
+) -> Value {
+    let mut payload =
+        claude_turn_completed_accounting(accounting, result, main_loop_tokens, main_loop_cache_read_tokens);
+    let Some(object) = payload.as_object_mut() else {
+        return payload;
+    };
+    if let Some(error) = diagnostics.assistant_error {
+        object.insert("errorCode".to_string(), json!(error.code));
+        if let Some(http_status) = error.http_status {
+            object.insert("httpStatus".to_string(), json!(http_status));
+        }
+    }
+    if diagnostics.failed && diagnostics.assistant_error.is_some_and(|error| error.code == "rate_limit") {
+        let reset_at = crate::usage_limit::usage_limit_reset_at(
+            diagnostics.usage_windows,
+            diagnostics.now_ms,
+        );
+        object.insert("usageLimit".to_string(), json!({ "resetAt": reset_at }));
+    }
+    payload
+}
+
 /// A live Claude CLI parked after a clean result. The process owns the SDK
 /// session loop, hooks, queued input and control protocol; reusing it avoids
 /// the one-shot `--resume` restart cost and preserves native mid-turn input.
@@ -4639,6 +4860,9 @@ pub(crate) fn write_turn_completed_activity(
             "mainLoopTokens",
             "mainLoopCacheReadTokens",
             "claudeResultObserved",
+            "errorCode",
+            "httpStatus",
+            "usageLimit",
         ] {
             if let Some(value) = usage.get(key).filter(|v| !v.is_null()) {
                 payload.insert(key.into(), value.clone());
@@ -5051,6 +5275,8 @@ fn run_turn(
     }
 
     let mut usage_windows = json!({"windows": {}});
+    let mut assistant_error: Option<ClaudeAssistantError> = None;
+    let mut turn_error_message: Option<String> = None;
     let mut edge_attempt = 0usize;
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
@@ -5362,6 +5588,26 @@ fn run_turn(
                         .get("parent_tool_use_id")
                         .is_some_and(|parent| !parent.is_null());
                     if !subagent_frame {
+                        if let Some(error) = claude_assistant_error_from_frame(&v, edge_attempt) {
+                            assistant_error = Some(error);
+                        }
+                        if v.get("error").and_then(Value::as_str) == Some("rate_limit") {
+                            if let Some(params) = v.get("api_error_params") {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                if let Some(next) =
+                                    crate::usage_limit::claude_usage_limit_windows(
+                                        &usage_windows,
+                                        params,
+                                        now_ms,
+                                    )
+                                {
+                                    usage_windows = next;
+                                }
+                            }
+                        }
                         if let Some(model) = v
                             .pointer("/message/model")
                             .and_then(Value::as_str)
@@ -5778,17 +6024,29 @@ fn run_turn(
                             }),
                         );
                     }
-                    let will_retry_edge = subtype != "success"
+                    let result_is_error =
+                        v.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let result_message = v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
+                        .unwrap_or("claude turn error")
+                        .to_string();
+                    let assistant_error_message =
+                        assistant_error.as_ref().map(|error| error.message.clone());
+                    let failure_message = assistant_error_message
+                        .clone()
+                        .unwrap_or_else(|| result_message.clone());
+                    let edge_blocked_result = match assistant_error.as_ref() {
+                        Some(error) => error.code == "edge_blocked",
+                        None => subtype != "success" && is_edge_blocked_text(&result_message),
+                    };
+                    let completed_result =
+                        subtype == "success" && !result_is_error && assistant_error.is_none();
+                    let will_retry_edge = !completed_result
                         && !cancelled.load(Ordering::SeqCst)
-                        && {
-                            let msg = v
-                                .get("result")
-                                .and_then(Value::as_str)
-                                .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
-                                .unwrap_or("claude turn error");
-                            is_edge_blocked_text(msg)
-                                && edge_attempt < edge_block_retry_delays_ms().len()
-                        };
+                        && edge_blocked_result
+                        && edge_attempt < edge_block_retry_delays_ms().len();
                     if will_retry_edge {
                         // Retried legs are folded into the turn's accounting
                         // without advancing the result baseline, so the
@@ -5827,7 +6085,7 @@ fn run_turn(
                             max_tokens,
                         );
                         let settlement = token_accounting.settle_result_metrics(
-                            subtype == "success",
+                            completed_result,
                             true,
                             false,
                             &leg,
@@ -5871,21 +6129,23 @@ fn run_turn(
                             append_fast_mode_state_activity(thread_id, &turn_id, &payload);
                         }
                     }
-                    if subtype == "success" {
+                    if completed_result {
                         break Ok("completed".to_string());
                     }
-                    let msg = v
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
-                        .unwrap_or("claude turn error")
-                        .to_string();
+                    let msg = failure_message.clone();
+                    if assistant_error.is_some() {
+                        turn_error_message = assistant_error_message.clone();
+                    }
                     // Edge block: keep the turn open and re-prompt the same
                     // live CLI after a backoff, mirroring upstream
                     // retryEdgeBlockedTurn. Interrupts and cancel stop it.
-                    if is_edge_blocked_text(&msg) && !cancelled.load(Ordering::SeqCst) {
+                    if edge_blocked_result && !cancelled.load(Ordering::SeqCst) {
                         let delays = edge_block_retry_delays_ms();
                         if edge_attempt < delays.len() {
+                            // Retried legs drop their assistantError; the retry
+                            // attempt only counts if the next leg fails.
+                            assistant_error = None;
+                            turn_error_message = None;
                             let delay = delays[edge_attempt];
                             edge_attempt += 1;
                             let mut waited = 0u64;
@@ -5901,9 +6161,12 @@ fn run_turn(
                                 continue;
                             }
                         }
-                        break Err(err(format!(
-                            "Anthropic's Cloudflare edge temporarily blocked the request (HTTP 403). Your Claude login is fine; send a message to continue."
-                        )));
+                        let edge_message = assistant_error
+                            .as_ref()
+                            .map(|error| error.message.clone())
+                            .unwrap_or_else(|| claude_edge_blocked_message(edge_attempt));
+                        turn_error_message = Some(edge_message.clone());
+                        break Err(err(edge_message));
                     }
                     break Err(err(msg));
                 }
@@ -5953,11 +6216,22 @@ fn run_turn(
     }
     let (main_loop_tokens, main_loop_cache_read_tokens) =
         settlement_metrics.unwrap_or((0.0, 0.0));
-    final_usage = Some(claude_turn_completed_accounting(
+    let failed_turn = result.is_err() && !cancelled_flag;
+    let completion_now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    final_usage = Some(claude_turn_completed_payload(
         &mut token_accounting,
         final_result_frame.as_ref(),
         main_loop_tokens,
         main_loop_cache_read_tokens,
+        &ClaudeTurnCompletionDiagnostics {
+            assistant_error: assistant_error.as_ref(),
+            failed: failed_turn,
+            usage_windows: &usage_windows,
+            now_ms: completion_now_ms,
+        },
     ));
     if clean {
         if child.try_wait().ok().flatten().is_none() {
@@ -6051,6 +6325,10 @@ fn run_turn(
             } else {
                 ("error", "error")
             };
+            let reported_error = turn_error_message
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", e));
+            let session_error = turn_error_message.clone().unwrap_or_else(|| e.0.clone());
             write_turn_completed_activity(
                 &conn,
                 thread_id,
@@ -6058,7 +6336,7 @@ fn run_turn(
                 state,
                 "claudeAgent",
                 final_usage.as_ref(),
-                Some(&format!("{:?}", e)),
+                Some(&reported_error),
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
             // Usage-limit evidence: schedule automatic recovery while the
@@ -6124,13 +6402,13 @@ fn run_turn(
                 thread_id,
                 status,
                 Some(""),
-                Some(&e.0),
+                Some(&session_error),
                 session_id.as_deref(),
             )?;
             session_set_event(
                 &conn,
                 thread_id,
-                &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": e.0, "updatedAt": iso_now_ms()}),
+                &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": session_error, "updatedAt": iso_now_ms()}),
             )?;
             if cancelled_flag {
                 crate::orchestration_engine::continue_queued_turn(thread_id);
@@ -8458,4 +8736,211 @@ for line in sys.stdin:
         );
     }
 
+    #[test]
+    fn claude_api_error_status_matches_upstream_pattern() {
+        assert_eq!(super::claude_api_error_status("API Error: 401"), Some(401));
+        assert_eq!(
+            super::claude_api_error_status("failed: API Error: 503 retry"),
+            Some(503)
+        );
+        assert_eq!(super::claude_api_error_status("prefix API Error: 200"), Some(200));
+        assert_eq!(super::claude_api_error_status("xAPI Error: 401"), None);
+        assert_eq!(super::claude_api_error_status("API Error: 4010"), None);
+        assert_eq!(super::claude_api_error_status("API Error: 600"), None);
+        assert_eq!(
+            super::claude_api_error_status("API Error: 700 then API Error: 404"),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_assistant_error_frame_captures_code_status_and_edge_block() {
+        let rate_limit = serde_json::json!({
+            "type": "assistant",
+            "error": "rate_limit",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "input": {"text": "API Error: 500"}},
+                    {"type": "text", "text": "API Error: 429 Overloaded"}
+                ]
+            }
+        });
+        let captured = super::claude_assistant_error_from_frame(&rate_limit, 0).expect("error");
+        assert_eq!(captured.code, "rate_limit");
+        assert_eq!(captured.http_status, Some(429));
+        assert_eq!(
+            captured.message,
+            "Claude rate limit reached. Wait briefly, then retry."
+        );
+
+        let edge_blocked = serde_json::json!({
+            "type": "assistant",
+            "error": "authentication_failed",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "Attention Required! | Cloudflare (HTTP 403)"}
+                ]
+            }
+        });
+        let captured =
+            super::claude_assistant_error_from_frame(&edge_blocked, 2).expect("error");
+        assert_eq!(captured.code, "edge_blocked");
+        assert_eq!(captured.http_status, Some(403));
+        assert_eq!(
+            captured.message,
+            "Anthropic's Cloudflare edge temporarily blocked the request (HTTP 403), still blocked after 2 automatic retries. Your Claude login is fine; send a message to continue."
+        );
+
+        let diagnostic = serde_json::json!({
+            "type": "assistant",
+            "error": "server_error",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "[ede_diagnostic] result_type=tool stop_reason=end\nAPI Error: 502"}
+                ]
+            }
+        });
+        let captured = super::claude_assistant_error_from_frame(&diagnostic, 0).expect("error");
+        assert_eq!(captured.code, "server_error");
+        assert_eq!(captured.http_status, Some(502));
+        assert_eq!(
+            captured.message,
+            "Claude returned a server error. Retry in a moment."
+        );
+
+        assert!(
+            super::claude_assistant_error_from_frame(&serde_json::json!({"type": "assistant"}), 0)
+                .is_none()
+        );
+        assert!(
+            super::claude_assistant_error_from_frame(
+                &serde_json::json!({"type": "assistant", "error": ""}),
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn claude_turn_completed_payload_projects_diagnostics_and_usage_limit() {
+        let result = claude_result_fixture(10.0, 20.0, 30.0, 40.0, 1.0, 0.0, 0.0);
+        let mut accounting = super::ClaudeTokenAccounting::default();
+        let assistant_error = super::ClaudeAssistantError {
+            code: "rate_limit".to_string(),
+            message: "Claude rate limit reached. Wait briefly, then retry.".to_string(),
+            http_status: None,
+        };
+        let usage_windows = crate::usage_limit::claude_usage_limit_windows(
+            &serde_json::json!({"windows": {}}),
+            &serde_json::json!({
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "rateLimitType": "five_hour",
+                    "resetsAt": 1_800_000_000
+                }
+            }),
+            1_000_000,
+        )
+        .expect("usage windows");
+        let expected_reset_at =
+            crate::usage_limit::usage_limit_reset_at(&usage_windows, 1_000_000).expect("reset");
+        let payload = super::claude_turn_completed_payload(
+            &mut accounting,
+            Some(&result),
+            130.0,
+            60.0,
+            &super::ClaudeTurnCompletionDiagnostics {
+                assistant_error: Some(&assistant_error),
+                failed: true,
+                usage_windows: &usage_windows,
+                now_ms: 1_000_000,
+            },
+        );
+        assert_eq!(payload["tokenAccountingVersion"], serde_json::json!(1));
+        assert_eq!(payload["mainLoopTokens"], serde_json::json!(130));
+        assert_eq!(payload["mainLoopCacheReadTokens"], serde_json::json!(60));
+        assert_eq!(payload["claudeResultObserved"], serde_json::json!(true));
+        assert_eq!(payload["modelUsage"], result["modelUsage"]);
+        assert_eq!(payload["errorCode"], serde_json::json!("rate_limit"));
+        assert!(payload.get("httpStatus").is_none());
+        assert_eq!(
+            payload["usageLimit"],
+            serde_json::json!({"resetAt": expected_reset_at})
+        );
+
+        let mut completed_accounting = super::ClaudeTokenAccounting::default();
+        let completed = super::claude_turn_completed_payload(
+            &mut completed_accounting,
+            Some(&result),
+            130.0,
+            60.0,
+            &super::ClaudeTurnCompletionDiagnostics {
+                assistant_error: Some(&assistant_error),
+                failed: false,
+                usage_windows: &usage_windows,
+                now_ms: 1_000_000,
+            },
+        );
+        assert_eq!(completed["errorCode"], serde_json::json!("rate_limit"));
+        assert!(completed.get("usageLimit").is_none());
+
+        let mut empty_accounting = super::ClaudeTokenAccounting::default();
+        let empty_windows = serde_json::json!({"windows": {}});
+        let no_reset = super::claude_turn_completed_payload(
+            &mut empty_accounting,
+            Some(&result),
+            130.0,
+            60.0,
+            &super::ClaudeTurnCompletionDiagnostics {
+                assistant_error: Some(&assistant_error),
+                failed: true,
+                usage_windows: &empty_windows,
+                now_ms: 1_000_000,
+            },
+        );
+        assert_eq!(no_reset["usageLimit"], serde_json::json!({"resetAt": null}));
+
+        let mut clean_accounting = super::ClaudeTokenAccounting::default();
+        let clean = super::claude_turn_completed_payload(
+            &mut clean_accounting,
+            Some(&result),
+            130.0,
+            60.0,
+            &super::ClaudeTurnCompletionDiagnostics {
+                assistant_error: None,
+                failed: true,
+                usage_windows: &usage_windows,
+                now_ms: 1_000_000,
+            },
+        );
+        assert!(clean.get("errorCode").is_none());
+        assert!(clean.get("httpStatus").is_none());
+        assert!(clean.get("usageLimit").is_none());
+
+        let mut auth_accounting = super::ClaudeTokenAccounting::default();
+        let auth_error = super::ClaudeAssistantError {
+            code: "authentication_failed".to_string(),
+            message: "Claude is not authenticated. Run `claude auth login --claudeai`, then retry."
+                .to_string(),
+            http_status: Some(401),
+        };
+        let auth_payload = super::claude_turn_completed_payload(
+            &mut auth_accounting,
+            Some(&result),
+            130.0,
+            60.0,
+            &super::ClaudeTurnCompletionDiagnostics {
+                assistant_error: Some(&auth_error),
+                failed: true,
+                usage_windows: &usage_windows,
+                now_ms: 1_000_000,
+            },
+        );
+        assert_eq!(
+            auth_payload["errorCode"],
+            serde_json::json!("authentication_failed")
+        );
+        assert_eq!(auth_payload["httpStatus"], serde_json::json!(401));
+        assert!(auth_payload.get("usageLimit").is_none());
+    }
 }
