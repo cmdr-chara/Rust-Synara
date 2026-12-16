@@ -112,6 +112,12 @@ const CLAUDE_GRANTED_CREDENTIAL_KEYS: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
 ];
 
+const SYNARA_CODEX_HOME_OVERLAY_DIR: &str = "codex-home-overlay";
+const CODEX_SHARED_CONTINUATION_MARKER_FILE: &str = "synara-shared-continuation-v2.json";
+const CODEX_SHARED_CONTINUATION_MARKER_VERSION: u64 = 2;
+const CODEX_SHARED_CONTINUATION_DIRECTORIES: &[&str] = &["sessions", "archived_sessions"];
+const CODEX_SHARED_CONTINUATION_FILES: &[&str] = &["history.jsonl", "session_index.jsonl"];
+
 const INHERITED_NATIVE_CAPABILITY_KEYS: &[&str] = &[
     "BUN_OPTIONS",
     "ELECTRON_RUN_AS_NODE",
@@ -810,6 +816,211 @@ fn assert_prepared_home_identity(source: &PreparedHomeSource) -> Result<(), ()> 
     assert_bound_home_identity(source)
 }
 
+fn codex_path_basename(platform: &str, value: &str) -> String {
+    let mut text = value.trim().to_string();
+    if platform_is_windows(platform) {
+        text = text.replace('\\', "/");
+    }
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if text == "/" {
+        return String::new();
+    }
+    text.rsplit('/').next().unwrap_or("").to_string()
+}
+
+fn shared_continuation_generation_is_valid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if !(b'1'..=b'5').contains(byte) {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(*byte, b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+                    return false;
+                }
+            }
+            _ => {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn shared_continuation_entry_is_directory(entry_name: &str) -> bool {
+    CODEX_SHARED_CONTINUATION_DIRECTORIES.contains(&entry_name)
+}
+
+fn optional_symlink_metadata(path: &Path) -> Result<Option<fs::Metadata>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Upstream `resolveCodexProcessSourceEnvironment`: a nested default instance
+/// inherits the parent's generated CODEX_HOME and the real CODEX_SQLITE_HOME.
+/// Recognize only a fully prepared shared overlay, and never reinterpret
+/// explicitly selected homes, account homes, or a parent's independent private
+/// auth. The marker, continuation entries, and auth link must all prove the
+/// overlay still shares the source home. Anything unknown or damaged keeps the
+/// inherited environment unchanged so existing guards stay authoritative.
+fn recognized_inherited_codex_source_home(
+    platform: &str,
+    overlay_home: &str,
+    source_home: &str,
+) -> Result<String, ()> {
+    if paths_reference_same_location(platform, overlay_home, source_home) {
+        return Err(());
+    }
+    let overlay = bind_codex_prepared_home_source(Path::new(overlay_home), true)?;
+    let source = bind_codex_prepared_home_source(Path::new(source_home), true)?;
+    let (
+        PreparedHomeSource::Bound {
+            canonical_home: overlay_canonical,
+            ..
+        },
+        PreparedHomeSource::Bound {
+            canonical_home: source_canonical,
+            ..
+        },
+    ) = (&overlay, &source)
+    else {
+        return Err(());
+    };
+    if read_prepared_home_file_snapshot(&overlay, "config.toml")?.is_none() {
+        return Err(());
+    }
+    let marker_bytes =
+        read_prepared_home_file_snapshot(&source, CODEX_SHARED_CONTINUATION_MARKER_FILE)?
+            .ok_or(())?;
+    let marker: Value = serde_json::from_slice(&marker_bytes).map_err(|_| ())?;
+    let source_identity = resolve_codex_path_identity(platform, source_home);
+    if marker.get("version").and_then(Value::as_u64)
+        != Some(CODEX_SHARED_CONTINUATION_MARKER_VERSION)
+        || marker.get("sourceHomeIdentity").and_then(Value::as_str)
+            != Some(source_identity.as_str())
+        || !marker
+            .get("generation")
+            .and_then(Value::as_str)
+            .is_some_and(shared_continuation_generation_is_valid)
+        || marker
+            .get("migratedFromVersion")
+            .is_some_and(|value| value.as_u64() != Some(1))
+    {
+        return Err(());
+    }
+    for entry_name in CODEX_SHARED_CONTINUATION_DIRECTORIES
+        .iter()
+        .copied()
+        .chain(CODEX_SHARED_CONTINUATION_FILES.iter().copied())
+    {
+        let source_entry = source_canonical.join(entry_name);
+        let overlay_entry = overlay_canonical.join(entry_name);
+        let source_metadata = fs::symlink_metadata(&source_entry).map_err(|_| ())?;
+        let overlay_metadata = fs::symlink_metadata(&overlay_entry).map_err(|_| ())?;
+        let source_has_expected_type = if shared_continuation_entry_is_directory(entry_name) {
+            source_metadata.file_type().is_dir()
+        } else {
+            source_metadata.file_type().is_file()
+        };
+        if !source_has_expected_type
+            || !overlay_metadata.file_type().is_symlink()
+            || !paths_reference_same_location(
+                platform,
+                &source_entry.to_string_lossy(),
+                &overlay_entry.to_string_lossy(),
+            )
+        {
+            return Err(());
+        }
+    }
+    let source_auth = optional_symlink_metadata(&source_canonical.join("auth.json"))?;
+    let overlay_auth = optional_symlink_metadata(&overlay_canonical.join("auth.json"))?;
+    if source_auth.is_some() || overlay_auth.is_some() {
+        let source_auth_is_file = source_auth
+            .as_ref()
+            .is_some_and(|metadata| metadata.file_type().is_file());
+        let overlay_auth_is_link = overlay_auth
+            .as_ref()
+            .is_some_and(|metadata| metadata.file_type().is_symlink());
+        if !source_auth_is_file
+            || !overlay_auth_is_link
+            || !paths_reference_same_location(
+                platform,
+                &source_canonical.join("auth.json").to_string_lossy(),
+                &overlay_canonical.join("auth.json").to_string_lossy(),
+            )
+        {
+            return Err(());
+        }
+    }
+    assert_logical_home_matches_prepared_source(Path::new(overlay_home), &overlay)?;
+    assert_logical_home_matches_prepared_source(Path::new(source_home), &source)?;
+    Ok(source_identity)
+}
+
+fn resolve_codex_process_source_environment(
+    platform: &str,
+    env: Vec<(String, String)>,
+    home_dir: &str,
+    home_path_configured: bool,
+    shadow_home_configured: bool,
+    account_id: Option<&str>,
+    explicit_codex_home: bool,
+    explicit_codex_sqlite_home: bool,
+) -> Vec<(String, String)> {
+    let env = without_inherited_codex_import_home(platform, env);
+    let account_id = account_id.map(str::trim);
+    let source_hint = env_get(platform, &env, "CODEX_SQLITE_HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let inherited_home = env_get(platform, &env, "CODEX_HOME")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some();
+    if home_path_configured
+        || shadow_home_configured
+        || account_id.is_some_and(|value| !value.is_empty() && value != "default")
+        || explicit_codex_home
+        || explicit_codex_sqlite_home
+        || !inherited_home
+        || source_hint.is_none()
+    {
+        return env;
+    }
+    let overlay_home = resolve_base_codex_home(platform, &env, home_dir, None);
+    if codex_path_basename(platform, &overlay_home) != SYNARA_CODEX_HOME_OVERLAY_DIR {
+        return env;
+    }
+    let source_home = resolve_base_codex_home(platform, &env, home_dir, source_hint.as_deref());
+    let Ok(canonical_source_home) =
+        recognized_inherited_codex_source_home(platform, &overlay_home, &source_home)
+    else {
+        return env;
+    };
+    let mut env = env;
+    env_set(platform, &mut env, "CODEX_HOME", canonical_source_home);
+    env
+}
+
 fn open_prepared_home_file(path: &Path) -> Result<fs::File, ()> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -1059,10 +1270,28 @@ fn build_codex_context(
         || account_id
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty());
+    let explicit_codex_home = selected
+        .selected_env
+        .iter()
+        .any(|(key, _)| env_key_equal(context.platform, key, "CODEX_HOME"));
+    let explicit_codex_sqlite_home = selected
+        .selected_env
+        .iter()
+        .any(|(key, _)| env_key_equal(context.platform, key, "CODEX_SQLITE_HOME"));
     let mut env = context.base_env.to_vec();
     for (key, value) in &selected.selected_env {
         env_set(context.platform, &mut env, key, value.clone());
     }
+    env = resolve_codex_process_source_environment(
+        context.platform,
+        env,
+        context.home_dir,
+        home_path_raw.is_some(),
+        shadow_raw.is_some(),
+        account_id.as_deref(),
+        explicit_codex_home,
+        explicit_codex_sqlite_home,
+    );
     let needs_overlay_home = !instance.is_default
         || account_id
             .as_deref()
@@ -3064,5 +3293,266 @@ mod tests {
         let preserved = without_inherited_codex_import_home(host_platform(), ordinary_env);
         assert!(env_get(host_platform(), &preserved, "CODEX_HOME").is_some());
         assert!(env_get(host_platform(), &preserved, "CODEX_SQLITE_HOME").is_some());
+    }
+
+    const SHARED_GENERATION: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+    fn write_codex_shared_continuation_source(source: &Path, generation: &str) -> Value {
+        fs::create_dir_all(source.join("sessions")).unwrap();
+        fs::create_dir_all(source.join("archived_sessions")).unwrap();
+        fs::write(source.join("history.jsonl"), "").unwrap();
+        fs::write(source.join("session_index.jsonl"), "").unwrap();
+        fs::write(
+            source.join("config.toml"),
+            "cli_auth_credentials_store = \"file\"\n",
+        )
+        .unwrap();
+        fs::write(source.join("auth.json"), codex_auth_json("acct-source")).unwrap();
+        json!({
+            "version": 2,
+            "sourceHomeIdentity": resolve_codex_path_identity(
+                host_platform(),
+                source.to_str().unwrap(),
+            ),
+            "generation": generation,
+        })
+    }
+
+    fn write_codex_shared_continuation_marker(source: &Path, marker: &Value) {
+        fs::write(
+            source.join(CODEX_SHARED_CONTINUATION_MARKER_FILE),
+            marker.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn link_codex_shared_overlay(source: &Path, overlay: &Path) {
+        fs::create_dir_all(overlay).unwrap();
+        fs::write(overlay.join("config.toml"), "").unwrap();
+        for entry in CODEX_SHARED_CONTINUATION_DIRECTORIES.iter().copied() {
+            if fs::symlink_metadata(overlay.join(entry)).is_ok() {
+                continue;
+            }
+            symlink_directory(&source.join(entry), &overlay.join(entry));
+        }
+        for entry in CODEX_SHARED_CONTINUATION_FILES.iter().copied() {
+            if fs::symlink_metadata(overlay.join(entry)).is_ok() {
+                continue;
+            }
+            symlink_file(&source.join(entry), &overlay.join(entry));
+        }
+        if fs::symlink_metadata(overlay.join("auth.json")).is_err() {
+            symlink_file(&source.join("auth.json"), &overlay.join("auth.json"));
+        }
+    }
+
+    fn inherited_codex_env(
+        fixture: &Fixture,
+        overlay: &Path,
+        source: &Path,
+    ) -> Vec<(String, String)> {
+        let mut env = fixture.env();
+        env.push((
+            "CODEX_HOME".to_string(),
+            overlay.to_string_lossy().into_owned(),
+        ));
+        env.push((
+            "CODEX_SQLITE_HOME".to_string(),
+            source.to_string_lossy().into_owned(),
+        ));
+        env
+    }
+
+    fn resolve_inherited_codex_env(
+        fixture: &Fixture,
+        env: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        resolve_codex_process_source_environment(
+            host_platform(),
+            env,
+            fixture.home.to_str().unwrap(),
+            false,
+            false,
+            None,
+            false,
+            false,
+        )
+    }
+
+    fn prepared_codex_nested_fixture(
+        tag: &str,
+    ) -> (Fixture, PathBuf, PathBuf, Vec<(String, String)>) {
+        let fixture = Fixture::new(tag);
+        let source = fixture.root.join("source-home");
+        fs::create_dir_all(&source).unwrap();
+        let marker = write_codex_shared_continuation_source(&source, SHARED_GENERATION);
+        write_codex_shared_continuation_marker(&source, &marker);
+        let overlay = fixture.root.join("parent-runtime").join("codex-home-overlay");
+        link_codex_shared_overlay(&source, &overlay);
+        let env = inherited_codex_env(&fixture, &overlay, &source);
+        (fixture, source, overlay, env)
+    }
+
+    #[test]
+    fn codex_inherited_overlay_resolves_only_a_fully_prepared_shared_source() {
+        let (fixture, source, overlay, env) = prepared_codex_nested_fixture("codex-nested-resolve");
+        let resolved = resolve_inherited_codex_env(&fixture, env);
+        assert_eq!(
+            env_get(host_platform(), &resolved, "CODEX_HOME"),
+            Some(resolve_codex_path_identity(host_platform(), source.to_str().unwrap()).as_str())
+        );
+        assert_eq!(
+            env_get(host_platform(), &resolved, "CODEX_SQLITE_HOME"),
+            Some(source.to_string_lossy().as_ref())
+        );
+
+        let default_account = resolve_codex_process_source_environment(
+            host_platform(),
+            inherited_codex_env(&fixture, &overlay, &source),
+            fixture.home.to_str().unwrap(),
+            false,
+            false,
+            Some("default"),
+            false,
+            false,
+        );
+        assert_eq!(
+            env_get(host_platform(), &default_account, "CODEX_HOME"),
+            Some(resolve_codex_path_identity(host_platform(), source.to_str().unwrap()).as_str())
+        );
+
+        let overlay_text = overlay.to_string_lossy().into_owned();
+        let home_text = fixture.home.to_string_lossy().into_owned();
+        for (home_selected, shadow_selected, account, explicit_home, explicit_sqlite) in [
+            (true, false, None, false, false),
+            (false, true, None, false, false),
+            (false, false, Some("work"), false, false),
+            (false, false, None, true, false),
+            (false, false, None, false, true),
+        ] {
+            let unchanged = resolve_codex_process_source_environment(
+                host_platform(),
+                inherited_codex_env(&fixture, &overlay, &source),
+                &home_text,
+                home_selected,
+                shadow_selected,
+                account,
+                explicit_home,
+                explicit_sqlite,
+            );
+            assert_eq!(
+                env_get(host_platform(), &unchanged, "CODEX_HOME"),
+                Some(overlay_text.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn codex_inherited_overlay_keeps_unproven_ownership_unresolved() {
+        let overlay_text = |overlay: &Path| overlay.to_string_lossy().into_owned();
+        let assert_unresolved = |fixture: &Fixture, overlay: &Path, env: Vec<(String, String)>| {
+            let resolved = resolve_inherited_codex_env(fixture, env);
+            assert_eq!(
+                env_get(host_platform(), &resolved, "CODEX_HOME"),
+                Some(overlay_text(overlay).as_str())
+            );
+        };
+
+        let (fixture, source, overlay, env) = prepared_codex_nested_fixture("codex-nested-marker");
+        fs::remove_file(source.join(CODEX_SHARED_CONTINUATION_MARKER_FILE)).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, source, overlay, env) = prepared_codex_nested_fixture("codex-nested-version");
+        let marker_path = source.join(CODEX_SHARED_CONTINUATION_MARKER_FILE);
+        let mut marker: Value =
+            serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+        marker["version"] = json!(1);
+        fs::write(&marker_path, marker.to_string()).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, source, overlay, env) = prepared_codex_nested_fixture("codex-nested-identity");
+        let marker_path = source.join(CODEX_SHARED_CONTINUATION_MARKER_FILE);
+        let mut marker: Value =
+            serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+        marker["sourceHomeIdentity"] = json!(resolve_codex_path_identity(
+            host_platform(),
+            overlay.to_str().unwrap()
+        ));
+        fs::write(&marker_path, marker.to_string()).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, source, overlay, env) = prepared_codex_nested_fixture("codex-nested-generation");
+        let marker_path = source.join(CODEX_SHARED_CONTINUATION_MARKER_FILE);
+        let mut marker: Value =
+            serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+        marker["generation"] = json!("not-a-generation");
+        fs::write(&marker_path, marker.to_string()).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, _source, overlay, env) = prepared_codex_nested_fixture("codex-nested-config");
+        fs::remove_file(overlay.join("config.toml")).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, _source, overlay, env) =
+            prepared_codex_nested_fixture("codex-nested-private-auth");
+        fs::remove_file(overlay.join("auth.json")).unwrap();
+        fs::write(overlay.join("auth.json"), codex_auth_json("acct-private")).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, _source, overlay, env) = prepared_codex_nested_fixture("codex-nested-archive");
+        let other_archive = fixture.root.join("other-archive");
+        fs::create_dir_all(&other_archive).unwrap();
+        remove_directory_link(&overlay.join("archived_sessions"));
+        symlink_directory(&other_archive, &overlay.join("archived_sessions"));
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, source, overlay, env) = prepared_codex_nested_fixture("codex-nested-source-link");
+        let archive = source.join("archived_sessions");
+        fs::rename(&archive, source.join("archived_sessions-real")).unwrap();
+        symlink_directory(&source.join("archived_sessions-real"), &archive);
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, _source, overlay, env) = prepared_codex_nested_fixture("codex-nested-parent-link");
+        fs::rename(&overlay, overlay.with_extension("real")).unwrap();
+        symlink_directory(&overlay.with_extension("real"), &overlay);
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, _source, overlay, env) = prepared_codex_nested_fixture("codex-nested-name");
+        let renamed = fixture.root.join("parent-runtime").join("other-overlay");
+        fs::rename(&overlay, &renamed).unwrap();
+        assert_unresolved(&fixture, &overlay, env);
+
+        let (fixture, _, overlay, _) = prepared_codex_nested_fixture("codex-nested-same-home");
+        let mut shared_env = fixture.env();
+        shared_env.push((
+            "CODEX_HOME".to_string(),
+            overlay.to_string_lossy().into_owned(),
+        ));
+        shared_env.push((
+            "CODEX_SQLITE_HOME".to_string(),
+            overlay.to_string_lossy().into_owned(),
+        ));
+        assert_unresolved(&fixture, &overlay, shared_env);
+    }
+
+    #[test]
+    fn codex_binding_reads_the_resolved_inherited_source_home() {
+        let (fixture, source, _overlay, env) = prepared_codex_nested_fixture("codex-nested-binding");
+        let settings = codex_settings(&fixture, &fixture.codex_exe);
+        let working = fixture.workspace.to_str().unwrap();
+        let inherited_key = codex_key(&fixture, &settings, &env, working).unwrap();
+
+        let canonical_source =
+            resolve_codex_path_identity(host_platform(), source.to_str().unwrap());
+        let mut direct_env = fixture.env();
+        direct_env.push(("CODEX_HOME".to_string(), canonical_source));
+        direct_env.push((
+            "CODEX_SQLITE_HOME".to_string(),
+            source.to_string_lossy().into_owned(),
+        ));
+        assert_eq!(
+            codex_key(&fixture, &settings, &direct_env, working).unwrap(),
+            inherited_key
+        );
     }
 }
