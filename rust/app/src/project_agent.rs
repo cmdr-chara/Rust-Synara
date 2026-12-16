@@ -3449,12 +3449,13 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
             ));
         }
     }
+    let config = config_row(&conn, &project_id).ok().flatten();
+    let library_path = config.as_ref().and_then(|c| cfg_get(c, 18));
+    let library_is_custom = library_path.is_some();
+    let library_root = resolve_library_root(&project_id, library_path)?;
     // Threads first; upstream aborts the hub delete on the first failure so
     // the coordinator data is not torn down while a member is still alive.
-    let coord = config_row(&conn, &project_id)
-        .ok()
-        .flatten()
-        .and_then(|c| cfg_get(&c, 0));
+    let coord = config.as_ref().and_then(|c| cfg_get(c, 0));
     if let Some(ct) = &coord {
         dispatch_thread_result("thread.delete", ct)
             .map_err(|_| err("Failed to update hub threads."))?;
@@ -3502,19 +3503,22 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
         "DELETE FROM automation_definitions WHERE project_id = ?1",
         [&project_id],
     );
-    // move the default library to trash (never a custom libraryPath)
+    let mut library_left_on_disk: Option<String> = None;
+    if library_is_custom {
+        if library_root.exists() {
+            library_left_on_disk = Some(library_root.to_string_lossy().to_string());
+        }
+    } else if library_root.exists() && !move_library_to_trash(&library_root) {
+        library_left_on_disk = Some(library_root.to_string_lossy().to_string());
+    }
+    // The project-context mirror is app-owned state. Only the managed library
+    // is offered a trash move first; the mirror itself is removed in place.
     let mirror_root = PathBuf::from(state_dir())
         .join("project-context")
         .join(&project_id);
-    let home = home_dir();
-    let trash = PathBuf::from(&home).join(".Trash");
-    if mirror_root.exists() && trash.exists() {
-        let target = trash.join(format!(
-            "synara-project-context-{}-{}",
-            project_id,
-            crate::todo::iso_now_ms().replace([':', '.'], "-")
-        ));
-        let _ = std::fs::rename(&mirror_root, target);
+    if mirror_root.exists() {
+        std::fs::remove_dir_all(&mirror_root)
+            .map_err(|_| err("Failed to remove hub context files."))?;
     }
     let (_, _, _, groups_root) = crate::server_lifecycle::canonical_workspace_roots();
     let cleanup = crate::workspace_scaffold::cleanup_group_workspace_root(
@@ -3523,6 +3527,7 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
     );
     let mut result = json!({
         "deletedProjectId": project_id,
+        "libraryLeftOnDiskPath": library_left_on_disk,
         "workspaceLeftOnDiskPath": Value::Null,
     });
     if cleanup.status == "kept" {
@@ -3532,9 +3537,8 @@ fn delete_group(payload: &Value) -> Result<Value, WsErr> {
     Ok(result)
 }
 
-fn library_root(conn: &Connection, project_id: &str) -> Result<PathBuf, WsErr> {
-    let cfg = config_row(conn, project_id).unwrap_or(None);
-    if let Some(lp) = cfg.as_ref().and_then(|c| cfg_get(c, 18)) {
+fn resolve_library_root(project_id: &str, library_path: Option<String>) -> Result<PathBuf, WsErr> {
+    if let Some(lp) = library_path {
         let bad = !lp.starts_with('/') && !(lp.len() > 1 && lp.as_bytes()[1] == b':');
         if bad || lp.split(['/', '\\']).any(|s| s == "..") {
             return Err(err(
@@ -3547,6 +3551,50 @@ fn library_root(conn: &Connection, project_id: &str) -> Result<PathBuf, WsErr> {
         .join("project-context")
         .join(project_id)
         .join("library"))
+}
+
+fn library_root(conn: &Connection, project_id: &str) -> Result<PathBuf, WsErr> {
+    let cfg = config_row(conn, project_id).unwrap_or(None);
+    resolve_library_root(
+        project_id,
+        cfg.as_ref().and_then(|c| cfg_get(c, 18)),
+    )
+}
+
+fn move_library_to_trash(root: &PathBuf) -> bool {
+    let configured = std::env::var("SYNARA_TRASH_DIR")
+        .ok()
+        .filter(|path| !path.trim().is_empty());
+    let trash = configured.map(PathBuf::from).or_else(|| {
+        if cfg!(windows) {
+            None
+        } else if cfg!(target_os = "macos") {
+            Some(PathBuf::from(home_dir()).join(".Trash"))
+        } else {
+            Some(
+                PathBuf::from(home_dir())
+                    .join(".local")
+                    .join("share")
+                    .join("Trash")
+                    .join("files"),
+            )
+        }
+    });
+    let Some(trash) = trash else {
+        return false;
+    };
+    if std::fs::create_dir_all(&trash).is_err() {
+        return false;
+    }
+    let basename = root
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "library".to_string());
+    let suffix = crate::orchestration_engine::uuid_v4()
+        .chars()
+        .take(8)
+        .collect::<String>();
+    std::fs::rename(root, trash.join(format!("{basename}-{suffix}"))).is_ok()
 }
 
 fn run_git(root: &PathBuf, args: &[&str]) -> Result<String, WsErr> {
