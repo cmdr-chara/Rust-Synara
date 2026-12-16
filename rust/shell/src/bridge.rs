@@ -1041,6 +1041,157 @@ pub(crate) fn fetch_provider_agents(
     });
 }
 
+fn nonempty_trimmed(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn parse_provider_skills(
+    result: &serde_json::Value,
+) -> Vec<state::ProviderSkillOption> {
+    let mut skills = Vec::new();
+    let Some(rows) = result.get("skills").and_then(serde_json::Value::as_array) else {
+        return skills;
+    };
+    for skill in rows {
+        let Some(name) = nonempty_trimmed(skill.get("name")) else {
+            continue;
+        };
+        let Some(path) = nonempty_trimmed(skill.get("path")) else {
+            continue;
+        };
+        let interface = skill.get("interface");
+        skills.push(state::ProviderSkillOption {
+            name,
+            description: nonempty_trimmed(skill.get("description")),
+            path,
+            enabled: skill
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            scope: nonempty_trimmed(skill.get("scope")),
+            display_name: interface.and_then(|value| nonempty_trimmed(value.get("displayName"))),
+            short_description: interface
+                .and_then(|value| nonempty_trimmed(value.get("shortDescription"))),
+        });
+    }
+    skills
+}
+
+/// Upstream `resolveProviderDiscoveryCwd` for composer skill discovery: active
+/// thread worktree, then active project root, then the server workspace fallback.
+pub(crate) fn provider_skill_discovery_cwd(s: &ShellState) -> String {
+    if let Some(thread_id) = s.selected_thread.as_deref() {
+        if let Some(thread) = s.threads.iter().find(|thread| thread.id == thread_id) {
+            let worktree = thread.worktree_path.trim();
+            if !worktree.is_empty() {
+                return worktree.to_string();
+            }
+            if let Some(project) = s.projects.iter().find(|project| project.id == thread.project_id) {
+                let root = project.root.trim();
+                if !root.is_empty() {
+                    return root.to_string();
+                }
+            }
+        }
+    }
+    s.projects
+        .iter()
+        .find(|project| project.kind == "project")
+        .map(|project| project.root.trim())
+        .filter(|root| !root.is_empty())
+        .or_else(|| {
+            s.projects
+                .iter()
+                .map(|project| project.root.trim())
+                .find(|root| !root.is_empty())
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| s.plugin_server_cwd.trim().to_string())
+}
+
+const PROVIDER_SKILL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn provider_skill_key(
+    s: &ShellState,
+    provider: &str,
+    instance_id: &str,
+) -> (String, String, String) {
+    (
+        instance_id.to_string(),
+        provider.to_string(),
+        provider_skill_discovery_cwd(s),
+    )
+}
+
+pub(crate) fn provider_skills_need_fetch(
+    s: &ShellState,
+    provider: &str,
+    instance_id: &str,
+) -> bool {
+    let key = provider_skill_key(s, provider, instance_id);
+    if s.model_skills_pending.contains(&key) {
+        return false;
+    }
+    s.model_skills_fetched_at
+        .get(&key)
+        .is_none_or(|fetched_at| fetched_at.elapsed() >= PROVIDER_SKILL_STALE_AFTER)
+}
+
+pub(crate) fn queue_provider_skills_fetch(
+    s: &mut ShellState,
+    provider: &str,
+    instance_id: &str,
+) {
+    if !provider_skills_need_fetch(s, provider, instance_id) {
+        return;
+    }
+    let key = provider_skill_key(s, provider, instance_id);
+    let cwd = key.2.clone();
+    s.model_skills_pending.insert(key);
+    crate::commands::send(crate::commands::ShellCommand::FetchProviderSkills(
+        provider.to_string(),
+        instance_id.to_string(),
+        if cwd.is_empty() { None } else { Some(cwd) },
+        s.selected_thread.clone(),
+    ));
+}
+
+pub(crate) fn fetch_provider_skills(
+    client: &Client,
+    handle: &AppHandle<ShellState>,
+    provider: &str,
+    instance_id: &str,
+    cwd: Option<&str>,
+    thread_id: Option<&str>,
+) {
+    let skills = client
+        .call(
+            "provider.listSkills",
+            json!({"provider": provider, "instanceId": instance_id, "cwd": cwd, "threadId": thread_id}),
+        )
+        .map(|result| parse_provider_skills(&result));
+    let provider_key = provider.to_string();
+    let instance_key = instance_id.to_string();
+    let cwd_key = cwd.unwrap_or_default().to_string();
+    handle.update(move |s, _tx| {
+        let key = (
+            instance_key.clone(),
+            provider_key.clone(),
+            cwd_key.clone(),
+        );
+        s.model_skills_pending.remove(&key);
+        if let Some(skills) = skills.clone() {
+            s.model_skills.insert(key.clone(), skills);
+            s.model_skills_fetched_at
+                .insert(key, std::time::Instant::now());
+        }
+    });
+}
+
 /// Refresh the picker model catalog. Disabled providers are not probed at all,
 /// matching the upstream model catalog's disabled-provider guard. Queries are
 /// per provider instance and run concurrently like the independent React Query

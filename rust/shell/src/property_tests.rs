@@ -7340,6 +7340,8 @@ fn composer_menu_highlight_resolution_and_arrow_nudging_match_upstream() {
         label: "Only".into(),
         description: String::new(),
         insert: "/only".into(),
+        kind: crate::composer::ComposerMenuItemKind::SlashCommand,
+        trailing: "/only".into(),
     }];
     assert_eq!(
         nudge_composer_menu_highlight(Some("slash:only"), &single, ComposerMenuNudge::Down)
@@ -7358,6 +7360,8 @@ fn composer_menu_highlight_resolution_and_arrow_nudging_match_upstream() {
                 label: format!("Item {index}"),
                 description: String::new(),
                 insert: format!("/{index}"),
+                kind: crate::composer::ComposerMenuItemKind::SlashCommand,
+                trailing: format!("/{index}"),
             })
             .collect();
         let mut current = Some(rows[0].id.clone());
@@ -7767,4 +7771,282 @@ fn composer_slash_overlay_renders_and_selects_provider_native_rows() {
     rt.frame(0.0);
     assert_eq!(rt.state.prompt.text, "/compact ");
     assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
+
+fn provider_skill_fixture(
+    name: &str,
+    description: Option<&str>,
+    path: &str,
+    scope: Option<&str>,
+    display_name: Option<&str>,
+    short_description: Option<&str>,
+) -> crate::state::ProviderSkillOption {
+    crate::state::ProviderSkillOption {
+        name: name.to_string(),
+        description: description.map(str::to_string),
+        path: path.to_string(),
+        enabled: true,
+        scope: scope.map(str::to_string),
+        display_name: display_name.map(str::to_string),
+        short_description: short_description.map(str::to_string),
+    }
+}
+
+#[test]
+fn composer_provider_skill_rows_rank_with_skill_fields_and_fallbacks() {
+    use crate::composer::{
+        format_skill_scope, provider_skill_slash_menu_items, ComposerMenuItemKind,
+    };
+
+    let skills = vec![
+        provider_skill_fixture(
+            "swiftui-liquid-glass",
+            Some("Audit SwiftUI checks and platform UI behavior."),
+            "/Users/tester/.codex/skills/swiftui-liquid-glass/SKILL.md",
+            Some("user"),
+            Some("SwiftUI Liquid Glass"),
+            Some("Build SwiftUI Liquid Glass features"),
+        ),
+        provider_skill_fixture(
+            "check-code",
+            Some("Review recent code changes to find bugs and risks."),
+            "/Users/tester/.codex/skills/check-code/SKILL.md",
+            Some("user"),
+            Some("Check Code"),
+            Some("Review code changes for bugs and refactor ideas"),
+        ),
+        provider_skill_fixture(
+            "stripe-integration",
+            Some("Implement Stripe checkout, subscriptions, and webhooks."),
+            "/Users/tester/.codex/skills/stripe-integration/SKILL.md",
+            Some("user"),
+            Some("Stripe Integration"),
+            Some("Implement Stripe checkout"),
+        ),
+        provider_skill_fixture(
+            "name-prospector",
+            Some("Generate names and map similar-name competitors."),
+            "/Users/tester/.codex/skills/name-prospector/SKILL.md",
+            Some("user"),
+            Some("Name Prospector"),
+            Some("Generate names and check domains"),
+        ),
+    ];
+    let ranked = provider_skill_slash_menu_items("codex", &skills, "check");
+    let ids: Vec<&str> = ranked.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "skill:/Users/tester/.codex/skills/check-code/SKILL.md",
+            "skill:/Users/tester/.codex/skills/swiftui-liquid-glass/SKILL.md",
+            "skill:/Users/tester/.codex/skills/stripe-integration/SKILL.md",
+            "skill:/Users/tester/.codex/skills/name-prospector/SKILL.md",
+        ]
+    );
+    assert_eq!(ranked[0].label, "Check Code");
+    assert_eq!(ranked[0].description, "Review code changes for bugs and refactor ideas");
+    assert_eq!(ranked[0].insert, "/check-code");
+    assert_eq!(ranked[0].trailing, "User");
+    assert_eq!(ranked[0].kind, ComposerMenuItemKind::Skill);
+
+    let compact = provider_skill_slash_menu_items("codex", &skills, "checkcode");
+    assert_eq!(
+        compact.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+        vec!["skill:/Users/tester/.codex/skills/check-code/SKILL.md"]
+    );
+
+    let namespaced = vec![
+        provider_skill_fixture(
+            "workflow-kit:feature-delivery",
+            Some("Deliver a feature from planning through review."),
+            "/Users/tester/.claude/plugins/cache/skill-forge/workflow-kit/1.21.0/skills/feature-delivery/SKILL.md",
+            Some("claude"),
+            None,
+            None,
+        ),
+        provider_skill_fixture(
+            "check-code",
+            None,
+            "/skills/check-code/SKILL.md",
+            None,
+            None,
+            None,
+        ),
+    ];
+    let found = provider_skill_slash_menu_items("claudeAgent", &namespaced, "feature-delivery");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].label, "workflow-kit:feature-delivery");
+    assert_eq!(
+        found[0].description,
+        "Deliver a feature from planning through review."
+    );
+    assert_eq!(found[0].trailing, "Claude");
+
+    let fallback = provider_skill_slash_menu_items("codex", &namespaced, "");
+    assert_eq!(fallback.len(), 2);
+    assert_eq!(fallback[1].label, "check-code");
+    assert_eq!(fallback[1].description, "/skills/check-code/SKILL.md");
+    assert_eq!(fallback[1].trailing, "Personal");
+    assert_eq!(fallback[1].insert, "/check-code");
+
+    let pi = provider_skill_slash_menu_items("pi", &namespaced, "check-code");
+    assert_eq!(pi.len(), 1);
+    assert_eq!(pi[0].insert, "/skill:check-code");
+    assert_eq!(format_skill_scope(None), "Personal");
+    assert_eq!(format_skill_scope(Some("   ")), "Personal");
+    assert_eq!(format_skill_scope(Some("project")), "Project");
+}
+
+#[test]
+fn composer_provider_skill_slash_sections_keyboard_select_and_prefix() {
+    use crate::composer::{
+        active_composer_menu, select_composer_menu_item, ComposerMenuItemKind,
+    };
+
+    let mut state = composer_provider_menu_test_state("claudeAgent", "claudeAgent", &["compact"]);
+    state.model_skills.insert(
+        ("claudeAgent".into(), "claudeAgent".into(), String::new()),
+        vec![provider_skill_fixture(
+            "check-code",
+            Some("Review recent code changes."),
+            "/skills/check-code/SKILL.md",
+            Some("user"),
+            Some("Check Code"),
+            Some("Review code changes"),
+        )],
+    );
+    state.prompt = rune::TextEdit::new("/");
+    state.attachments.push("pasted.png".into());
+    let menu = active_composer_menu(&state).expect("slash menu");
+    assert_eq!(menu.items.len(), 10, "built-ins, one provider command, one skill");
+    assert_eq!(menu.items[9].id, "skill:/skills/check-code/SKILL.md");
+    assert_eq!(menu.items[9].kind, ComposerMenuItemKind::Skill);
+    assert_eq!(menu.items[9].label, "Check Code");
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    for _ in 0..9 {
+        rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
+        rt.frame(0.0);
+    }
+    assert_eq!(
+        rt.state.composer_menu_highlighted_id.as_deref(),
+        Some("skill:/skills/check-code/SKILL.md")
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/check-code ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+    assert_eq!(rt.state.attachments, vec!["pasted.png".to_string()]);
+
+    let mut pi_state = composer_provider_menu_test_state("pi", "pi", &[]);
+    pi_state.model_skills.insert(
+        ("pi".into(), "pi".into(), String::new()),
+        vec![provider_skill_fixture(
+            "planner",
+            None,
+            "/skills/planner/SKILL.md",
+            None,
+            None,
+            None,
+        )],
+    );
+    pi_state.prompt = rune::TextEdit::new("/");
+    let pi_menu = active_composer_menu(&pi_state).expect("pi slash menu");
+    assert_eq!(pi_menu.items[8].insert, "/skill:planner");
+    assert_eq!(pi_menu.items[8].trailing, "Personal");
+    select_composer_menu_item(&mut pi_state, &pi_menu, &pi_menu.items[8]);
+    assert_eq!(pi_state.prompt.text, "/skill:planner ");
+}
+
+#[test]
+fn composer_slash_overlay_renders_and_selects_provider_skill_rows() {
+    let mut state = composer_provider_menu_test_state("claudeAgent", "claudeAgent", &[]);
+    state.model_skills.insert(
+        ("claudeAgent".into(), "claudeAgent".into(), String::new()),
+        vec![provider_skill_fixture(
+            "check-code",
+            None,
+            "/skills/check-code/SKILL.md",
+            Some("claude"),
+            Some("Check Code"),
+            Some("Review code changes"),
+        )],
+    );
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("slash-popover").is_some());
+    assert!(rt.presented("slash-skills-hdr").is_some());
+    assert!(rt.presented("slash-skills-sep").is_some());
+    let skill_row = rt
+        .presented("slash-cmd-8")
+        .expect("provider skill row")
+        .0;
+    let x = skill_row[0] + skill_row[2] * 0.5;
+    let y = skill_row[1] + skill_row[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/check-code ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
+
+#[test]
+fn provider_skill_bridge_parses_descriptors_and_gates_refresh() {
+    let parsed = crate::bridge::parse_provider_skills(&json!({
+        "skills": [
+            {
+                "name": " check-code ",
+                "description": " Review code ",
+                "path": " /skills/check-code/SKILL.md ",
+                "enabled": true,
+                "scope": " user ",
+                "interface": {
+                    "displayName": " Check Code ",
+                    "shortDescription": " Review changes "
+                }
+            },
+            { "name": "", "path": "/invalid/SKILL.md" },
+            { "name": "missing-path" }
+        ]
+    }));
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "check-code");
+    assert_eq!(parsed[0].description.as_deref(), Some("Review code"));
+    assert_eq!(parsed[0].path, "/skills/check-code/SKILL.md");
+    assert!(parsed[0].enabled);
+    assert_eq!(parsed[0].scope.as_deref(), Some("user"));
+    assert_eq!(parsed[0].display_name.as_deref(), Some("Check Code"));
+    assert_eq!(parsed[0].short_description.as_deref(), Some("Review changes"));
+
+    let mut state = composer_menu_test_state();
+    assert!(crate::bridge::provider_skills_need_fetch(
+        &state,
+        "claudeAgent",
+        "claudeAgent"
+    ));
+    let key = (
+        "claudeAgent".to_string(),
+        "claudeAgent".to_string(),
+        crate::bridge::provider_skill_discovery_cwd(&state),
+    );
+    state.model_skills_pending.insert(key.clone());
+    assert!(!crate::bridge::provider_skills_need_fetch(
+        &state,
+        "claudeAgent",
+        "claudeAgent"
+    ));
+    state.model_skills_pending.remove(&key);
+    state
+        .model_skills_fetched_at
+        .insert(key, std::time::Instant::now());
+    assert!(!crate::bridge::provider_skills_need_fetch(
+        &state,
+        "claudeAgent",
+        "claudeAgent"
+    ));
 }

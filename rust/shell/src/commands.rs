@@ -103,6 +103,7 @@ pub enum ShellCommand {
     FetchProviderUsage,
     FetchPluginLibrary,
     FetchProviderAgents(String, String, Option<String>),
+    FetchProviderSkills(String, String, Option<String>, Option<String>),
     RefreshKeybindings,
     EditKeybindings(Vec<Value>),
     ModsRefresh,
@@ -1458,6 +1459,16 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         &provider,
                         &instance_id,
                         cwd.as_deref(),
+                    );
+                }
+                ShellCommand::FetchProviderSkills(provider, instance_id, cwd, thread_id) => {
+                    crate::bridge::fetch_provider_skills(
+                        &client,
+                        &handle,
+                        &provider,
+                        &instance_id,
+                        cwd.as_deref(),
+                        thread_id.as_deref(),
                     );
                 }
             }

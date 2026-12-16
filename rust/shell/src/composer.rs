@@ -1294,12 +1294,22 @@ pub(crate) enum ComposerMenuNudge {
     Down,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerMenuItemKind {
+    SlashCommand,
+    ProviderNativeCommand,
+    Skill,
+    Mention,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ComposerMenuItem {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) description: String,
     pub(crate) insert: String,
+    pub(crate) kind: ComposerMenuItemKind,
+    pub(crate) trailing: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1350,6 +1360,8 @@ pub(crate) fn slash_menu_items(prompt: &str) -> Vec<ComposerMenuItem> {
             label: label.to_string(),
             description: description.to_string(),
             insert: command.to_string(),
+            kind: ComposerMenuItemKind::SlashCommand,
+            trailing: command.to_string(),
         })
         .collect()
 }
@@ -1617,8 +1629,111 @@ pub(crate) fn provider_slash_menu_items(
             label: provider_command_menu_title(name),
             description: format!("Run {provider} native command"),
             insert: format!("/{name}"),
+            kind: ComposerMenuItemKind::ProviderNativeCommand,
+            trailing: format!("/{name}"),
         })
         .collect()
+}
+
+fn score_provider_discovery_fields(normalized_query: &str, fields: &[(&str, usize)]) -> Option<usize> {
+    if normalized_query.is_empty() {
+        return Some(0);
+    }
+    let mut best: Option<usize> = None;
+    for (value, weight) in fields {
+        let normalized_value = normalize_provider_discovery_text(value);
+        let Some(field_score) = score_normalized_discovery_text(
+            &normalized_value,
+            normalized_query,
+            *weight == 0,
+        ) else {
+            continue;
+        };
+        let weighted_score = weight + field_score;
+        if best.is_none_or(|current| weighted_score < current) {
+            best = Some(weighted_score);
+        }
+    }
+    best
+}
+
+pub(crate) fn skill_mention_prefix(provider: &str) -> &'static str {
+    if provider == "pi" { "/skill:" } else { "/" }
+}
+
+pub(crate) fn format_skill_scope(scope: Option<&str>) -> String {
+    let normalized = scope.unwrap_or("").trim();
+    if normalized.is_empty() {
+        return "Personal".to_string();
+    }
+    let mut chars = normalized.chars();
+    let Some(first) = chars.next() else {
+        return "Personal".to_string();
+    };
+    let mut out = String::new();
+    out.extend(first.to_uppercase());
+    out.push_str(chars.as_str());
+    out
+}
+
+pub(crate) fn provider_skill_slash_menu_items(
+    provider: &str,
+    skills: &[crate::state::ProviderSkillOption],
+    query: &str,
+) -> Vec<ComposerMenuItem> {
+    let normalized_query = normalize_provider_discovery_text(query);
+    let mut ranked = skills
+        .iter()
+        .enumerate()
+        .filter_map(|(index, skill)| {
+            if skill.name.trim().is_empty() || skill.path.trim().is_empty() {
+                return None;
+            }
+            let fields = [
+                (skill.name.as_str(), 0usize),
+                (skill.display_name.as_deref().unwrap_or(""), 0),
+                (skill.short_description.as_deref().unwrap_or(""), 200),
+                (skill.description.as_deref().unwrap_or(""), 200),
+                (skill.path.as_str(), 400),
+            ];
+            let score = score_provider_discovery_fields(&normalized_query, &fields)?;
+            Some((score, index, skill))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    ranked
+        .into_iter()
+        .map(|(_, _, skill)| ComposerMenuItem {
+            id: format!("skill:{}", skill.path),
+            label: skill
+                .display_name
+                .clone()
+                .unwrap_or_else(|| skill.name.clone()),
+            description: skill
+                .short_description
+                .clone()
+                .or_else(|| skill.description.clone())
+                .unwrap_or_else(|| skill.path.clone()),
+            insert: format!("{}{}", skill_mention_prefix(provider), skill.name),
+            kind: ComposerMenuItemKind::Skill,
+            trailing: format_skill_scope(skill.scope.as_deref()),
+        })
+        .collect()
+}
+
+fn provider_skill_slash_menu_items_for_state(s: &ShellState, query: &str) -> Vec<ComposerMenuItem> {
+    let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) else {
+        return Vec::new();
+    };
+    let key = (
+        instance_id,
+        provider.clone(),
+        crate::bridge::provider_skill_discovery_cwd(s),
+    );
+    let Some(skills) = s.model_skills.get(&key) else {
+        return Vec::new();
+    };
+    provider_skill_slash_menu_items(&provider, skills, query)
 }
 
 fn provider_slash_menu_items_for_state(s: &ShellState, query: &str) -> Vec<ComposerMenuItem> {
@@ -1650,6 +1765,8 @@ pub(crate) fn mention_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
                 label,
                 description: String::new(),
                 insert,
+                kind: ComposerMenuItemKind::Mention,
+                trailing: String::new(),
             })
             .collect(),
     })
@@ -1658,6 +1775,7 @@ pub(crate) fn mention_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
 struct ComposerSlashMenuSections {
     built_in: Vec<ComposerMenuItem>,
     provider: Vec<ComposerMenuItem>,
+    skills: Vec<ComposerMenuItem>,
 }
 
 impl ComposerSlashMenuSections {
@@ -1665,6 +1783,7 @@ impl ComposerSlashMenuSections {
         self.built_in
             .iter()
             .chain(self.provider.iter())
+            .chain(self.skills.iter())
             .cloned()
             .collect()
     }
@@ -1674,10 +1793,15 @@ fn composer_slash_menu_sections(s: &ShellState) -> Option<ComposerSlashMenuSecti
     let query = slash_menu_query(&s.prompt.text)?;
     let built_in = slash_menu_items(&s.prompt.text);
     let provider = provider_slash_menu_items_for_state(s, query);
-    if built_in.is_empty() && provider.is_empty() {
+    let skills = provider_skill_slash_menu_items_for_state(s, query);
+    if built_in.is_empty() && provider.is_empty() && skills.is_empty() {
         return None;
     }
-    Some(ComposerSlashMenuSections { built_in, provider })
+    Some(ComposerSlashMenuSections {
+        built_in,
+        provider,
+        skills,
+    })
 }
 
 pub(crate) fn slash_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
@@ -1749,6 +1873,11 @@ pub(crate) fn select_composer_menu_item(
 }
 
 pub(crate) fn sync_composer_menu_highlight(s: &mut ShellState) {
+    if slash_menu_query(&s.prompt.text).is_some() {
+        if let Some((provider, instance_id, _, _)) = crate::selected_model_runtime_context(s) {
+            crate::bridge::queue_provider_skills_fetch(s, &provider, &instance_id);
+        }
+    }
     let Some(menu) = active_composer_menu(s) else {
         s.composer_menu_highlighted_id = None;
         return;
@@ -3593,20 +3722,20 @@ fn slash_menu_row(
     index: usize,
     active_index: Option<usize>,
     icons: &[&'static rune::Icon; 8],
-    provider_row: bool,
 ) -> El {
     let name = item.label.clone();
     let desc = item.description.clone();
     let cmd = item.insert.clone();
+    let trailing = item.trailing.clone();
     let active_bg = if active_index == Some(index) {
         crate::theme::c(if s.ui_dark_theme() { "#ffffff" } else { "#000000" }).alpha(0.08)
     } else {
         Color::TRANSPARENT
     };
-    let ic: &'static rune::Icon = if provider_row {
-        &crate::central_icons::CI_ROBOT
-    } else {
-        icons[index % icons.len()]
+    let ic: &'static rune::Icon = match item.kind {
+        ComposerMenuItemKind::ProviderNativeCommand => &crate::central_icons::CI_ROBOT,
+        ComposerMenuItemKind::Skill => &crate::central_icons::CI_BUILDING_BLOCKS,
+        _ => icons[index % icons.len()],
     };
     crate::motion::interactive_row(
         row()
@@ -3633,7 +3762,7 @@ fn slash_menu_row(
                             .truncate(),
                     ),
             )
-            .child(text(cmd.clone()).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+            .child(text(trailing).font(type_::MONO_CAPTION).color(t.muted_foreground)),
         t.chip_fill,
     )
     .on_press(move |s: &mut ShellState| {
@@ -3695,7 +3824,6 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 row_index,
                 active_index,
                 &icons,
-                false,
             ));
             row_index += 1;
         }
@@ -3725,7 +3853,35 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 row_index,
                 active_index,
                 &icons,
-                true,
+            ));
+            row_index += 1;
+        }
+    }
+    if !sections.skills.is_empty() {
+        if row_index > 0 {
+            panel = panel.child(
+                el().key("slash-skills-sep")
+                    .w_full()
+                    .h(1.0)
+                    .mt(3.0)
+                    .mb(2.0)
+                    .fill(t.border),
+            );
+        }
+        panel = panel.child(
+            el().key("slash-skills-hdr")
+                .px(8.0)
+                .py(3.0)
+                .child(text("Skills").font(type_::MONO_CAPTION).color(t.muted_foreground.alpha(0.55))),
+        );
+        for item in &sections.skills {
+            panel = panel.child(slash_menu_row(
+                s,
+                t,
+                item,
+                row_index,
+                active_index,
+                &icons,
             ));
             row_index += 1;
         }

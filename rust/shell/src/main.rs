@@ -1743,6 +1743,12 @@ mod state {
         /// Native slash commands discovered with each provider-instance model catalog.
         pub model_native_commands:
             std::collections::BTreeMap<(String, String), Vec<String>>,
+        /// Runtime-discovered provider skills keyed by `(instance, provider, cwd)`.
+        pub model_skills:
+            std::collections::BTreeMap<(String, String, String), Vec<ProviderSkillOption>>,
+        pub model_skills_fetched_at:
+            std::collections::BTreeMap<(String, String, String), std::time::Instant>,
+        pub model_skills_pending: std::collections::BTreeSet<(String, String, String)>,
         /// Runtime-discovered primary agents keyed by `(provider, instance)`.
         /// Only OpenCode exposes these as composer traits upstream.
         pub provider_agents:
@@ -2016,6 +2022,17 @@ mod state {
         pub name: String,
         pub display_name: String,
         pub description: String,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProviderSkillOption {
+        pub name: String,
+        pub description: Option<String>,
+        pub path: String,
+        pub enabled: bool,
+        pub scope: Option<String>,
+        pub display_name: Option<String>,
+        pub short_description: Option<String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2474,6 +2491,9 @@ mod state {
                 model_instance_order: std::collections::BTreeMap::new(),
                 model_runtime_descriptors: std::collections::BTreeMap::new(),
                 model_native_commands: std::collections::BTreeMap::new(),
+                model_skills: std::collections::BTreeMap::new(),
+                model_skills_fetched_at: std::collections::BTreeMap::new(),
+                model_skills_pending: std::collections::BTreeSet::new(),
                 provider_agents: std::collections::BTreeMap::new(),
                 provider_agents_fetched_at: std::collections::BTreeMap::new(),
                 provider_agents_pending: std::collections::BTreeSet::new(),
