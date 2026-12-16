@@ -516,36 +516,129 @@ fn query_activity(
 
 // ---- methods ----
 
+const LIST_TASKS_PAGE_DEFAULT: i64 = 50;
+const LIST_TASKS_PAGE_MAX: i64 = 100;
+
+struct ListTasksQuery {
+    project_id: String,
+    goal_id: Option<String>,
+    include_archived: bool,
+    limit: i64,
+    cursor: Option<Cursor>,
+}
+
+fn list_tasks_result(conn: &Connection, query: &ListTasksQuery) -> Result<Value, WsErr> {
+    let tasks = query_tasks(
+        conn,
+        &query.project_id,
+        query.goal_id.as_deref(),
+        query.include_archived,
+        query.limit,
+        query.cursor.as_ref(),
+    )
+    .map_err(|_| err("Failed to list project tasks."))?;
+    let next_cursor = if query.limit > 0 && tasks.len() as i64 == query.limit {
+        let last = &tasks[tasks.len() - 1];
+        Value::String(encode_cursor(
+            last["createdAt"].as_str().unwrap_or_default(),
+            last["id"].as_str().unwrap_or_default(),
+            None,
+        ))
+    } else {
+        Value::Null
+    };
+    Ok(json!({ "tasks": tasks, "nextCursor": next_cursor }))
+}
+
 fn list_tasks(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let goal_id = payload["goalId"].as_str().map(str::to_string);
-    let include_archived = payload["includeArchived"].as_bool().unwrap_or(false);
-    let limit = payload["limit"].as_i64().unwrap_or(50);
-    let cursor = decode_cursor(payload["cursor"].as_str());
+    let query = ListTasksQuery {
+        project_id: payload["projectId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        goal_id: payload["goalId"].as_str().map(str::to_string),
+        include_archived: payload["includeArchived"].as_bool().unwrap_or(false),
+        limit: payload["limit"].as_i64().unwrap_or(LIST_TASKS_PAGE_DEFAULT),
+        cursor: decode_cursor(payload["cursor"].as_str()),
+    };
     with_state_copy("Failed to list project tasks.", move |conn| {
-        let tasks = query_tasks(
-            conn,
-            &project_id,
-            goal_id.as_deref(),
-            include_archived,
-            limit,
-            cursor.as_ref(),
-        )?;
-        let next_cursor = if tasks.len() as i64 == limit && !tasks.is_empty() {
-            let last = &tasks[tasks.len() - 1];
-            Value::String(encode_cursor(
-                last["createdAt"].as_str().unwrap_or_default(),
-                last["id"].as_str().unwrap_or_default(),
-                None,
-            ))
-        } else {
-            Value::Null
-        };
-        Ok(json!({ "tasks": tasks, "nextCursor": next_cursor }))
+        list_tasks_result(conn, &query)
     })
+}
+
+fn parse_list_tasks_input(args: &Value) -> Result<ListTasksQuery, WsErr> {
+    let project_id = match args.get("projectId") {
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(err("Invalid tool input: projectId"));
+            }
+            trimmed.to_string()
+        }
+        _ => return Err(err("Invalid tool input: projectId")),
+    };
+    let goal_id = match args.get("goalId") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(err("Invalid tool input: goalId"));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err(err("Invalid tool input: goalId")),
+    };
+    let cursor = match args.get("cursor") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(err("Invalid tool input: cursor"));
+            }
+            decode_cursor(Some(trimmed))
+        }
+        Some(_) => return Err(err("Invalid tool input: cursor")),
+    };
+    let limit = match args.get("limit") {
+        None => LIST_TASKS_PAGE_DEFAULT,
+        Some(Value::Number(number)) => {
+            let value = number.as_i64().or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|value| value.is_finite() && value.fract() == 0.0)
+                    .and_then(|value| {
+                        (value >= i64::MIN as f64 && value <= i64::MAX as f64)
+                            .then_some(value as i64)
+                    })
+            });
+            match value {
+                Some(value) if (1..=LIST_TASKS_PAGE_MAX).contains(&value) => value,
+                _ => return Err(err("Invalid tool input: limit")),
+            }
+        }
+        Some(_) => return Err(err("Invalid tool input: limit")),
+    };
+    let include_archived = match args.get("includeArchived") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(err("Invalid tool input: includeArchived")),
+    };
+    Ok(ListTasksQuery {
+        project_id,
+        goal_id,
+        include_archived,
+        limit,
+        cursor,
+    })
+}
+
+pub(crate) fn list_tasks_for_thread(args: &Value, caller_thread: &str) -> Result<Value, WsErr> {
+    let copy = open_state_copy().ok_or_else(|| err("Failed to list project tasks."))?;
+    let conn = &copy.conn;
+    let principal = resolve_project_agent_thread_principal(conn, caller_thread)?;
+    let query = parse_list_tasks_input(args)?;
+    require_project_access(conn, &principal, &query.project_id)?;
+    list_tasks_result(conn, &query)
 }
 
 fn list_activity(payload: &Value) -> Result<Value, WsErr> {
@@ -8289,5 +8382,178 @@ mod overview_tests {
         );
         assert!(items[1].get("taskKey").is_none());
         assert!(items[1].get("routingReason").is_none());
+    }
+}
+
+#[cfg(test)]
+mod list_tasks_tool_tests {
+    use super::*;
+
+    fn list_tasks_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT NOT NULL,
+                title TEXT NOT NULL, description TEXT, acceptance_criteria TEXT,
+                status TEXT NOT NULL, assigned_thread_id TEXT, repair_count INTEGER NOT NULL,
+                archived_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_task_dependencies (
+                task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL, project_id TEXT NOT NULL
+            );
+            INSERT INTO project_agent_tasks
+                (task_id, project_id, goal_id, title, description, acceptance_criteria, status,
+                 assigned_thread_id, repair_count, archived_at, revision, created_at, updated_at)
+                VALUES
+                ('task-b','hub-1','goal-1','Older','desc','crit','ready','thread-1',0,NULL,2,
+                 '2026-01-01T00:00:00.000Z','2026-01-03T00:00:00.000Z'),
+                ('task-a','hub-1','goal-1','Tied B',NULL,NULL,'planned',NULL,1,NULL,1,
+                 '2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z'),
+                ('task-z','hub-1','goal-1','Tied A',NULL,NULL,'blocked',NULL,0,NULL,1,
+                 '2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z'),
+                ('task-arch','hub-1','goal-1','Archived',NULL,NULL,'done',NULL,0,
+                 '2026-01-04T00:00:00.000Z',1,'2026-01-04T00:00:00.000Z','2026-01-04T00:00:00.000Z'),
+                ('task-other-goal','hub-1','goal-2','Other goal',NULL,NULL,'ready',NULL,0,NULL,1,
+                 '2026-01-05T00:00:00.000Z','2026-01-05T00:00:00.000Z');
+            INSERT INTO project_agent_task_dependencies (task_id, depends_on_task_id, project_id)
+                VALUES ('task-a','task-b','hub-1');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn list_tasks_input_matches_contract_validation() {
+        let parsed = parse_list_tasks_input(&json!({"projectId":" hub-1 "})).unwrap();
+        assert_eq!(parsed.project_id, "hub-1");
+        assert!(parsed.goal_id.is_none());
+        assert!(!parsed.include_archived);
+        assert_eq!(parsed.limit, 50);
+        assert!(parsed.cursor.is_none());
+
+        let cursor = encode_cursor("2026-01-02T00:00:00.000Z", "task-a", None);
+        let parsed = parse_list_tasks_input(&json!({
+            "projectId": "hub-1",
+            "goalId": " goal-1 ",
+            "cursor": format!(" {} ", cursor),
+            "limit": 100,
+            "includeArchived": true,
+        }))
+        .unwrap();
+        assert_eq!(parsed.goal_id.as_deref(), Some("goal-1"));
+        assert_eq!(parsed.limit, 100);
+        assert!(parsed.include_archived);
+        let decoded = parsed.cursor.unwrap();
+        assert_eq!(decoded.created_at, "2026-01-02T00:00:00.000Z");
+        assert_eq!(decoded.id, "task-a");
+
+        for invalid in [
+            json!({}),
+            json!({"projectId": null}),
+            json!({"projectId": 7}),
+            json!({"projectId": "   "}),
+            json!({"projectId": "hub-1", "goalId": null}),
+            json!({"projectId": "hub-1", "goalId": "  "}),
+            json!({"projectId": "hub-1", "cursor": ""}),
+            json!({"projectId": "hub-1", "cursor": 4}),
+            json!({"projectId": "hub-1", "limit": 0}),
+            json!({"projectId": "hub-1", "limit": 101}),
+            json!({"projectId": "hub-1", "limit": 2.5}),
+            json!({"projectId": "hub-1", "limit": "10"}),
+            json!({"projectId": "hub-1", "limit": null}),
+            json!({"projectId": "hub-1", "includeArchived": "yes"}),
+            json!({"projectId": "hub-1", "includeArchived": null}),
+        ] {
+            let error = parse_list_tasks_input(&invalid).err().unwrap().0;
+            assert!(
+                error.starts_with("Invalid tool input: "),
+                "unexpected error {error:?} for {invalid}"
+            );
+        }
+
+        // Malformed cursor payloads decode to no cursor, matching upstream
+        // decodeProjectAgentListCursor returning null.
+        let malformed =
+            parse_list_tasks_input(&json!({"projectId":"hub-1","cursor":"not-a-cursor"})).unwrap();
+        assert!(malformed.cursor.is_none());
+    }
+
+    #[test]
+    fn list_tasks_result_matches_shape_order_and_pagination() {
+        let conn = list_tasks_test_conn();
+        let query = parse_list_tasks_input(&json!({
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "limit": 2,
+        }))
+        .unwrap();
+        let result = list_tasks_result(&conn, &query).unwrap();
+        let tasks = result["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        // ORDER BY created_at DESC, task_id DESC.
+        assert_eq!(tasks[0]["id"], json!("task-z"));
+        assert_eq!(tasks[1]["id"], json!("task-a"));
+        assert!(result["nextCursor"].is_string());
+
+        // Full ProjectTask response shape.
+        let task = &tasks[1];
+        for key in [
+            "id",
+            "projectId",
+            "goalId",
+            "title",
+            "description",
+            "acceptanceCriteria",
+            "status",
+            "assignedThreadId",
+            "repairCount",
+            "archivedAt",
+            "revision",
+            "createdAt",
+            "updatedAt",
+            "dependsOnTaskIds",
+        ] {
+            assert!(task.get(key).is_some(), "missing {key} in {task}");
+        }
+        assert_eq!(task["dependsOnTaskIds"], json!(["task-b"]));
+        assert_eq!(task["repairCount"], json!(1));
+
+        // Follow the cursor to the next page.
+        let cursor = result["nextCursor"].as_str().unwrap();
+        let next = parse_list_tasks_input(&json!({
+            "projectId": "hub-1",
+            "goalId": "goal-1",
+            "limit": 2,
+            "cursor": cursor,
+        }))
+        .unwrap();
+        let next_result = list_tasks_result(&conn, &next).unwrap();
+        let next_tasks = next_result["tasks"].as_array().unwrap();
+        assert_eq!(next_tasks.len(), 1);
+        assert_eq!(next_tasks[0]["id"], json!("task-b"));
+        assert!(next_result["nextCursor"].is_null());
+
+        // Archived rows appear only when requested.
+        let visible = list_tasks_result(
+            &conn,
+            &parse_list_tasks_input(&json!({"projectId":"hub-1","includeArchived":false})).unwrap(),
+        )
+        .unwrap();
+        assert!(visible["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["archivedAt"].is_null()));
+        let archived = list_tasks_result(
+            &conn,
+            &parse_list_tasks_input(&json!({"projectId":"hub-1","includeArchived":true})).unwrap(),
+        )
+        .unwrap();
+        assert!(archived["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == json!("task-arch")));
     }
 }

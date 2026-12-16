@@ -3960,40 +3960,9 @@ fn capabilities() -> Result<Value, String> {
     Ok(json!({"providers": list}))
 }
 
-fn project_list_tasks(args: &Value) -> Result<Value, String> {
-    let project_id = arg_str(args, "projectId").ok_or("Missing required argument: projectId")?;
-    let include_archived = args
-        .get("includeArchived")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
-    let sql = format!(
-        "SELECT task_id, goal_id, title, status, assigned_thread_id, revision \
-         FROM project_agent_tasks WHERE project_id = ?1 {} ORDER BY task_id LIMIT 200",
-        if include_archived {
-            ""
-        } else {
-            "AND archived_at IS NULL"
-        }
-    );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows: Vec<Value> = stmt
-        .query_map(rusqlite::params![project_id], |r| {
-            Ok(json!({
-                "taskId": r.get::<_, String>(0)?,
-                "goalId": r.get::<_, Option<String>>(1)?,
-                "title": r.get::<_, Option<String>>(2)?,
-                "status": r.get::<_, Option<String>>(3)?,
-                "assignedThreadId": r.get::<_, Option<String>>(4)?,
-                "revision": r.get::<_, i64>(5)?,
-            }))
-        })
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(json!({"tasks": rows}))
+fn project_list_tasks(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let caller = caller_thread.ok_or("This tool requires a calling thread.")?;
+    crate::project_agent::list_tasks_for_thread(args, caller).map_err(|error| error.0)
 }
 
 fn project_list_threads(args: &Value) -> Result<Value, String> {
@@ -4679,6 +4648,7 @@ pub(crate) fn call_synara_tool(
             | "synara_project_remember"
             | "synara_project_forget"
             | "synara_project_get_overview"
+            | "synara_project_list_tasks"
     ) {
         // Linked-repository workers may use hub resources despite living in a
         // different project; the service resolves hub membership itself.
@@ -4706,7 +4676,7 @@ pub(crate) fn call_synara_tool(
         "synara_prewarm_thread" => prewarm_thread_tool(args, caller_thread),
         "synara_checkpoint_verify" => checkpoint_verify_tool(args, caller_thread),
         "synara_get_usage" | "synara_list_provider_usage" => account_usage(args),
-        "synara_project_list_tasks" => project_list_tasks(args),
+        "synara_project_list_tasks" => project_list_tasks(args, caller_thread),
         "synara_project_list_threads" => project_list_threads(args),
         "synara_project_read_document" => project_read_document(args),
         "synara_project_write_document" => project_write_document(args, caller_thread),
