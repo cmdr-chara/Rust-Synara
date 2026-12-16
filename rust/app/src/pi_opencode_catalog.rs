@@ -351,13 +351,6 @@ fn validate_input_modalities(value: &Value) -> bool {
     })
 }
 
-fn validate_output_modalities(value: &Value) -> bool {
-    validate_input_modalities(value)
-        && value
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("image")))
-}
-
 fn validate_optional_positive_fields(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
     keys.iter().all(|key| match obj.get(*key) {
         None => true,
@@ -422,16 +415,14 @@ fn validate_cost_tiers(obj: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn validate_model_cost(value: &Value) -> bool {
-    value.as_object().is_some_and(|obj| {
-        validate_cost_rates(obj)
-            && obj.get("imageOutput").is_none_or(is_number)
-            && validate_cost_tiers(obj)
-    })
+    value
+        .as_object()
+        .is_some_and(|obj| validate_cost_rates(obj) && validate_cost_tiers(obj))
 }
 
 fn validate_partial_model_cost(value: &Value) -> bool {
     value.as_object().is_some_and(|obj| {
-        ["input", "output", "cacheRead", "cacheWrite", "imageOutput"]
+        ["input", "output", "cacheRead", "cacheWrite"]
             .iter()
             .all(|key| obj.get(*key).is_none_or(is_number))
             && validate_cost_tiers(obj)
@@ -478,6 +469,247 @@ fn validate_input_limits(value: &Value) -> bool {
         .is_none_or(|value| is_integer_in_range(value, 1.0, 100.0))
 }
 
+fn validate_session_affinity_format(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("openai") | Some("openai-nosession") | Some("openrouter")
+    )
+}
+
+fn validate_max_tokens_field(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("max_completion_tokens") | Some("max_tokens")
+    )
+}
+
+fn validate_thinking_format(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("openai")
+            | Some("openrouter")
+            | Some("deepseek")
+            | Some("ant-ling")
+            | Some("together")
+            | Some("baseten")
+            | Some("zai")
+            | Some("qwen")
+            | Some("chat-template")
+            | Some("qwen-chat-template")
+            | Some("string-thinking")
+    )
+}
+
+fn validate_thinking_token_budget_field(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("thinking_token_budget") | Some("thinking_budget") | Some("thinking_budget_tokens")
+    )
+}
+
+fn validate_image_input(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("assets") | Some("images") | Some("state-image-urls")
+    )
+}
+
+fn validate_string_array(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+/// Upstream `ChatTemplateKwargValueSchema`: a scalar, or an object whose required
+/// `$var` selects one of Pi's thinking values.
+fn validate_chat_template_kwarg_value(value: &Value) -> bool {
+    match value {
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => true,
+        Value::Object(obj) => {
+            matches!(
+                obj.get("$var").and_then(Value::as_str),
+                Some("thinking.enabled") | Some("thinking.effort") | Some("thinking.budget")
+            ) && obj.get("omitWhenOff").is_none_or(Value::is_boolean)
+        }
+        _ => false,
+    }
+}
+
+fn validate_string_record(value: &Value, validate: fn(&Value) -> bool) -> bool {
+    value
+        .as_object()
+        .is_some_and(|entries| entries.values().all(validate))
+}
+
+fn validate_percentile_cutoffs(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        ["p50", "p75", "p90", "p99"]
+            .iter()
+            .all(|key| obj.get(*key).is_none_or(Value::is_number))
+    })
+}
+
+/// Upstream `OpenRouterRoutingSchema`. Extra keys are tolerated like the published
+/// schema's open objects.
+fn validate_open_router_routing(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for key in [
+        "allow_fallbacks",
+        "require_parameters",
+        "zdr",
+        "enforce_distillable_text",
+    ] {
+        if obj.get(key).is_some_and(|value| !value.is_boolean()) {
+            return false;
+        }
+    }
+    if let Some(data_collection) = obj.get("data_collection") {
+        if !matches!(data_collection.as_str(), Some("deny") | Some("allow")) {
+            return false;
+        }
+    }
+    for key in ["order", "only", "ignore", "quantizations"] {
+        if obj
+            .get(key)
+            .is_some_and(|value| !validate_string_array(value))
+        {
+            return false;
+        }
+    }
+    if let Some(sort) = obj.get("sort") {
+        let valid = sort.is_string()
+            || sort.as_object().is_some_and(|sort_obj| {
+                sort_obj.get("by").is_none_or(Value::is_string)
+                    && sort_obj
+                        .get("partition")
+                        .is_none_or(|value| value.is_string() || value.is_null())
+            });
+        if !valid {
+            return false;
+        }
+    }
+    if let Some(max_price) = obj.get("max_price") {
+        let Some(max_price_obj) = max_price.as_object() else {
+            return false;
+        };
+        for key in ["prompt", "completion", "image", "audio", "request"] {
+            if max_price_obj
+                .get(key)
+                .is_some_and(|value| !(value.is_number() || value.is_string()))
+            {
+                return false;
+            }
+        }
+    }
+    for key in ["preferred_min_throughput", "preferred_max_latency"] {
+        if let Some(value) = obj.get(key) {
+            if !(value.is_number() || validate_percentile_cutoffs(value)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate_vercel_gateway_routing(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        ["only", "order"]
+            .iter()
+            .all(|key| obj.get(*key).is_none_or(validate_string_array))
+    })
+}
+
+/// Upstream `AnthropicAllowedFallbackModelSchema`: at most three entries, each with
+/// a non-empty provider/model and full `ModelCost`.
+fn validate_allowed_fallback_models(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items.len() <= 3
+            && items.iter().all(|item| {
+                item.as_object().is_some_and(|obj| {
+                    obj.get("provider").is_some_and(is_non_empty_string)
+                        && obj.get("model").is_some_and(is_non_empty_string)
+                        && obj.get("cost").is_some_and(validate_model_cost)
+                })
+            })
+    })
+}
+
+/// Upstream 1.4.0 `ProviderCompatSchema`: a superset of every API-specific compat
+/// schema (including `SystemOneCompat`) with `additionalProperties: true`. Known keys
+/// are type-checked; unknown keys pass through as the published schema allows.
+fn validate_provider_compat(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for key in [
+        "supportsStore",
+        "supportsDeveloperRole",
+        "supportsReasoningEffort",
+        "supportsUsageInStreaming",
+        "supportsFinishReason",
+        "requiresToolResultName",
+        "requiresAssistantAfterToolResult",
+        "requiresThinkingAsText",
+        "requiresReasoningContentOnAssistantMessages",
+        "zaiToolStream",
+        "supportsThinkingTokenBudget",
+        "supportsOpenAIGrammarTools",
+        "supportsMidConvoSystemMessages",
+        "supportsMidConvoToolAdditions",
+        "supportsStrictMode",
+        "sendSessionAffinityHeaders",
+        "supportsLongCacheRetention",
+        "supportsAdditionalTools",
+        "supportsToolSearch",
+        "supportsExplicitPromptCacheMode",
+        "supportsMidConvoEffort",
+        "supportsMaxOutputTokens",
+        "supportsEagerToolInputStreaming",
+        "supportsCacheControlOnTools",
+        "supportsTemperature",
+        "forceAdaptiveThinking",
+        "allowEmptySignature",
+        "supportsStrictTools",
+        "supportsMidConvoToolChanges",
+        "sendImageOptInHeader",
+    ] {
+        if obj.get(key).is_some_and(|value| !value.is_boolean()) {
+            return false;
+        }
+    }
+    obj.get("maxTokensField")
+        .is_none_or(validate_max_tokens_field)
+        && obj.get("thinkingFormat").is_none_or(validate_thinking_format)
+        && obj
+            .get("thinkingTokenBudgetField")
+            .is_none_or(validate_thinking_token_budget_field)
+        && obj
+            .get("cacheControlFormat")
+            .is_none_or(|value| value.as_str() == Some("anthropic"))
+        && obj
+            .get("sessionAffinityFormat")
+            .is_none_or(validate_session_affinity_format)
+        && obj.get("imageInput").is_none_or(validate_image_input)
+        && obj.get("vllmPriority").is_none_or(Value::is_number)
+        && obj
+            .get("chatTemplateKwargs")
+            .is_none_or(|value| validate_string_record(value, validate_chat_template_kwarg_value))
+        && obj
+            .get("chatTemplateArgs")
+            .is_none_or(|value| validate_string_record(value, validate_chat_template_kwarg_value))
+        && obj
+            .get("openRouterRouting")
+            .is_none_or(validate_open_router_routing)
+        && obj
+            .get("vercelGatewayRouting")
+            .is_none_or(validate_vercel_gateway_routing)
+        && obj
+            .get("allowedFallbackModels")
+            .is_none_or(validate_allowed_fallback_models)
+}
+
 fn validate_model_definition_fields(obj: &serde_json::Map<String, Value>) -> bool {
     obj.get("id").is_some_and(is_non_empty_string)
         && optional_min_string_fields(obj, &["name", "baseUrl", "api"])
@@ -493,43 +725,20 @@ fn validate_model_definition(value: &Value) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
-    if !validate_model_definition_fields(obj) {
-        return false;
-    }
-    let kind = match obj.get("type") {
-        None => "chat",
-        Some(value) => match value.as_str() {
-            Some("chat") => "chat",
-            Some("image") => "image",
-            Some("classifier") => "classifier",
-            _ => return false,
-        },
-    };
-    match kind {
-        "chat" => {
-            optional_boolean_fields(obj, &["reasoning"])
-                && obj
-                    .get("thinkingLevelMap")
-                    .is_none_or(validate_thinking_level_map)
-                && obj.get("promptCache").is_none_or(validate_prompt_cache)
-                && validate_optional_positive_fields(obj, &["contextWindow", "maxTokens"])
-                && obj
-                    .get("samplingParams")
-                    .is_none_or(validate_sampling_params)
-                && obj
-                    .get("samplingParamsByThinkingLevel")
-                    .is_none_or(validate_sampling_params_by_thinking_level)
-                && obj.get("compat").is_none_or(Value::is_object)
-        }
-        "image" => obj
-            .get("output")
-            .is_none_or(validate_output_modalities),
-        "classifier" => {
-            obj.get("contextWindow").is_some_and(is_positive_number)
-                && obj.get("compat").is_none_or(Value::is_object)
-        }
-        _ => false,
-    }
+    validate_model_definition_fields(obj)
+        && optional_boolean_fields(obj, &["reasoning"])
+        && obj
+            .get("thinkingLevelMap")
+            .is_none_or(validate_thinking_level_map)
+        && obj.get("promptCache").is_none_or(validate_prompt_cache)
+        && validate_optional_positive_fields(obj, &["contextWindow", "maxTokens"])
+        && obj
+            .get("samplingParams")
+            .is_none_or(validate_sampling_params)
+        && obj
+            .get("samplingParamsByThinkingLevel")
+            .is_none_or(validate_sampling_params_by_thinking_level)
+        && obj.get("compat").is_none_or(validate_provider_compat)
 }
 
 fn validate_override_common(obj: &serde_json::Map<String, Value>) -> bool {
@@ -561,23 +770,7 @@ fn validate_model_override(value: &Value) -> bool {
         && obj
             .get("samplingParamsByThinkingLevel")
             .is_none_or(validate_sampling_params_by_thinking_level)
-        && obj.get("compat").is_none_or(Value::is_object)
-}
-
-fn validate_image_model_override(value: &Value) -> bool {
-    value
-        .as_object()
-        .is_some_and(|obj| {
-            validate_override_common(obj) && obj.get("output").is_none_or(validate_output_modalities)
-        })
-}
-
-fn validate_classifier_model_override(value: &Value) -> bool {
-    value.as_object().is_some_and(|obj| {
-        validate_override_common(obj)
-            && validate_optional_positive_fields(obj, &["contextWindow"])
-            && obj.get("compat").is_none_or(Value::is_object)
-    })
+        && obj.get("compat").is_none_or(validate_provider_compat)
 }
 
 fn validate_override_map(value: &Value, validate: fn(&Value) -> bool) -> bool {
@@ -602,7 +795,7 @@ fn validate_provider_config(value: &Value) -> bool {
         return false;
     }
     if !obj.get("headers").is_none_or(validate_headers)
-        || !obj.get("compat").is_none_or(Value::is_object)
+        || !obj.get("compat").is_none_or(validate_provider_compat)
     {
         return false;
     }
@@ -616,14 +809,6 @@ fn validate_provider_config(value: &Value) -> bool {
     }
     obj.get("modelOverrides")
         .is_none_or(|overrides| validate_override_map(overrides, validate_model_override))
-        && obj
-            .get("imageModelOverrides")
-            .is_none_or(|overrides| validate_override_map(overrides, validate_image_model_override))
-        && obj
-            .get("classifierModelOverrides")
-            .is_none_or(|overrides| {
-                validate_override_map(overrides, validate_classifier_model_override)
-            })
 }
 
 /// Upstream `ModelConfig.load` validates the entire parsed document against
@@ -1971,16 +2156,35 @@ mod tests {
             r#"{"providers":{"opencode":{"models":[{"id":"m","cost":{"input":"1","output":1,"cacheRead":1,"cacheWrite":1}}]}}}"#,
             r#"{"providers":{"opencode":{"models":[{"id":"m","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1,"tiers":[{}]}}]}}}"#,
             r#"{"providers":{"opencode":{"models":[{"id":"m","headers":{"X-Key":1}}]}}}"#,
-            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"unknown"}]}}}"#,
-            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"image","output":["text"]}]}}}"#,
-            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"classifier"}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"image","contextWindow":0}]}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","type":"classifier","reasoning":"yes"}]}}}"#,
             r#"{"providers":{"opencode":{"models":[{"id":"m","inputLimits":{"maxRequestBytes":0}}]}}}"#,
             r#"{"providers":{"opencode":{"modelOverrides":[]}}}"#,
             r#"{"providers":{"opencode":{"modelOverrides":{"m":1}}}}"#,
             r#"{"providers":{"opencode":{"modelOverrides":{"m":{"contextWindow":0}}}}}"#,
             r#"{"providers":{"opencode":{"modelOverrides":{"m":{"headers":{"X":1}}}}}}"#,
-            r#"{"providers":{"opencode":{"imageModelOverrides":{"m":{"output":["text"]}}}}}"#,
-            r#"{"providers":{"opencode":{"classifierModelOverrides":{"m":{"contextWindow":"1"}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"supportsStore":"yes"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"maxTokensField":"bogus"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"thinkingFormat":"bogus"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"thinkingTokenBudgetField":"bogus"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"cacheControlFormat":"openai"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"sessionAffinityFormat":"bogus"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"imageInput":"bogus"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"vllmPriority":"1"}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"chatTemplateKwargs":{"a":{"omitWhenOff":true}}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"chatTemplateKwargs":{"a":{"$var":"bogus"}}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"chatTemplateArgs":{"a":{"$var":"thinking.enabled","omitWhenOff":"yes"}}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"openRouterRouting":{"allow_fallbacks":"yes"}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"openRouterRouting":{"order":[1]}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"openRouterRouting":{"sort":{"by":1}}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"openRouterRouting":{"max_price":{"prompt":true}}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"openRouterRouting":{"preferred_min_throughput":{"p50":"x"}}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"vercelGatewayRouting":{"only":[1]}}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"allowedFallbackModels":[{"provider":"p","model":"m"}]}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"allowedFallbackModels":[{"provider":"","model":"m","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1}}]}}}}"#,
+            r#"{"providers":{"opencode":{"compat":{"allowedFallbackModels":[{"provider":"a","model":"a","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1}},{"provider":"b","model":"b","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1}},{"provider":"c","model":"c","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1}},{"provider":"d","model":"d","cost":{"input":1,"output":1,"cacheRead":1,"cacheWrite":1}}]}}}}"#,
+            r#"{"providers":{"opencode":{"models":[{"id":"m","compat":{"supportsStore":"yes"}}]}}}"#,
+            r#"{"providers":{"opencode":{"modelOverrides":{"m":{"compat":{"supportsStore":"yes"}}}}}}"#,
         ];
         for case in invalid_cases {
             assert!(
@@ -2002,7 +2206,31 @@ mod tests {
                     "api": "openai-responses",
                     "headers": {"X-Test": "$VALUE"},
                     "authHeader": true,
-                    "compat": {"supportsStore": false},
+                    "compat": {
+                        "supportsStore": false,
+                        "supportsDeveloperRole": true,
+                        "maxTokensField": "max_completion_tokens",
+                        "thinkingFormat": "deepseek",
+                        "thinkingTokenBudgetField": "thinking_budget",
+                        "cacheControlFormat": "anthropic",
+                        "sessionAffinityFormat": "openrouter",
+                        "imageInput": "assets",
+                        "vllmPriority": -1,
+                        "chatTemplateKwargs": {"enable_thinking": true, "budget": {"$var": "thinking.budget", "omitWhenOff": true}},
+                        "openRouterRouting": {
+                            "allow_fallbacks": true,
+                            "data_collection": "deny",
+                            "order": ["anthropic"],
+                            "sort": {"by": "price", "partition": "model"},
+                            "max_price": {"prompt": 1, "completion": "2"},
+                            "preferred_min_throughput": {"p50": 10}
+                        },
+                        "vercelGatewayRouting": {"only": ["bedrock"]},
+                        "allowedFallbackModels": [
+                            {"provider": "anthropic", "model": "m", "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}
+                        ],
+                        "futureUnknownFlag": {"anything": true}
+                    },
                     "models": [
                         {
                             "id": "chat-model",
@@ -2029,7 +2257,7 @@ mod tests {
                             "compat": {"supportsStore": false}
                         },
                         {"id": "image-model", "type": "image", "api": "openrouter-images", "output": ["image", "text"]},
-                        {"id": "classifier-model", "type": "classifier", "api": "typesafe-system-one", "contextWindow": 32768}
+                        {"id": "classifier-model", "type": "classifier", "api": "typesafe-system-one", "contextWindow": 32768, "compat": {"imageInput": "images", "sendImageOptInHeader": true}}
                     ],
                     "modelOverrides": {
                         "m": {
@@ -2050,5 +2278,146 @@ mod tests {
             parsed.pointer("/providers/opencode/modelOverrides/m/baseUrl"),
             Some(&json!("https://opencode.ai/zen/v1"))
         );
+    }
+
+    #[test]
+    fn pi_1_4_0_treats_removed_1_10_fields_as_unknown_properties() {
+        let document = json!({
+            "providers": {
+                "opencode": {
+                    "models": [
+                        {"id": "m", "type": "image", "output": ["text"]},
+                        {"id": "c", "type": "classifier", "contextWindow": 0.5, "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "imageOutput": "ignored"}},
+                        {"id": "d", "type": "anything", "reasoning": true}
+                    ],
+                    "modelOverrides": {"m": {"cost": {"input": 1, "imageOutput": "ignored"}}},
+                    "imageModelOverrides": "anything",
+                    "classifierModelOverrides": {"c": {"contextWindow": "not-checked"}}
+                }
+            }
+        });
+        assert!(parse_models_json(&document.to_string()).is_some());
+    }
+
+    #[test]
+    fn compat_objects_are_type_checked_and_keep_unknown_keys() {
+        // Every 1.4.0 ProviderCompat known key with a well-typed value is accepted,
+        // alongside unknown keys that upstream's additionalProperties allows.
+        let valid = json!({
+            "supportsStore": false,
+            "supportsDeveloperRole": true,
+            "supportsReasoningEffort": false,
+            "supportsUsageInStreaming": true,
+            "supportsFinishReason": true,
+            "maxTokensField": "max_completion_tokens",
+            "requiresToolResultName": false,
+            "requiresAssistantAfterToolResult": false,
+            "requiresNonNullAssistantContent": true,
+            "requiresToolsWithToolHistory": true,
+            "requiresThinkingAsText": false,
+            "requiresReasoningContentOnAssistantMessages": false,
+            "thinkingFormat": "qwen-chat-template",
+            "chatTemplateKwargs": {"a": 1, "b": "x", "c": null, "d": {"$var": "thinking.effort"}},
+            "chatTemplateArgs": {"$var": {"$var": "thinking.enabled", "omitWhenOff": true}},
+            "openRouterRouting": {
+                "allow_fallbacks": false,
+                "require_parameters": true,
+                "data_collection": "allow",
+                "zdr": true,
+                "enforce_distillable_text": false,
+                "order": ["a"],
+                "only": ["b"],
+                "ignore": ["c"],
+                "quantizations": ["fp16"],
+                "sort": "price",
+                "max_price": {"prompt": 1, "completion": "2", "image": 3, "audio": "4", "request": 5},
+                "preferred_min_throughput": 10,
+                "preferred_max_latency": {"p50": 1, "p99": 2}
+            },
+            "vercelGatewayRouting": {"only": ["a"], "order": ["b"]},
+            "zaiToolStream": false,
+            "thinkingTokenBudgetField": "thinking_budget_tokens",
+            "supportsThinkingTokenBudget": true,
+            "supportsOpenAIGrammarTools": false,
+            "supportsMidConvoSystemMessages": true,
+            "supportsMidConvoToolAdditions": false,
+            "supportsStrictMode": true,
+            "cacheControlFormat": "anthropic",
+            "sendSessionAffinityHeaders": false,
+            "sessionAffinityFormat": "openai-nosession",
+            "promptCacheKeyMode": "disabled",
+            "supportsLongCacheRetention": true,
+            "vllmPriority": 5,
+            "supportsAdditionalTools": false,
+            "supportsToolSearch": true,
+            "supportsExplicitPromptCacheMode": false,
+            "supportsMidConvoEffort": true,
+            "supportsMaxOutputTokens": true,
+            "supportsEagerToolInputStreaming": false,
+            "supportsCacheControlOnTools": true,
+            "supportsTemperature": false,
+            "forceAdaptiveThinking": true,
+            "allowEmptySignature": false,
+            "supportsStrictTools": true,
+            "supportsMidConvoToolChanges": false,
+            "supportsMessageThreads": true,
+            "allowedFallbackModels": [
+                {"provider": "a", "model": "a", "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}},
+                {"provider": "b", "model": "b", "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "imageOutput": 2}},
+                {"provider": "c", "model": "c", "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}}
+            ],
+            "supportsReasoningReplay": false,
+            "imageInput": "state-image-urls",
+            "sendImageOptInHeader": true,
+            "futureUnknownFlag": {"nested": [1, 2, 3]}
+        });
+        assert!(validate_provider_compat(&valid));
+        // Unknown-only object is an empty valid compat.
+        assert!(validate_provider_compat(&json!({"futureUnknownFlag": "anything"})));
+        // Keys that only exist after 1.4.0 are unknown properties, not typed fields.
+        assert!(validate_provider_compat(&json!({
+            "requiresNonNullAssistantContent": {"anything": true},
+            "requiresToolsWithToolHistory": "not-a-bool",
+            "promptCacheKeyMode": 123,
+            "supportsMessageThreads": ["not", "a", "bool"],
+            "supportsReasoningReplay": null
+        })));
+        // Cost imageOutput is not part of the 1.4.0 ModelCost schema and is ignored
+        // as an unknown property, including wrong-typed values.
+        assert!(validate_provider_compat(&json!({
+            "allowedFallbackModels": [{
+                "provider": "a",
+                "model": "b",
+                "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "imageOutput": "not-a-number"}
+            }]
+        })));
+
+        let invalid = [
+            json!({"supportsStore": "yes"}),
+            json!({"maxTokensField": "other"}),
+            json!({"thinkingFormat": "other"}),
+            json!({"thinkingTokenBudgetField": "other"}),
+            json!({"cacheControlFormat": "other"}),
+            json!({"sessionAffinityFormat": "other"}),
+            json!({"imageInput": "other"}),
+            json!({"vllmPriority": "5"}),
+            json!({"chatTemplateKwargs": {"a": {"omitWhenOff": true}}}),
+            json!({"chatTemplateArgs": {"a": {"$var": "other"}}}),
+            json!({"openRouterRouting": {"data_collection": "other"}}),
+            json!({"openRouterRouting": {"sort": {"partition": 1}}}),
+            json!({"openRouterRouting": {"max_price": {"prompt": true}}}),
+            json!({"openRouterRouting": {"preferred_max_latency": {"p50": "x"}}}),
+            json!({"vercelGatewayRouting": {"order": [1]}}),
+            json!({"allowedFallbackModels": [{"provider": "a", "model": "a"}]}),
+            json!({"allowedFallbackModels": [{"provider": "a", "model": "a", "cost": {"input": 1}}]}),
+        ];
+        // An empty fallback array is valid; upstream only caps the length at three.
+        assert!(validate_provider_compat(&json!({"allowedFallbackModels": []})));
+        for case in &invalid {
+            assert!(
+                !validate_provider_compat(case),
+                "expected compat rejection for {case}"
+            );
+        }
     }
 }
