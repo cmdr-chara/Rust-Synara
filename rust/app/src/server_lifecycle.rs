@@ -8,9 +8,20 @@ use std::path::{Path, PathBuf};
 
 use crate::server_local_servers::iso_now;
 
+pub(crate) fn normalize_real_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().to_string();
+    if let Some(stripped) = text.strip_prefix("\\\\?\\") {
+        if let Some(unc) = stripped.strip_prefix("UNC\\") {
+            return PathBuf::from(format!("\\\\{unc}"));
+        }
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
 /// Canonicalize the longest existing prefix of `path` and re-append the rest,
 /// mirroring `realpathNearestExisting` in apps/server/src/config.ts.
-fn realpath_nearest_existing(path: &Path) -> PathBuf {
+pub(crate) fn realpath_nearest_existing(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut suffix: Vec<String> = Vec::new();
     loop {
@@ -25,11 +36,44 @@ fn realpath_nearest_existing(path: &Path) -> PathBuf {
             None => break,
         }
     }
-    let resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let resolved = normalize_real_path(std::fs::canonicalize(&existing).unwrap_or(existing));
     suffix
         .iter()
         .rev()
         .fold(resolved, |acc, part| acc.join(part))
+}
+
+pub(crate) fn user_home_dir() -> String {
+    if cfg!(windows) {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return profile;
+            }
+        }
+        if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+            let combined = format!("{drive}{path}");
+            if !combined.trim().is_empty() {
+                return combined;
+            }
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|home| !home.trim().is_empty())
+        })
+        .unwrap_or_else(|| "/".to_string())
+}
+
+pub(crate) fn canonical_workspace_roots() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let home_dir = realpath_nearest_existing(Path::new(&user_home_dir()));
+    let chat = realpath_nearest_existing(&join3(&home_dir, "Documents", "Synara"));
+    let studio = realpath_nearest_existing(&chat.join("Studio"));
+    let groups = realpath_nearest_existing(&chat.join("Groups"));
+    (home_dir, chat, studio, groups)
 }
 
 fn join3(a: &Path, b: &str, c: &str) -> PathBuf {
@@ -41,11 +85,7 @@ fn join3(a: &Path, b: &str, c: &str) -> PathBuf {
 pub fn welcome_payload() -> Value {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cwd = realpath_nearest_existing(&cwd);
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    let home_dir = realpath_nearest_existing(Path::new(&home));
-    let chat = realpath_nearest_existing(&join3(&home_dir, "Documents", "Synara"));
-    let studio = realpath_nearest_existing(&chat.join("Studio"));
-    let groups = realpath_nearest_existing(&chat.join("Groups"));
+    let (home_dir, chat, studio, groups) = canonical_workspace_roots();
     let project_name = cwd
         .components()
         .next_back()

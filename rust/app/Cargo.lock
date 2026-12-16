@@ -2033,6 +2033,7 @@ dependencies = [
  "hkdf",
  "hostusage-rs",
  "http",
+ "icu_normalizer",
  "image",
  "keybindingrules-rs",
  "libc",

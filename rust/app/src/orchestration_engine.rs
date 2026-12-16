@@ -5073,6 +5073,114 @@ fn pinned_message(command: &Map<String, Value>, op: &str) -> Result<Value, WsErr
 
 // ---- dispatch command project workspace normalization ----
 
+fn slugify_group_title(title: &str) -> String {
+    let decomposed = icu_normalizer::DecomposingNormalizer::new_nfkd().normalize(title);
+    let mut lowered = String::with_capacity(decomposed.len());
+    for ch in decomposed.chars() {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        lowered.extend(ch.to_lowercase());
+    }
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in lowered.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            dash = false;
+        } else if !dash && !slug.is_empty() {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').chars().take(72).collect::<String>();
+    let trimmed = trimmed.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "group".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn list_group_workspace_roots(conn: &Connection) -> Result<Vec<(String, String)>, WsErr> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, workspace_root FROM projection_projects \
+             WHERE kind = 'group' AND deleted_at IS NULL",
+        )
+        .map_err(|_| err("Failed to list hub workspace roots."))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| err("Failed to list hub workspace roots."))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|_| err("Failed to list hub workspace roots."))?);
+    }
+    Ok(out)
+}
+
+fn resolve_group_workspace_root(
+    kind: Option<&str>,
+    title: Option<&str>,
+    workspace_root: &str,
+    exclude_project_id: Option<&str>,
+) -> Result<String, WsErr> {
+    if kind != Some("group") {
+        return Ok(workspace_root.to_string());
+    }
+    let (_, _, groups_root) = workspace_paths();
+    let base_slug = slugify_group_title(
+        title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(workspace_root),
+    );
+    let conn = open_state_rw()?;
+    let mut taken_roots = Vec::new();
+    let mut own_root: Option<String> = None;
+    for (project_id, root) in list_group_workspace_roots(&conn)? {
+        if exclude_project_id == Some(project_id.as_str()) {
+            own_root = Some(root);
+        } else {
+            taken_roots.push(root);
+        }
+    }
+    let own_dir_name = own_root
+        .as_ref()
+        .and_then(|root| std::path::Path::new(root).file_name())
+        .map(|name| name.to_string_lossy().to_lowercase());
+    let mut taken_dir_names = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(&groups_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if Some(&name) != own_dir_name.as_ref() {
+                taken_dir_names.insert(name);
+            }
+        }
+    }
+
+    for suffix in 1usize.. {
+        let slug = if suffix == 1 {
+            base_slug.clone()
+        } else {
+            format!("{base_slug}-{suffix}")
+        };
+        let candidate = std::path::Path::new(&groups_root)
+            .join(&slug)
+            .to_string_lossy()
+            .to_string();
+        let claimed_by_project = taken_roots
+            .iter()
+            .any(|root| normalize_root(root) == normalize_root(&candidate));
+        if !claimed_by_project && !taken_dir_names.contains(&slug.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+    unreachable!()
+}
+
 fn canonicalize_additional_project_folders(
     command: &Map<String, Value>,
     normalized: &mut Map<String, Value>,
@@ -5094,10 +5202,9 @@ fn canonicalize_additional_project_folders(
     Ok(())
 }
 
-/// First upstream normalizeDispatchCommand slice: project workspace roots and
-/// extra folders entering through the public dispatch boundary are canonical
-/// before validation or journaling. Group-root derivation, managed workspace
-/// scaffolding, and attachment normalization are separate upstream slices.
+/// Project workspace commands entering through the public dispatch boundary are
+/// canonical before validation or journaling. Managed workspace scaffolding and
+/// attachment normalization are separate upstream slices.
 fn normalize_project_command_workspace(
     command: &Map<String, Value>,
 ) -> Result<Option<Map<String, Value>>, WsErr> {
@@ -5120,8 +5227,17 @@ fn normalize_project_command_workspace(
             .get("createWorkspaceRootIfMissing")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let canonical = crate::projects_provision::canonicalize_project_workspace_root(
+        let kind = s(command, "kind");
+        let title = s(command, "title");
+        let project_id = s(command, "projectId");
+        let requested_workspace_root = resolve_group_workspace_root(
+            kind.as_deref(),
+            title.as_deref(),
             &workspace_root,
+            if is_meta { project_id.as_deref() } else { None },
+        )?;
+        let canonical = crate::projects_provision::canonicalize_project_workspace_root(
+            &requested_workspace_root,
             create_if_missing,
         )?;
         normalized.insert("workspaceRoot".into(), json!(canonical));
@@ -5275,52 +5391,21 @@ fn find_project_folder_problem(paths: &[String]) -> Option<String> {
     None
 }
 
-/// realpathNearestExisting: canonicalize the deepest existing ancestor and
-/// re-append the not-yet-created remainder.
-fn realpath_nearest_existing(p: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return c;
-    }
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = p.to_path_buf();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(&cur) {
-            let mut out = c;
-            for part in missing.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match cur.parent() {
-            Some(parent) => {
-                missing.push(cur.file_name().unwrap_or_default().to_os_string());
-                cur = parent.to_path_buf();
-            }
-            None => return p.to_path_buf(),
-        }
-    }
-}
-
-fn workspace_paths() -> (String, String) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    let home_dir = realpath_nearest_existing(std::path::Path::new(&home))
-        .to_string_lossy()
-        .to_string();
-    let chat_root = realpath_nearest_existing(
-        &std::path::Path::new(&home_dir)
-            .join("Documents")
-            .join("Synara"),
+fn workspace_paths() -> (String, String, String) {
+    let (home_dir, chat_root, _, groups_root) =
+        crate::server_lifecycle::canonical_workspace_roots();
+    (
+        home_dir.to_string_lossy().to_string(),
+        chat_root.to_string_lossy().to_string(),
+        groups_root.to_string_lossy().to_string(),
     )
-    .to_string_lossy()
-    .to_string();
-    (home_dir, chat_root)
 }
 
 fn is_legacy_home_row(title: &str, root: &str) -> bool {
     if title != "Home" {
         return false;
     }
-    let (home_dir, chat_root) = workspace_paths();
+    let (home_dir, chat_root, _) = workspace_paths();
     if home_dir.trim().is_empty() || chat_root.trim().is_empty() {
         return false;
     }
@@ -12874,6 +12959,19 @@ mod claude_cache_review_assessment_tests {
         assert!(claude_cache_compaction_message_unavailable(&conn, "t", &review));
         let wrong_message = json!({"sourceEventSequence": 1, "messageId": "other"});
         assert!(!claude_cache_source_event_valid(&conn, "t", &wrong_message));
+    }
+
+    #[test]
+    fn group_title_slug_matches_upstream_unicode_and_length_rules() {
+        assert_eq!(slugify_group_title("Café Déjà!"), "cafe-deja");
+        assert_eq!(slugify_group_title("Alpha---Team"), "alpha-team");
+        assert_eq!(slugify_group_title("---"), "group");
+        assert_eq!(slugify_group_title("😀"), "group");
+        assert_eq!(
+            slugify_group_title(&"a".repeat(80)),
+            "a".repeat(72)
+        );
+        assert_eq!(slugify_group_title("Ångström æøå"), "angstrom-a");
     }
 
     #[test]
