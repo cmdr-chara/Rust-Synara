@@ -2273,7 +2273,7 @@ pub(crate) fn reconcile_worker_states(project_id: &str) -> Result<(), crate::tod
         ).ok();
         let Some((turn_state,turn_id,assistant_message)) = latest else { continue };
         let waiting: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id=?1 AND status='pending'",
+            "SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id=?1 AND status IN ('pending', 'retryable')",
             [&worker], |r| r.get(0),
         ).unwrap_or(0);
         let (next_state,slot_held) = if matches!(turn_state.as_str(), "pending" | "running") {

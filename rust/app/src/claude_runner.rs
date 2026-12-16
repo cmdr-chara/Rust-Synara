@@ -3747,10 +3747,6 @@ fn handle_can_use_tool(
             .map(|object| object.is_empty())
             .unwrap_or(true);
         if let Ok(c) = open_state_rw() {
-            let _ = c.execute(
-                "DELETE FROM projection_pending_interactions WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='userInput'",
-                params![thread_id, request_id],
-            );
             let _ = append_activity(
                 &c,
                 thread_id,
@@ -3833,10 +3829,6 @@ fn handle_can_use_tool(
     }
     let decision = decision.unwrap_or_else(|| "cancel".to_string());
     if let Ok(c) = open_state_rw() {
-        let _ = c.execute(
-            "DELETE FROM projection_pending_interactions WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='approval'",
-            params![thread_id, request_id],
-        );
         let _ = append_activity(
             &c,
             thread_id,

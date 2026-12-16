@@ -1331,10 +1331,6 @@ impl Rpc {
             .unwrap_or(json!({}));
         let codex_answers = codex_user_input_answers(&answers);
         if let Ok(c) = open_state_rw() {
-            let _ = c.execute(
-                "DELETE FROM projection_pending_interactions WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='userInput'",
-                params![ctx.thread_id, request_id],
-            );
             let _ = append_activity(
                 &c,
                 &ctx.thread_id,
@@ -1446,10 +1442,6 @@ impl Rpc {
         let decision = decision.unwrap_or_else(|| "cancel".to_string());
 
         if let Ok(c) = open_state_rw() {
-            let _ = c.execute(
-                "DELETE FROM projection_pending_interactions                  WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='approval'",
-                params![ctx.thread_id, request_id],
-            );
             let _ = append_activity(
                 &c,
                 &ctx.thread_id,

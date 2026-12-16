@@ -1094,10 +1094,6 @@ async fn authorize_computer_task(thread_id: &str, tool_name: &str) -> bool {
     if let Ok(conn) = crate::orchestration_engine::open_state_rw()
         && let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone())
     {
-        let _ = conn.execute(
-            "DELETE FROM projection_pending_interactions              WHERE thread_id = ?1 AND request_id = ?2 AND interaction_kind = 'approval'",
-            rusqlite::params![thread_id, request_id],
-        );
         let _ = crate::acp_runner::append_activity(
             &conn,
             thread_id,
@@ -1176,10 +1172,6 @@ async fn authorize_foreground_activation(thread_id: &str, tool_name: &str, detai
     };
     if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
         if let Some(request_id) = published_request.lock().ok().and_then(|slot| slot.clone()) {
-            let _ = conn.execute(
-                "DELETE FROM projection_pending_interactions                  WHERE thread_id = ?1 AND request_id = ?2 AND interaction_kind = 'approval'",
-                rusqlite::params![thread_id, request_id],
-            );
             let _ = crate::acp_runner::append_activity(
                 &conn,
                 thread_id,

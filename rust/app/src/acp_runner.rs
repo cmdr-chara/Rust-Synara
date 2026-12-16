@@ -1241,6 +1241,16 @@ pub(crate) fn upsert_activity(
     let created_at = existing
         .map(|(_, created)| created)
         .unwrap_or_else(|| now.clone());
+    let activity = json!({
+        "id": activity_id,
+        "tone": tone,
+        "kind": kind,
+        "summary": summary,
+        "payload": payload,
+        "turnId": turn_id,
+        "sequence": next_seq,
+        "createdAt": created_at,
+    });
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_activities \
          (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence) \
@@ -1265,18 +1275,10 @@ pub(crate) fn upsert_activity(
         &now,
         json!({
             "threadId": thread_id,
-            "activity": {
-                "id": activity_id,
-                "tone": tone,
-                "kind": kind,
-                "summary": summary,
-                "payload": payload,
-                "turnId": turn_id,
-                "sequence": next_seq,
-                "createdAt": created_at,
-            }
+            "activity": activity,
         }),
     )?;
+    crate::orchestration_engine::project_pending_interaction_activity(conn, thread_id, &activity)?;
     Ok(())
 }
 
@@ -5407,10 +5409,6 @@ impl Rpc {
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or(json!({}));
         if let Ok(c) = open_state_rw() {
-            let _ = c.execute(
-                "DELETE FROM projection_pending_interactions WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='userInput'",
-                rusqlite::params![ctx.thread_id, request_id],
-            );
             let _ = append_activity(
                 &c,
                 &ctx.thread_id,
@@ -5620,12 +5618,6 @@ impl Rpc {
             ctx.cancelled.load(Ordering::SeqCst),
         );
         if let Ok(c) = open_state_rw() {
-            let _ = c.execute(
-                "DELETE FROM projection_pending_interactions \
-                 WHERE thread_id=?1 AND request_id=?2 \
-                 AND interaction_kind='approval'",
-                params![ctx.thread_id, request_id],
-            );
             let payload = json!({
                 "requestId": request_id,
                 "decision": decision,

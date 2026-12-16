@@ -2738,97 +2738,67 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "thread.task.stop" => thread_simple(command, "thread.task-stop-requested"),
         "thread.task.background" => thread_simple(command, "thread.task-background-requested"),
         "thread.approval.respond" => {
-            // Record the decision on the row: the live provider runtime
-            // (the ACP runner polls `decision` to answer the ACP
-            // request_permission call) consumes it and then deletes the
-            // row when it resolves the interaction. 'confirmed' rows no
-            // consumer ever claims stay invisible — every UI surface
-            // filters on status='pending'.
+            let result = thread_simple(command, "thread.approval-response-requested")?;
             if let (Some(tid), Some(rid)) = (s(command, "threadId"), s(command, "requestId")) {
+                let command_id = s(command, "commandId").unwrap_or_default();
                 let conn = open_state_rw()?;
-                conn.execute(
-                    "UPDATE projection_pending_interactions \
-                     SET status='confirmed', decision=?3, \
-                         response_command_id=?4, resolved_at=?5 \
-                     WHERE thread_id=?1 AND request_id=?2 \
-                     AND interaction_kind='approval'",
-                    params![
-                        tid,
-                        rid,
-                        s(command, "decision").unwrap_or_default(),
-                        s(command, "commandId").unwrap_or_default(),
-                        s(command, "createdAt").unwrap_or_default()
-                    ],
-                )
-                .map_err(|e| err(format!("resolve approval: {e}")))?;
-                let _ = crate::computer_approval::gate().respond(
-                    &tid,
-                    &rid,
-                    s(command, "decision").unwrap_or_default().as_str(),
-                );
-                // A cancel decision only resolves the single reverse
-                // permission request; the agent may continue the turn
-                // afterwards, while the UI promises the action stops it.
-                // Interrupt the exact persisted approval turn — never a
-                // replacement turn that started after the approval's turn
-                // already ended.
-                if s(command, "decision").as_deref() == Some("cancel") {
-                    let approval_turn: Option<String> = conn
-                        .query_row(
-                            "SELECT turn_id FROM projection_pending_interactions                              WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='approval'",
-                            params![tid, rid],
-                            |r| r.get::<_, Option<String>>(0),
-                        )
-                        .ok()
-                        .flatten();
-                    let active_turn: Option<String> = conn
-                        .query_row(
-                            "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1",
-                            params![tid],
-                            |r| r.get::<_, Option<String>>(0),
-                        )
-                        .ok()
-                        .flatten();
-                    let exact = match (&approval_turn, &active_turn) {
-                        (Some(a), Some(l)) => a == l,
-                        // No live-turn information: the approval's turn is
-                        // the only candidate, so cancelling cannot hit a
-                        // replacement.
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if exact {
-                        cancel_any_provider_turn(&tid);
+                let claimed: bool = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM projection_pending_interactions \
+                         WHERE thread_id=?1 AND request_id=?2 \
+                           AND interaction_kind='approval' \
+                           AND status='responding' AND response_command_id=?3",
+                        params![tid, rid, command_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n > 0)
+                    .unwrap_or(false);
+                if claimed {
+                    let decision = s(command, "decision").unwrap_or_default();
+                    let _ = crate::computer_approval::gate().respond(&tid, &rid, decision.as_str());
+                    // A cancel decision only resolves the single reverse
+                    // permission request; the agent may continue the turn
+                    // afterwards, while the UI promises the action stops it.
+                    // Interrupt the exact persisted approval turn — never a
+                    // replacement turn that started after the approval's turn
+                    // already ended.
+                    if decision == "cancel" {
+                        let approval_turn: Option<String> = conn
+                            .query_row(
+                                "SELECT turn_id FROM projection_pending_interactions \
+                                 WHERE thread_id=?1 AND request_id=?2 \
+                                   AND interaction_kind='approval'",
+                                params![tid, rid],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .ok()
+                            .flatten();
+                        let active_turn: Option<String> = conn
+                            .query_row(
+                                "SELECT active_turn_id FROM projection_thread_sessions \
+                                 WHERE thread_id=?1",
+                                params![tid],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .ok()
+                            .flatten();
+                        let exact = match (&approval_turn, &active_turn) {
+                            (Some(a), Some(l)) => a == l,
+                            // No live-turn information: the approval's turn is
+                            // the only candidate, so cancelling cannot hit a
+                            // replacement.
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if exact {
+                            cancel_any_provider_turn(&tid);
+                        }
                     }
                 }
             }
-            thread_simple(command, "thread.approval-response-requested")
+            Ok(result)
         }
         "thread.user-input.respond" => {
-            // Like approvals, leave a confirmed row for the live provider
-            // runtime to consume. Structured answers are stored as JSON in the
-            // legacy decision column; rows are deleted only after forwarding.
-            if let (Some(tid), Some(rid)) = (s(command, "threadId"), s(command, "requestId")) {
-                let conn = open_state_rw()?;
-                let answers = command
-                    .get("answers")
-                    .cloned()
-                    .unwrap_or(json!({}))
-                    .to_string();
-                conn.execute(
-                    "UPDATE projection_pending_interactions \
-                     SET status='confirmed', decision=?3, response_command_id=?4, resolved_at=?5 \
-                     WHERE thread_id=?1 AND request_id=?2 AND interaction_kind='userInput'",
-                    params![
-                        tid,
-                        rid,
-                        answers,
-                        s(command, "commandId").unwrap_or_default(),
-                        s(command, "createdAt").unwrap_or_default()
-                    ],
-                )
-                .map_err(|e| err(format!("resolve user-input: {e}")))?;
-            }
             thread_simple(command, "thread.user-input-response-requested")
         }
         "thread.activity.append" => thread_activity_append(command),
@@ -4968,23 +4938,6 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         events.push(interrupt_ev);
     }
 
-    // Record the async-user-input answer on the referenced question message so
-    // the card settles as responded; resolve any open pending interaction too.
-    if let Some(resp) = async_response.as_ref().and_then(Value::as_object) {
-        if let Some(_mid) = s(resp, "messageId") {
-            let answers = resp.get("answers").cloned().unwrap_or(json!([]));
-            // The response row and sequence are written after commit, when the
-            // async-user-input-answered event sequence is known.
-            let _ = answers;
-            conn.execute(
-                "DELETE FROM projection_pending_interactions \
-                 WHERE thread_id=?1 AND status='pending' AND interaction_kind='userInput'",
-                params![thread_id],
-            )
-            .map_err(|e| err(format!("resolve pending interaction: {e}")))?;
-        }
-    }
-
     let seq = commit_events(&conn, &events, command)?;
     if let (Some(resp), Some(index)) = (
         async_response.as_ref().and_then(Value::as_object),
@@ -6715,7 +6668,8 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
         payload.insert(k.clone(), v.clone());
     }
     payload.insert("createdAt".into(), json!(created_at));
-    let mut ev = out_event(event_type, &thread_id, &created_at, Value::Object(payload));
+    let payload_value = Value::Object(payload);
+    let mut ev = out_event(event_type, &thread_id, &created_at, payload_value.clone());
     if event_type == "thread.approval-response-requested"
         || event_type == "thread.user-input-response-requested"
     {
@@ -6755,6 +6709,67 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
     }
     events.push(ev);
     let seq = commit_events(&conn, &events, command)?;
+    if event_type == "thread.approval-response-requested"
+        || event_type == "thread.user-input-response-requested"
+    {
+        let interaction_kind = if event_type == "thread.approval-response-requested" {
+            "approval"
+        } else {
+            "userInput"
+        };
+        if let Some(request_id) = payload_value
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            let lifecycle_generation = payload_value
+                .get("lifecycleGeneration")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            let decision = if event_type == "thread.approval-response-requested" {
+                payload_value
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            } else {
+                Some(
+                    payload_value
+                        .get("answers")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
+                        .to_string(),
+                )
+            };
+            let outcome = claim_pending_interaction_response(
+                &conn,
+                &thread_id,
+                interaction_kind,
+                request_id,
+                lifecycle_generation,
+                &command_id,
+                decision.as_deref(),
+                &created_at,
+                &created_at,
+            )?;
+            if let PendingResponseClaimOutcome::Unclaimable {
+                detail,
+                settlement_status,
+            } = outcome
+            {
+                journal_pending_interaction_response_failure(
+                    &conn,
+                    &thread_id,
+                    interaction_kind,
+                    request_id,
+                    Some(&command_id),
+                    &detail,
+                    Some(settlement_status),
+                    lifecycle_generation,
+                    &created_at,
+                )?;
+            }
+        }
+    }
     Ok(json!({ "sequence": seq }))
 }
 
@@ -9776,6 +9791,364 @@ fn refresh_pending_interaction_shell_counts(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct PendingInteractionRow {
+    interaction_kind: String,
+    request_id: String,
+    thread_id: String,
+    turn_id: Option<String>,
+    lifecycle_generation: Option<String>,
+    status: String,
+    decision: Option<String>,
+    response_command_id: Option<String>,
+    response_requested_at: Option<String>,
+    created_at: String,
+    resolved_at: Option<String>,
+}
+
+fn load_pending_interaction_row(
+    conn: &Connection,
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+) -> rusqlite::Result<Option<PendingInteractionRow>> {
+    conn.query_row(
+        "SELECT interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, \
+                status, decision, response_command_id, response_requested_at, created_at, resolved_at \
+         FROM projection_pending_interactions \
+         WHERE thread_id = ?1 AND interaction_kind = ?2 AND request_id = ?3",
+        params![thread_id, interaction_kind, request_id],
+        |row| {
+            Ok(PendingInteractionRow {
+                interaction_kind: row.get(0)?,
+                request_id: row.get(1)?,
+                thread_id: row.get(2)?,
+                turn_id: row.get(3)?,
+                lifecycle_generation: row.get(4)?,
+                status: row.get(5)?,
+                decision: row.get(6)?,
+                response_command_id: row.get(7)?,
+                response_requested_at: row.get(8)?,
+                created_at: row.get(9)?,
+                resolved_at: row.get(10)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn upsert_pending_interaction_row(
+    conn: &Connection,
+    row: &PendingInteractionRow,
+) -> Result<(), WsErr> {
+    conn.execute(
+        "INSERT INTO projection_pending_interactions \
+         (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, \
+          decision, response_command_id, response_requested_at, created_at, resolved_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(thread_id, interaction_kind, request_id) DO UPDATE SET \
+          turn_id = excluded.turn_id, \
+          lifecycle_generation = excluded.lifecycle_generation, \
+          status = excluded.status, \
+          decision = excluded.decision, \
+          response_command_id = excluded.response_command_id, \
+          response_requested_at = excluded.response_requested_at, \
+          created_at = excluded.created_at, \
+          resolved_at = excluded.resolved_at",
+        params![
+            row.interaction_kind,
+            row.request_id,
+            row.thread_id,
+            row.turn_id,
+            row.lifecycle_generation,
+            row.status,
+            row.decision,
+            row.response_command_id,
+            row.response_requested_at,
+            row.created_at,
+            row.resolved_at,
+        ],
+    )
+    .map_err(|e| err(format!("pending interaction projection: {e}")))?;
+    Ok(())
+}
+
+fn pending_interaction_kind_for_activity(kind: &str) -> Option<&'static str> {
+    match kind {
+        "approval.requested" | "approval.resolved" | "provider.approval.respond.failed" => {
+            Some("approval")
+        }
+        "user-input.requested" | "user-input.resolved" | "provider.user-input.respond.failed" => {
+            Some("userInput")
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingFailureMarker {
+    interaction_kind: &'static str,
+    request_id: String,
+    lifecycle_generation: Option<String>,
+    stale_at: String,
+}
+
+fn pending_failure_marker_from_parts(
+    kind: &str,
+    payload: &Value,
+    created_at: &str,
+) -> Option<PendingFailureMarker> {
+    let interaction_kind = match kind {
+        "provider.approval.respond.failed" => "approval",
+        "provider.user-input.respond.failed" => "userInput",
+        _ => return None,
+    };
+    let object = payload.as_object()?;
+    let request_id = object
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let detail = object.get("detail").and_then(Value::as_str).unwrap_or("");
+    if !is_stale_pending_request_detail(detail) {
+        return None;
+    }
+    let lifecycle_generation = object
+        .get("lifecycleGeneration")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Some(PendingFailureMarker {
+        interaction_kind,
+        request_id,
+        lifecycle_generation,
+        stale_at: created_at.to_string(),
+    })
+}
+
+fn pending_failure_marker_from_activity(activity: &Value) -> Option<PendingFailureMarker> {
+    let kind = activity.get("kind").and_then(Value::as_str)?;
+    let created_at = activity
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let payload = activity.get("payload")?;
+    pending_failure_marker_from_parts(kind, payload, created_at)
+}
+
+fn pending_failure_markers_for_thread(
+    conn: &Connection,
+    thread_id: &str,
+) -> Vec<PendingFailureMarker> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT kind, payload_json, created_at FROM projection_thread_activities \
+         WHERE thread_id = ?1 \
+           AND kind IN ('provider.approval.respond.failed', 'provider.user-input.respond.failed')",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut rows) = stmt.query(params![thread_id]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(kind) = row.get::<_, String>(0) else {
+            continue;
+        };
+        let Ok(payload_json) = row.get::<_, String>(1) else {
+            continue;
+        };
+        let Ok(created_at) = row.get::<_, String>(2) else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        if let Some(marker) = pending_failure_marker_from_parts(&kind, &payload, &created_at) {
+            out.push(marker);
+        }
+    }
+    out
+}
+
+fn pending_interaction_marked_stale(
+    markers: &[PendingFailureMarker],
+    interaction_kind: &str,
+    request_id: &str,
+    lifecycle_generation: Option<&str>,
+    created_at: &str,
+) -> bool {
+    let mut legacy_stale_at: Option<&str> = None;
+    for marker in markers {
+        if marker.interaction_kind != interaction_kind || marker.request_id != request_id {
+            continue;
+        }
+        match marker.lifecycle_generation.as_deref() {
+            Some(generation) => {
+                if lifecycle_generation == Some(generation) {
+                    return true;
+                }
+            }
+            None => {
+                if legacy_stale_at.is_none_or(|current| marker.stale_at.as_str() > current) {
+                    legacy_stale_at = Some(marker.stale_at.as_str());
+                }
+            }
+        }
+    }
+    legacy_stale_at.is_some_and(|stale_at| stale_at >= created_at)
+}
+
+fn pending_interaction_activity_marks_stale(
+    activity: &Value,
+    row: &PendingInteractionRow,
+) -> bool {
+    let Some(marker) = pending_failure_marker_from_activity(activity) else {
+        return false;
+    };
+    if marker.interaction_kind != row.interaction_kind || marker.request_id != row.request_id {
+        return false;
+    }
+    pending_interaction_marked_stale(
+        &[marker],
+        &row.interaction_kind,
+        &row.request_id,
+        row.lifecycle_generation.as_deref(),
+        &row.created_at,
+    )
+}
+
+fn stale_pending_request_detail(interaction_kind: &str, request_id: &str) -> String {
+    let request_kind = if interaction_kind == "approval" {
+        "approval"
+    } else {
+        "user-input"
+    };
+    format!(
+        "Stale pending {request_kind} request: {request_id}. \
+         Provider callback state does not survive app restarts or recovered sessions. \
+         Restart the turn to continue."
+    )
+}
+
+fn responding_interaction_reclaim_cutoff(requested_at: &str) -> String {
+    match iso_ms(requested_at) {
+        Some(ms) => iso_from_ms(ms - 30_000),
+        None => requested_at.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingResponseClaimOutcome {
+    Claimed,
+    Duplicate,
+    Unclaimable {
+        detail: String,
+        settlement_status: &'static str,
+    },
+}
+
+fn claim_pending_interaction_response(
+    conn: &Connection,
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    lifecycle_generation: Option<&str>,
+    response_command_id: &str,
+    decision: Option<&str>,
+    requested_at: &str,
+    occurred_at: &str,
+) -> Result<PendingResponseClaimOutcome, WsErr> {
+    let existing = load_pending_interaction_row(conn, thread_id, interaction_kind, request_id)
+        .map_err(|e| err(format!("load pending interaction: {e}")))?;
+    let Some(existing) = existing else {
+        return Ok(PendingResponseClaimOutcome::Unclaimable {
+            detail: stale_pending_request_detail(interaction_kind, request_id),
+            settlement_status: "uncertain",
+        });
+    };
+    let missing_generation_detail =
+        "Refresh this thread before answering: the provider lifecycle generation is missing.";
+    if existing.status == "confirmed" {
+        return Ok(PendingResponseClaimOutcome::Duplicate);
+    }
+    let markers = pending_failure_markers_for_thread(conn, thread_id);
+    let is_stale = pending_interaction_marked_stale(
+        &markers,
+        interaction_kind,
+        request_id,
+        existing.lifecycle_generation.as_deref(),
+        &existing.created_at,
+    );
+    let generation_matches =
+        match (lifecycle_generation, existing.lifecycle_generation.as_deref()) {
+            (None, None) => true,
+            (Some(command), Some(row)) => command == row,
+            _ => false,
+        };
+    let reclaimable = existing
+        .response_requested_at
+        .as_deref()
+        .is_none_or(|response_at| {
+            response_at <= responding_interaction_reclaim_cutoff(requested_at).as_str()
+        });
+    let claim_allowed = !is_stale
+        && generation_matches
+        && (matches!(
+            existing.status.as_str(),
+            "pending" | "retryable" | "uncertain"
+        ) || (existing.status == "responding" && reclaimable));
+    if !claim_allowed {
+        if existing.status == "responding" || existing.status == "confirmed" {
+            return Ok(PendingResponseClaimOutcome::Duplicate);
+        }
+        if existing.lifecycle_generation.is_some() && lifecycle_generation.is_none() {
+            return Ok(PendingResponseClaimOutcome::Unclaimable {
+                detail: missing_generation_detail.to_string(),
+                settlement_status: "retryable",
+            });
+        }
+        return Ok(PendingResponseClaimOutcome::Unclaimable {
+            detail: stale_pending_request_detail(interaction_kind, request_id),
+            settlement_status: "uncertain",
+        });
+    }
+    let cutoff = responding_interaction_reclaim_cutoff(requested_at);
+    let updated = conn
+        .execute(
+            "UPDATE projection_pending_interactions \
+             SET status = 'responding', decision = ?4, response_command_id = ?5, \
+                 response_requested_at = ?6, resolved_at = NULL \
+             WHERE thread_id = ?1 AND interaction_kind = ?2 AND request_id = ?3 \
+               AND status <> 'confirmed' \
+               AND ( \
+                 status IN ('pending', 'retryable', 'uncertain') \
+                 OR (status = 'responding' \
+                   AND (response_requested_at IS NULL OR response_requested_at <= ?7)) \
+               ) \
+               AND ( \
+                 (?8 IS NULL AND lifecycle_generation IS NULL) \
+                 OR lifecycle_generation = ?8 \
+               )",
+            params![
+                thread_id,
+                interaction_kind,
+                request_id,
+                decision,
+                response_command_id,
+                requested_at,
+                cutoff,
+                lifecycle_generation,
+            ],
+        )
+        .map_err(|e| err(format!("claim pending interaction: {e}")))?;
+    if updated == 0 {
+        return Ok(PendingResponseClaimOutcome::Duplicate);
+    }
+    refresh_pending_interaction_shell_counts(conn, thread_id, occurred_at)?;
+    Ok(PendingResponseClaimOutcome::Claimed)
+}
+
 fn settle_pending_interaction_from_activity(
     conn: &Connection,
     thread_id: &str,
@@ -9784,10 +10157,8 @@ fn settle_pending_interaction_from_activity(
     let Some(kind) = activity.get("kind").and_then(Value::as_str) else {
         return Ok(());
     };
-    let interaction_kind = match kind {
-        "provider.approval.respond.failed" => "approval",
-        "provider.user-input.respond.failed" => "userInput",
-        _ => return Ok(()),
+    let Some(interaction_kind) = pending_interaction_kind_for_activity(kind) else {
+        return Ok(());
     };
     let Some(payload) = activity.get("payload").and_then(Value::as_object) else {
         return Ok(());
@@ -9799,51 +10170,229 @@ fn settle_pending_interaction_from_activity(
     else {
         return Ok(());
     };
-    let detail = payload.get("detail").and_then(Value::as_str).unwrap_or("");
-    if !is_stale_pending_request_detail(detail) {
-        return Ok(());
-    }
-    let stale_at = activity
+    let activity_created_at = activity
         .get("createdAt")
         .and_then(Value::as_str)
         .unwrap_or("");
     let lifecycle_generation = payload
         .get("lifecycleGeneration")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
-    let existing: Option<(String, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT status, lifecycle_generation, created_at \
-             FROM projection_pending_interactions \
-             WHERE thread_id = ?1 AND interaction_kind = ?2 AND request_id = ?3",
-            params![thread_id, interaction_kind, request_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let existing = load_pending_interaction_row(conn, thread_id, interaction_kind, request_id)
+        .map_err(|e| err(format!("load pending interaction: {e}")))?;
+    let next_row: PendingInteractionRow;
+    if kind == "approval.resolved" || kind == "user-input.resolved" {
+        if let Some(generation) = lifecycle_generation.as_deref()
+            && let Some(existing) = existing.as_ref()
+            && existing.lifecycle_generation.as_deref() != Some(generation)
+        {
+            return Ok(());
+        }
+        let decision = if kind == "approval.resolved" {
+            payload
+                .get("decision")
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    matches!(*value, "accept" | "acceptForSession" | "decline" | "cancel")
+                })
+                .map(str::to_string)
+        } else {
+            None
+        };
+        next_row = PendingInteractionRow {
+            interaction_kind: interaction_kind.to_string(),
+            request_id: request_id.to_string(),
+            thread_id: thread_id.to_string(),
+            turn_id: existing
+                .as_ref()
+                .and_then(|row| row.turn_id.clone())
+                .or_else(|| {
+                    activity
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }),
+            lifecycle_generation: existing
+                .as_ref()
+                .map(|row| row.lifecycle_generation.clone())
+                .unwrap_or_else(|| lifecycle_generation.clone()),
+            status: "confirmed".to_string(),
+            decision,
+            response_command_id: existing
+                .as_ref()
+                .and_then(|row| row.response_command_id.clone()),
+            response_requested_at: existing
+                .as_ref()
+                .and_then(|row| row.response_requested_at.clone()),
+            created_at: existing
+                .as_ref()
+                .map(|row| row.created_at.clone())
+                .unwrap_or_else(|| activity_created_at.to_string()),
+            resolved_at: Some(activity_created_at.to_string()),
+        };
+    } else if kind == "provider.approval.respond.failed"
+        || kind == "provider.user-input.respond.failed"
+    {
+        let Some(existing_row) = existing.as_ref() else {
+            return Ok(());
+        };
+        let response_command_id = payload
+            .get("responseCommandId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        if let Some(response_command_id) = response_command_id {
+            if existing_row.status != "responding" {
+                return Ok(());
+            }
+            if let Some(generation) = lifecycle_generation.as_deref()
+                && existing_row.lifecycle_generation.as_deref() != Some(generation)
+            {
+                return Ok(());
+            }
+            if existing_row.response_command_id.as_deref() != Some(response_command_id) {
+                return Ok(());
+            }
+            let is_stale = pending_interaction_activity_marks_stale(activity, existing_row);
+            let next_status = if is_stale {
+                "confirmed".to_string()
+            } else {
+                match payload.get("settlementStatus").and_then(Value::as_str) {
+                    Some("retryable") => "retryable".to_string(),
+                    _ => "uncertain".to_string(),
+                }
+            };
+            let resolved_at = if is_stale {
+                Some(activity_created_at.to_string())
+            } else {
+                None
+            };
+            next_row = PendingInteractionRow {
+                status: next_status,
+                resolved_at,
+                ..existing_row.clone()
+            };
+        } else {
+            if existing_row.status == "confirmed" {
+                return Ok(());
+            }
+            if !pending_interaction_activity_marks_stale(activity, existing_row) {
+                return Ok(());
+            }
+            next_row = PendingInteractionRow {
+                status: "confirmed".to_string(),
+                resolved_at: Some(activity_created_at.to_string()),
+                ..existing_row.clone()
+            };
+        }
+    } else {
+        if let Some(row) = existing.as_ref()
+            && matches!(
+                row.status.as_str(),
+                "responding" | "confirmed" | "uncertain"
+            )
+            && row.lifecycle_generation == lifecycle_generation
+        {
+            return Ok(());
+        }
+        let created_at = existing
+            .as_ref()
+            .filter(|row| row.lifecycle_generation == lifecycle_generation)
+            .map(|row| row.created_at.clone())
+            .unwrap_or_else(|| activity_created_at.to_string());
+        next_row = PendingInteractionRow {
+            interaction_kind: interaction_kind.to_string(),
+            request_id: request_id.to_string(),
+            thread_id: thread_id.to_string(),
+            turn_id: activity
+                .get("turnId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            lifecycle_generation: lifecycle_generation.clone(),
+            status: "pending".to_string(),
+            decision: None,
+            response_command_id: None,
+            response_requested_at: None,
+            created_at,
+            resolved_at: None,
+        };
+    }
+    upsert_pending_interaction_row(conn, &next_row)?;
+    refresh_pending_interaction_shell_counts(conn, thread_id, activity_created_at)?;
+    Ok(())
+}
+
+pub(crate) fn project_pending_interaction_activity(
+    conn: &Connection,
+    thread_id: &str,
+    activity: &Value,
+) -> Result<(), WsErr> {
+    settle_pending_interaction_from_activity(conn, thread_id, activity)
+}
+
+pub(crate) fn journal_pending_interaction_response_failure(
+    conn: &Connection,
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    response_command_id: Option<&str>,
+    detail: &str,
+    settlement_status: Option<&str>,
+    lifecycle_generation: Option<&str>,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    let (kind, summary) = if interaction_kind == "approval" {
+        (
+            "provider.approval.respond.failed",
+            "Provider approval response failed",
         )
-        .optional()
-        .map_err(|e| err(format!("pending interaction read: {e}")))?;
-    let Some((status, row_generation, created_at)) = existing else {
-        return Ok(());
+    } else {
+        (
+            "provider.user-input.respond.failed",
+            "Provider user input response failed",
+        )
     };
-    if status == "confirmed" {
-        return Ok(());
+    let mut payload = Map::new();
+    payload.insert("detail".into(), json!(detail));
+    payload.insert("requestId".into(), json!(request_id));
+    if let Some(command_id) = response_command_id.filter(|value| !value.is_empty()) {
+        payload.insert("responseCommandId".into(), json!(command_id));
     }
-    let matches = match lifecycle_generation {
-        Some(generation) => row_generation.as_deref() == Some(generation),
-        None => created_at
-            .as_deref()
-            .is_none_or(|created| created <= stale_at),
-    };
-    if !matches {
-        return Ok(());
+    if let Some(status) =
+        settlement_status.filter(|value| matches!(*value, "retryable" | "uncertain"))
+    {
+        payload.insert("settlementStatus".into(), json!(status));
     }
-    conn.execute(
-        "UPDATE projection_pending_interactions \
-         SET status = 'confirmed', resolved_at = ?4 \
-         WHERE thread_id = ?1 AND interaction_kind = ?2 AND request_id = ?3",
-        params![thread_id, interaction_kind, request_id, stale_at],
-    )
-    .map_err(|e| err(format!("settle pending interaction: {e}")))?;
-    refresh_pending_interaction_shell_counts(conn, thread_id, stale_at)?;
+    if let Some(generation) = lifecycle_generation.filter(|value| !value.is_empty()) {
+        payload.insert("lifecycleGeneration".into(), json!(generation));
+    }
+    let activity = json!({
+        "id": uuid_v4(),
+        "tone": "error",
+        "kind": kind,
+        "summary": summary,
+        "payload": Value::Object(payload),
+        "turnId": null,
+        "createdAt": created_at,
+    });
+    let mut command = Map::new();
+    command.insert(
+        "commandId".into(),
+        json!(format!("provider-failure-activity:{}", uuid_v4())),
+    );
+    command.insert("type".into(), json!("thread.activity.append"));
+    command.insert("threadId".into(), json!(thread_id));
+    command.insert("createdAt".into(), json!(created_at));
+    let mut ev = out_event(
+        "thread.activity-appended",
+        thread_id,
+        created_at,
+        json!({"threadId": thread_id, "activity": activity}),
+    );
+    ev.metadata = Some(json!({ "requestId": request_id }));
+    let seq = commit_events(conn, &[ev], &command)?;
+    append_activity_projection(conn, thread_id, &activity, seq)?;
+    update_projection(conn, thread_id, &[("updated_at", json!(created_at))])?;
     Ok(())
 }
 
@@ -11801,11 +12350,6 @@ fn apply_conversation_rollback_projection(
             params![thread_id, turn_id],
         )
         .map_err(|e| err(format!("rollback plans: {e}")))?;
-        conn.execute(
-            "DELETE FROM projection_pending_interactions WHERE thread_id=?1 AND turn_id=?2",
-            params![thread_id, turn_id],
-        )
-        .map_err(|e| err(format!("rollback pending interactions: {e}")))?;
     }
     conn.execute(
         "UPDATE projection_thread_messages SET text_event_sequence=?2 WHERE thread_id=?1",
@@ -11849,14 +12393,18 @@ fn apply_conversation_rollback_projection(
         .unwrap_or(0);
     let pending_approvals: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id=?1 AND status='pending' AND interaction_kind='approval'",
+            "SELECT COUNT(*) FROM projection_pending_interactions \
+             WHERE thread_id=?1 AND status IN ('pending', 'retryable') \
+               AND interaction_kind='approval'",
             params![thread_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
     let pending_inputs: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id=?1 AND status='pending' AND interaction_kind='userInput'",
+            "SELECT COUNT(*) FROM projection_pending_interactions \
+             WHERE thread_id=?1 AND status IN ('pending', 'retryable') \
+               AND interaction_kind='userInput'",
             params![thread_id],
             |r| r.get(0),
         )
@@ -15062,6 +15610,20 @@ fn replay_projection_event(
     sequence: i64,
     occurred_at: &str,
 ) -> Result<(), WsErr> {
+    replay_projection_event_with_command(
+        conn, event_type, stream_id, payload, sequence, occurred_at, None,
+    )
+}
+
+fn replay_projection_event_with_command(
+    conn: &Connection,
+    event_type: &str,
+    stream_id: &str,
+    payload: &Value,
+    sequence: i64,
+    occurred_at: &str,
+    command_id: Option<&str>,
+) -> Result<(), WsErr> {
     let pg = |k: &str| payload.get(k).cloned().unwrap_or(Value::Null);
     let ps = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
     match event_type {
@@ -15352,6 +15914,53 @@ fn replay_projection_event(
         | "thread.pinned-message-label-set" => {
             replay_pinned_projection(conn, event_type, stream_id, payload, occurred_at)?;
         }
+        "thread.approval-response-requested" | "thread.user-input-response-requested" => {
+            if let Some(command_id) = command_id.filter(|value| !value.is_empty()) {
+                let interaction_kind =
+                    if event_type == "thread.approval-response-requested" {
+                        "approval"
+                    } else {
+                        "userInput"
+                    };
+                let request_id = ps("requestId");
+                if !request_id.is_empty() {
+                    let lifecycle_generation = payload
+                        .get("lifecycleGeneration")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty());
+                    let decision = if event_type == "thread.approval-response-requested" {
+                        payload
+                            .get("decision")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    } else {
+                        Some(
+                            payload
+                                .get("answers")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                                .to_string(),
+                        )
+                    };
+                    let requested_at = payload
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(occurred_at);
+                    let _ = claim_pending_interaction_response(
+                        conn,
+                        stream_id,
+                        interaction_kind,
+                        request_id,
+                        lifecycle_generation,
+                        command_id,
+                        decision.as_deref(),
+                        requested_at,
+                        occurred_at,
+                    )?;
+                }
+            }
+        }
         "thread.session-set" => {
             replay_session_projection(conn, stream_id, &pg("session"), occurred_at)?;
         }
@@ -15463,7 +16072,8 @@ fn repair_state() -> Result<Value, WsErr> {
     let replay_result = (|| -> Result<(), WsErr> {
         let mut st = conn
             .prepare(
-                "SELECT event_type, stream_id, payload_json, sequence, occurred_at, metadata_json \
+                "SELECT event_type, stream_id, payload_json, sequence, occurred_at, \
+                        metadata_json, command_id \
                  FROM orchestration_events ORDER BY sequence",
             )
             .map_err(|e| err(e.to_string()))?;
@@ -15475,15 +16085,17 @@ fn repair_state() -> Result<Value, WsErr> {
             let sequence: i64 = row.get(3).map_err(|e| err(e.to_string()))?;
             let occurred_at: String = row.get(4).map_err(|e| err(e.to_string()))?;
             let metadata_json: String = row.get(5).map_err(|e| err(e.to_string()))?;
+            let command_id: Option<String> = row.get(6).map_err(|e| err(e.to_string()))?;
             let parsed: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
             let payload = payload_after_persisted_upcast(&event_type, &parsed, &metadata_json);
-            replay_projection_event(
+            replay_projection_event_with_command(
                 &conn,
                 &event_type,
                 &stream_id,
                 &payload,
                 sequence,
                 &occurred_at,
+                command_id.as_deref(),
             )?;
         }
         Ok(())
@@ -19296,18 +19908,19 @@ mod startup_reconciliation_tests {
         conn: &Connection,
         rows: &[(String, String, String, String, i64, String, String)],
     ) {
-        for (event_type, _command_id, payload_json, metadata_json, sequence, occurred_at, stream_id) in
+        for (event_type, command_id, payload_json, metadata_json, sequence, occurred_at, stream_id) in
             rows
         {
             let parsed: Value = serde_json::from_str(payload_json).unwrap();
             let payload = payload_after_persisted_upcast(event_type, &parsed, metadata_json);
-            replay_projection_event(
+            replay_projection_event_with_command(
                 conn,
                 event_type,
                 stream_id,
                 &payload,
                 *sequence,
                 occurred_at,
+                Some(command_id.as_str()),
             )
             .unwrap();
         }
@@ -19873,5 +20486,533 @@ mod startup_reconciliation_tests {
             .unwrap();
         assert_eq!(status, "confirmed");
         assert_eq!(resolved_at, Some(NOW.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod pending_interaction_settlement_tests {
+    use super::*;
+
+    const CREATED: &str = "2026-07-14T12:00:00.000Z";
+
+    fn interaction_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../gate/schema.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, runtime_mode) \
+             VALUES ('t', 'p', 'Thread', ?1, ?1, 'approval-required')",
+            params![CREATED],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn seed_row(
+        conn: &Connection,
+        interaction_kind: &str,
+        request_id: &str,
+        status: &str,
+        lifecycle_generation: Option<&str>,
+    ) {
+        upsert_pending_interaction_row(
+            conn,
+            &PendingInteractionRow {
+                interaction_kind: interaction_kind.to_string(),
+                request_id: request_id.to_string(),
+                thread_id: "t".to_string(),
+                turn_id: Some("turn-1".to_string()),
+                lifecycle_generation: lifecycle_generation.map(str::to_string),
+                status: status.to_string(),
+                decision: None,
+                response_command_id: None,
+                response_requested_at: None,
+                created_at: CREATED.to_string(),
+                resolved_at: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn row(conn: &Connection, interaction_kind: &str, request_id: &str) -> PendingInteractionRow {
+        load_pending_interaction_row(conn, "t", interaction_kind, request_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn counts(conn: &Connection) -> (i64, i64) {
+        conn.query_row(
+            "SELECT pending_approval_count, pending_user_input_count \
+             FROM projection_threads WHERE thread_id = 't'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn activity(
+        kind: &str,
+        payload: Value,
+        created_at: &str,
+    ) -> Value {
+        json!({
+            "id": format!("activity-{kind}-{created_at}"),
+            "tone": "info",
+            "kind": kind,
+            "summary": kind,
+            "payload": payload,
+            "turnId": null,
+            "createdAt": created_at,
+        })
+    }
+
+    #[test]
+    fn response_claim_marks_responding_and_reclaims_only_orphaned_claims() {
+        let conn = interaction_fixture();
+        seed_row(&conn, "approval", "req-1", "pending", Some("gen-a"));
+        refresh_pending_interaction_shell_counts(&conn, "t", CREATED).unwrap();
+        assert_eq!(counts(&conn), (1, 0));
+
+        let outcome = claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-1",
+            Some("accept"),
+            "2026-07-14T12:00:01.000Z",
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+        assert_eq!(outcome, PendingResponseClaimOutcome::Claimed);
+        let claimed = row(&conn, "approval", "req-1");
+        assert_eq!(claimed.status, "responding");
+        assert_eq!(claimed.decision.as_deref(), Some("accept"));
+        assert_eq!(claimed.response_command_id.as_deref(), Some("cmd-1"));
+        assert_eq!(
+            claimed.response_requested_at.as_deref(),
+            Some("2026-07-14T12:00:01.000Z")
+        );
+        assert_eq!(claimed.created_at, CREATED);
+        assert_eq!(claimed.resolved_at, None);
+        assert_eq!(counts(&conn), (0, 0));
+
+        let duplicate = claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-2",
+            Some("decline"),
+            "2026-07-14T12:00:02.000Z",
+            "2026-07-14T12:00:02.500Z",
+        )
+        .unwrap();
+        assert_eq!(duplicate, PendingResponseClaimOutcome::Duplicate);
+        assert_eq!(
+            row(&conn, "approval", "req-1").response_command_id.as_deref(),
+            Some("cmd-1")
+        );
+
+        // Past the 30s reclaim grace, a new command may take over.
+        let reclaimed = claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-3",
+            Some("decline"),
+            "2026-07-14T12:00:32.000Z",
+            "2026-07-14T12:00:32.500Z",
+        )
+        .unwrap();
+        assert_eq!(reclaimed, PendingResponseClaimOutcome::Claimed);
+        let updated = row(&conn, "approval", "req-1");
+        assert_eq!(updated.response_command_id.as_deref(), Some("cmd-3"));
+        assert_eq!(updated.decision.as_deref(), Some("decline"));
+    }
+
+    #[test]
+    fn failure_activities_distinguish_retryable_and_uncertain_states() {
+        let conn = interaction_fixture();
+        seed_row(&conn, "approval", "req-1", "pending", Some("gen-a"));
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-1",
+            Some("accept"),
+            "2026-07-14T12:00:01.000Z",
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+
+        settle_pending_interaction_from_activity(
+            &conn,
+            "t",
+            &activity(
+                "provider.approval.respond.failed",
+                json!({
+                    "requestId": "req-1",
+                    "lifecycleGeneration": "gen-a",
+                    "responseCommandId": "cmd-1",
+                    "settlementStatus": "retryable",
+                    "detail": "No active provider session is bound to this thread.",
+                }),
+                "2026-07-14T12:00:03.000Z",
+            ),
+        )
+        .unwrap();
+        let retryable = row(&conn, "approval", "req-1");
+        assert_eq!(retryable.status, "retryable");
+        assert_eq!(retryable.response_command_id.as_deref(), Some("cmd-1"));
+        assert_eq!(retryable.resolved_at, None);
+        assert_eq!(counts(&conn), (1, 0));
+
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-2",
+            Some("decline"),
+            "2026-07-14T12:00:04.000Z",
+            "2026-07-14T12:00:04.500Z",
+        )
+        .unwrap();
+        settle_pending_interaction_from_activity(
+            &conn,
+            "t",
+            &activity(
+                "provider.approval.respond.failed",
+                json!({
+                    "requestId": "req-1",
+                    "lifecycleGeneration": "gen-a",
+                    "responseCommandId": "cmd-2",
+                    "settlementStatus": "uncertain",
+                    "detail": "Provider response delivery could not be confirmed.",
+                }),
+                "2026-07-14T12:00:05.000Z",
+            ),
+        )
+        .unwrap();
+        let uncertain = row(&conn, "approval", "req-1");
+        assert_eq!(uncertain.status, "uncertain");
+        assert_eq!(uncertain.response_command_id.as_deref(), Some("cmd-2"));
+        assert_eq!(uncertain.resolved_at, None);
+        assert_eq!(counts(&conn), (0, 0));
+
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-1",
+            Some("gen-a"),
+            "cmd-3",
+            Some("cancel"),
+            "2026-07-14T12:00:06.000Z",
+            "2026-07-14T12:00:06.500Z",
+        )
+        .unwrap();
+        settle_pending_interaction_from_activity(
+            &conn,
+            "t",
+            &activity(
+                "provider.approval.respond.failed",
+                json!({
+                    "requestId": "req-1",
+                    "responseCommandId": "cmd-other",
+                    "settlementStatus": "uncertain",
+                    "detail": "different command",
+                }),
+                "2026-07-14T12:00:07.000Z",
+            ),
+        )
+        .unwrap();
+        assert_eq!(row(&conn, "approval", "req-1").status, "responding");
+
+        settle_pending_interaction_from_activity(
+            &conn,
+            "t",
+            &activity(
+                "provider.approval.respond.failed",
+                json!({
+                    "requestId": "req-1",
+                    "lifecycleGeneration": "gen-a",
+                    "responseCommandId": "cmd-3",
+                    "detail": "Stale pending approval request: req-1. Restart the turn to continue.",
+                }),
+                "2026-07-14T12:00:08.000Z",
+            ),
+        )
+        .unwrap();
+        let confirmed = row(&conn, "approval", "req-1");
+        assert_eq!(confirmed.status, "confirmed");
+        assert_eq!(
+            confirmed.resolved_at.as_deref(),
+            Some("2026-07-14T12:00:08.000Z")
+        );
+        assert_eq!(confirmed.response_command_id.as_deref(), Some("cmd-3"));
+        assert_eq!(counts(&conn), (0, 0));
+    }
+
+    #[test]
+    fn resolution_activities_retain_terminal_rows_and_response_identity() {
+        let conn = interaction_fixture();
+        seed_row(&conn, "approval", "req-approval", "pending", Some("gen-a"));
+        claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-approval",
+            Some("gen-a"),
+            "cmd-approval",
+            Some("accept"),
+            "2026-07-14T12:00:01.000Z",
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+        settle_pending_interaction_from_activity(
+            &conn,
+            "t",
+            &activity(
+                "approval.resolved",
+                json!({
+                    "requestId": "req-approval",
+                    "lifecycleGeneration": "gen-a",
+                    "decision": "accept",
+                }),
+                "2026-07-14T12:00:02.000Z",
+            ),
+        )
+        .unwrap();
+        let resolved = row(&conn, "approval", "req-approval");
+        assert_eq!(resolved.status, "confirmed");
+        assert_eq!(resolved.decision.as_deref(), Some("accept"));
+        assert_eq!(
+            resolved.response_command_id.as_deref(),
+            Some("cmd-approval")
+        );
+        assert_eq!(
+            resolved.response_requested_at.as_deref(),
+            Some("2026-07-14T12:00:01.000Z")
+        );
+        assert_eq!(resolved.created_at, CREATED);
+        assert_eq!(
+            resolved.resolved_at.as_deref(),
+            Some("2026-07-14T12:00:02.000Z")
+        );
+
+        settle_pending_interaction_from_activity(
+            &conn,
+            "t",
+            &activity(
+                "approval.resolved",
+                json!({
+                    "requestId": "req-approval",
+                    "lifecycleGeneration": "gen-old",
+                    "decision": "decline",
+                }),
+                "2026-07-14T12:00:03.000Z",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            row(&conn, "approval", "req-approval").decision.as_deref(),
+            Some("accept")
+        );
+    }
+
+    #[test]
+    fn claim_failures_journal_provider_failure_activities() {
+        let conn = interaction_fixture();
+        seed_row(&conn, "userInput", "req-1", "pending", Some("gen-a"));
+
+        let missing_generation = claim_pending_interaction_response(
+            &conn,
+            "t",
+            "userInput",
+            "req-1",
+            None,
+            "cmd-old",
+            None,
+            "2026-07-14T12:00:01.000Z",
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+        let PendingResponseClaimOutcome::Unclaimable {
+            detail,
+            settlement_status,
+        } = missing_generation
+        else {
+            panic!("expected unclaimable response");
+        };
+        assert_eq!(settlement_status, "retryable");
+        assert_eq!(
+            detail,
+            "Refresh this thread before answering: the provider lifecycle generation is missing."
+        );
+        journal_pending_interaction_response_failure(
+            &conn,
+            "t",
+            "userInput",
+            "req-1",
+            Some("cmd-old"),
+            &detail,
+            Some(settlement_status),
+            None,
+            "2026-07-14T12:00:01.500Z",
+        )
+        .unwrap();
+        assert_eq!(row(&conn, "userInput", "req-1").status, "pending");
+
+        let missing_row = claim_pending_interaction_response(
+            &conn,
+            "t",
+            "approval",
+            "req-missing",
+            None,
+            "cmd-missing",
+            Some("accept"),
+            "2026-07-14T12:00:02.000Z",
+            "2026-07-14T12:00:02.500Z",
+        )
+        .unwrap();
+        let PendingResponseClaimOutcome::Unclaimable {
+            detail,
+            settlement_status,
+        } = missing_row
+        else {
+            panic!("expected unclaimable missing row");
+        };
+        assert_eq!(settlement_status, "uncertain");
+        assert!(detail.starts_with("Stale pending approval request: req-missing."));
+        journal_pending_interaction_response_failure(
+            &conn,
+            "t",
+            "approval",
+            "req-missing",
+            Some("cmd-missing"),
+            &detail,
+            Some(settlement_status),
+            None,
+            "2026-07-14T12:00:02.500Z",
+        )
+        .unwrap();
+
+        let failures: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT kind, json_extract(payload_json, '$.responseCommandId'), \
+                        json_extract(payload_json, '$.settlementStatus') \
+                 FROM projection_thread_activities \
+                 WHERE thread_id = 't' AND kind LIKE 'provider.%.respond.failed' \
+                 ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            failures,
+            vec![
+                (
+                    "provider.user-input.respond.failed".to_string(),
+                    "cmd-old".to_string(),
+                    "retryable".to_string(),
+                ),
+                (
+                    "provider.approval.respond.failed".to_string(),
+                    "cmd-missing".to_string(),
+                    "uncertain".to_string(),
+                ),
+            ]
+        );
+        let journaled: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_events \
+                 WHERE event_type = 'thread.activity-appended' \
+                   AND json_extract(payload_json, '$.activity.kind') LIKE 'provider.%.respond.failed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(journaled, 2);
+    }
+
+    #[test]
+    fn replay_applies_response_claim_and_generation_rules() {
+        let conn = interaction_fixture();
+        seed_row(&conn, "approval", "req-1", "pending", Some("gen-a"));
+
+        let requested = activity(
+            "approval.requested",
+            json!({"requestId": "req-1", "lifecycleGeneration": "gen-b"}),
+            "2026-07-14T12:00:05.000Z",
+        );
+        replay_projection_event_with_command(
+            &conn,
+            "thread.activity-appended",
+            "t",
+            &json!({"threadId": "t", "activity": requested}),
+            1,
+            "2026-07-14T12:00:05.000Z",
+            None,
+        )
+        .unwrap();
+        let reset = row(&conn, "approval", "req-1");
+        assert_eq!(reset.status, "pending");
+        assert_eq!(reset.lifecycle_generation.as_deref(), Some("gen-b"));
+        assert_eq!(reset.created_at, "2026-07-14T12:00:05.000Z");
+
+        replay_projection_event_with_command(
+            &conn,
+            "thread.approval-response-requested",
+            "t",
+            &json!({
+                "threadId": "t",
+                "requestId": "req-1",
+                "decision": "accept",
+                "lifecycleGeneration": "gen-b",
+                "createdAt": "2026-07-14T12:00:06.000Z",
+            }),
+            2,
+            "2026-07-14T12:00:06.000Z",
+            Some("cmd-replay"),
+        )
+        .unwrap();
+        let claimed = row(&conn, "approval", "req-1");
+        assert_eq!(claimed.status, "responding");
+        assert_eq!(claimed.response_command_id.as_deref(), Some("cmd-replay"));
+        assert_eq!(
+            claimed.response_requested_at.as_deref(),
+            Some("2026-07-14T12:00:06.000Z")
+        );
+        assert_eq!(claimed.decision.as_deref(), Some("accept"));
+
+        // Replaying the same generation request cannot reopen a responding row.
+        let repeated = activity(
+            "approval.requested",
+            json!({"requestId": "req-1", "lifecycleGeneration": "gen-b"}),
+            "2026-07-14T12:00:07.000Z",
+        );
+        replay_projection_event_with_command(
+            &conn,
+            "thread.activity-appended",
+            "t",
+            &json!({"threadId": "t", "activity": repeated}),
+            3,
+            "2026-07-14T12:00:07.000Z",
+            None,
+        )
+        .unwrap();
+        assert_eq!(row(&conn, "approval", "req-1").status, "responding");
     }
 }
