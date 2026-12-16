@@ -15106,24 +15106,29 @@ finally:
         let write_completed = rows_for("toolu_output_write", "tool.completed");
         assert_eq!(write_completed.len(), 1);
         assert_eq!(write_completed[0].payload["itemType"], "file_change");
-        assert_eq!(
-            write_completed[0].payload["data"]["result"]["content"],
-            serde_json::json!("x".repeat(25_000))
-        );
+        let write_content = write_completed[0].payload["data"]["result"]["content"]
+            .as_str()
+            .expect("write result content");
+        assert_eq!(write_content.encode_utf16().count(), 2_000);
+        assert!(write_content.ends_with("... [truncated]"));
         assert_eq!(
             write_completed[0].payload["data"]["rawOutput"]["truncated"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            write_completed[0].payload["data"]["__synaraTruncated"],
             serde_json::json!(true)
         );
         let write_output = write_completed[0].payload["data"]["rawOutput"]["output"]
             .as_str()
             .expect("write raw output");
-        assert_eq!(write_output.encode_utf16().count(), 24_000);
+        assert_eq!(write_output.encode_utf16().count(), 2_000);
         assert!(write_output.ends_with("... [truncated]"));
         assert_eq!(
             write_output,
             format!(
                 "{}... [truncated]",
-                "x".repeat(24_000 - "... [truncated]".len())
+                "x".repeat(2_000 - "... [truncated]".len())
             )
         );
         assert_eq!(

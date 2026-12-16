@@ -1854,6 +1854,261 @@ pub(crate) fn append_assistant_text(
     )
 }
 
+const MAX_ACTIVITY_DATA_JSON_CHARS: usize = 16_000;
+const MAX_ACTIVITY_DATA_STRING_CHARS: usize = 2_000;
+const MAX_ACTIVITY_DATA_ARRAY_ITEMS: usize = 24;
+const MAX_ACTIVITY_DATA_OBJECT_KEYS: usize = 64;
+const ACTIVITY_DATA_TRUNCATION_MARKER: &str = "__synaraTruncated";
+
+fn js_string_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn truncate_json_string(value: &str, limit: usize) -> String {
+    if js_string_len(value) <= limit {
+        return value.to_string();
+    }
+    let keep = limit.saturating_sub("... [truncated]".len());
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let width = ch.len_utf16();
+        if used + width > keep {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push_str("... [truncated]");
+    out
+}
+
+fn activity_payload_key_rank(key: &str) -> u32 {
+    match key {
+        "itemType" => 0,
+        "status" => 1,
+        "title" => 2,
+        "detail" => 3,
+        "toolName" => 4,
+        "tool" => 5,
+        "toolCallId" => 6,
+        "callID" => 7,
+        "callId" => 8,
+        "command" => 9,
+        "cmd" => 10,
+        "input" => 11,
+        "rawInput" => 12,
+        "arguments" => 13,
+        "args" => 14,
+        "params" => 15,
+        "item" => 16,
+        "result" => 17,
+        "rawOutput" => 18,
+        "output" => 19,
+        "data" => 20,
+        "commandActions" => 21,
+        "files" => 22,
+        "changes" => 23,
+        "path" => 24,
+        "file" => 25,
+        "filePath" => 26,
+        "stdout" => 27,
+        "stderr" => 28,
+        "content" => 29,
+        "totalFiles" => 30,
+        "truncated" => 31,
+        _ => 100,
+    }
+}
+
+fn compare_activity_payload_entries(
+    left: &(&String, &Value),
+    right: &(&String, &Value),
+) -> std::cmp::Ordering {
+    activity_payload_key_rank(left.0)
+        .cmp(&activity_payload_key_rank(right.0))
+        .then_with(|| left.0.cmp(right.0))
+}
+
+fn activity_marker_object(extra: Option<(&str, Value)>) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        ACTIVITY_DATA_TRUNCATION_MARKER.to_string(),
+        Value::Bool(true),
+    );
+    if let Some((key, value)) = extra {
+        object.insert(key.to_string(), value);
+    }
+    Value::Object(object)
+}
+
+fn truncate_json_value(
+    value: &Value,
+    string_limit: usize,
+    array_items: usize,
+    object_keys: usize,
+    depth: usize,
+) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(text) => Value::String(truncate_json_string(text, string_limit)),
+        Value::Array(items) => {
+            if depth == 0 {
+                return activity_marker_object(None);
+            }
+            let retained_len = items.len().min(array_items);
+            let mut retained: Vec<Value> = items[..retained_len]
+                .iter()
+                .map(|entry| {
+                    truncate_json_value(
+                        entry,
+                        string_limit,
+                        array_items,
+                        object_keys,
+                        depth - 1,
+                    )
+                })
+                .collect();
+            if items.len() > array_items {
+                retained.push(activity_marker_object(Some((
+                    "omittedItems",
+                    json!(items.len() - array_items),
+                ))));
+            }
+            Value::Array(retained)
+        }
+        Value::Object(object) => {
+            if depth == 0 {
+                return activity_marker_object(None);
+            }
+            let mut entries: Vec<(&String, &Value)> = object.iter().collect();
+            entries.sort_by(compare_activity_payload_entries);
+            let retained_len = entries.len().min(object_keys);
+            let mut retained = serde_json::Map::new();
+            for (key, entry) in &entries[..retained_len] {
+                retained.insert(
+                    (*key).clone(),
+                    truncate_json_value(
+                        entry,
+                        string_limit,
+                        array_items,
+                        object_keys,
+                        depth - 1,
+                    ),
+                );
+            }
+            if entries.len() > object_keys {
+                retained.insert(
+                    ACTIVITY_DATA_TRUNCATION_MARKER.to_string(),
+                    Value::Bool(true),
+                );
+                retained.insert(
+                    "omittedKeys".to_string(),
+                    json!(entries.len() - object_keys),
+                );
+            }
+            Value::Object(retained)
+        }
+    }
+}
+
+fn with_activity_truncation_metadata(bounded: Value, original_json_chars: usize) -> Value {
+    match bounded {
+        Value::Object(mut object) => {
+            object.insert(
+                ACTIVITY_DATA_TRUNCATION_MARKER.to_string(),
+                Value::Bool(true),
+            );
+            object.insert(
+                "originalJsonChars".to_string(),
+                json!(original_json_chars),
+            );
+            Value::Object(object)
+        }
+        other => {
+            let mut object = serde_json::Map::new();
+            object.insert(
+                ACTIVITY_DATA_TRUNCATION_MARKER.to_string(),
+                Value::Bool(true),
+            );
+            object.insert(
+                "originalJsonChars".to_string(),
+                json!(original_json_chars),
+            );
+            object.insert("value".to_string(), other);
+            Value::Object(object)
+        }
+    }
+}
+
+fn serialized_json_chars(value: &Value) -> usize {
+    js_string_len(&serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()))
+}
+
+/// Bound a provider payload's `data` the way upstream `boundActivityData`
+/// does: leave anything under the JSON cap untouched, otherwise compact with
+/// truncation metadata and fall back to a short preview for pathological
+/// nesting.
+pub(crate) fn bound_activity_data(value: &Value) -> Value {
+    let serialized = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    let original_json_chars = js_string_len(&serialized);
+    if original_json_chars <= MAX_ACTIVITY_DATA_JSON_CHARS {
+        return value.clone();
+    }
+
+    let compact = with_activity_truncation_metadata(
+        truncate_json_value(
+            value,
+            MAX_ACTIVITY_DATA_STRING_CHARS,
+            MAX_ACTIVITY_DATA_ARRAY_ITEMS,
+            MAX_ACTIVITY_DATA_OBJECT_KEYS,
+            6,
+        ),
+        original_json_chars,
+    );
+    if serialized_json_chars(&compact) <= MAX_ACTIVITY_DATA_JSON_CHARS {
+        return compact;
+    }
+
+    let bounded = with_activity_truncation_metadata(
+        truncate_json_value(value, 800, 12, 32, 4),
+        original_json_chars,
+    );
+    if serialized_json_chars(&bounded) <= MAX_ACTIVITY_DATA_JSON_CHARS {
+        return bounded;
+    }
+
+    let mut fallback = serde_json::Map::new();
+    fallback.insert(
+        ACTIVITY_DATA_TRUNCATION_MARKER.to_string(),
+        Value::Bool(true),
+    );
+    fallback.insert(
+        "originalJsonChars".to_string(),
+        json!(original_json_chars),
+    );
+    fallback.insert(
+        "preview".to_string(),
+        Value::String(truncate_json_string(
+            &serialized,
+            MAX_ACTIVITY_DATA_STRING_CHARS,
+        )),
+    );
+    Value::Object(fallback)
+}
+
+fn bound_activity_payload(payload: &Value) -> Value {
+    let Some(object) = payload.as_object() else {
+        return payload.clone();
+    };
+    let Some(data) = object.get("data") else {
+        return payload.clone();
+    };
+    let mut bounded = object.clone();
+    bounded.insert("data".to_string(), bound_activity_data(data));
+    Value::Object(bounded)
+}
+
 pub(crate) fn upsert_activity(
     conn: &Connection,
     activity_id: &str,
@@ -1865,6 +2120,7 @@ pub(crate) fn upsert_activity(
     payload: &Value,
 ) -> Result<(), WsErr> {
     let now = iso_now_ms();
+    let stored_payload = bound_activity_payload(payload);
     let existing: Option<(i64, String)> = conn
         .query_row(
             "SELECT sequence, created_at FROM projection_thread_activities WHERE activity_id = ?1",
@@ -1892,7 +2148,7 @@ pub(crate) fn upsert_activity(
         "tone": tone,
         "kind": kind,
         "summary": summary,
-        "payload": payload,
+        "payload": &stored_payload,
         "turnId": turn_id,
         "sequence": next_seq,
         "createdAt": created_at,
@@ -1908,7 +2164,7 @@ pub(crate) fn upsert_activity(
             tone,
             kind,
             summary,
-            payload.to_string(),
+            stored_payload.to_string(),
             created_at,
             next_seq
         ],
@@ -9910,6 +10166,152 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bound_activity_data_leaves_small_payloads_untouched() {
+        let data = json!({
+            "toolCallId": "toolu_1",
+            "input": {"command": "echo hi"},
+            "result": {"content": "hi"},
+        });
+        assert_eq!(bound_activity_data(&data), data);
+    }
+
+    #[test]
+    fn bound_activity_data_truncates_pathological_payload_with_metadata() {
+        let mut data = serde_json::Map::new();
+        for index in 0..120 {
+            data.insert(
+                format!("field-{index:03}"),
+                Value::String("x".repeat(3_000)),
+            );
+        }
+        let bounded = bound_activity_data(&Value::Object(data));
+        assert_eq!(bounded["__synaraTruncated"], json!(true));
+        assert!(
+            bounded["originalJsonChars"].as_u64().unwrap() > 300_000,
+            "metadata should retain the original serialized size"
+        );
+        assert!(
+            js_string_len(&serde_json::to_string(&bounded).unwrap()) <= 16_000,
+            "bounded data must fit the shared activity data cap"
+        );
+    }
+
+    #[test]
+    fn bound_activity_data_keeps_priority_keys_and_reports_omissions() {
+        let mut data = serde_json::Map::new();
+        data.insert("output".to_string(), Value::String("x".repeat(400)));
+        for index in 0..80 {
+            data.insert(
+                format!("filler-{index:03}"),
+                Value::String("y".repeat(200)),
+            );
+        }
+        let bounded = bound_activity_data(&Value::Object(data));
+        assert_eq!(bounded["__synaraTruncated"], json!(true));
+        assert_eq!(bounded["omittedKeys"], json!(80 + 1 - 64));
+        assert!(
+            bounded.get("output").is_some(),
+            "ranked keys must survive object-key truncation"
+        );
+    }
+
+    #[test]
+    fn bound_activity_data_truncates_long_strings_and_arrays() {
+        let bounded_string = bound_activity_data(&json!({
+            "output": "y".repeat(20_000),
+        }));
+        let output = bounded_string["output"].as_str().unwrap();
+        assert_eq!(js_string_len(output), 2_000);
+        assert!(output.ends_with("... [truncated]"));
+        assert_eq!(bounded_string["__synaraTruncated"], json!(true));
+
+        let items: Vec<Value> = (0..30)
+            .map(|_| Value::String("z".repeat(600)))
+            .collect();
+        let bounded_array = bound_activity_data(&Value::Array(items));
+        assert_eq!(bounded_array["__synaraTruncated"], json!(true));
+        let retained = bounded_array["value"].as_array().unwrap();
+        assert_eq!(retained.len(), 25);
+        assert_eq!(retained[24]["__synaraTruncated"], json!(true));
+        assert_eq!(retained[24]["omittedItems"], json!(6));
+    }
+
+    #[test]
+    fn bound_activity_data_falls_back_to_preview_for_deep_payloads() {
+        let mut nested = Value::Array(vec![Value::String("x".repeat(800)); 12]);
+        for _ in 0..3 {
+            nested = Value::Array(vec![nested; 12]);
+        }
+        let bounded = bound_activity_data(&nested);
+        assert_eq!(bounded["__synaraTruncated"], json!(true));
+        assert!(bounded.get("value").is_none());
+        let preview = bounded["preview"].as_str().unwrap();
+        assert!(js_string_len(preview) <= 2_000);
+        assert!(preview.ends_with("... [truncated]"));
+    }
+
+    #[test]
+    fn activity_write_bounds_only_oversized_data_fields() {
+        let conn = assistant_completion_test_conn();
+        let small = json!({
+            "itemType": "command_execution",
+            "status": "completed",
+            "data": {"rawInput": {"command": "echo hi"}, "rawOutput": {"output": "hi"}},
+        });
+        upsert_activity(
+            &conn,
+            "small",
+            "thread",
+            "turn",
+            "tool",
+            "tool.completed",
+            "Small",
+            &small,
+        )
+        .unwrap();
+        let (stored, _, _) = activity_payload(&conn, "small").unwrap();
+        assert_eq!(stored, small);
+
+        let large_data = json!({
+            "rawInput": {"command": "bun run something"},
+            "rawOutput": {
+                "stdout": "line\n".repeat(20_000),
+                "stderr": "line\n".repeat(20_000),
+            },
+            "item": {"command": "bun run something"},
+        });
+        upsert_activity(
+            &conn,
+            "large",
+            "thread",
+            "turn",
+            "tool",
+            "tool.completed",
+            "Large",
+            &json!({
+                "itemType": "command_execution",
+                "status": "completed",
+                "data": large_data,
+            }),
+        )
+        .unwrap();
+        let (stored, _, _) = activity_payload(&conn, "large").unwrap();
+        assert_eq!(stored["itemType"], "command_execution");
+        assert_eq!(stored["status"], "completed");
+        assert_eq!(stored["data"]["__synaraTruncated"], json!(true));
+        assert_eq!(
+            stored["data"]["rawInput"]["command"],
+            json!("bun run something")
+        );
+        assert!(
+            js_string_len(&serde_json::to_string(&stored["data"]).unwrap()) <= 16_000
+        );
+        assert!(
+            js_string_len(stored["data"]["rawOutput"]["stdout"].as_str().unwrap()) < 3_000
+        );
     }
 
     #[test]
