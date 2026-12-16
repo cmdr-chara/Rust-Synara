@@ -694,6 +694,109 @@ fn claude_edge_blocked_message(retries: usize) -> String {
     )
 }
 
+/// Port of upstream `CLAUDE_AUTH_REFRESH_TIMEOUT_MS`: bounds the refresh
+/// before the turn is re-prompted; a slow refresh then fails like before.
+const CLAUDE_AUTH_REFRESH_TIMEOUT_MS: u64 = 30_000;
+
+/// Port of upstream `CLAUDE_AUTH_REFRESH_CONTINUATION_PROMPT`. Sent as a
+/// synthetic prompt because Claude Code drops its API-error message from the
+/// model's history, so the conversation resumes after the last real exchange.
+const CLAUDE_AUTH_REFRESH_CONTINUATION_PROMPT: &str = "Your previous request failed because the Claude login token had expired before a response arrived. The login has been refreshed. Continue the task from where you left off.";
+
+/// Port of upstream `CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS`: a direct credential
+/// takes precedence over the stored login and cannot be refreshed by
+/// `claude auth status`, so a retry would fail the same way.
+const CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS: [&str; 3] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// Upstream `isClaudeExpiredLoginError`: only an HTTP 401
+/// `authentication_failed` is an expired login. A Cloudflare edge block (403)
+/// and a missing login (no API call) are not expiries.
+fn is_claude_expired_login_error(error: &str, http_status: Option<u16>) -> bool {
+    error == "authentication_failed" && http_status == Some(401)
+}
+
+/// Upstream `claudeLoginIsRefreshable`: a stored login can be renewed unless
+/// the launch environment carries a direct credential override.
+fn claude_login_is_refreshable(environment: &[(String, String)]) -> bool {
+    CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS.iter().all(|key| {
+        environment_value(environment, key)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    })
+}
+
+/// Upstream `canRetryExpiredLogin`: an expired login this turn can refresh
+/// and has not yet retried.
+fn can_retry_expired_login(
+    assistant_error: Option<&ClaudeAssistantError>,
+    auth_refresh_retried: bool,
+    login_refreshable: bool,
+) -> bool {
+    !auth_refresh_retried
+        && login_refreshable
+        && assistant_error
+            .is_some_and(|error| is_claude_expired_login_error(&error.code, error.http_status))
+}
+
+enum ClaudeAuthRefreshFailure {
+    TimedOut,
+    Failed(String),
+}
+
+/// Port of upstream `nudgeClaudeTokenRefresh`: ask the official CLI to
+/// validate and rotate its stored login via `claude auth status`. The refresh
+/// is serialized with every other auth-status probe (the refresh token is
+/// single-use), bounded at the upstream 30s timeout, and honours turn
+/// cancellation. Failure is non-fatal: another process may have refreshed the
+/// token meanwhile, so the turn still retries once.
+fn nudge_claude_token_refresh(
+    binary_path: &str,
+    account_plan: &ClaudeAccountPlan,
+    enable_artifacts: Option<bool>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<(), ClaudeAuthRefreshFailure> {
+    let deadline =
+        std::time::Instant::now() + Duration::from_millis(CLAUDE_AUTH_REFRESH_TIMEOUT_MS);
+    let Some(_guard) =
+        crate::provider_cache::acquire_claude_auth_status_lock_until(deadline, cancelled)
+    else {
+        return Err(ClaudeAuthRefreshFailure::TimedOut);
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(ClaudeAuthRefreshFailure::TimedOut);
+    }
+    let mut command = claude_process_command(binary_path, account_plan, None, enable_artifacts);
+    command
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let result = crate::process_command::run_command_capture_with_timeout_output_and_cancellation(
+        command,
+        remaining,
+        None,
+        crate::process_command::CliCommandOptions::default(),
+        None,
+        Some(cancelled.clone()),
+    );
+    match result {
+        Ok(output) if output.timed_out => Err(ClaudeAuthRefreshFailure::TimedOut),
+        Ok(output) if output.code != 0 => Err(ClaudeAuthRefreshFailure::Failed(format!(
+            "claude auth status exited with code {}",
+            output.code
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) => Err(ClaudeAuthRefreshFailure::Failed(
+            error.message().to_string(),
+        )),
+    }
+}
+
 fn sanitize_claude_display_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -5310,10 +5413,13 @@ fn run_turn(
         );
     }
 
+    let login_refreshable =
+        claude_login_is_refreshable(&claude_child_environment_base(&account_plan));
     let mut usage_windows = json!({"windows": {}});
     let mut assistant_error: Option<ClaudeAssistantError> = None;
     let mut turn_error_message: Option<String> = None;
     let mut edge_attempt = 0usize;
+    let mut auth_refresh_retried = false;
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut subagent_threads: HashMap<String, (String, String)> = HashMap::new();
@@ -6083,7 +6189,16 @@ fn run_turn(
                         && !cancelled.load(Ordering::SeqCst)
                         && edge_blocked_result
                         && edge_attempt < edge_block_retry_delays_ms().len();
-                    if will_retry_edge {
+                    let will_retry_expired_login = !completed_result
+                        && !cancelled.load(Ordering::SeqCst)
+                        && !is_compaction
+                        && !edge_blocked_result
+                        && can_retry_expired_login(
+                            assistant_error.as_ref(),
+                            auth_refresh_retried,
+                            login_refreshable,
+                        );
+                    if will_retry_edge || will_retry_expired_login {
                         // Retried legs are folded into the turn's accounting
                         // without advancing the result baseline, so the
                         // eventual settlement stays monotonic and does not
@@ -6203,6 +6318,52 @@ fn run_turn(
                             .unwrap_or_else(|| claude_edge_blocked_message(edge_attempt));
                         turn_error_message = Some(edge_message.clone());
                         break Err(err(edge_message));
+                    }
+                    // Expired login: refresh the stored token through the
+                    // official CLI, then re-prompt the same live CLI once.
+                    // A second 401 fails the turn and retires the process
+                    // through the assistant-error restart path.
+                    if will_retry_expired_login {
+                        auth_refresh_retried = true;
+                        assistant_error = None;
+                        turn_error_message = None;
+                        match nudge_claude_token_refresh(
+                            &binary_path,
+                            &account_plan,
+                            Some(enable_artifacts),
+                            &cancelled,
+                        ) {
+                            Ok(()) => {}
+                            Err(_) if cancelled.load(Ordering::SeqCst) => {}
+                            Err(ClaudeAuthRefreshFailure::TimedOut) => {
+                                eprintln!(
+                                    "claude.auth_refresh.timed_out thread={thread_id} turn={turn_id}"
+                                );
+                            }
+                            Err(ClaudeAuthRefreshFailure::Failed(detail)) => {
+                                eprintln!(
+                                    "claude.auth_refresh.failed thread={thread_id} turn={turn_id} detail={detail}"
+                                );
+                            }
+                        }
+                        if cancelled.load(Ordering::SeqCst) {
+                            break Err(err(msg));
+                        }
+                        eprintln!(
+                            "claude.auth_refresh.retrying_turn thread={thread_id} turn={turn_id}"
+                        );
+                        if write_line(
+                            &stdin,
+                            &user_message(vec![json!({
+                                "type": "text",
+                                "text": CLAUDE_AUTH_REFRESH_CONTINUATION_PROMPT,
+                            })]),
+                        )
+                        .is_ok()
+                        {
+                            continue;
+                        }
+                        turn_error_message = Some(msg.clone());
                     }
                     break Err(err(msg));
                 }
@@ -8820,6 +8981,21 @@ for line in sys.stdin:
             "Claude rate limit reached. Wait briefly, then retry."
         );
 
+        let expired_login = serde_json::json!({
+            "type": "assistant",
+            "error": "authentication_failed",
+            "message": {
+                "content": [
+                    {"type": "text", "text": "API Error: 401 Unauthorized"}
+                ]
+            }
+        });
+        let captured =
+            super::claude_assistant_error_from_frame(&expired_login, 0).expect("error");
+        assert_eq!(captured.code, "authentication_failed");
+        assert_eq!(captured.http_status, Some(401));
+        assert!(super::can_retry_expired_login(Some(&captured), false, true));
+
         let edge_blocked = serde_json::json!({
             "type": "assistant",
             "error": "authentication_failed",
@@ -9111,6 +9287,8 @@ for line in sys.stdin:
         home: std::path::PathBuf,
         start_log: std::path::PathBuf,
         exit_log: std::path::PathBuf,
+        refresh_log: std::path::PathBuf,
+        prompt_log: std::path::PathBuf,
         threads: Vec<String>,
         saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
@@ -9130,14 +9308,28 @@ for line in sys.stdin:
             std::fs::create_dir_all(home.join("userdata")).ok()?;
             let start_log = home.join("starts.log");
             let exit_log = home.join("exits.log");
+            let refresh_log = home.join("refreshes.log");
+            let prompt_log = home.join("prompts.log");
             let script_path = home.join("fake_claude.py");
             let start_lit = format!("{:?}", start_log.to_string_lossy().as_ref());
             let exit_lit = format!("{:?}", exit_log.to_string_lossy().as_ref());
+            let refresh_lit = format!("{:?}", refresh_log.to_string_lossy().as_ref());
+            let prompt_lit = format!("{:?}", prompt_log.to_string_lossy().as_ref());
             let script = r#"import json, os, sys
 START_LOG = __START_LOG__
 EXIT_LOG = __EXIT_LOG__
-with open(START_LOG, "a", encoding="utf-8") as handle:
-    handle.write(str(os.getpid()) + "\n")
+REFRESH_LOG = __REFRESH_LOG__
+PROMPT_LOG = __PROMPT_LOG__
+
+def log_line(path, text):
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(text + "\n")
+
+if len(sys.argv) >= 3 and sys.argv[1] == "auth" and sys.argv[2] == "status":
+    log_line(REFRESH_LOG, str(os.getpid()))
+    sys.exit(0)
+
+log_line(START_LOG, str(os.getpid()))
 out = sys.stdout
 
 def emit(value):
@@ -9149,6 +9341,23 @@ def user_text(message):
         if isinstance(block, dict) and block.get("type") == "text":
             return block.get("text", "")
     return ""
+
+ALWAYS_AUTHFAIL = False
+
+def emit_auth_failure():
+    emit({
+        "type": "assistant",
+        "error": "authentication_failed",
+        "message": {"id": "msg-err", "content": [
+            {"type": "text", "text": "API Error: 401 Unauthorized"}]},
+    })
+    emit({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "result": "authentication failed",
+        "session_id": "fake-claude-session",
+    })
 
 try:
     for line in sys.stdin:
@@ -9178,21 +9387,15 @@ try:
         if kind != "user":
             continue
         text = user_text(message)
+        log_line(PROMPT_LOG, text)
         emit({"type": "system", "subtype": "init", "session_id": "fake-claude-session", "tools": []})
         if "authfail" in text:
-            emit({
-                "type": "assistant",
-                "error": "authentication_failed",
-                "message": {"id": "msg-err", "content": [
-                    {"type": "text", "text": "API Error: 401 Unauthorized"}]},
-            })
-            emit({
-                "type": "result",
-                "subtype": "error_during_execution",
-                "is_error": True,
-                "result": "authentication failed",
-                "session_id": "fake-claude-session",
-            })
+            ALWAYS_AUTHFAIL = True
+            emit_auth_failure()
+        elif "refreshauth" in text:
+            emit_auth_failure()
+        elif ALWAYS_AUTHFAIL and "login token had expired" in text:
+            emit_auth_failure()
         elif "ratefail" in text:
             emit({
                 "type": "assistant",
@@ -9238,7 +9441,9 @@ finally:
         handle.write(str(os.getpid()) + "\n")
 "#
             .replace("__START_LOG__", &start_lit)
-            .replace("__EXIT_LOG__", &exit_lit);
+            .replace("__EXIT_LOG__", &exit_lit)
+            .replace("__REFRESH_LOG__", &refresh_lit)
+            .replace("__PROMPT_LOG__", &prompt_lit);
             std::fs::write(&script_path, script).ok()?;
             let (wrapper_path, wrapper) = if cfg!(windows) {
                 (
@@ -9280,6 +9485,8 @@ finally:
                 home,
                 start_log,
                 exit_log,
+                refresh_log,
+                prompt_log,
                 threads: Vec::new(),
                 saved_env,
             })
@@ -9322,6 +9529,26 @@ finally:
                 text.to_string(),
                 self.home.to_string_lossy().to_string(),
                 Some(turn_id.to_string()),
+            );
+        }
+
+        fn start_turn_with_environment(
+            &self,
+            thread_id: &str,
+            turn_id: &str,
+            text: &str,
+            environment: serde_json::Value,
+        ) {
+            let mut overrides = super::ClaudeTurnOverrides::default();
+            overrides.model_selection = Some(serde_json::json!({"provider": "claudeAgent"}));
+            overrides.environment = Some(environment);
+            super::start_turn_with_config(
+                thread_id.to_string(),
+                crate::orchestration_engine::uuid_v4(),
+                text.to_string(),
+                self.home.to_string_lossy().to_string(),
+                Some(turn_id.to_string()),
+                overrides,
             );
         }
 
@@ -9422,6 +9649,97 @@ finally:
     }
 
     #[test]
+    fn claude_expired_login_detection_and_refreshable_env_match_upstream() {
+        assert!(super::is_claude_expired_login_error(
+            "authentication_failed",
+            Some(401)
+        ));
+        // A Cloudflare edge block (403) and a missing login (no API call) are not expiries.
+        assert!(!super::is_claude_expired_login_error(
+            "authentication_failed",
+            Some(403)
+        ));
+        assert!(!super::is_claude_expired_login_error(
+            "authentication_failed",
+            None
+        ));
+        assert!(!super::is_claude_expired_login_error(
+            "billing_error",
+            Some(401)
+        ));
+        assert!(!super::is_claude_expired_login_error(
+            "edge_blocked",
+            Some(401)
+        ));
+
+        let env = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(super::claude_login_is_refreshable(&env(&[(
+            "HOME",
+            "/home/user"
+        )])));
+        assert!(super::claude_login_is_refreshable(&env(&[(
+            "ANTHROPIC_API_KEY",
+            "  "
+        )])));
+        assert!(!super::claude_login_is_refreshable(&env(&[(
+            "ANTHROPIC_API_KEY",
+            "sk-test"
+        )])));
+        assert!(!super::claude_login_is_refreshable(&env(&[(
+            "ANTHROPIC_AUTH_TOKEN",
+            "token"
+        )])));
+        assert!(!super::claude_login_is_refreshable(&env(&[(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "token"
+        )])));
+
+        let direct_plan = super::claude_account_plan_with_environment(
+            None,
+            None,
+            Some(vec![(
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-test".to_string(),
+            )]),
+        );
+        assert!(!super::claude_login_is_refreshable(
+            &super::claude_child_environment_base(&direct_plan)
+        ));
+
+        let expired = super::ClaudeAssistantError {
+            code: "authentication_failed".to_string(),
+            message: "Claude is not authenticated. Run `claude auth login --claudeai`, then retry."
+                .to_string(),
+            http_status: Some(401),
+        };
+        assert!(super::can_retry_expired_login(Some(&expired), false, true));
+        assert!(!super::can_retry_expired_login(Some(&expired), true, true));
+        assert!(!super::can_retry_expired_login(Some(&expired), false, false));
+        assert!(!super::can_retry_expired_login(None, false, true));
+        let edge_blocked = super::ClaudeAssistantError {
+            code: "edge_blocked".to_string(),
+            message: "edge".to_string(),
+            http_status: Some(403),
+        };
+        assert!(!super::can_retry_expired_login(
+            Some(&edge_blocked),
+            false,
+            true
+        ));
+        let billing = super::ClaudeAssistantError {
+            code: "billing_error".to_string(),
+            message: "billing".to_string(),
+            http_status: Some(401),
+        };
+        assert!(!super::can_retry_expired_login(Some(&billing), false, true));
+    }
+
+    #[test]
     fn claude_restart_errors_retire_process_while_edge_and_non_auth_failures_keep_session() {
         let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
             .lock()
@@ -9431,14 +9749,21 @@ finally:
             return;
         };
 
-        // Auth/account failures publish the failed turn, retire the process,
-        // and the next message starts a fresh CLI process.
+        // An expired login refreshes once, then a second 401 publishes the
+        // failed turn, retires the process, and the next message starts a
+        // fresh CLI process.
         harness.create_thread("thread-auth");
         let auth_start = claude_test_log_lines(&harness.start_log);
+        let auth_refresh_before = claude_test_log_lines(&harness.refresh_log);
         harness.start_turn("thread-auth", "turn-auth-fail", "authfail");
         assert_eq!(
             harness.wait_turn_state("thread-auth", "turn-auth-fail"),
             "error"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.refresh_log),
+            auth_refresh_before + 1,
+            "expired login refreshes exactly once per turn"
         );
         let auth_payload = claude_turn_completed_activity("thread-auth", "turn-auth-fail")
             .expect("auth turn.completed");
@@ -9497,10 +9822,16 @@ finally:
         // An exhausted edge block also keeps the reusable live session.
         harness.create_thread("thread-edge");
         let edge_start = claude_test_log_lines(&harness.start_log);
+        let edge_refresh_before = claude_test_log_lines(&harness.refresh_log);
         harness.start_turn("thread-edge", "turn-edge-fail", "edgeblock");
         assert_eq!(
             harness.wait_turn_state("thread-edge", "turn-edge-fail"),
             "error"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.refresh_log),
+            edge_refresh_before,
+            "edge block must not refresh the login"
         );
         let edge_payload = claude_turn_completed_activity("thread-edge", "turn-edge-fail")
             .expect("edge turn.completed");
@@ -9521,5 +9852,90 @@ finally:
             "edge block must reuse the parked Claude process"
         );
         harness.wait_parked("thread-edge");
+    }
+
+    #[test]
+    fn claude_expired_login_refreshes_then_retries_same_process_once() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-auth-refresh") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+
+        // A refreshable stored login: 401 triggers `claude auth status`, then
+        // the synthetic continuation prompt resumes the same live CLI.
+        harness.create_thread("thread-refresh");
+        let refresh_start = claude_test_log_lines(&harness.start_log);
+        let refresh_before = claude_test_log_lines(&harness.refresh_log);
+        harness.start_turn("thread-refresh", "turn-refresh", "refreshauth");
+        assert_eq!(
+            harness.wait_turn_state("thread-refresh", "turn-refresh"),
+            "completed"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.refresh_log),
+            refresh_before + 1,
+            "expired login refreshes once before retrying"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.start_log),
+            refresh_start + 1,
+            "retry re-prompts the same live Claude process"
+        );
+        let prompts = std::fs::read_to_string(&harness.prompt_log).unwrap_or_default();
+        assert!(
+            prompts
+                .lines()
+                .any(|line| line == super::CLAUDE_AUTH_REFRESH_CONTINUATION_PROMPT),
+            "retry must send the upstream continuation prompt"
+        );
+        harness.wait_parked("thread-refresh");
+        harness.start_turn("thread-refresh", "turn-refresh-next", "ok");
+        assert_eq!(
+            harness.wait_turn_state("thread-refresh", "turn-refresh-next"),
+            "completed"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.start_log),
+            refresh_start + 1,
+            "refreshed session stays parked for the next message"
+        );
+        harness.wait_parked("thread-refresh");
+
+        // A direct credential cannot be refreshed: the 401 fails the turn
+        // without invoking `claude auth status` and retires the process.
+        harness.create_thread("thread-direct");
+        let direct_start = claude_test_log_lines(&harness.start_log);
+        let direct_refresh_before = claude_test_log_lines(&harness.refresh_log);
+        harness.start_turn_with_environment(
+            "thread-direct",
+            "turn-direct",
+            "refreshauth",
+            serde_json::json!({"ANTHROPIC_API_KEY": "sk-test"}),
+        );
+        assert_eq!(
+            harness.wait_turn_state("thread-direct", "turn-direct"),
+            "error"
+        );
+        assert_eq!(
+            claude_test_log_lines(&harness.refresh_log),
+            direct_refresh_before,
+            "direct credentials must not trigger claude auth status"
+        );
+        let direct_payload = claude_turn_completed_activity("thread-direct", "turn-direct")
+            .expect("direct credential turn.completed");
+        assert_eq!(
+            direct_payload["errorCode"],
+            serde_json::json!("authentication_failed")
+        );
+        assert_eq!(direct_payload["httpStatus"], serde_json::json!(401));
+        assert_eq!(claude_test_log_lines(&harness.start_log), direct_start + 1);
+        harness.wait_exit_log_lines(1);
+        assert!(
+            !super::PARKED.lock().unwrap().contains_key("thread-direct"),
+            "non-refreshable auth failure must retire the live process"
+        );
     }
 }

@@ -4691,6 +4691,32 @@ fn claude_auth_status_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
+/// Serialize an expired-login refresh with every other `claude auth status`
+/// probe. `auth status` can redeem a single-use refresh token, so concurrent
+/// invocations must not race. Bounded by the caller's deadline and cancellable
+/// while waiting for the lock.
+pub(crate) fn acquire_claude_auth_status_lock_until(
+    deadline: std::time::Instant,
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let lock = claude_auth_status_lock();
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 fn run_claude_auth_status_probe(
     binary: &str,
     instance_id: &str,
