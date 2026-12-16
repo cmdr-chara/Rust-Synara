@@ -206,7 +206,7 @@ fn load_turn_objects(conn: &Connection, thread_id: &str) -> Vec<Value> {
                 }
             }
         }
-        if is_present(&source_plan_thread) || is_present(&source_plan_id) {
+        if is_present(&source_plan_thread) && is_present(&source_plan_id) {
             obj.insert(
                 "sourceProposedPlan".into(),
                 json!({"threadId": source_plan_thread, "planId": source_plan_id}),
@@ -217,23 +217,128 @@ fn load_turn_objects(conn: &Connection, thread_id: &str) -> Vec<Value> {
     out
 }
 
-fn load_checkpoints(turns: &[Value]) -> Vec<Value> {
-    let mut out = Vec::new();
-    for t in turns {
-        if get(t, "checkpointTurnCount").is_null() && get(t, "checkpointStatus").is_null() {
+fn project_latest_turn(turn: &Value) -> Value {
+    let state = match get(turn, "state").as_str() {
+        Some("error") => "error",
+        Some("interrupted") => "interrupted",
+        Some("completed") => "completed",
+        _ => "running",
+    };
+    let mut obj = Map::new();
+    obj.insert("turnId".into(), get(turn, "turnId").clone());
+    obj.insert("state".into(), json!(state));
+    obj.insert("requestedAt".into(), get(turn, "requestedAt").clone());
+    obj.insert("startedAt".into(), get(turn, "startedAt").clone());
+    obj.insert("completedAt".into(), get(turn, "completedAt").clone());
+    obj.insert(
+        "assistantMessageId".into(),
+        get(turn, "assistantMessageId").clone(),
+    );
+    if let Some(source) = turn.get("sourceProposedPlan") {
+        if !source.is_null() {
+            obj.insert("sourceProposedPlan".into(), source.clone());
+        }
+    }
+    Value::Object(obj)
+}
+
+/// Mirrors upstream `getLatestTurnRowByThread`: newest bound turn by
+/// `(requested_at DESC, turn_id DESC)`; unbound pending turns never surface as
+/// a latest turn, and non-terminal persisted states collapse to `running`.
+fn select_latest_turn(turns: &[Value]) -> Value {
+    let mut best: Option<(&str, &str, &Value)> = None;
+    for turn in turns {
+        let Some(turn_id) = get(turn, "turnId").as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let requested_at = get(turn, "requestedAt").as_str().unwrap_or("");
+        let candidate = (requested_at, turn_id, turn);
+        if best
+            .is_some_and(|(best_req, best_id, _)| (candidate.0, candidate.1) <= (best_req, best_id))
+        {
             continue;
         }
-        out.push(json!({
-            "turnId": get(t, "turnId"),
-            "files": get(t, "checkpointFiles"),
-            "startedAt": get(t, "startedAt"),
-            "completedAt": get(t, "completedAt"),
-            "status": get(t, "checkpointStatus"),
-            "assistantMessageId": get(t, "assistantMessageId"),
-            "checkpointTurnCount": get(t, "checkpointTurnCount"),
-        }));
+        best = Some(candidate);
     }
-    out
+    best.map(|(_, _, turn)| project_latest_turn(turn))
+        .unwrap_or(Value::Null)
+}
+
+fn project_checkpoint(turn: &Value) -> Option<Value> {
+    let checkpoint_turn_count = get(turn, "checkpointTurnCount");
+    if checkpoint_turn_count.is_null() {
+        return None;
+    }
+    let completed_at = get(turn, "completedAt");
+    let started_at = get(turn, "startedAt");
+    let status = get(turn, "checkpointStatus");
+    let checkpoint_ref = get(turn, "checkpointRef");
+    let provider_diff_placeholder = status.as_str() == Some("missing")
+        && checkpoint_ref
+            .as_str()
+            .is_some_and(|value| value.starts_with("provider-diff:"));
+    if completed_at.is_null() && !provider_diff_placeholder {
+        return None;
+    }
+    let resolved_completed_at = if !completed_at.is_null() {
+        completed_at.clone()
+    } else if !started_at.is_null() {
+        started_at.clone()
+    } else {
+        get(turn, "requestedAt").clone()
+    };
+    let files = match get(turn, "checkpointFiles") {
+        value if value.is_array() => value.clone(),
+        _ => json!([]),
+    };
+    let mut obj = Map::new();
+    obj.insert("turnId".into(), get(turn, "turnId").clone());
+    obj.insert("checkpointTurnCount".into(), checkpoint_turn_count.clone());
+    obj.insert("checkpointRef".into(), checkpoint_ref.clone());
+    obj.insert("status".into(), status.clone());
+    obj.insert("files".into(), files);
+    obj.insert(
+        "assistantMessageId".into(),
+        get(turn, "assistantMessageId").clone(),
+    );
+    if started_at.as_str().is_some_and(|value| !value.is_empty()) {
+        obj.insert("startedAt".into(), started_at.clone());
+    }
+    obj.insert("completedAt".into(), resolved_completed_at);
+    Some(Value::Object(obj))
+}
+
+fn load_checkpoints(turns: &[Value]) -> Vec<Value> {
+    let mut out: Vec<(i64, Value)> = turns
+        .iter()
+        .filter_map(|turn| {
+            project_checkpoint(turn).map(|checkpoint| {
+                (
+                    get(turn, "checkpointTurnCount").as_i64().unwrap_or(0),
+                    checkpoint,
+                )
+            })
+        })
+        .collect();
+    out.sort_by_key(|(count, _)| *count);
+    out.into_iter().map(|(_, checkpoint)| checkpoint).collect()
+}
+
+fn load_pending_interactions(conn: &Connection, thread_id: &str) -> Vec<Value> {
+    query_objects(
+        conn,
+        &format!(
+            "SELECT interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, status, \
+             decision, response_command_id, response_requested_at, created_at, \
+             resolved_at FROM projection_pending_interactions \
+             WHERE thread_id = '{}' AND status <> 'confirmed' \
+             ORDER BY created_at, interaction_kind, request_id",
+            thread_id.replace('\'', "''")
+        ),
+        &[],
+        &[],
+        &[],
+    )
 }
 
 fn load_threads(conn: &Connection) -> Vec<Value> {
@@ -288,7 +393,6 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
 
     for thread in threads.iter_mut() {
         let tid = get(thread, "id").as_str().unwrap_or_default().to_string();
-        let latest_turn_id = get(thread, "latestTurnId").as_str().map(|s| s.to_string());
         let Some(tobj) = thread.as_object_mut() else {
             continue;
         };
@@ -333,13 +437,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
 
         let turns = load_turn_objects(conn, &tid);
         tobj.insert("checkpoints".into(), json!(load_checkpoints(&turns)));
-        let latest = latest_turn_id
-            .as_deref()
-            .and_then(|lt| turns.iter().find(|t| get(t, "turnId").as_str() == Some(lt)))
-            .cloned()
-            .or_else(|| turns.last().cloned())
-            .unwrap_or(Value::Null);
-        tobj.insert("latestTurn".into(), latest);
+        tobj.insert("latestTurn".into(), select_latest_turn(&turns));
 
         tobj.insert(
             "activities".into(),
@@ -372,7 +470,8 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                  dispatch_mode, dispatch_origin, sequence, text_event_sequence, text_json, \
                  starts_new_turn, async_user_input_json \
                  FROM projection_thread_messages \
-                 WHERE thread_id = '{}' ORDER BY created_at, sequence, message_id",
+                 WHERE thread_id = '{}' ORDER BY CASE WHEN sequence IS NULL THEN 0 ELSE 1 END, \
+                 sequence, created_at, message_id",
                 tid.replace('\'', "''")
             ),
             &[("is_streaming", "streaming"), ("text_json", "textSegments")],
@@ -417,19 +516,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         tobj.insert("messages".into(), json!(messages));
         tobj.insert(
             "pendingInteractions".into(),
-            json!(query_objects(
-                conn,
-                &format!(
-                    "SELECT interaction_kind, request_id, turn_id, lifecycle_generation, status, \
-                     decision, response_command_id, response_requested_at, created_at, \
-                     resolved_at FROM projection_pending_interactions \
-                     WHERE thread_id = '{}' ORDER BY created_at, request_id",
-                    tid.replace('\'', "''")
-                ),
-                &[],
-                &[],
-                &[],
-            )),
+            json!(load_pending_interactions(conn, &tid)),
         );
         tobj.insert(
             "proposedPlans".into(),
@@ -472,6 +559,20 @@ pub(crate) fn snapshot_sequence(conn: &Connection) -> i64 {
     conn.query_row(
         "SELECT COALESCE(MAX(last_applied_sequence), 0) FROM projection_state",
         [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// Latest rollback/revert event applied at or below the snapshot fence, so
+/// clients can discard local messages the history revision removed.
+fn history_revision_sequence(conn: &Connection, thread_id: &str, fence: i64) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events \
+         WHERE +aggregate_kind = 'thread' AND stream_id = ?1 \
+           AND event_type IN ('thread.reverted', 'thread.conversation-rolled-back') \
+           AND sequence <= ?2",
+        rusqlite::params![thread_id, fence],
         |r| r.get(0),
     )
     .unwrap_or(0)
@@ -720,6 +821,7 @@ const CONTRACT_KEEP_NULL_KEYS: &[&str] = &[
     "commandId",
     "completedAt",
     "correlationId",
+    "decision",
     "defaultModelSelection",
     "deletedAt",
     "elapsedMs",
@@ -876,9 +978,11 @@ pub fn get_thread_detail_snapshot(payload: &Value) -> Result<Value, WsErr> {
         if get(&thread, "id").as_str() == Some(thread_id.as_str()) {
             let mut thread = thread;
             conform_thread_contract(&mut thread);
+            let history_revision = history_revision_sequence(conn, &thread_id, sequence);
             return Ok(json!({
                 "snapshotSequence": sequence,
                 "thread": thread,
+                "historyRevisionSequence": history_revision,
             }));
         }
     }
@@ -957,4 +1061,252 @@ pub fn search_threads(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     Ok(json!({ "matches": matches }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_turn_uses_newest_bound_turn_and_contract_state() {
+        let turns = vec![
+            json!({
+                "turnId": null,
+                "state": "pending",
+                "requestedAt": "2026-03-01T00:00:00.000Z"
+            }),
+            json!({
+                "turnId": "turn-b",
+                "state": "pending",
+                "requestedAt": "2026-02-01T00:00:00.000Z",
+                "startedAt": null,
+                "completedAt": null,
+                "assistantMessageId": null,
+                "pendingMessageId": "message-b",
+                "checkpointTurnCount": 2
+            }),
+            json!({
+                "turnId": "turn-a",
+                "state": "completed",
+                "requestedAt": "2026-01-01T00:00:00.000Z",
+                "startedAt": "2026-01-01T00:00:01.000Z",
+                "completedAt": "2026-01-01T00:00:02.000Z",
+                "assistantMessageId": "message-a"
+            }),
+        ];
+
+        let latest = select_latest_turn(&turns);
+        assert_eq!(latest.get("turnId").and_then(Value::as_str), Some("turn-b"));
+        assert_eq!(latest.get("state").and_then(Value::as_str), Some("running"));
+        assert!(latest.get("pendingMessageId").is_none());
+        assert!(latest.get("checkpointTurnCount").is_none());
+
+        for (persisted, expected) in [
+            ("error", "error"),
+            ("interrupted", "interrupted"),
+            ("completed", "completed"),
+            ("queued", "running"),
+        ] {
+            let projected = project_latest_turn(&json!({
+                "turnId": "turn",
+                "state": persisted,
+                "requestedAt": "2026-01-01T00:00:00.000Z",
+                "startedAt": null,
+                "completedAt": null,
+                "assistantMessageId": null
+            }));
+            assert_eq!(
+                projected.get("state").and_then(Value::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoints_follow_completed_live_and_fallback_rules() {
+        let turns = vec![
+            json!({
+                "turnId": "t2",
+                "checkpointTurnCount": 2,
+                "checkpointRef": "ref-2",
+                "checkpointStatus": "ready",
+                "checkpointFiles": [{"path": "b.ts"}],
+                "assistantMessageId": null,
+                "startedAt": "2026-01-01T00:00:02.000Z",
+                "completedAt": "2026-01-01T00:00:03.000Z",
+                "requestedAt": "2026-01-01T00:00:01.000Z"
+            }),
+            json!({
+                "turnId": "t3",
+                "checkpointTurnCount": 3,
+                "checkpointRef": "provider-diff:live",
+                "checkpointStatus": "missing",
+                "checkpointFiles": [],
+                "assistantMessageId": "m3",
+                "startedAt": null,
+                "completedAt": null,
+                "requestedAt": "2026-01-01T00:00:04.000Z"
+            }),
+            json!({
+                "turnId": "t1",
+                "checkpointTurnCount": 1,
+                "checkpointRef": "ref-1",
+                "checkpointStatus": "ready",
+                "checkpointFiles": [],
+                "assistantMessageId": null,
+                "startedAt": null,
+                "completedAt": "2026-01-01T00:00:00.000Z",
+                "requestedAt": "2026-01-01T00:00:00.000Z"
+            }),
+            json!({
+                "turnId": "t4",
+                "checkpointTurnCount": 4,
+                "checkpointRef": "provider-diff:other",
+                "checkpointStatus": "ready",
+                "checkpointFiles": [],
+                "assistantMessageId": null,
+                "startedAt": null,
+                "completedAt": null,
+                "requestedAt": "2026-01-01T00:00:05.000Z"
+            }),
+            json!({
+                "turnId": "t5",
+                "checkpointTurnCount": null,
+                "checkpointRef": null,
+                "checkpointStatus": "missing",
+                "checkpointFiles": [],
+                "assistantMessageId": null,
+                "startedAt": null,
+                "completedAt": null,
+                "requestedAt": "2026-01-01T00:00:06.000Z"
+            }),
+        ];
+
+        let checkpoints = load_checkpoints(&turns);
+        let ids: Vec<&str> = checkpoints
+            .iter()
+            .filter_map(|checkpoint| checkpoint.get("turnId").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["t1", "t2", "t3"]);
+
+        assert!(checkpoints[0].get("startedAt").is_none());
+        assert_eq!(
+            checkpoints[1].get("startedAt").and_then(Value::as_str),
+            Some("2026-01-01T00:00:02.000Z")
+        );
+        assert_eq!(
+            checkpoints[2].get("completedAt").and_then(Value::as_str),
+            Some("2026-01-01T00:00:04.000Z")
+        );
+    }
+
+    #[test]
+    fn pending_interactions_exclude_confirmed_include_thread_and_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_pending_interactions (
+                interaction_kind TEXT,
+                request_id TEXT,
+                thread_id TEXT,
+                turn_id TEXT,
+                lifecycle_generation TEXT,
+                status TEXT,
+                decision TEXT,
+                response_command_id TEXT,
+                response_requested_at TEXT,
+                created_at TEXT,
+                resolved_at TEXT
+            );",
+        )
+        .unwrap();
+        let insert = |kind: &str, request: &str, thread: &str, status: &str, created: &str| {
+            conn.execute(
+                "INSERT INTO projection_pending_interactions \
+                 (interaction_kind, request_id, thread_id, status, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![kind, request, thread, status, created],
+            )
+            .unwrap();
+        };
+        insert(
+            "approval",
+            "z",
+            "thread-1",
+            "confirmed",
+            "2026-01-01T00:00:02.000Z",
+        );
+        insert(
+            "approval",
+            "b",
+            "thread-1",
+            "pending",
+            "2026-01-01T00:00:02.000Z",
+        );
+        insert(
+            "approval",
+            "a",
+            "thread-1",
+            "pending",
+            "2026-01-01T00:00:02.000Z",
+        );
+        insert(
+            "userInput",
+            "c",
+            "thread-1",
+            "retryable",
+            "2026-01-01T00:00:01.000Z",
+        );
+        insert(
+            "approval",
+            "other",
+            "thread-2",
+            "pending",
+            "2026-01-01T00:00:00.000Z",
+        );
+
+        let rows = load_pending_interactions(&conn, "thread-1");
+        let requests: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row.get("requestId").and_then(Value::as_str))
+            .collect();
+        assert_eq!(requests, vec!["c", "a", "b"]);
+        assert!(rows.iter().all(|row| {
+            row.get("threadId").and_then(Value::as_str) == Some("thread-1")
+                && row.get("status").and_then(Value::as_str) != Some("confirmed")
+        }));
+    }
+
+    #[test]
+    fn history_revision_sequence_respects_thread_type_and_fence() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+                sequence INTEGER PRIMARY KEY,
+                aggregate_kind TEXT,
+                stream_id TEXT,
+                event_type TEXT
+            );",
+        )
+        .unwrap();
+        let insert = |sequence: i64, kind: &str, stream: &str, event_type: &str| {
+            conn.execute(
+                "INSERT INTO orchestration_events \
+                 (sequence, aggregate_kind, stream_id, event_type) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![sequence, kind, stream, event_type],
+            )
+            .unwrap();
+        };
+        insert(1, "thread", "thread-1", "thread.reverted");
+        insert(2, "project", "thread-1", "thread.reverted");
+        insert(3, "thread", "thread-1", "thread.conversation-rolled-back");
+        insert(4, "thread", "thread-2", "thread.reverted");
+        insert(5, "thread", "thread-1", "thread.message-sent");
+        insert(8, "thread", "thread-1", "thread.reverted");
+
+        assert_eq!(history_revision_sequence(&conn, "thread-1", 7), 3);
+        assert_eq!(history_revision_sequence(&conn, "thread-1", 8), 8);
+        assert_eq!(history_revision_sequence(&conn, "thread-1", 0), 0);
+        assert_eq!(history_revision_sequence(&conn, "missing", 8), 0);
+    }
 }
