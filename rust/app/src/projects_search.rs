@@ -283,7 +283,7 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
     Some((entries, truncated))
 }
 
-fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
+fn walk_entry_list(root: &Path) -> Result<(Vec<IndexEntry>, bool), WsErr> {
     let filter_gitignore = is_inside_git_work_tree(root);
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut pending: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
@@ -293,9 +293,24 @@ fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
         let mut candidates_by_directory: Vec<Vec<(PathBuf, String, bool)>> =
             Vec::with_capacity(current_directories.len());
         for (dir_path, relative_dir) in current_directories {
-            let Ok(read) = std::fs::read_dir(&dir_path) else {
-                candidates_by_directory.push(Vec::new());
-                continue;
+            let read = match std::fs::read_dir(&dir_path) {
+                Ok(read) => read,
+                // A vanished or unreadable child contributes no candidates.
+                Err(_) if !relative_dir.is_empty() => {
+                    candidates_by_directory.push(Vec::new());
+                    continue;
+                }
+                // The workspace root is required: an unreadable root surfaces
+                // instead of yielding a silently empty index.
+                Err(error) => {
+                    return Err(WsErr(
+                        format!(
+                            "Unable to scan workspace entries at '{}': {error}",
+                            root.display()
+                        ),
+                        None,
+                    ));
+                }
             };
             let mut dirents: Vec<(String, PathBuf)> = read
                 .flatten()
@@ -370,7 +385,7 @@ fn walk_entry_list(root: &Path) -> (Vec<IndexEntry>, bool) {
             }
         }
     }
-    (entries, truncated)
+    Ok((entries, truncated))
 }
 
 fn compare_directory_entry_names(left: &str, right: &str) -> std::cmp::Ordering {
@@ -379,14 +394,16 @@ fn compare_directory_entry_names(left: &str, right: &str) -> std::cmp::Ordering 
         .then_with(|| right.cmp(left))
 }
 
-fn build_index(root: &Path) -> Index {
-    let (entries, truncated) =
-        git_entry_list(root).unwrap_or_else(|| walk_entry_list(root));
-    Index {
+fn build_index(root: &Path) -> Result<Index, WsErr> {
+    let (entries, truncated) = match git_entry_list(root) {
+        Some(list) => list,
+        None => walk_entry_list(root)?,
+    };
+    Ok(Index {
         entries,
         built_at: Instant::now(),
         truncated,
-    }
+    })
 }
 
 fn index_fresh(index: &Index) -> bool {
@@ -394,8 +411,13 @@ fn index_fresh(index: &Index) -> bool {
 }
 
 /// The index entries for `root`, building or refreshing the cache entry.
+/// Index-build failures (an unreadable workspace root) return an empty list
+/// here so the infallible file-reference/content callers keep their existing
+/// shape; the search RPCs use the fallible path below.
 pub fn index_entries(root: &Path) -> Vec<IndexEntry> {
-    index_for(root);
+    if index_for(root).is_err() {
+        return Vec::new();
+    }
     INDEXES
         .lock()
         .unwrap()
@@ -412,17 +434,17 @@ pub fn index_entries(root: &Path) -> Vec<IndexEntry> {
         .unwrap_or_default()
 }
 
-fn index_for(root: &Path) -> usize {
+fn index_for(root: &Path) -> Result<usize, WsErr> {
     let mut map = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
-    let index = map
-        .entry(root.to_path_buf())
-        .and_modify(|i| {
-            if !index_fresh(i) {
-                *i = build_index(root);
-            }
-        })
-        .or_insert_with(|| build_index(root));
-    index.entries.len()
+    if let Some(index) = map.get(root) {
+        if index_fresh(index) {
+            return Ok(index.entries.len());
+        }
+    }
+    let built = build_index(root)?;
+    let len = built.entries.len();
+    map.insert(root.to_path_buf(), built);
+    Ok(len)
 }
 
 /// Rank a query against a candidate path: `Some(score)` when every query
@@ -470,11 +492,14 @@ fn required_cwd(payload: &Value) -> Result<PathBuf, WsErr> {
     Ok(PathBuf::from(cwd))
 }
 
-fn search_ranked(root: &Path, query: &str) -> (Vec<(u64, String, &'static str)>, bool) {
-    index_for(root);
+fn search_ranked(
+    root: &Path,
+    query: &str,
+) -> Result<(Vec<(u64, String, &'static str)>, bool), WsErr> {
+    index_for(root)?;
     let map = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(index) = map.get(root) else {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     };
     let query_chars = norm_chars(query);
     let mut scored: Vec<(u64, String, &'static str)> = index
@@ -486,7 +511,7 @@ fn search_ranked(root: &Path, query: &str) -> (Vec<(u64, String, &'static str)>,
         })
         .collect();
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    (scored, index.truncated)
+    Ok((scored, index.truncated))
 }
 
 pub fn prewarm_search_index(payload: &Value) -> Result<Value, WsErr> {
@@ -508,11 +533,14 @@ pub fn prewarm_search_index(payload: &Value) -> Result<Value, WsErr> {
     }
     let root_clone = root.clone();
     std::thread::spawn(move || {
-        let built = build_index(&root_clone);
-        INDEXES
-            .lock()
-            .unwrap()
-            .insert(root_clone.to_path_buf(), built);
+        // Best-effort warm-up: an index-build failure stays uncached so the
+        // first real query retries it, matching upstream's swallowed prewarm.
+        if let Ok(built) = build_index(&root_clone) {
+            INDEXES
+                .lock()
+                .unwrap()
+                .insert(root_clone.to_path_buf(), built);
+        }
     });
     Ok(json!({ "started": true }))
 }
@@ -546,7 +574,7 @@ pub fn search_entries(payload: &Value) -> Result<Value, WsErr> {
             Some("FS_BROWSE_FAILED"),
         ));
     }
-    let (scored, index_truncated) = search_ranked(&root, &query);
+    let (scored, index_truncated) = search_ranked(&root, &query)?;
     let filtered: Vec<Value> = scored
         .iter()
         .filter(|(_, _, kind)| kind_filter.as_deref().map(|k| k == *kind).unwrap_or(true))
@@ -591,7 +619,10 @@ pub fn search_local_entries(payload: &Value) -> Result<Value, WsErr> {
             Some("FS_BROWSE_FAILED"),
         ));
     }
-    let (scored, index_truncated) = search_ranked(&root, &query);
+    // Upstream local search walks the root directly and skips unreadable
+    // directories, so an unreadable root yields no matches rather than an error.
+    let (scored, index_truncated) =
+        search_ranked(&root, &query).unwrap_or_else(|_| (Vec::new(), false));
     let filtered: Vec<Value> = scored
         .iter()
         .filter(|(_, _, kind)| include_files || *kind == "directory")
@@ -739,7 +770,7 @@ mod tests {
         let dir = temp_dir("walk-ignored");
         write_file(&dir, "src/keep.ts");
         write_file(&dir, "dist/bundle.js");
-        let (entries, truncated) = walk_entry_list(&dir);
+        let (entries, truncated) = walk_entry_list(&dir).expect("walk");
         let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
         assert!(!truncated);
         assert!(rels.contains(&"src/keep.ts"));
@@ -754,7 +785,7 @@ mod tests {
         write_file(&dir, "a/a.txt");
         write_file(&dir, "a/z.txt");
         write_file(&dir, "b/b.txt");
-        let (entries, truncated) = walk_entry_list(&dir);
+        let (entries, truncated) = walk_entry_list(&dir).expect("walk");
         let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
         assert!(!truncated);
         assert_eq!(
@@ -772,7 +803,7 @@ mod tests {
         write_file(&dir, ".cache/data.bin");
         write_file(&dir, ".git/HEAD");
         write_file(&dir, "src/keep.ts");
-        let (entries, truncated) = walk_entry_list(&dir);
+        let (entries, truncated) = walk_entry_list(&dir).expect("walk");
         let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
         assert!(!truncated);
         assert!(rels.contains(&".github"));
@@ -785,6 +816,24 @@ mod tests {
             .any(|rel| *rel == ".cache" || rel.starts_with(".cache/")));
         assert!(!rels.iter().any(|rel| *rel == ".git" || rel.starts_with(".git/")));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn walk_reports_root_read_failure() {
+        let dir = temp_dir("walk-root-failure");
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+        let error = match walk_entry_list(&dir) {
+            Ok(_) => panic!("expected root read failure"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .0
+                .starts_with(&format!("Unable to scan workspace entries at '{}':", dir.display())),
+            "unexpected error: {}",
+            error.0
+        );
+        assert_eq!(error.1, None);
     }
 
     #[test]
@@ -803,7 +852,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).ok();
             return;
         }
-        let (entries, truncated) = walk_entry_list(&dir);
+        let (entries, truncated) = walk_entry_list(&dir).expect("walk");
         let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
         assert!(!truncated);
         assert!(rels.contains(&".gitignore"));
