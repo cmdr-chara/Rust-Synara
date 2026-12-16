@@ -3232,6 +3232,11 @@ fn validate_archive_worktree_removal(
         return Err(owners_error());
     }
 
+    // Archive's terminal reactor is asynchronous. Close only sessions opened
+    // before this archive event, preserving a newer restored one.
+    crate::terminal::close_thread_sessions_opened_at_or_before(thread_id, &archived_at)
+        .map_err(|error| err(format!("Failed to close archived thread terminals: {}", error.0)))?;
+
     let current_archived: Option<Option<String>> = conn
         .query_row(
             "SELECT archived_at FROM projection_threads WHERE thread_id = ?1",
@@ -3381,6 +3386,28 @@ fn remove_worktree(cwd: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
     }
 
     Ok(None)
+}
+
+/// Automatic archive cleanup entry point used by the orchestration engine.
+/// Runs through the same validated mutation path as `git.removeWorktree`; it is
+/// never forced and never reclaims the branch.
+pub(crate) fn cleanup_archived_worktree(
+    cwd: &str,
+    path: &str,
+    thread_id: &str,
+    archive_sequence: i64,
+) -> Result<(), WsErr> {
+    let payload = json!({
+        "cwd": cwd,
+        "path": path,
+        "force": false,
+        "reclaimTemporaryBranch": false,
+        "archiveCleanup": {
+            "threadId": thread_id,
+            "archiveSequence": archive_sequence,
+        },
+    });
+    remove_worktree(cwd, &payload).map(|_| ())
 }
 
 /// `Ok(None)` = `Schema.Void` success (no `value` key on the wire exit).

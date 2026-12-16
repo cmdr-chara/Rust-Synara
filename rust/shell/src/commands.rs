@@ -35,6 +35,7 @@ pub enum ShellCommand {
     SetClaudeEnableArtifacts(bool),
     SetClaudeBinaryPath(String, String),
     SetClaudeHomePath(String, String),
+    SetArchiveDeletesOrphanedWorktree(bool),
     ResetProviderEnablement(Vec<String>, Vec<String>),
     UpdateCustomModels(Vec<(String, Vec<String>, Vec<String>)>),
     RefreshProviders,
@@ -1408,6 +1409,12 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             push_error_toast(s, "Claude setting update failed", &error);
                         }),
                     }
+                }
+                ShellCommand::SetArchiveDeletesOrphanedWorktree(enabled) => {
+                    let _ = client.call_result(
+                        "server.updateSettings",
+                        json!({"archiveDeletesOrphanedWorktree": enabled}),
+                    );
                 }
                 ShellCommand::ResetProviderEnablement(providers, rollback_disabled) => {
                     let mut providers_patch = Map::new();

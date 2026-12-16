@@ -57,6 +57,55 @@ pub(crate) fn close_thread_sessions(thread_id: &str) {
     }
 }
 
+fn opened_at_or_before(last_opened_at: &str, cutoff_ms: i64) -> bool {
+    crate::orchestration_engine::iso_ms(last_opened_at)
+        .is_some_and(|opened_ms| opened_ms <= cutoff_ms)
+}
+
+/// Archive cleanup fence: close terminal sessions for the thread that were last
+/// opened at or before the archive event, preserving a newer restored session.
+pub(crate) fn close_thread_sessions_opened_at_or_before(
+    thread_id: &str,
+    opened_at_before: &str,
+) -> Result<(), WsErr> {
+    let cutoff_ms = crate::orchestration_engine::iso_ms(opened_at_before).ok_or_else(|| {
+        WsErr(
+            format!("Invalid terminal archive fence timestamp: {opened_at_before}"),
+            None,
+        )
+    })?;
+    let prefix = format!("{thread_id}:");
+    let keys: Vec<String> = STORE
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(key, session)| {
+            key.starts_with(&prefix)
+                && opened_at_or_before(
+                    &session
+                        .last_opened_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                    cutoff_ms,
+                )
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        if let Some(session) = STORE
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
+            session.retired.store(true, Ordering::Relaxed);
+            terminate_process_tree(&session);
+        }
+    }
+    Ok(())
+}
+
 fn now_iso() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -107,6 +156,7 @@ pub struct Session {
     has_running_subprocess: AtomicBool,
     last_input_ms: AtomicU64,
     updated_at: Mutex<String>,
+    last_opened_at: Mutex<String>,
 }
 
 impl Session {
@@ -971,6 +1021,7 @@ fn spawn(
         has_running_subprocess: AtomicBool::new(false),
         last_input_ms: AtomicU64::new(0),
         updated_at: Mutex::new(now_iso()),
+        last_opened_at: Mutex::new(crate::todo::iso_now_ms()),
     });
     spawn_output_batcher(&session);
     // Drain the pty into output batches on a dedicated thread. Decoding,
@@ -1140,6 +1191,10 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Option<Value>, WsErr> {
                         }
                     }
                     *existing.updated_at.lock().unwrap_or_else(|e| e.into_inner()) = now_iso();
+                    *existing
+                        .last_opened_at
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = crate::todo::iso_now_ms();
                     return Ok(Some(existing.snapshot()));
                 }
             }
@@ -1481,5 +1536,19 @@ mod tests {
         let mut descendants = descendant_pids(10, &children);
         descendants.sort_unstable();
         assert_eq!(descendants, vec![11, 12, 13]);
+    }
+
+    #[test]
+    fn archive_fence_closes_only_sessions_opened_at_or_before_the_cutoff() {
+        let cutoff = crate::orchestration_engine::iso_ms("2026-01-01T00:00:00.000Z").unwrap();
+        assert!(opened_at_or_before("2026-01-01T00:00:00.000Z", cutoff));
+        assert!(opened_at_or_before("2025-12-31T23:59:59.999Z", cutoff));
+        assert!(!opened_at_or_before("2026-01-01T00:00:00.001Z", cutoff));
+        let invalid = close_thread_sessions_opened_at_or_before("thread", "not-a-timestamp")
+            .unwrap_err();
+        assert_eq!(
+            invalid.0,
+            "Invalid terminal archive fence timestamp: not-a-timestamp"
+        );
     }
 }

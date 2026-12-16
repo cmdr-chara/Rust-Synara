@@ -10518,6 +10518,11 @@ fn toggle_setting_key(s: &mut ShellState, key: &str) {
     let current = s.settings_toggles.get(key).copied().unwrap_or(false);
     s.settings_toggles.insert(key.to_string(), !current);
     save_settings_toggles(&s.settings_toggles);
+    if key == "wt-delete-on-archive" {
+        crate::commands::send(
+            crate::commands::ShellCommand::SetArchiveDeletesOrphanedWorktree(!current),
+        );
+    }
 }
 
 #[cfg(test)]

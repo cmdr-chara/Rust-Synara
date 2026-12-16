@@ -44,6 +44,7 @@ fn default_settings() -> Value {
         "keepAwakeMode": "off",
         "lowerProviderProcessPriority": true,
         "defaultThreadEnvMode": "local",
+        "archiveDeletesOrphanedWorktree": false,
         "addProjectBaseDirectory": "",
         "githubInboxIncludeUpstreams": false,
         "sidechatExpiry": "1h",
@@ -153,6 +154,7 @@ const PATCH_KEYS: &[&str] = &[
     "keepAwakeMode",
     "lowerProviderProcessPriority",
     "defaultThreadEnvMode",
+    "archiveDeletesOrphanedWorktree",
     "addProjectBaseDirectory",
     "githubInboxIncludeUpstreams",
     "sidechatExpiry",
@@ -304,6 +306,13 @@ pub fn changes() -> broadcast::Receiver<Value> {
 pub(crate) fn format_agent_files_enabled() -> bool {
     current()
         .get("formatAgentFiles")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub(crate) fn archive_deletes_orphaned_worktree() -> bool {
+    current()
+        .get("archiveDeletesOrphanedWorktree")
         .and_then(Value::as_bool)
         .unwrap_or(false)
 }
