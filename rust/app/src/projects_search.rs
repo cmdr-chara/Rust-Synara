@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ const SEARCH_LOCAL_MAX_LIMIT: usize = 100;
 const LOCAL_DEFAULT_LIMIT: usize = 50;
 const INDEX_TTL: Duration = Duration::from_secs(30);
 const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
+const WORKSPACE_SCAN_READDIR_CONCURRENCY: usize = 32;
 const WORKSPACE_GIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const WORKSPACE_GIT_REV_PARSE_MAX_OUTPUT_BYTES: usize = 4_096;
 const WORKSPACE_GIT_REV_PARSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -283,6 +285,113 @@ fn git_entry_list(root: &Path) -> Option<(Vec<IndexEntry>, bool)> {
     Some((entries, truncated))
 }
 
+fn scan_directory_candidates(
+    root: &Path,
+    dir_path: &Path,
+    relative_dir: &str,
+) -> Result<Vec<(PathBuf, String, bool)>, WsErr> {
+    let read = match std::fs::read_dir(dir_path) {
+        Ok(read) => read,
+        // A vanished or unreadable child contributes no candidates.
+        Err(_) if !relative_dir.is_empty() => return Ok(Vec::new()),
+        // The workspace root is required: an unreadable root surfaces
+        // instead of yielding a silently empty index.
+        Err(error) => {
+            return Err(WsErr(
+                format!(
+                    "Unable to scan workspace entries at '{}': {error}",
+                    root.display()
+                ),
+                None,
+            ));
+        }
+    };
+    let mut dirents: Vec<(String, PathBuf)> = read
+        .flatten()
+        .map(|child| {
+            (
+                child.file_name().to_string_lossy().to_string(),
+                child.path(),
+            )
+        })
+        .collect();
+    dirents.sort_by(|a, b| compare_directory_entry_names(&a.0, &b.0));
+    let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+    for (name, path) in dirents {
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() && !meta.is_file() {
+            continue;
+        }
+        if meta.is_dir() && IGNORED_DIRECTORY_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let rel = if relative_dir.is_empty() {
+            name
+        } else {
+            format!("{relative_dir}/{name}")
+        };
+        if is_path_in_ignored_directory(&rel) {
+            continue;
+        }
+        candidates.push((path, rel, meta.is_dir()));
+    }
+    Ok(candidates)
+}
+
+/// Read one BFS level's directories with bounded concurrency, preserving input
+/// order so the deterministic breadth-first traversal is unchanged.
+fn scan_directories_with_bounded_concurrency(
+    root: &Path,
+    directories: Vec<(PathBuf, String)>,
+) -> Vec<Result<Vec<(PathBuf, String, bool)>, WsErr>> {
+    let count = directories.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let worker_count = WORKSPACE_SCAN_READDIR_CONCURRENCY.min(count);
+    let next_index = AtomicUsize::new(0);
+    let results_by_worker = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let (dir_path, relative_dir) = &directories[index];
+                    local.push((
+                        index,
+                        scan_directory_candidates(root, dir_path, relative_dir),
+                    ));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("workspace scan worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    let mut ordered: Vec<Option<Result<Vec<(PathBuf, String, bool)>, WsErr>>> =
+        (0..count).map(|_| None).collect();
+    for worker_results in results_by_worker {
+        for (index, result) in worker_results {
+            ordered[index] = Some(result);
+        }
+    }
+    ordered
+        .into_iter()
+        .map(|result| result.expect("workspace scan directory result missing"))
+        .collect()
+}
+
 fn walk_entry_list(root: &Path) -> Result<(Vec<IndexEntry>, bool), WsErr> {
     let filter_gitignore = is_inside_git_work_tree(root);
     let mut entries: Vec<IndexEntry> = Vec::new();
@@ -292,61 +401,8 @@ fn walk_entry_list(root: &Path) -> Result<(Vec<IndexEntry>, bool), WsErr> {
         let current_directories = std::mem::take(&mut pending);
         let mut candidates_by_directory: Vec<Vec<(PathBuf, String, bool)>> =
             Vec::with_capacity(current_directories.len());
-        for (dir_path, relative_dir) in current_directories {
-            let read = match std::fs::read_dir(&dir_path) {
-                Ok(read) => read,
-                // A vanished or unreadable child contributes no candidates.
-                Err(_) if !relative_dir.is_empty() => {
-                    candidates_by_directory.push(Vec::new());
-                    continue;
-                }
-                // The workspace root is required: an unreadable root surfaces
-                // instead of yielding a silently empty index.
-                Err(error) => {
-                    return Err(WsErr(
-                        format!(
-                            "Unable to scan workspace entries at '{}': {error}",
-                            root.display()
-                        ),
-                        None,
-                    ));
-                }
-            };
-            let mut dirents: Vec<(String, PathBuf)> = read
-                .flatten()
-                .map(|child| {
-                    (
-                        child.file_name().to_string_lossy().to_string(),
-                        child.path(),
-                    )
-                })
-                .collect();
-            dirents.sort_by(|a, b| compare_directory_entry_names(&a.0, &b.0));
-            let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
-            for (name, path) in dirents {
-                if name.is_empty() || name == "." || name == ".." {
-                    continue;
-                }
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_dir() && !meta.is_file() {
-                    continue;
-                }
-                if meta.is_dir() && IGNORED_DIRECTORY_NAMES.contains(&name.as_str()) {
-                    continue;
-                }
-                let rel = if relative_dir.is_empty() {
-                    name
-                } else {
-                    format!("{relative_dir}/{name}")
-                };
-                if is_path_in_ignored_directory(&rel) {
-                    continue;
-                }
-                candidates.push((path, rel, meta.is_dir()));
-            }
-            candidates_by_directory.push(candidates);
+        for result in scan_directories_with_bounded_concurrency(root, current_directories) {
+            candidates_by_directory.push(result?);
         }
         let candidate_paths: Vec<String> = candidates_by_directory
             .iter()
@@ -792,6 +848,26 @@ mod tests {
             rels,
             vec!["a", "b", "root.txt", "a/a.txt", "a/z.txt", "b/b.txt"]
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn non_git_walk_bounded_concurrency_preserves_breadth_first_order() {
+        let dir = temp_dir("walk-concurrent-order");
+        let directory_count = WORKSPACE_SCAN_READDIR_CONCURRENCY + 8;
+        for index in 0..directory_count {
+            write_file(&dir, &format!("dir{index:02}/file.txt"));
+        }
+        let (entries, truncated) = walk_entry_list(&dir).expect("walk");
+        let rels: Vec<&str> = entries.iter().map(|entry| entry.rel.as_str()).collect();
+        assert!(!truncated);
+        let mut expected: Vec<String> = (0..directory_count)
+            .map(|index| format!("dir{index:02}"))
+            .collect();
+        expected.extend(
+            (0..directory_count).map(|index| format!("dir{index:02}/file.txt")),
+        );
+        assert_eq!(rels, expected);
         std::fs::remove_dir_all(&dir).ok();
     }
 
