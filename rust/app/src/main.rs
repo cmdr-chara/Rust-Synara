@@ -557,6 +557,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("serving");
+    attachments_http::drain_cleanup_jobs();
     crate::acp_runner::drop_all_resources();
     crate::codex_runner::drop_all_resources();
     crate::claude_runner::drop_all_resources();

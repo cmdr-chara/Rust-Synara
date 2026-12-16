@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::todo::state_dir;
@@ -866,6 +867,7 @@ const MANAGED_ATTACHMENT_TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000
 const CLEANUP_LEASE_MS: i64 = 60_000;
 // Exact upstream MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS.
 const MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS: i64 = 8;
+const MANAGED_ATTACHMENT_CLEANUP_CONCURRENCY: usize = 4;
 
 fn system_now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1318,6 +1320,53 @@ fn compact_deleted(
     rows.collect::<rusqlite::Result<Vec<_>>>()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailedCleanupJob {
+    attachment_id: String,
+    relative_path: String,
+    reason: String,
+    attempt_count: i64,
+    last_error: Option<String>,
+}
+
+/// Upstream listFailedCleanup: jobs at the durable retry ceiling remain
+/// visible to operators while their blob is still `deleting`.
+fn list_failed_cleanup(
+    conn: &rusqlite::Connection,
+    limit: i64,
+) -> rusqlite::Result<Vec<FailedCleanupJob>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT jobs.attachment_id,
+                blobs.relative_path,
+                jobs.reason,
+                jobs.attempt_count,
+                jobs.last_error
+         FROM managed_attachment_cleanup_jobs AS jobs
+         INNER JOIN managed_attachment_blobs AS blobs
+           ON blobs.attachment_id = jobs.attachment_id
+         WHERE blobs.state = 'deleting'
+           AND jobs.attempt_count >= ?1
+         ORDER BY jobs.updated_at DESC, jobs.attachment_id ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(
+        params![MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS, limit],
+        |row| {
+            Ok(FailedCleanupJob {
+                attachment_id: row.get(0)?,
+                relative_path: row.get(1)?,
+                reason: row.get(2)?,
+                attempt_count: row.get(3)?,
+                last_error: row.get(4)?,
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+}
+
 fn persist_cleanup_failure(
     conn: &rusqlite::Connection,
     job: &CleanupJob,
@@ -1325,17 +1374,32 @@ fn persist_cleanup_failure(
     error: &str,
     now_ms: i64,
     now: &str,
-) {
+) -> bool {
     let next_attempt_at =
         crate::todo::iso_from_ms(now_ms.saturating_add(cleanup_retry_delay_ms(job.attempt_count)));
-    let _ = retry_cleanup(
+    let bounded_error = cleanup_error_message(error);
+    let persisted = retry_cleanup(
         conn,
         &job.attachment_id,
         lease_owner,
-        &cleanup_error_message(error),
+        &bounded_error,
         &next_attempt_at,
         now,
-    );
+    )
+    .unwrap_or(false);
+    let attempt_count = job.attempt_count + 1;
+    if persisted && attempt_count >= MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS {
+        eprintln!(
+            "managed attachment cleanup reached its retry ceiling: {}",
+            json!({
+                "attachmentId": job.attachment_id.as_str(),
+                "reason": job.reason.as_str(),
+                "attemptCount": attempt_count,
+                "error": bounded_error,
+            })
+        );
+    }
+    persisted
 }
 
 /// Repair rows left in `deleting` by the pre-job cleanup implementation. This
@@ -1358,6 +1422,75 @@ fn backfill_legacy_cleanup_jobs(conn: &rusqlite::Connection, now: &str) -> rusql
         params![now],
     )?;
     Ok(())
+}
+
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    concurrency: usize,
+    operation: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = concurrency.max(1).min(items.len());
+    if worker_count == 1 {
+        return items.iter().map(&operation).collect();
+    }
+    let results = Mutex::new(
+        (0..items.len())
+            .map(|_| None)
+            .collect::<Vec<Option<R>>>(),
+    );
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(index) else {
+                    break;
+                };
+                let value = operation(item);
+                let mut slots = results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                slots[index] = Some(value);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .into_iter()
+        .map(|slot| slot.expect("parallel worker result"))
+        .collect()
+}
+
+fn delete_cleanup_job_files(
+    job: &CleanupJob,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    let Some(file_path) = resolve_managed_content_path(root, &job.relative_path) else {
+        return Err("Managed attachment path is invalid.".to_string());
+    };
+    let has_managed_id = is_managed_attachment_id(&job.attachment_id);
+    let staging_path = has_managed_id
+        .then(|| root.join(".staging").join(format!("{}.part", job.attachment_id)));
+    let thumbnail_staging_path = has_managed_id.then(|| {
+        root.join(".staging")
+            .join(format!("{}.thumb.part", job.attachment_id))
+    });
+    with_thumbnail_lock(&job.attachment_id, || -> std::io::Result<()> {
+        if let Some(path) = staging_path.as_ref() {
+            remove_if_present(path)?;
+        }
+        if let Some(path) = thumbnail_staging_path.as_ref() {
+            remove_if_present(path)?;
+        }
+        remove_if_present(&thumbnail_path_for(&file_path))?;
+        remove_if_present(&file_path)?;
+        Ok(())
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Upstream runManagedAttachmentCleanupBatch: mark expiries, lease due jobs,
@@ -1391,36 +1524,10 @@ fn run_managed_attachment_cleanup_batch(
     )
     .unwrap_or_default();
 
-    for job in &jobs {
-        let Some(file_path) = resolve_managed_content_path(root, &job.relative_path) else {
-            persist_cleanup_failure(
-                conn,
-                job,
-                lease_owner,
-                "Managed attachment path is invalid.",
-                now_ms,
-                &now,
-            );
-            continue;
-        };
-        let has_managed_id = is_managed_attachment_id(&job.attachment_id);
-        let staging_path = has_managed_id
-            .then(|| root.join(".staging").join(format!("{}.part", job.attachment_id)));
-        let thumbnail_staging_path = has_managed_id.then(|| {
-            root.join(".staging")
-                .join(format!("{}.thumb.part", job.attachment_id))
-        });
-        let deletion = with_thumbnail_lock(&job.attachment_id, || -> std::io::Result<()> {
-            if let Some(path) = staging_path.as_ref() {
-                remove_if_present(path)?;
-            }
-            if let Some(path) = thumbnail_staging_path.as_ref() {
-                remove_if_present(path)?;
-            }
-            remove_if_present(&thumbnail_path_for(&file_path))?;
-            remove_if_present(&file_path)?;
-            Ok(())
-        });
+    let deletions = parallel_map(&jobs, MANAGED_ATTACHMENT_CLEANUP_CONCURRENCY, |job| {
+        delete_cleanup_job_files(job, root)
+    });
+    for (job, deletion) in jobs.iter().zip(deletions) {
         match deletion {
             Ok(()) => {
                 let _ = complete_cleanup(
@@ -1436,7 +1543,7 @@ fn run_managed_attachment_cleanup_batch(
                     conn,
                     job,
                     lease_owner,
-                    &error.to_string(),
+                    &error,
                     now_ms,
                     &now,
                 );
@@ -1456,12 +1563,17 @@ fn run_managed_attachment_cleanup_batch(
     jobs.len().max(compacted.len()) as i64
 }
 
-/// Cleanup sweep: upstream managedAttachmentCleanup batch semantics against
-/// the state database. One lease owner per pass fences multi-writer overlap;
-/// per-job failures back off without stopping the rest of the batch.
-pub fn run_cleanup_sweep() {
-    let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
-        return;
+static CLEANUP_PASS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CLEANUP_STOPPED: AtomicBool = AtomicBool::new(false);
+
+fn run_cleanup_pass() -> Result<i64, String> {
+    let lock = CLEANUP_PASS_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let conn = match crate::orchestration_engine::open_state_rw() {
+        Ok(conn) => conn,
+        Err(error) => return Err(error.0),
     };
     ensure_managed_schema(&conn);
     let root = attachments_root();
@@ -1470,20 +1582,87 @@ pub fn run_cleanup_sweep() {
         std::process::id(),
         crate::orchestration_engine::uuid_v4()
     );
-    let _ = run_managed_attachment_cleanup_batch(
+    Ok(run_managed_attachment_cleanup_batch(
         &conn,
         &root,
         system_now_ms(),
         &lease_owner,
-    );
+    ))
+}
+
+/// Cleanup sweep: upstream managedAttachmentCleanup batch semantics against
+/// the state database. One lease owner per pass fences multi-writer overlap;
+/// per-job failures back off without stopping the rest of the batch.
+pub fn run_cleanup_sweep() {
+    if let Err(error) = run_cleanup_pass() {
+        eprintln!("managed attachment cleanup pass failed: {error}");
+    }
+}
+
+fn inspect_failed_cleanup() {
+    let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
+        eprintln!("failed to inspect poisoned managed attachment cleanup");
+        return;
+    };
+    ensure_managed_schema(&conn);
+    match list_failed_cleanup(&conn, MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE) {
+        Ok(failed) if !failed.is_empty() => {
+            let entries: Vec<Value> = failed
+                .iter()
+                .map(|job| {
+                    json!({
+                        "attachmentId": job.attachment_id.as_str(),
+                        "reason": job.reason.as_str(),
+                        "attemptCount": job.attempt_count,
+                        "lastError": job.last_error.as_deref(),
+                    })
+                })
+                .collect();
+            eprintln!(
+                "managed attachment cleanup requires operator attention: {}",
+                Value::Array(entries)
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("failed to inspect poisoned managed attachment cleanup: {error}");
+        }
+    }
+}
+
+fn drain_batches(mut run: impl FnMut() -> Result<i64, String>) {
+    loop {
+        match run() {
+            Ok(count) if count == MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE => {}
+            Ok(_) => return,
+            Err(error) => {
+                eprintln!("managed attachment cleanup shutdown drain failed: {error}");
+                return;
+            }
+        }
+    }
+}
+
+/// Drain every currently-due batch after attachment-producing work stops.
+pub fn drain_cleanup_jobs() {
+    CLEANUP_STOPPED.store(true, Ordering::SeqCst);
+    drain_batches(run_cleanup_pass);
 }
 
 /// Starts the 5-minute sweep loop behind the same single-writer assumption as
 /// the rest of the native server.
 pub fn start_cleanup_worker() {
+    CLEANUP_STOPPED.store(false, Ordering::SeqCst);
+    if let Err(error) = run_cleanup_pass() {
+        eprintln!("managed attachment startup cleanup failed: {error}");
+    }
+    inspect_failed_cleanup();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            if CLEANUP_STOPPED.load(Ordering::SeqCst) {
+                break;
+            }
             run_cleanup_sweep();
         }
     });
@@ -3707,5 +3886,173 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn failed_cleanup_lists_only_exhausted_deleting_jobs_in_order() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        for (id, state, attempt, created, error) in [
+            ("alpha", "deleting", 8, "2026-02-02T00:00:00.000Z", Some("EPERM-alpha")),
+            ("beta", "deleting", 8, "2026-02-02T00:00:00.000Z", Some("EPERM-beta")),
+            ("gamma", "deleting", 8, "2026-02-01T00:00:00.000Z", Some("EPERM-gamma")),
+            ("not-exhausted", "deleting", 7, "2026-02-03T00:00:00.000Z", Some("early")),
+            ("tombstone", "deleted", 8, "2026-02-04T00:00:00.000Z", Some("gone")),
+            ("claimed", "claimed", 9, "2026-02-04T00:00:00.000Z", Some("not-deleting")),
+        ] {
+            insert_cleanup_blob(
+                &conn,
+                id,
+                &format!("objects/00/{id}.bin"),
+                state,
+                None,
+                created,
+                (state == "deleted").then_some(created),
+            );
+            insert_cleanup_job(&conn, id, created, attempt, None, None, created);
+            conn.execute(
+                "UPDATE managed_attachment_cleanup_jobs SET last_error=?1 WHERE attachment_id=?2",
+                params![error, id],
+            )
+            .unwrap();
+        }
+        let failed = list_failed_cleanup(&conn, 10).unwrap();
+        assert_eq!(
+            failed,
+            vec![
+                FailedCleanupJob {
+                    attachment_id: "alpha".into(),
+                    relative_path: "objects/00/alpha.bin".into(),
+                    reason: "staging-expired".into(),
+                    attempt_count: 8,
+                    last_error: Some("EPERM-alpha".into()),
+                },
+                FailedCleanupJob {
+                    attachment_id: "beta".into(),
+                    relative_path: "objects/00/beta.bin".into(),
+                    reason: "staging-expired".into(),
+                    attempt_count: 8,
+                    last_error: Some("EPERM-beta".into()),
+                },
+                FailedCleanupJob {
+                    attachment_id: "gamma".into(),
+                    relative_path: "objects/00/gamma.bin".into(),
+                    reason: "staging-expired".into(),
+                    attempt_count: 8,
+                    last_error: Some("EPERM-gamma".into()),
+                },
+            ]
+        );
+        let limited = list_failed_cleanup(&conn, 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].attachment_id, "alpha");
+        assert!(list_failed_cleanup(&conn, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_cleanup_ceiling_stops_leasing_and_surfaces_failure() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now_ms = 1_767_225_600_000_i64;
+        let now = crate::todo::iso_from_ms(now_ms);
+        let lease_expires = crate::todo::iso_from_ms(now_ms + CLEANUP_LEASE_MS);
+        insert_cleanup_blob(
+            &conn,
+            "poison",
+            "objects/00/poison.bin",
+            "deleting",
+            None,
+            &now,
+            None,
+        );
+        insert_cleanup_job(
+            &conn,
+            "poison",
+            &now,
+            MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS - 1,
+            None,
+            None,
+            &now,
+        );
+        let jobs = lease_cleanup(&conn, "worker-1", &now, &lease_expires, 64).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].attempt_count,
+            MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS - 1
+        );
+        assert!(persist_cleanup_failure(
+            &conn, &jobs[0], "worker-1", "EPERM", now_ms, &now
+        ));
+        let (attempts, owner, last_error, next_attempt) = job_row(&conn, "poison");
+        assert_eq!(attempts, MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS);
+        assert_eq!(owner, None);
+        assert_eq!(last_error.as_deref(), Some("EPERM"));
+        assert_eq!(
+            next_attempt.as_deref(),
+            Some(crate::todo::iso_from_ms(now_ms + 128_000).as_str())
+        );
+        let later = crate::todo::iso_from_ms(now_ms + 7_200_000);
+        let later_lease = crate::todo::iso_from_ms(now_ms + 7_200_000 + CLEANUP_LEASE_MS);
+        assert!(lease_cleanup(&conn, "worker-2", &later, &later_lease, 64)
+            .unwrap()
+            .is_empty());
+        assert!(!persist_cleanup_failure(
+            &conn, &jobs[0], "worker-1", "stale", now_ms, &now
+        ));
+        let failed = list_failed_cleanup(&conn, 64).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].attachment_id, "poison");
+        assert_eq!(
+            failed[0].attempt_count,
+            MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS
+        );
+        assert_eq!(failed[0].last_error.as_deref(), Some("EPERM"));
+        assert_eq!(failed[0].reason, "staging-expired");
+    }
+
+    #[test]
+    fn parallel_map_bounds_concurrency_and_preserves_item_order() {
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..8).collect();
+        let doubled = parallel_map(&items, MANAGED_ATTACHMENT_CLEANUP_CONCURRENCY, |item| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(current, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            active.fetch_sub(1, Ordering::SeqCst);
+            *item * 2
+        });
+        assert_eq!(doubled, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            MANAGED_ATTACHMENT_CLEANUP_CONCURRENCY
+        );
+        let empty: Vec<usize> = Vec::new();
+        assert!(parallel_map(&empty, 4, |item| *item).is_empty());
+        assert_eq!(parallel_map(&[1, 2, 3], 1, |item| item + 1), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn drain_batches_runs_until_short_batch_and_stops_on_error() {
+        let queue = std::cell::RefCell::new(std::collections::VecDeque::from([
+            Ok(64),
+            Ok(64),
+            Ok(5),
+        ]));
+        drain_batches(|| queue.borrow_mut().pop_front().unwrap());
+        assert!(queue.borrow().is_empty());
+
+        let calls = std::cell::Cell::new(0);
+        let failing = std::cell::RefCell::new(std::collections::VecDeque::from([
+            Ok(64),
+            Err("boom".to_string()),
+            Ok(64),
+        ]));
+        drain_batches(|| {
+            calls.set(calls.get() + 1);
+            failing.borrow_mut().pop_front().unwrap()
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(failing.borrow().len(), 1);
     }
 }
