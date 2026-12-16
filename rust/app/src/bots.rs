@@ -1468,7 +1468,7 @@ fn end_delegation(
     visited: &mut std::collections::HashSet<String>,
     interrupted: &mut Vec<Value>,
 ) -> Result<(), WsErr> {
-    if !visited.insert(id.to_string()) {
+    if visited.contains(id) {
         return Ok(());
     }
     let row: Option<(String, String, String, String, String, i64, String, String)> = conn2
@@ -1533,7 +1533,7 @@ fn end_delegation(
                         if let Some(worker) = row.2.filter(|v| !v.is_empty()) {
                             interrupt_thread_once(&worker, interrupted);
                         }
-                    } else if matches!(row.1.as_str(), "queued" | "idle") {
+                    } else if row.1.as_str() == "queued" {
                         let _ = conn2.execute(
                             "UPDATE project_agent_work_items SET state='cancelled',slot_held=0,revision=revision+1 WHERE work_item_id=?1",
                             params![row.0],
@@ -1543,6 +1543,9 @@ fn end_delegation(
             }
         }
     }
+    // Recorded before cascading so a cycle in malformed rows cannot recurse,
+    // and only after the pending-start conflict check above lets the end proceed.
+    visited.insert(id.to_string());
     // Cascade: child delegations this chain handed on cancel with a cancelled
     // hand-off, so downstream bots stop and cannot wake the cancelled bot later.
     if cascade && end_state == "cancelled" {
@@ -1634,22 +1637,129 @@ fn interrupt_thread_once(thread_id: &str, interrupted: &mut Vec<Value>) {
     }
 }
 
+/// Upstream stopAll's delegation pass: suppressed already-settled-but-unreported
+/// records so the next sweep cannot wake the requester, and ends each open
+/// hand-off through `end_delegation` (interrupting its target/workers, resolving
+/// its start card, and cascading into child delegations only for Stop all). A
+/// mate-scoped Stop only ends work handed to that mate and does not cascade.
+fn stop_all_delegations(
+    conn: &Connection,
+    bot_filter: Option<&str>,
+    interrupted: &mut Vec<Value>,
+) -> Vec<String> {
+    let mut cancelled_delegations: Vec<String> = Vec::new();
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
+        .prepare(
+            "SELECT delegation_id,to_project_id,from_project_id,settled_at,reported_at \
+             FROM bot_delegations WHERE settled_at IS NULL OR reported_at IS NULL \
+             ORDER BY created_at ASC",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+    for (delegation_id, to_bot, from_bot, settled_at, reported_at) in rows {
+        let matches_filter = bot_filter.is_none_or(|only| {
+            to_bot.as_deref() == Some(only) || from_bot.as_deref() == Some(only)
+        });
+        if settled_at.is_some() {
+            if reported_at.is_none() && matches_filter {
+                let stamp = now();
+                let _ = conn.execute(
+                    "UPDATE bot_delegations SET reported_at=?2,updated_at=?2 \
+                     WHERE delegation_id=?1 AND reported_at IS NULL AND settled_at IS NOT NULL",
+                    params![delegation_id, stamp],
+                );
+            }
+            continue;
+        }
+        if bot_filter.is_some_and(|only| to_bot.as_deref() != Some(only)) {
+            continue;
+        }
+        if cancelled_delegations.iter().any(|id| id == &delegation_id) {
+            continue;
+        }
+        let latest_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM bot_delegations WHERE delegation_id=?1",
+                [&delegation_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(latest_state) = latest_state else { continue };
+        if matches!(latest_state.as_str(), "completed" | "cancelled" | "failed") {
+            continue;
+        }
+        let mut visited = std::collections::HashSet::new();
+        if end_delegation(
+            conn,
+            &delegation_id,
+            "cancelled",
+            None,
+            bot_filter.is_none(),
+            &mut visited,
+            interrupted,
+        )
+        .is_ok()
+        {
+            let mut ended: Vec<String> = visited.into_iter().collect();
+            ended.sort();
+            for id in ended {
+                if !cancelled_delegations.contains(&id) {
+                    cancelled_delegations.push(id);
+                }
+            }
+        }
+    }
+    cancelled_delegations
+}
+
 fn stop_all(payload: &Value) -> Result<Value, WsErr> {
     let conn = conn()?;
     let bot_filter = payload.get("botId").and_then(Value::as_str);
     let task_filter = payload.get("taskId").and_then(Value::as_str);
+    if let Some(only) = bot_filter {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_profiles p \
+                 JOIN project_agent_configs c ON c.project_id=p.project_id \
+                 WHERE p.project_id=?1",
+                [only],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err(WsErr("Mate was not found.".into(), Some("not-found")));
+        }
+    }
     let mut interrupted = Vec::new();
     let mut cancelled_tasks: Vec<String> = Vec::new();
-    let mut cancelled_delegations: Vec<String> = Vec::new();
 
     if let Some(task_id) = task_filter {
         let row: Option<(String,String,Option<String>,String,i64)> = conn.query_row(
             "SELECT project_id,state,worker_thread_id,record_json,revision FROM project_agent_work_items WHERE work_item_id=?1",
             [task_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
         ).ok();
-        let Some((project,state,worker,raw,revision)) = row else { return Err(err("That task was not found.")) };
-        if bot_filter.is_some_and(|want| want != project) { return Err(err("That task was not found.")) }
-        if matches!(state.as_str(),"queued"|"idle") {
+        let Some((project,state,worker,raw,revision)) = row else {
+            return Err(WsErr("That task was not found.".into(), Some("not-found")));
+        };
+        if bot_filter.is_some_and(|want| want != project) {
+            return Err(WsErr("That task was not found.".into(), Some("not-found")));
+        }
+        if matches!(state.as_str(),"starting"|"running"|"working"|"waiting") {
+            match worker.filter(|value| !value.is_empty()) {
+                Some(worker) => interrupt_thread_once(&worker,&mut interrupted),
+                None => {
+                    return Err(WsErr(
+                        "This task is still starting. Stop it again once its chat has opened.".into(),
+                        Some("conflict"),
+                    ));
+                }
+            }
+        } else if state == "queued" {
             let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
             record.as_object_mut().map(|o| { o.insert("state".into(),json!("cancelled")); o.insert("slotHeld".into(),json!(false)); o.insert("revision".into(),json!(revision+1)); });
             conn.execute(
@@ -1657,54 +1767,47 @@ fn stop_all(payload: &Value) -> Result<Value, WsErr> {
                 params![task_id,record.to_string()],
             ).map_err(|e| err(e.to_string()))?;
             cancelled_tasks.push(task_id.to_string());
-        } else if matches!(state.as_str(),"starting"|"running"|"working"|"waiting") {
-            let Some(worker) = worker.filter(|value| !value.is_empty()) else {
-                return Err(err("This task is still starting. Stop it again once its chat has opened."));
-            };
-            interrupt_thread_once(&worker,&mut interrupted);
         }
-        return Ok(json!({"interruptedThreadIds":interrupted,"cancelledTaskIds":cancelled_tasks,"cancelledDelegationIds":cancelled_delegations}));
+        return Ok(json!({"interruptedThreadIds":interrupted,"cancelledTaskIds":cancelled_tasks,"cancelledDelegationIds":Vec::<String>::new()}));
     }
+
+    let cancelled_delegations = stop_all_delegations(&conn, bot_filter, &mut interrupted);
 
     let bots = list_bots()?;
     for bot in &bots {
         let id = bot.get("id").and_then(Value::as_str).unwrap_or("");
         if bot_filter.is_some_and(|want| want != id) { continue }
         if let Some(thread) = bot.get("threadId").and_then(Value::as_str) {
-            let running: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM projection_turns WHERE thread_id=?1 AND state IN ('pending','running')",
-                [thread], |r| r.get(0)).unwrap_or(0);
-            if running > 0 { interrupt_thread_once(thread,&mut interrupted); }
+            let active_turn: Option<String> = conn
+                .query_row(
+                    "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1",
+                    [thread],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten();
+            if active_turn.is_some_and(|value| !value.is_empty()) {
+                interrupt_thread_once(thread,&mut interrupted);
+            }
         }
         let rows: Vec<(String,String,Option<String>,String,i64)> = conn.prepare(
-            "SELECT work_item_id,state,worker_thread_id,record_json,revision FROM project_agent_work_items WHERE project_id=?1 AND state IN ('queued','idle','starting','running','working','waiting')",
+            "SELECT work_item_id,state,worker_thread_id,record_json,revision FROM project_agent_work_items WHERE project_id=?1 AND state IN ('queued','starting','running','working','waiting')",
         ).map_err(|e| err(e.to_string()))?.query_map([id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
         .map_err(|e| err(e.to_string()))?.filter_map(|r|r.ok()).collect();
         for (work_id,state,worker,raw,revision) in rows {
-            if matches!(state.as_str(),"queued"|"idle") {
+            if matches!(state.as_str(),"starting"|"running"|"working"|"waiting") {
+                if let Some(worker) = worker.filter(|value| !value.is_empty()) {
+                    interrupt_thread_once(&worker,&mut interrupted);
+                }
+            } else if state == "queued" {
                 let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
                 record.as_object_mut().map(|o| { o.insert("state".into(),json!("cancelled")); o.insert("slotHeld".into(),json!(false)); o.insert("revision".into(),json!(revision+1)); });
                 if conn.execute(
                     "UPDATE project_agent_work_items SET state='cancelled',slot_held=0,revision=revision+1,record_json=?2 WHERE work_item_id=?1",
                     params![work_id,record.to_string()],
                 ).is_ok() { cancelled_tasks.push(work_id); }
-            } else if let Some(worker) = worker.filter(|value| !value.is_empty()) {
-                interrupt_thread_once(&worker,&mut interrupted);
             }
         }
-    }
-
-    let delegation_rows: Vec<(String,String)> = conn.prepare(
-        "SELECT delegation_id,to_project_id FROM bot_delegations WHERE state IN ('awaiting-start','sent','working','waiting')",
-    ).map_err(|e| err(e.to_string()))?.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))
-    .map_err(|e| err(e.to_string()))?.filter_map(|r|r.ok()).collect();
-    let stamp = now();
-    for (delegation_id,to_bot) in delegation_rows {
-        if bot_filter.is_some_and(|only| only != to_bot) { continue }
-        if conn.execute(
-            "UPDATE bot_delegations SET state='cancelled',settled_at=?2,updated_at=?2 WHERE delegation_id=?1 AND state IN ('awaiting-start','sent','working','waiting')",
-            params![delegation_id,stamp],
-        ).unwrap_or(0) > 0 { cancelled_delegations.push(delegation_id); }
     }
     Ok(json!({"interruptedThreadIds":interrupted,"cancelledTaskIds":cancelled_tasks,"cancelledDelegationIds":cancelled_delegations}))
 }
@@ -3891,6 +3994,166 @@ mod tests {
         .unwrap();
         let cancelled = cancel_delegation_in(&conn, "d-running").unwrap();
         assert_eq!(cancelled["state"], json!("cancelled"));
+    }
+
+    #[test]
+    fn stop_all_ends_delegations_with_cascade_and_stops_worker_work() {
+        let conn = delegation_test_conn();
+        conn.execute_batch(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,from_turn_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,task_ids_json,created_at,updated_at) VALUES
+              ('d-parent','req-1','d-parent',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread','synbot:delegation:d-parent','do it','[]',1,'working','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z'),
+              ('d-child','req-2','d-parent',2,'[]','qa-proj','qa-thread','turn-1','other-proj','other-thread','synbot:delegation:d-child','onward','[]',1,'working','[]','2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z');
+             INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
+              ('qa-thread','turn-1','synbot:delegation:d-parent','running');
+             INSERT INTO projection_thread_sessions (thread_id,active_turn_id) VALUES ('qa-thread','turn-1');
+             INSERT INTO project_agent_work_items (work_item_id,project_id,state,worker_thread_id,record_json) VALUES
+              ('work-queued','qa-proj','queued',NULL,'{\"delegationTurnId\":\"turn-1\"}');",
+        )
+        .unwrap();
+        let mut interrupted = Vec::new();
+        let ended = stop_all_delegations(&conn, None, &mut interrupted);
+        assert_eq!(
+            ended,
+            vec!["d-child".to_string(), "d-parent".to_string()]
+        );
+        let (parent_state, parent_reported): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state,reported_at FROM bot_delegations WHERE delegation_id='d-parent'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(parent_state, "cancelled");
+        assert!(parent_reported.is_some());
+        let parent_tasks: String = conn
+            .query_row(
+                "SELECT task_ids_json FROM bot_delegations WHERE delegation_id='d-parent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&parent_tasks).unwrap(),
+            vec!["work-queued".to_string()]
+        );
+        let work_state: String = conn
+            .query_row(
+                "SELECT state FROM project_agent_work_items WHERE work_item_id='work-queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(work_state, "cancelled");
+        let child_state: String = conn
+            .query_row(
+                "SELECT state FROM bot_delegations WHERE delegation_id='d-child'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_state, "cancelled");
+    }
+
+    #[test]
+    fn stop_all_suppresses_settled_unreported_reports() {
+        let conn = delegation_test_conn();
+        conn.execute_batch(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,task_ids_json,settled_at,reported_at,created_at,updated_at) VALUES
+              ('d-settled','req-1','d-settled',1,'[]','main-proj','main-thread','qa-proj','qa-thread','synbot:delegation:d-settled','done','[]',1,'completed','[]','2026-01-01T00:00:00.000Z',NULL,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z'),
+              ('d-settled-other','req-2','d-settled-other',1,'[]','main-proj','main-thread','other-proj','other-thread','synbot:delegation:d-settled-other','done','[]',1,'completed','[]','2026-01-01T00:00:01.000Z',NULL,'2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z');",
+        )
+        .unwrap();
+        let mut interrupted = Vec::new();
+        let only = Some("qa-proj");
+        let ended = stop_all_delegations(&conn, only, &mut interrupted);
+        assert!(ended.is_empty());
+        // Matched from the target side of the filter.
+        let reported: Option<String> = conn
+            .query_row(
+                "SELECT reported_at FROM bot_delegations WHERE delegation_id='d-settled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(reported.is_some());
+        let other_reported: Option<String> = conn
+            .query_row(
+                "SELECT reported_at FROM bot_delegations WHERE delegation_id='d-settled-other'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(other_reported.is_none());
+        // A mate-scoped stop suppresses from-side rows too.
+        let filtered_suppression = stop_all_delegations(&conn, Some("main-proj"), &mut interrupted);
+        assert!(filtered_suppression.is_empty());
+        let other_reported: Option<String> = conn
+            .query_row(
+                "SELECT reported_at FROM bot_delegations WHERE delegation_id='d-settled-other'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(other_reported.is_some());
+    }
+
+    #[test]
+    fn stop_all_resolves_start_cards_and_skips_cascade_for_mate_scope() {
+        let conn = delegation_test_conn();
+        conn.execute_batch(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,from_turn_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,task_ids_json,created_at,updated_at) VALUES
+              ('d-start','req-1','d-start',1,'[]','main-proj','main-thread',NULL,'qa-proj','qa-thread','synbot:delegation:d-start','ask','[]',1,'awaiting-start','[]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z'),
+              ('d-to-qa','req-2','d-to-qa',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread','synbot:delegation:d-to-qa','work','[]',1,'working','[]','2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z'),
+              ('d-child','req-3','d-to-qa',2,'[]','qa-proj','qa-thread','turn-to-qa','other-proj','other-thread','synbot:delegation:d-child','onward','[]',1,'working','[]','2026-01-01T00:00:02.000Z','2026-01-01T00:00:02.000Z');
+             INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
+              ('qa-thread','turn-to-qa','synbot:delegation:d-to-qa','completed');",
+        )
+        .unwrap();
+        let mut interrupted = Vec::new();
+        let ended = stop_all_delegations(&conn, None, &mut interrupted);
+        assert!(ended.contains(&"d-start".to_string()));
+        assert!(ended.contains(&"d-to-qa".to_string()));
+        assert!(ended.contains(&"d-child".to_string()));
+        let card_activity: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities \
+                 WHERE activity_id='synbot:card:start:d-start:resolved' \
+                   AND kind='synbot.card.resolved' AND summary='Not now'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(card_activity, 1);
+
+        // Mate-scoped stop only ends work handed to that mate, without cascading.
+        let conn = delegation_test_conn();
+        conn.execute_batch(
+            "INSERT INTO bot_delegations (delegation_id,request_id,root_id,depth,chain_json,from_project_id,from_thread_id,from_turn_id,to_project_id,to_thread_id,message_id,brief,source_messages_json,human_rooted,state,task_ids_json,created_at,updated_at) VALUES
+              ('d-to-qa','req-2','d-to-qa',1,'[]','main-proj','main-thread','turn-main','qa-proj','qa-thread','synbot:delegation:d-to-qa','work','[]',1,'working','[]','2026-01-01T00:00:01.000Z','2026-01-01T00:00:01.000Z'),
+              ('d-child','req-3','d-to-qa',2,'[]','qa-proj','qa-thread','turn-to-qa','other-proj','other-thread','synbot:delegation:d-child','onward','[]',1,'working','[]','2026-01-01T00:00:02.000Z','2026-01-01T00:00:02.000Z'),
+              ('d-to-other','req-4','d-to-other',1,'[]','main-proj','main-thread','turn-main','other-proj','other-thread','synbot:delegation:d-to-other','other','[]',1,'working','[]','2026-01-01T00:00:03.000Z','2026-01-01T00:00:03.000Z');
+             INSERT INTO projection_turns (thread_id,turn_id,pending_message_id,state) VALUES
+              ('qa-thread','turn-to-qa','synbot:delegation:d-to-qa','completed');",
+        )
+        .unwrap();
+        let ended = stop_all_delegations(&conn, Some("qa-proj"), &mut interrupted);
+        assert_eq!(ended, vec!["d-to-qa".to_string()]);
+        let child_state: String = conn
+            .query_row(
+                "SELECT state FROM bot_delegations WHERE delegation_id='d-child'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_state, "working");
+        let other_state: String = conn
+            .query_row(
+                "SELECT state FROM bot_delegations WHERE delegation_id='d-to-other'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_state, "working");
     }
 
 }
