@@ -9,7 +9,8 @@
 //!
 //! Everything fetched is public metadata: no credentials are read, written,
 //! or replayed — `auth.json` is only ever probed for the presence of the
-//! `opencode` key, never its value.
+//! `opencode` key, never its value, and `models.json` provider `apiKey`
+//! configuration is inspected only to mirror upstream configured-auth gating.
 
 use crate::acp_runner::err;
 use crate::todo::WsErr;
@@ -217,6 +218,104 @@ fn opencode_auth_present(agent_dir: &std::path::Path) -> bool {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|v| v.get("opencode").map(|_| true))
         .unwrap_or(false)
+}
+
+fn is_env_var_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    matches!(bytes.first(), Some(byte) if byte.is_ascii_alphabetic() || *byte == b'_')
+        && bytes
+            .iter()
+            .skip(1)
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+/// Extract env variable references the way upstream `resolve-config-value`
+/// parses `$NAME`, `${NAME}`, with `$$` and `$!` escapes.
+fn config_value_env_var_names(config: &str) -> Vec<String> {
+    let bytes = config.as_bytes();
+    let mut names = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(offset) = config[index..].find('$') else {
+            break;
+        };
+        let dollar = index + offset;
+        index = dollar + 1;
+        if index >= bytes.len() {
+            break;
+        }
+        match bytes[index] {
+            b'$' | b'!' => index += 1,
+            b'{' => {
+                let Some(close_offset) = config[index + 1..].find('}') else {
+                    continue;
+                };
+                let close = index + 1 + close_offset;
+                let name = &config[index + 1..close];
+                if is_env_var_name(name) {
+                    names.push(name.to_string());
+                }
+                index = close + 1;
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let mut end = index + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                names.push(config[index..end].to_string());
+                index = end;
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn configured_provider_api_key_present(
+    api_key: &str,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    // Command configs count as configured in upstream's configured-auth probe;
+    // the SDK only resolves their output when building an isolated runtime.
+    if api_key.starts_with('!') {
+        return true;
+    }
+    let env_names = config_value_env_var_names(api_key);
+    if env_names.is_empty() {
+        return !api_key.is_empty();
+    }
+    env_names
+        .iter()
+        .all(|name| env_value(name).is_some_and(|value| !value.trim().is_empty()))
+}
+
+fn models_provider_api_key_configured(
+    agent_dir: &std::path::Path,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let models_path = agent_dir.join("models.json");
+    let existing: Value = std::fs::read_to_string(&models_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    existing
+        .pointer("/providers/opencode/apiKey")
+        .and_then(Value::as_str)
+        .is_some_and(|api_key| configured_provider_api_key_present(api_key, env_value))
+}
+
+/// Match upstream `runtime.hasConfiguredAuth("opencode")`: a stored `auth.json`
+/// entry, `OPENCODE_API_KEY` in the effective environment, or a provider
+/// `apiKey` configured in `models.json` all count as configured auth.
+fn opencode_configured_auth_present(
+    agent_dir: &std::path::Path,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    opencode_auth_present(agent_dir)
+        || env_value("OPENCODE_API_KEY").is_some_and(|value| !value.trim().is_empty())
+        || models_provider_api_key_configured(agent_dir, env_value)
 }
 
 /// Match upstream's `runtime.getModels("opencode")` guard: a configured
@@ -549,7 +648,8 @@ pub fn refresh_pi_opencode_catalog(agent_dir: &std::path::Path) {
     if std::env::var_os("PI_OFFLINE").is_some() {
         return;
     }
-    let auth_present = opencode_auth_present(agent_dir);
+    let env_value = |name: &str| std::env::var(name).ok();
+    let auth_present = opencode_configured_auth_present(agent_dir, &env_value);
     refresh_pi_opencode_catalog_with_auth(agent_dir, auth_present);
 }
 
@@ -560,9 +660,8 @@ fn refresh_pi_opencode_catalog_for_environment(
     if environment_present(environment, "PI_OFFLINE") {
         return;
     }
-    let auth_present = opencode_auth_present(agent_dir)
-        || environment_value(environment, "OPENCODE_API_KEY")
-            .is_some_and(|value| !value.trim().is_empty());
+    let env_value = |name: &str| environment_value(environment, name);
+    let auth_present = opencode_configured_auth_present(agent_dir, &env_value);
     refresh_pi_opencode_catalog_with_auth(agent_dir, auth_present);
 }
 
@@ -990,5 +1089,184 @@ mod tests {
             .is_some_and(|models| !models.is_empty()));
         assert!(written.pointer("/providers/other/models").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_config_provider_api_key_grants_catalog_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-config-auth-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"opencode":{"apiKey":"synthetic-key"}}}"#,
+        )
+        .unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty()));
+        assert_eq!(
+            written.pointer("/providers/opencode/apiKey"),
+            Some(&json!("synthetic-key"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_refresh_accepts_runtime_config_provider_api_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-standalone-config-auth-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"opencode":{"apiKey":"synthetic-key"}}}"#,
+        )
+        .unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog(&dir);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_config_provider_api_key_env_template_uses_effective_environment() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-config-template-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel =
+            r#"{"providers":{"opencode":{"apiKey":"${SYNARA_OPENCODE_TEST_KEY}"}}}"#;
+        std::fs::write(dir.join("models.json"), sentinel).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog_for_environment(&dir, &[]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            sentinel
+        );
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[(
+                "SYNARA_OPENCODE_TEST_KEY".to_string(),
+                "   ".to_string(),
+            )],
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.json")).unwrap(),
+            sentinel
+        );
+        refresh_pi_opencode_catalog_for_environment(
+            &dir,
+            &[(
+                "SYNARA_OPENCODE_TEST_KEY".to_string(),
+                "synthetic".to_string(),
+            )],
+        );
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty()));
+        assert_eq!(
+            written.pointer("/providers/opencode/apiKey"),
+            Some(&json!("${SYNARA_OPENCODE_TEST_KEY}"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_config_command_key_counts_but_other_provider_key_does_not() {
+        let command_dir = std::env::temp_dir().join(format!(
+            "pi-catalog-config-command-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let other_dir = std::env::temp_dir().join(format!(
+            "pi-catalog-config-other-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&command_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(
+            command_dir.join("models.json"),
+            r#"{"providers":{"opencode":{"apiKey":"!opencode-config-key"}}}"#,
+        )
+        .unwrap();
+        let other_sentinel = r#"{"providers":{"other":{"apiKey":"synthetic-key"}}}"#;
+        std::fs::write(other_dir.join("models.json"), other_sentinel).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+
+        refresh_pi_opencode_catalog_for_environment(&other_dir, &[]);
+        assert_eq!(
+            std::fs::read_to_string(other_dir.join("models.json")).unwrap(),
+            other_sentinel
+        );
+
+        refresh_pi_opencode_catalog_for_environment(&command_dir, &[]);
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(command_dir.join("models.json")).unwrap())
+                .unwrap();
+        assert!(written
+            .pointer("/providers/opencode/models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| !models.is_empty()));
+        let _ = std::fs::remove_dir_all(&command_dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    #[test]
+    fn config_value_env_var_names_match_upstream_template_syntax() {
+        assert_eq!(config_value_env_var_names("literal"), Vec::<String>::new());
+        assert_eq!(
+            config_value_env_var_names("$OPENCODE_API_KEY"),
+            vec!["OPENCODE_API_KEY"]
+        );
+        assert_eq!(
+            config_value_env_var_names("${SYNARA_KEY}-${OTHER_2}"),
+            vec!["SYNARA_KEY", "OTHER_2"]
+        );
+        assert_eq!(
+            config_value_env_var_names("$$MISSING $! $5 ${}"),
+            Vec::<String>::new()
+        );
     }
 }
