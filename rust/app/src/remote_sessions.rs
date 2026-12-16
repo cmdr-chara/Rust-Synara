@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const HOST_SESSION_CLOSE_PROTOCOL_ERROR: u16 = 4500;
 pub const HOST_SESSION_CLOSE_AUTH_FAILED: u16 = 4501;
@@ -60,6 +60,59 @@ pub struct AuthorizationSnapshot {
     pub revoked_device_jkts: Vec<String>,
 }
 
+type ConnectionOpenedListener = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct ConnectionOpenedRegistry {
+    next_id: u64,
+    listeners: HashMap<u64, ConnectionOpenedListener>,
+}
+
+fn connection_opened_registry() -> &'static Mutex<ConnectionOpenedRegistry> {
+    static REGISTRY: OnceLock<Mutex<ConnectionOpenedRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(ConnectionOpenedRegistry::default()))
+}
+
+/// Subscription to the session-opened event, the local counterpart of
+/// upstream `onRemoteConnectionOpened`. Dropping it unregisters the listener.
+pub struct ConnectionOpenedSubscription {
+    id: u64,
+}
+
+impl Drop for ConnectionOpenedSubscription {
+    fn drop(&mut self) {
+        let mut registry = connection_opened_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.listeners.remove(&self.id);
+    }
+}
+
+/// Runs on every new session registration; returns the unsubscribe guard.
+pub fn on_connection_opened(
+    listener: impl Fn() + Send + Sync + 'static,
+) -> ConnectionOpenedSubscription {
+    let mut registry = connection_opened_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let id = registry.next_id;
+    registry.next_id = registry.next_id.wrapping_add(1);
+    registry.listeners.insert(id, Arc::new(listener));
+    ConnectionOpenedSubscription { id }
+}
+
+fn notify_connection_opened() {
+    let listeners: Vec<ConnectionOpenedListener> = {
+        let registry = connection_opened_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.listeners.values().cloned().collect()
+    };
+    for listener in listeners {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener()));
+    }
+}
+
 fn registry() -> &'static Mutex<HashMap<String, RemoteSession>> {
     static REGISTRY: OnceLock<Mutex<HashMap<String, RemoteSession>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -91,10 +144,13 @@ fn insert_session(
         sequence: next_sequence(),
         close_signal: tx,
     };
-    registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id.clone(), session);
+    {
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), session);
+    }
+    notify_connection_opened();
     (id, rx)
 }
 
@@ -299,6 +355,29 @@ mod tests {
         remove(&id);
         assert!(!list().iter().any(|s| s["id"] == id));
         remove(&id);
+    }
+
+    #[test]
+    fn connection_opened_listeners_fire_on_add_and_unregister_on_drop() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let _guard = test_lock();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let subscription = on_connection_opened(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let (first, _first_rx) = add("jkt-opened-1", "user-1", "direct", u64::MAX);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        remove(&first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (second, _second_rx) = add("jkt-opened-2", "user-1", "direct", u64::MAX);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(subscription);
+        let (third, _third_rx) = add("jkt-opened-3", "user-1", "direct", u64::MAX);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        remove(&second);
+        remove(&third);
     }
 
     #[test]

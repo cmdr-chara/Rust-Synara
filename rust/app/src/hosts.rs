@@ -1561,6 +1561,13 @@ fn continue_rotation(
 }
 
 fn revoke_device(payload: &Value) -> Result<Value, crate::todo::WsErr> {
+    let result = revoke_device_inner(payload)?;
+    // An idle host would otherwise apply and confirm this on its slow poll.
+    crate::remote_authorization::nudge_host_authorization();
+    Ok(result)
+}
+
+fn revoke_device_inner(payload: &Value) -> Result<Value, crate::todo::WsErr> {
     let device_id = payload
         .get("deviceId")
         .and_then(Value::as_str)

@@ -13,7 +13,7 @@
 //! link and a host identity exists. A loopback-only install therefore never
 //! contacts the account service and never touches remote sessions.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -260,6 +260,24 @@ fn process_monotonic_now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// Shared handle used by the live event wiring to nudge the poller without
+/// exposing its mutable poll state.
+#[derive(Clone)]
+pub struct AuthorizationWakeHandle {
+    wake_signal: Arc<WakeSignal>,
+}
+
+impl AuthorizationWakeHandle {
+    pub fn wake(&self) {
+        self.wake_signal.update(|_| {});
+    }
+
+    pub fn check_soon(&self) {
+        self.wake_signal
+            .update(|state| state.check_requested = true);
+    }
+}
+
 /// One poll's worth of state. `check_once` is the deterministic unit tests
 /// drive; `spawn` is the live loop that supplies the wall clock.
 pub struct AuthorizationPoller {
@@ -392,6 +410,14 @@ impl AuthorizationPoller {
     pub fn check_soon(&self) {
         self.wake_signal
             .update(|state| state.check_requested = true);
+    }
+
+    /// The cloneable handle external events hold; it shares this poller's
+    /// wake signal without exposing poll state.
+    pub fn wake_handle(&self) -> AuthorizationWakeHandle {
+        AuthorizationWakeHandle {
+            wake_signal: self.wake_signal.clone(),
+        }
     }
 
     #[allow(dead_code)]
@@ -761,6 +787,77 @@ fn linked_host() -> Option<LinkedHost> {
     })
 }
 
+/// The live poller's `checkSoon` callback, registered under one process-global
+/// slot like upstream's hostConnectivitySignals. Filling the slot replaces the
+/// previous callback; dropping the guard clears only its own registration.
+type AuthorizationNudge = Arc<dyn Fn() + Send + Sync>;
+
+fn authorization_nudge_slot() -> &'static Mutex<Option<AuthorizationNudge>> {
+    static SLOT: OnceLock<Mutex<Option<AuthorizationNudge>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub struct HostAuthorizationNudgeGuard {
+    nudge: AuthorizationNudge,
+}
+
+impl Drop for HostAuthorizationNudgeGuard {
+    fn drop(&mut self) {
+        let mut slot = authorization_nudge_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.nudge))
+        {
+            *slot = None;
+        }
+    }
+}
+
+pub fn register_host_authorization_nudge(
+    nudge: impl Fn() + Send + Sync + 'static,
+) -> HostAuthorizationNudgeGuard {
+    let nudge: AuthorizationNudge = Arc::new(nudge);
+    *authorization_nudge_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(nudge.clone());
+    HostAuthorizationNudgeGuard { nudge }
+}
+
+/// This app revoked a device: check host authorization now, so the host applies
+/// the tombstone and confirms delivery without waiting for an idle poll.
+pub fn nudge_host_authorization() {
+    let nudge = authorization_nudge_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(nudge) = nudge {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nudge()));
+    }
+}
+
+struct PollerEventWiring {
+    _opened: crate::remote_sessions::ConnectionOpenedSubscription,
+    _nudge: HostAuthorizationNudgeGuard,
+}
+
+/// Wires the two upstream events that share the poll's wake signal: a remote
+/// connection opening re-reads the cadence (`wake`), and a local device
+/// revocation asks for an immediate check (`checkSoon`).
+fn wire_poller_events(poller: &AuthorizationPoller) -> PollerEventWiring {
+    let wake = poller.wake_handle();
+    let opened = {
+        let wake = wake.clone();
+        crate::remote_sessions::on_connection_opened(move || wake.wake())
+    };
+    let nudge = register_host_authorization_nudge(move || wake.check_soon());
+    PollerEventWiring {
+        _opened: opened,
+        _nudge: nudge,
+    }
+}
+
 /// Starts the polling loop for the linked host, if any. Detached like the
 /// existing expiration sweep; the process lifespan bounds it. A 250 ms wake
 /// slice lets the 60 s lease expire promptly without a second timer thread.
@@ -768,6 +865,12 @@ pub fn spawn_if_linked() {
     let Some(link) = linked_host() else {
         return;
     };
+    // One poller per process: a second call while this one is live must not
+    // start a competing loop or replace its event registrations.
+    static POLLER_STARTED: OnceLock<()> = OnceLock::new();
+    if POLLER_STARTED.set(()).is_err() {
+        return;
+    }
     let client = Arc::new(LiveAccountAuthorizationClient {
         account_url: link.account_url,
         api_issuer: link.api_issuer,
@@ -779,9 +882,12 @@ pub fn spawn_if_linked() {
     let host_id = link.host_id;
     let active: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(|| !crate::remote_sessions::list().is_empty());
+    let poller = AuthorizationPoller::new(host_id, client, trust, PollConfig::default())
+        .with_active(active);
+    let wiring = wire_poller_events(&poller);
     std::thread::spawn(move || {
-        let mut poller = AuthorizationPoller::new(host_id, client, trust, PollConfig::default())
-            .with_active(active);
+        let _wiring = wiring;
+        let mut poller = poller;
         'poll: loop {
             if poller.is_stopped() {
                 break;
@@ -1230,6 +1336,99 @@ mod tests {
         assert_eq!(poller.check_once(1_020), CheckOutcome::Granted);
         assert_eq!(poller.next_delay_ms(), Some(10));
         assert_eq!(poller.wait_ms(), Some(10));
+    }
+
+    #[test]
+    fn connection_opened_event_wakes_an_idle_poller_to_active_cadence() {
+        let _guard = crate::remote_sessions::test_lock();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization(true, true, vec![], vec![])));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client,
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_active(Arc::new(|| !crate::remote_sessions::list().is_empty()))
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let wiring = wire_poller_events(&poller);
+
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert_eq!(poller.wait_ms(), Some(500));
+        monotonic.store(100, Ordering::SeqCst);
+        assert_eq!(poller.wait_ms(), Some(400));
+
+        // A connection opens long after the last check: the real registry
+        // listener wakes the poll, which re-reads the active cadence and finds
+        // the check already due.
+        let (id, _rx) =
+            crate::remote_sessions::add("opened-device", "owner", "direct", u64::MAX);
+        assert_eq!(poller.wait_ms(), Some(0));
+        assert_eq!(poller.next_delay_ms(), Some(10));
+
+        crate::remote_sessions::remove(&id);
+        drop(wiring);
+    }
+
+    #[test]
+    fn local_device_revocation_nudge_requests_check_soon_and_clears_on_drop() {
+        let _guard = crate::remote_sessions::test_lock();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization(true, true, vec![], vec![])));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client,
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let wiring = wire_poller_events(&poller);
+
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert_eq!(poller.wait_ms(), Some(10));
+
+        nudge_host_authorization();
+        assert_eq!(poller.next_delay_ms(), Some(0));
+        assert_eq!(poller.wait_ms(), Some(0));
+
+        monotonic.store(1_010, Ordering::SeqCst);
+        assert_eq!(poller.check_once(1_010), CheckOutcome::Granted);
+        assert_eq!(poller.wait_ms(), Some(10));
+
+        drop(wiring);
+        nudge_host_authorization();
+        assert_eq!(poller.next_delay_ms(), Some(10));
+        assert_eq!(poller.wait_ms(), Some(10));
+    }
+
+    #[test]
+    fn new_nudge_replaces_previous_and_dropping_stale_guard_keeps_current() {
+        let _guard = crate::remote_sessions::test_lock();
+        let first = Arc::new(AtomicU64::new(0));
+        let second = Arc::new(AtomicU64::new(0));
+        let first_guard = register_host_authorization_nudge({
+            let first = first.clone();
+            move || {
+                first.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let second_guard = register_host_authorization_nudge({
+            let second = second.clone();
+            move || {
+                second.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        drop(first_guard);
+        nudge_host_authorization();
+        assert_eq!(first.load(Ordering::SeqCst), 0);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+
+        drop(second_guard);
+        nudge_host_authorization();
+        assert_eq!(second.load(Ordering::SeqCst), 1);
     }
 
     #[test]
