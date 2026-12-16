@@ -1134,12 +1134,6 @@ pub fn search_entries(payload: &Value) -> Result<Value, WsErr> {
             ));
         }
     };
-    if !root.is_dir() {
-        return Err(WsErr(
-            format!("No such directory: {}", root.display()),
-            Some("FS_BROWSE_FAILED"),
-        ));
-    }
     let (ranked, truncated) = search_ranked(&root, &query, kind_filter.as_deref(), limit)?;
     let entries: Vec<Value> = ranked
         .into_iter()
@@ -2043,6 +2037,49 @@ mod tests {
         assert!(result_field(&matched, "path").contains(&"src/Composer.tsx".to_string()));
         clear_workspace_index_cache(&dir);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn search_entries_reports_root_scan_failure_with_scan_error_shape() {
+        let missing_dir = temp_dir("search-missing-root");
+        std::fs::remove_dir_all(&missing_dir).expect("remove temp dir");
+        let error = search_entries(&json!({
+            "cwd": missing_dir,
+            "query": "src",
+            "limit": 10
+        }))
+        .expect_err("expected missing root scan failure");
+        assert!(
+            error.0.starts_with(&format!(
+                "Unable to scan workspace entries at '{}':",
+                missing_dir.display()
+            )),
+            "unexpected error: {}",
+            error.0
+        );
+        assert_eq!(error.1, None);
+        clear_workspace_index_cache(&missing_dir);
+
+        let parent = temp_dir("search-file-root");
+        let root_file = parent.join("workspace.txt");
+        std::fs::write(&root_file, "not a directory").expect("write file root");
+        let error = search_entries(&json!({
+            "cwd": root_file,
+            "query": "src",
+            "limit": 10
+        }))
+        .expect_err("expected non-directory root scan failure");
+        assert!(
+            error.0.starts_with(&format!(
+                "Unable to scan workspace entries at '{}':",
+                root_file.display()
+            )),
+            "unexpected error: {}",
+            error.0
+        );
+        assert_eq!(error.1, None);
+        clear_workspace_index_cache(&root_file);
+        std::fs::remove_dir_all(&parent).ok();
     }
 
     #[test]
