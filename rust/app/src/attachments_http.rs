@@ -227,14 +227,32 @@ pub(crate) fn ensure_managed_schema(conn: &rusqlite::Connection) {
             "ALTER TABLE managed_attachment_blobs ADD COLUMN thumbnail_bytes INTEGER NOT NULL DEFAULT 0 CHECK (thumbnail_bytes >= 0)",
         );
     }
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS managed_attachment_cleanup_jobs (
+          attachment_id TEXT PRIMARY KEY,
+          reason TEXT NOT NULL CHECK (length(reason) > 0),
+          attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+          next_attempt_at TEXT NOT NULL,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (attachment_id)
+            REFERENCES managed_attachment_blobs(attachment_id)
+            ON DELETE CASCADE,
+          CHECK (
+            (lease_owner IS NULL AND lease_expires_at IS NULL) OR
+            (lease_owner IS NOT NULL AND length(lease_owner) > 0 AND lease_expires_at IS NOT NULL)
+          )
+        );
+        CREATE INDEX IF NOT EXISTS idx_managed_attachment_cleanup_jobs_due
+          ON managed_attachment_cleanup_jobs(next_attempt_at, lease_expires_at, attachment_id);",
+    );
 }
 
 fn now_iso() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    crate::projects_fileops::iso8601(secs)
+    crate::todo::iso_now_ms()
 }
 
 fn iso_in(seconds: u64) -> String {
@@ -837,84 +855,451 @@ fn lookup_claimed_blob(id: &str) -> Option<(String, String, Option<i64>)> {
     .ok()
 }
 
-/// Cleanup sweep, lean port of managedAttachmentCleanup.ts: staged rows past
-/// their TTL and rows in deleting state get their object file removed and end
-/// tombstoned; tombstones are purged after 30 days. The lease/backoff
-/// machinery upstream uses for multi-instance safety is unnecessary here
-/// because this server runs a single writer.
+// Exact upstream managedAttachmentCleanup.ts constants.
+const MANAGED_ATTACHMENT_WRITING_LEASE_MS: i64 = 10 * 60 * 1_000;
+const MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE: i64 = 64;
+const MANAGED_ATTACHMENT_TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+const CLEANUP_LEASE_MS: i64 = 60_000;
+// Exact upstream MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS.
+const MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS: i64 = 8;
+
+fn system_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Upstream cleanupRetryDelayMs: `min(1h, 1000 * 2 ** min(12, attempt))`.
+fn cleanup_retry_delay_ms(attempt_count: i64) -> i64 {
+    let exponent = attempt_count.clamp(0, 12) as u32;
+    (1_000_i64.saturating_mul(1_i64 << exponent)).min(60 * 60 * 1_000)
+}
+
+/// Upstream cleanupErrorMessage: bound stored error text to 2,000 characters.
+fn cleanup_error_message(message: &str) -> String {
+    message.chars().take(2_000).collect()
+}
+
+#[derive(Clone, Debug)]
+struct CleanupJob {
+    attachment_id: String,
+    relative_path: String,
+    reason: String,
+    attempt_count: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupDisposition {
+    /// Physical unlink removed or confirmed absent.
+    Deleted,
+    /// Every target was already missing (ENOENT); same durable completion.
+    AlreadyMissing,
+}
+
+/// Upstream enqueueCleanupRows: only deleting blobs are eligible, and an
+/// existing job row is never overwritten by a later transition.
+fn enqueue_cleanup_rows(
+    conn: &rusqlite::Connection,
+    attachment_ids: &[String],
+    reason: &str,
+    requested_at: &str,
+) -> rusqlite::Result<()> {
+    for attachment_id in attachment_ids {
+        conn.execute(
+            "INSERT INTO managed_attachment_cleanup_jobs (
+               attachment_id, reason, attempt_count, next_attempt_at,
+               lease_owner, lease_expires_at, last_error, created_at, updated_at
+             )
+             SELECT attachment_id, ?1, 0, ?2, NULL, NULL, NULL, ?2, ?2
+             FROM managed_attachment_blobs
+             WHERE attachment_id = ?3 AND state = 'deleting'
+             ON CONFLICT (attachment_id) DO NOTHING",
+            params![reason, requested_at, attachment_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Upstream markExpiredForCleanup: stage TTL expiry plus a stale uploading
+/// cutoff, ordered oldest-updated first and bounded by the batch size.
+fn mark_expired_for_cleanup(
+    conn: &rusqlite::Connection,
+    now: &str,
+    uploading_cutoff: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<String>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let attachment_ids = {
+        let mut stmt = tx.prepare(
+            "UPDATE managed_attachment_blobs
+             SET state = 'deleting',
+                 delete_reason = 'staging-expired',
+                 delete_requested_at = ?1,
+                 updated_at = ?1
+             WHERE attachment_id IN (
+               SELECT attachment_id
+               FROM managed_attachment_blobs
+               WHERE (state = 'staged' AND staging_expires_at <= ?1)
+                  OR (state = 'uploading' AND updated_at <= ?2)
+               ORDER BY updated_at ASC, attachment_id ASC
+               LIMIT ?3
+             )
+             RETURNING attachment_id",
+        )?;
+        let rows = stmt.query_map(params![now, uploading_cutoff, limit], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !attachment_ids.is_empty() {
+        enqueue_cleanup_rows(&tx, &attachment_ids, "staging-expired", now)?;
+    }
+    tx.commit()?;
+    Ok(attachment_ids)
+}
+
+/// Upstream leaseCleanup: grant one lease per due job joined to a still-
+/// deleting blob, ordered by due time, creation, and attachment id.
+fn lease_cleanup(
+    conn: &rusqlite::Connection,
+    lease_owner: &str,
+    now: &str,
+    lease_expires_at: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<CleanupJob>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "UPDATE managed_attachment_cleanup_jobs
+         SET lease_owner = ?1,
+             lease_expires_at = ?2,
+             updated_at = ?3
+         WHERE attachment_id IN (
+           SELECT jobs.attachment_id
+           FROM managed_attachment_cleanup_jobs AS jobs
+           INNER JOIN managed_attachment_blobs AS blobs
+             ON blobs.attachment_id = jobs.attachment_id
+           WHERE blobs.state = 'deleting'
+             AND jobs.attempt_count < ?4
+             AND jobs.next_attempt_at <= ?3
+             AND (jobs.lease_owner IS NULL OR jobs.lease_expires_at <= ?3)
+           ORDER BY jobs.next_attempt_at ASC, jobs.created_at ASC, jobs.attachment_id ASC
+           LIMIT ?5
+         )
+         RETURNING
+           attachment_id,
+           (SELECT relative_path FROM managed_attachment_blobs
+            WHERE managed_attachment_blobs.attachment_id = managed_attachment_cleanup_jobs.attachment_id),
+           reason,
+           attempt_count",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            lease_owner,
+            lease_expires_at,
+            now,
+            MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS,
+            limit,
+        ],
+        |row| {
+            Ok(CleanupJob {
+                attachment_id: row.get(0)?,
+                relative_path: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                reason: row.get(2)?,
+                attempt_count: row.get(3)?,
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+}
+
+/// Upstream retryCleanup: only the current lease owner may release the job,
+/// bumping attempts and scheduling the next exponential backoff.
+fn retry_cleanup(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    expected_lease_owner: &str,
+    error: &str,
+    next_attempt_at: &str,
+    updated_at: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(
+        "UPDATE managed_attachment_cleanup_jobs
+         SET attempt_count = attempt_count + 1,
+             next_attempt_at = ?1,
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             last_error = ?2,
+             updated_at = ?3
+         WHERE attachment_id = ?4
+           AND lease_owner = ?5
+         RETURNING attachment_id",
+    )?;
+    let updated = stmt
+        .query_map(
+            params![
+                next_attempt_at,
+                error,
+                updated_at,
+                attachment_id,
+                expected_lease_owner,
+            ],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .len();
+    Ok(updated == 1)
+}
+
+/// Upstream completeCleanup: both `deleted` and `already-missing` converge on
+/// the same durable tombstone, fenced by the cleanup job's current lease owner.
+fn complete_cleanup(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    expected_lease_owner: &str,
+    disposition: CleanupDisposition,
+    completed_at: &str,
+) -> rusqlite::Result<bool> {
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let completed = {
+        let mut stmt = tx.prepare(
+            "UPDATE managed_attachment_blobs
+             SET state = 'deleted',
+                 deleted_at = ?1,
+                 updated_at = ?1
+             WHERE attachment_id = ?2
+               AND state = 'deleting'
+               AND EXISTS (
+                 SELECT 1
+                 FROM managed_attachment_cleanup_jobs
+                 WHERE attachment_id = ?2
+                   AND lease_owner = ?3
+               )
+             RETURNING attachment_id",
+        )?;
+        let rows = stmt.query_map(params![completed_at, attachment_id, expected_lease_owner], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?.len()
+    };
+    if completed == 0 {
+        tx.commit()?;
+        return Ok(false);
+    }
+    let disposition_label = match disposition {
+        CleanupDisposition::Deleted => "deleted",
+        CleanupDisposition::AlreadyMissing => "already-missing",
+    };
+    let _ = disposition_label;
+    tx.execute(
+        "DELETE FROM managed_attachment_cleanup_jobs
+         WHERE attachment_id = ?1 AND lease_owner = ?2",
+        params![attachment_id, expected_lease_owner],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Upstream compactDeleted: purge only old tombstones that have no surviving
+/// cleanup job row, oldest-deleted first and bounded by the batch size.
+fn compact_deleted(
+    conn: &rusqlite::Connection,
+    deleted_before: &str,
+    limit: i64,
+) -> rusqlite::Result<Vec<String>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "DELETE FROM managed_attachment_blobs
+         WHERE attachment_id IN (
+           SELECT blobs.attachment_id
+           FROM managed_attachment_blobs AS blobs
+           LEFT JOIN managed_attachment_cleanup_jobs AS jobs
+             ON jobs.attachment_id = blobs.attachment_id
+           WHERE blobs.state = 'deleted'
+             AND blobs.deleted_at <= ?1
+             AND jobs.attachment_id IS NULL
+           ORDER BY blobs.deleted_at ASC, blobs.attachment_id ASC
+           LIMIT ?2
+         )
+         RETURNING attachment_id",
+    )?;
+    let rows = stmt.query_map(params![deleted_before, limit], |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+}
+
+fn persist_cleanup_failure(
+    conn: &rusqlite::Connection,
+    job: &CleanupJob,
+    lease_owner: &str,
+    error: &str,
+    now_ms: i64,
+    now: &str,
+) {
+    let next_attempt_at =
+        crate::todo::iso_from_ms(now_ms.saturating_add(cleanup_retry_delay_ms(job.attempt_count)));
+    let _ = retry_cleanup(
+        conn,
+        &job.attachment_id,
+        lease_owner,
+        &cleanup_error_message(error),
+        &next_attempt_at,
+        now,
+    );
+}
+
+/// Repair rows left in `deleting` by the pre-job cleanup implementation. This
+/// is additive upgrade recovery only: rows transitioned after this patch are
+/// enqueued atomically by the same paths upstream uses.
+fn backfill_legacy_cleanup_jobs(conn: &rusqlite::Connection, now: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO managed_attachment_cleanup_jobs (
+           attachment_id, reason, attempt_count, next_attempt_at,
+           lease_owner, lease_expires_at, last_error, created_at, updated_at
+         )
+         SELECT blobs.attachment_id,
+                COALESCE(NULLIF(blobs.delete_reason, ''), 'legacy-deleting'),
+                0, ?1, NULL, NULL, NULL, ?1, ?1
+         FROM managed_attachment_blobs AS blobs
+         LEFT JOIN managed_attachment_cleanup_jobs AS jobs
+           ON jobs.attachment_id = blobs.attachment_id
+         WHERE blobs.state = 'deleting'
+           AND jobs.attachment_id IS NULL",
+        params![now],
+    )?;
+    Ok(())
+}
+
+/// Upstream runManagedAttachmentCleanupBatch: mark expiries, lease due jobs,
+/// delete staging/thumbnail/content files per job with failure isolation, and
+/// compact old tombstones. Returns the number of jobs or tombstones touched.
+fn run_managed_attachment_cleanup_batch(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+    now_ms: i64,
+    lease_owner: &str,
+) -> i64 {
+    let now = crate::todo::iso_from_ms(now_ms);
+    let uploading_cutoff =
+        crate::todo::iso_from_ms(now_ms.saturating_sub(MANAGED_ATTACHMENT_WRITING_LEASE_MS));
+    let lease_expires_at =
+        crate::todo::iso_from_ms(now_ms.saturating_add(CLEANUP_LEASE_MS));
+
+    let _ = mark_expired_for_cleanup(
+        conn,
+        &now,
+        &uploading_cutoff,
+        MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE,
+    );
+    let _ = backfill_legacy_cleanup_jobs(conn, &now);
+    let jobs = lease_cleanup(
+        conn,
+        lease_owner,
+        &now,
+        &lease_expires_at,
+        MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE,
+    )
+    .unwrap_or_default();
+
+    for job in &jobs {
+        let Some(file_path) = resolve_managed_content_path(root, &job.relative_path) else {
+            persist_cleanup_failure(
+                conn,
+                job,
+                lease_owner,
+                "Managed attachment path is invalid.",
+                now_ms,
+                &now,
+            );
+            continue;
+        };
+        let has_managed_id = is_managed_attachment_id(&job.attachment_id);
+        let staging_path = has_managed_id
+            .then(|| root.join(".staging").join(format!("{}.part", job.attachment_id)));
+        let thumbnail_staging_path = has_managed_id.then(|| {
+            root.join(".staging")
+                .join(format!("{}.thumb.part", job.attachment_id))
+        });
+        let deletion = with_thumbnail_lock(&job.attachment_id, || -> std::io::Result<()> {
+            if let Some(path) = staging_path.as_ref() {
+                remove_if_present(path)?;
+            }
+            if let Some(path) = thumbnail_staging_path.as_ref() {
+                remove_if_present(path)?;
+            }
+            remove_if_present(&thumbnail_path_for(&file_path))?;
+            remove_if_present(&file_path)?;
+            Ok(())
+        });
+        match deletion {
+            Ok(()) => {
+                let _ = complete_cleanup(
+                    conn,
+                    &job.attachment_id,
+                    lease_owner,
+                    CleanupDisposition::Deleted,
+                    &now,
+                );
+            }
+            Err(error) => {
+                persist_cleanup_failure(
+                    conn,
+                    job,
+                    lease_owner,
+                    &error.to_string(),
+                    now_ms,
+                    &now,
+                );
+            }
+        }
+    }
+
+    let deleted_before = crate::todo::iso_from_ms(
+        now_ms.saturating_sub(MANAGED_ATTACHMENT_TOMBSTONE_RETENTION_MS),
+    );
+    let compacted = compact_deleted(
+        conn,
+        &deleted_before,
+        MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE,
+    )
+    .unwrap_or_default();
+    jobs.len().max(compacted.len()) as i64
+}
+
+/// Cleanup sweep: upstream managedAttachmentCleanup batch semantics against
+/// the state database. One lease owner per pass fences multi-writer overlap;
+/// per-job failures back off without stopping the rest of the batch.
 pub fn run_cleanup_sweep() {
     let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
         return;
     };
     ensure_managed_schema(&conn);
-    let now = now_iso();
     let root = attachments_root();
-    let mut stmt = match conn.prepare(
-        "SELECT attachment_id, relative_path FROM managed_attachment_blobs WHERE (state='staged' AND staging_expires_at IS NOT NULL AND staging_expires_at < ?1) OR state='deleting'",
-    ) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let victims: Vec<(String, String)> = stmt
-        .query_map(params![now], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default();
-    for (id, rel) in victims {
-        let target = root.join(&rel);
-        let thumbnail = thumbnail_path_for(&target);
-        let staging_dir = root.join(".staging");
-        let has_plain_id = !id.is_empty() && !id.contains(['/', '\\', '\0']);
-        let staging_part = staging_dir.join(format!("{id}.part"));
-        let thumbnail_staging_part = staging_dir.join(format!("{id}.thumb.part"));
-        let _ = with_thumbnail_lock(&id, || {
-            if has_plain_id {
-                let _ = remove_if_present(&staging_part);
-                let _ = remove_if_present(&thumbnail_staging_part);
-            }
-            if thumbnail.starts_with(&root) {
-                let _ = remove_if_present(&thumbnail);
-            }
-            if target.starts_with(&root) {
-                let _ = remove_if_present(&target);
-            }
-        });
-        // The upstream trigger graph only allows deleting -> deleted, so the
-        // sweep walks victims through deleting first; the CHECK chain requires
-        // delete_reason and delete_requested_at on both states.
-        let _ = conn.execute(
-            "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=COALESCE(delete_reason,'staging-expired'), delete_requested_at=COALESCE(delete_requested_at,?2), updated_at=?2 WHERE attachment_id=?1 AND state IN ('staged','claimed','uploading')",
-            params![id, now],
-        );
-        let _ = conn.execute(
-            "UPDATE managed_attachment_blobs SET state='deleted', deleted_at=?2, updated_at=?2 WHERE attachment_id=?1 AND state='deleting'",
-            params![id, now],
-        );
-    }
-    // Tombstone retention: 30 days, exact upstream constant.
-    let purge_before = iso_in_now_minus(30 * 24 * 60 * 60);
-    let mut purged_files: Vec<String> = Vec::new();
-    if let Ok(mut st) = conn.prepare(
-        "SELECT relative_path FROM managed_attachment_blobs WHERE state='deleted' AND deleted_at IS NOT NULL AND deleted_at < ?1",
-    ) {
-        if let Ok(rows) = st.query_map(params![purge_before], |r| r.get::<_, String>(0)) {
-            purged_files = rows.filter_map(|r| r.ok()).collect();
-        }
-    }
-    let _ = conn.execute(
-        "DELETE FROM managed_attachment_blobs WHERE state='deleted' AND deleted_at IS NOT NULL AND deleted_at < ?1",
-        params![purge_before],
+    let lease_owner = format!(
+        "attachment-cleanup-{}-{}",
+        std::process::id(),
+        crate::orchestration_engine::uuid_v4()
     );
-}
-
-fn iso_in_now_minus(seconds: u64) -> String {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-        .saturating_sub((seconds as i64) * 1000);
-    crate::todo::iso_from_ms(ms)
+    let _ = run_managed_attachment_cleanup_batch(
+        &conn,
+        &root,
+        system_now_ms(),
+        &lease_owner,
+    );
 }
 
 /// Starts the 5-minute sweep loop behind the same single-writer assumption as
@@ -949,7 +1334,13 @@ fn cancel_staged(
     reason: &str,
     requested_at: &str,
 ) -> &'static str {
-    let row = conn.query_row(
+    let Ok(tx) = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    ) else {
+        return "not-found";
+    };
+    let row = tx.query_row(
         "SELECT state FROM managed_attachment_blobs WHERE attachment_id=?1 AND owner_kind=?2 AND owner_id=?3",
         params![attachment_id, owner_kind, owner_id],
         |r| r.get::<_, String>(0),
@@ -961,15 +1352,25 @@ fn cancel_staged(
     if state == "deleting" || state == "deleted" {
         return "cancelled";
     }
-    let updated = conn.execute(
-        "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=?4, delete_requested_at=?5, updated_at=?5 WHERE attachment_id=?1 AND owner_kind=?2 AND owner_id=?3 AND state IN ('uploading','staged')",
-        params![attachment_id, owner_kind, owner_id, reason, requested_at],
-    ).unwrap_or(0);
+    let updated = tx
+        .execute(
+            "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=?4, delete_requested_at=?5, updated_at=?5 WHERE attachment_id=?1 AND owner_kind=?2 AND owner_id=?3 AND state IN ('uploading','staged')",
+            params![attachment_id, owner_kind, owner_id, reason, requested_at],
+        )
+        .unwrap_or(0);
     if updated == 0 {
-        "not-found"
-    } else {
-        "cancelled"
+        return "not-found";
     }
+    let _ = enqueue_cleanup_rows(
+        &tx,
+        &[attachment_id.to_string()],
+        reason,
+        requested_at,
+    );
+    if tx.commit().is_err() {
+        return "not-found";
+    }
+    "cancelled"
 }
 
 fn valid_attachment_cancel_id(id: &str) -> bool {
@@ -988,10 +1389,27 @@ fn cancel_reserved(
     reason: &str,
 ) {
     let now = now_iso();
-    let _ = conn.execute(
-        "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=?4, delete_requested_at=?5, updated_at=?5 WHERE attachment_id=?1 AND owner_kind=?2 AND owner_id=?3 AND state IN ('uploading','staged')",
-        params![attachment_id, owner_kind, owner_id, reason, now],
-    );
+    let Ok(tx) = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    ) else {
+        return;
+    };
+    let updated = tx
+        .execute(
+            "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=?4, delete_requested_at=?5, updated_at=?5 WHERE attachment_id=?1 AND owner_kind=?2 AND owner_id=?3 AND state IN ('uploading','staged')",
+            params![attachment_id, owner_kind, owner_id, reason, now],
+        )
+        .unwrap_or(0);
+    if updated > 0 {
+        let _ = enqueue_cleanup_rows(
+            &tx,
+            &[attachment_id.to_string()],
+            reason,
+            &now,
+        );
+    }
+    let _ = tx.commit();
 }
 
 pub async fn cancel(headers: axum::http::HeaderMap, body: Bytes) -> Response {
@@ -2215,5 +2633,626 @@ mod tests {
         assert_eq!(charged, 0);
         assert_eq!(std::fs::read_dir(root.join(".staging")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn insert_cleanup_blob(
+        conn: &rusqlite::Connection,
+        id: &str,
+        relative_path: &str,
+        state: &str,
+        staging_expires_at: Option<&str>,
+        updated_at: &str,
+        deleted_at: Option<&str>,
+    ) {
+        let deleting = state == "deleting" || state == "deleted";
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (
+               attachment_id, owner_thread_id, owner_kind, owner_id, kind,
+               original_name, mime_type, reserved_bytes, size_bytes, sha256,
+               relative_path, state, staging_expires_at, delete_reason,
+               delete_requested_at, deleted_at, created_at, updated_at
+             ) VALUES (?1,'thread','local-loopback','local-loopback','file',
+               'a.bin','application/octet-stream',1,1,'x',?2,?3,?4,
+               CASE WHEN ?5 THEN 'test' ELSE NULL END,
+               CASE WHEN ?5 THEN ?7 ELSE NULL END,
+               ?6, ?7, ?7)",
+            params![
+                id,
+                relative_path,
+                state,
+                staging_expires_at,
+                deleting,
+                deleted_at,
+                updated_at,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_cleanup_job(
+        conn: &rusqlite::Connection,
+        id: &str,
+        next_attempt_at: &str,
+        attempt_count: i64,
+        lease_owner: Option<&str>,
+        lease_expires_at: Option<&str>,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO managed_attachment_cleanup_jobs (
+               attachment_id, reason, attempt_count, next_attempt_at,
+               lease_owner, lease_expires_at, last_error, created_at, updated_at
+             ) VALUES (?1,'staging-expired',?2,?3,?4,?5,NULL,?6,?6)",
+            params![
+                id,
+                attempt_count,
+                next_attempt_at,
+                lease_owner,
+                lease_expires_at,
+                created_at,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn job_row(conn: &rusqlite::Connection, id: &str) -> (i64, Option<String>, Option<String>, Option<String>) {
+        conn.query_row(
+            "SELECT attempt_count, lease_owner, last_error, next_attempt_at
+             FROM managed_attachment_cleanup_jobs WHERE attachment_id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cleanup_retry_backoff_is_exponential_and_capped() {
+        assert_eq!(cleanup_retry_delay_ms(0), 1_000);
+        assert_eq!(cleanup_retry_delay_ms(1), 2_000);
+        assert_eq!(cleanup_retry_delay_ms(5), 32_000);
+        assert_eq!(cleanup_retry_delay_ms(12), 3_600_000);
+        assert_eq!(cleanup_retry_delay_ms(40), 3_600_000);
+    }
+
+    #[test]
+    fn mark_expired_stages_ttl_and_stale_uploading_with_jobs() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now = "2026-01-01T00:00:00.000Z";
+        let cutoff = "2025-12-31T23:50:00.000Z";
+        insert_cleanup_blob(
+            &conn,
+            "staged-expired",
+            "objects/00/staged-expired.bin",
+            "staged",
+            Some(now),
+            "2025-12-30T00:00:00.000Z",
+            None,
+        );
+        insert_cleanup_blob(
+            &conn,
+            "staged-live",
+            "objects/00/staged-live.bin",
+            "staged",
+            Some("2026-01-01T00:00:00.001Z"),
+            "2025-12-30T00:00:00.000Z",
+            None,
+        );
+        insert_cleanup_blob(
+            &conn,
+            "staged-null",
+            "objects/00/staged-null.bin",
+            "staged",
+            None,
+            "2025-12-30T00:00:00.000Z",
+            None,
+        );
+        insert_cleanup_blob(
+            &conn,
+            "uploading-stale",
+            "objects/00/uploading-stale.bin",
+            "uploading",
+            None,
+            cutoff,
+            None,
+        );
+        insert_cleanup_blob(
+            &conn,
+            "uploading-fresh",
+            "objects/00/uploading-fresh.bin",
+            "uploading",
+            None,
+            "2025-12-31T23:50:00.001Z",
+            None,
+        );
+        insert_cleanup_blob(
+            &conn,
+            "claimed",
+            "objects/00/claimed.bin",
+            "claimed",
+            None,
+            "2025-12-30T00:00:00.000Z",
+            None,
+        );
+
+        let marked = mark_expired_for_cleanup(&conn, now, cutoff, 64).unwrap();
+        let mut sorted = marked.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!["staged-expired".to_string(), "uploading-stale".to_string()]);
+        for id in &sorted {
+            let (state, reason, requested): (String, String, String) = conn
+                .query_row(
+                    "SELECT state, delete_reason, delete_requested_at
+                     FROM managed_attachment_blobs WHERE attachment_id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "deleting");
+            assert_eq!(reason, "staging-expired");
+            assert_eq!(requested, now);
+            assert_eq!(job_row(&conn, id), (0, None, None, Some(now.to_string())));
+        }
+        let untouched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_blobs
+                 WHERE state <> 'deleting'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untouched, 4);
+        let jobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_cleanup_jobs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs, 2);
+    }
+
+    #[test]
+    fn mark_expired_respects_batch_limit_and_oldest_order() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now = "2026-01-01T00:00:00.000Z";
+        for (id, updated) in [
+            ("newest", "2025-12-31T23:00:00.000Z"),
+            ("oldest", "2025-12-29T00:00:00.000Z"),
+            ("middle", "2025-12-30T00:00:00.000Z"),
+        ] {
+            insert_cleanup_blob(
+                &conn,
+                id,
+                &format!("objects/00/{id}.bin"),
+                "staged",
+                Some("2025-12-30T12:00:00.000Z"),
+                updated,
+                None,
+            );
+        }
+        let marked = mark_expired_for_cleanup(&conn, now, "2025-12-31T23:50:00.000Z", 2).unwrap();
+        let mut sorted = marked;
+        sorted.sort();
+        assert_eq!(sorted, vec!["middle".to_string(), "oldest".to_string()]);
+    }
+
+    #[test]
+    fn lease_cleanup_filters_due_jobs_and_updates_lease() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now = "2026-01-01T00:00:10.000Z";
+        let future = "2026-01-01T00:00:20.000Z";
+        // Eligible rows: earliest due time, one expired lease.
+        for (id, next, attempt, owner, expires, created, state) in [
+            ("due-a", "2026-01-01T00:00:09.000Z", 0, None, None, "2026-01-01T00:00:01.000Z", "deleting"),
+            ("due-b", "2026-01-01T00:00:09.000Z", 0, None, None, "2026-01-01T00:00:05.000Z", "deleting"),
+            ("due-expired-lease", "2026-01-01T00:00:08.000Z", 0, Some("old"), Some(now), "2026-01-01T00:00:09.000Z", "deleting"),
+            ("future", "2026-01-01T00:00:11.000Z", 0, None, None, "2026-01-01T00:00:00.000Z", "deleting"),
+            ("maxed", "2026-01-01T00:00:00.000Z", 8, None, None, "2026-01-01T00:00:00.000Z", "deleting"),
+            ("held", "2026-01-01T00:00:00.000Z", 0, Some("live"), Some("2026-01-01T00:00:10.001Z"), "2026-01-01T00:00:00.000Z", "deleting"),
+            ("claimed-blob", "2026-01-01T00:00:00.000Z", 0, None, None, "2026-01-01T00:00:00.000Z", "claimed"),
+        ] {
+            insert_cleanup_blob(
+                &conn,
+                id,
+                &format!("objects/00/{id}.bin"),
+                state,
+                None,
+                "2026-01-01T00:00:00.000Z",
+                None,
+            );
+            insert_cleanup_job(&conn, id, next, attempt, owner, expires, created);
+        }
+        let jobs = lease_cleanup(&conn, "worker-1", now, future, 2).unwrap();
+        let mut leased: Vec<String> = jobs.iter().map(|j| j.attachment_id.clone()).collect();
+        leased.sort();
+        assert_eq!(
+            leased,
+            vec!["due-a".to_string(), "due-expired-lease".to_string()]
+        );
+        for job in &jobs {
+            assert_eq!(job.relative_path, format!("objects/00/{}.bin", job.attachment_id));
+            assert_eq!(job.reason, "staging-expired");
+        }
+        for id in &leased {
+            let (owner, expires): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT lease_owner, lease_expires_at FROM managed_attachment_cleanup_jobs WHERE attachment_id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(owner.as_deref(), Some("worker-1"));
+            assert_eq!(expires.as_deref(), Some(future));
+        }
+        for id in ["due-b", "future", "maxed", "held", "claimed-blob"] {
+            let owner: Option<String> = conn
+                .query_row(
+                    "SELECT lease_owner FROM managed_attachment_cleanup_jobs WHERE attachment_id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(owner.as_deref(), Some("worker-1"), "unexpected lease on {id}");
+        }
+    }
+
+    #[test]
+    fn retry_and_complete_cleanup_are_lease_fenced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        insert_cleanup_blob(
+            &conn,
+            "att",
+            "objects/00/att.bin",
+            "deleting",
+            None,
+            "2026-01-01T00:00:00.000Z",
+            None,
+        );
+        insert_cleanup_job(
+            &conn,
+            "att",
+            "2026-01-01T00:00:00.000Z",
+            0,
+            Some("worker-1"),
+            Some("2026-01-01T00:01:00.000Z"),
+            "2026-01-01T00:00:00.000Z",
+        );
+        assert!(!retry_cleanup(
+            &conn,
+            "att",
+            "other-worker",
+            "boom",
+            "2026-01-01T00:00:01.000Z",
+            "2026-01-01T00:00:00.500Z",
+        )
+        .unwrap());
+        assert!(retry_cleanup(
+            &conn,
+            "att",
+            "worker-1",
+            "boom",
+            "2026-01-01T00:00:01.000Z",
+            "2026-01-01T00:00:00.500Z",
+        )
+        .unwrap());
+        assert_eq!(
+            job_row(&conn, "att"),
+            (
+                1,
+                None,
+                Some("boom".to_string()),
+                Some("2026-01-01T00:00:01.000Z".to_string())
+            )
+        );
+
+        // Re-lease for the completion fence check.
+        conn.execute(
+            "UPDATE managed_attachment_cleanup_jobs SET lease_owner='worker-2', lease_expires_at='2026-01-01T00:02:00.000Z' WHERE attachment_id='att'",
+            [],
+        )
+        .unwrap();
+        assert!(!complete_cleanup(
+            &conn,
+            "att",
+            "worker-1",
+            CleanupDisposition::Deleted,
+            "2026-01-01T00:00:01.000Z",
+        )
+        .unwrap());
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id='att'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "deleting");
+        assert!(complete_cleanup(
+            &conn,
+            "att",
+            "worker-2",
+            CleanupDisposition::AlreadyMissing,
+            "2026-01-01T00:00:01.500Z",
+        )
+        .unwrap());
+        let (state, deleted_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, deleted_at FROM managed_attachment_blobs WHERE attachment_id='att'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "deleted");
+        assert_eq!(deleted_at.as_deref(), Some("2026-01-01T00:00:01.500Z"));
+        let remaining_jobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_cleanup_jobs WHERE attachment_id='att'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_jobs, 0);
+        // A tombstone cannot be completed again or resurrected.
+        assert!(!complete_cleanup(
+            &conn,
+            "att",
+            "worker-2",
+            CleanupDisposition::Deleted,
+            "2026-01-01T00:00:02.000Z",
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn compact_deleted_only_purges_old_unattached_tombstones() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let cutoff = "2026-01-01T00:00:00.000Z";
+        let old = "2025-12-01T00:00:00.000Z";
+        let newer = "2025-12-02T00:00:00.000Z";
+        insert_cleanup_blob(&conn, "purge", "objects/00/purge.bin", "deleted", None, old, Some(old));
+        insert_cleanup_blob(&conn, "purge2", "objects/00/purge2.bin", "deleted", None, newer, Some(newer));
+        insert_cleanup_blob(&conn, "recent", "objects/00/recent.bin", "deleted", None, cutoff, Some("2026-01-02T00:00:00.000Z"));
+        insert_cleanup_blob(&conn, "job-attached", "objects/00/job.bin", "deleted", None, old, Some(old));
+        insert_cleanup_job(
+            &conn,
+            "job-attached",
+            old,
+            0,
+            None,
+            None,
+            old,
+        );
+        let removed = compact_deleted(&conn, cutoff, 64).unwrap();
+        let mut sorted = removed;
+        sorted.sort();
+        assert_eq!(sorted, vec!["purge".to_string(), "purge2".to_string()]);
+        let remaining: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT attachment_id FROM managed_attachment_blobs ORDER BY attachment_id")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(remaining, vec!["job-attached".to_string(), "recent".to_string()]);
+    }
+
+    #[test]
+    fn cleanup_batch_deletes_files_in_order_and_isolates_failures() {
+        let root = temp_attachments_root("cleanup-batch");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now_ms = 1_767_225_600_000_i64; // 2026-01-01T00:00:00.000Z
+        let now = crate::todo::iso_from_ms(now_ms);
+
+        let id = "att_v2_00000000000000000000000000000001";
+        let rel = format!("objects/00/{id}.bin");
+        let content = root.join(&rel);
+        std::fs::create_dir_all(content.parent().unwrap()).unwrap();
+        std::fs::write(&content, b"content").unwrap();
+        let sidecar = thumbnail_path_for(&content);
+        std::fs::write(&sidecar, b"thumb").unwrap();
+        let staging_dir = root.join(".staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let staging = staging_dir.join(format!("{id}.part"));
+        let thumb_staging = staging_dir.join(format!("{id}.thumb.part"));
+        std::fs::write(&staging, b"partial").unwrap();
+        std::fs::write(&thumb_staging, b"partial-thumb").unwrap();
+
+        insert_cleanup_blob(&conn, id, &rel, "deleting", None, &now, None);
+        insert_cleanup_job(&conn, id, &now, 0, None, None, &now);
+
+        // Second job references an invalid path and must fail independently.
+        insert_cleanup_blob(
+            &conn,
+            "bad-path",
+            "../escape.bin",
+            "deleting",
+            None,
+            &now,
+            None,
+        );
+        insert_cleanup_job(&conn, "bad-path", &now, 0, None, None, &now);
+
+        let touched = run_managed_attachment_cleanup_batch(&conn, &root, now_ms, "worker-1");
+        assert_eq!(touched, 2);
+
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "deleted");
+        assert!(!content.exists());
+        assert!(!sidecar.exists());
+        assert!(!staging.exists());
+        assert!(!thumb_staging.exists());
+        let remaining_job: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_cleanup_jobs WHERE attachment_id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_job, 0);
+
+        let bad_state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id='bad-path'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_state, "deleting");
+        let (attempts, owner, last_error, next_attempt) = job_row(&conn, "bad-path");
+        assert_eq!(attempts, 1);
+        assert_eq!(owner, None);
+        assert_eq!(last_error.as_deref(), Some("Managed attachment path is invalid."));
+        assert_eq!(
+            next_attempt.as_deref(),
+            Some(crate::todo::iso_from_ms(now_ms + 1_000).as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cleanup_batch_removes_staging_and_sidecar_before_failing_content() {
+        let root = temp_attachments_root("cleanup-order");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now_ms = 1_767_225_600_000_i64;
+        let now = crate::todo::iso_from_ms(now_ms);
+        let id = "att_v2_00000000000000000000000000000002";
+        let rel = format!("objects/00/{id}.bin");
+        // Content path is a directory, forcing remove_file to fail after the
+        // earlier staging and thumbnail sidecar removals have run.
+        let content = root.join(&rel);
+        std::fs::create_dir_all(&content).unwrap();
+        let sidecar = thumbnail_path_for(&content);
+        std::fs::write(&sidecar, b"thumb").unwrap();
+        let staging_dir = root.join(".staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        let staging = staging_dir.join(format!("{id}.part"));
+        let thumb_staging = staging_dir.join(format!("{id}.thumb.part"));
+        std::fs::write(&staging, b"partial").unwrap();
+        std::fs::write(&thumb_staging, b"partial-thumb").unwrap();
+
+        insert_cleanup_blob(&conn, id, &rel, "deleting", None, &now, None);
+        insert_cleanup_job(&conn, id, &now, 0, None, None, &now);
+
+        run_managed_attachment_cleanup_batch(&conn, &root, now_ms, "worker-1");
+        assert!(!staging.exists(), "staging part should be removed first");
+        assert!(!thumb_staging.exists(), "thumbnail staging part should be removed");
+        assert!(!sidecar.exists(), "thumbnail sidecar should be removed before content");
+        assert!(content.is_dir(), "failing content path remains");
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "deleting");
+        let (attempts, owner, last_error, _) = job_row(&conn, id);
+        assert_eq!(attempts, 1);
+        assert_eq!(owner, None);
+        assert!(last_error.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancellation_enqueues_cleanup_job() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        insert_cleanup_blob(
+            &conn,
+            "att",
+            "objects/00/att.bin",
+            "staged",
+            Some("2999-01-01T00:00:00.000Z"),
+            "2026-01-01T00:00:00.000Z",
+            None,
+        );
+        assert_eq!(
+            cancel_staged(
+                &conn,
+                "att",
+                "local-loopback",
+                "local-loopback",
+                "client-cancelled",
+                "2026-01-01T00:00:01.000Z",
+            ),
+            "cancelled"
+        );
+        let (reason, attempts): (String, i64) = conn
+            .query_row(
+                "SELECT reason, attempt_count FROM managed_attachment_cleanup_jobs WHERE attachment_id='att'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reason, "client-cancelled");
+        assert_eq!(attempts, 0);
+        // A repeat cancel keeps the existing job untouched.
+        assert_eq!(
+            cancel_staged(
+                &conn,
+                "att",
+                "local-loopback",
+                "local-loopback",
+                "client-cancelled",
+                "2026-01-01T00:00:02.000Z",
+            ),
+            "cancelled"
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_cleanup_jobs WHERE attachment_id='att'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn legacy_deleting_rows_get_cleanup_jobs_for_upgrade_recovery() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let now = "2026-01-01T00:00:00.000Z";
+        insert_cleanup_blob(
+            &conn,
+            "legacy",
+            "objects/00/legacy.bin",
+            "deleting",
+            None,
+            now,
+            None,
+        );
+        backfill_legacy_cleanup_jobs(&conn, now).unwrap();
+        let (reason, next_attempt_at): (String, String) = conn
+            .query_row(
+                "SELECT reason, next_attempt_at FROM managed_attachment_cleanup_jobs WHERE attachment_id='legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reason, "test");
+        assert_eq!(next_attempt_at, now);
+        backfill_legacy_cleanup_jobs(&conn, now).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_cleanup_jobs WHERE attachment_id='legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }
