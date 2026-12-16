@@ -1467,26 +1467,42 @@ async fn intercept_todo(
                 notified.as_mut().enable();
                 let cached = crate::orchestration_snapshot::shell_snapshot_cached();
                 let mut sequence_changed = false;
-                if let Some((sequence, snapshot_json)) = cached {
-                    if sequence != last_sent_sequence {
-                        sequence_changed = true;
-                        last_sent_sequence = sequence;
-                        let chunk = format!(
-                            "{{\"_tag\":\"Chunk\",\"requestId\":{},\"values\":[{{\"kind\":\"snapshot\",\"snapshot\":{}}}]}}",
-                            rid, snapshot_json
-                        );
-                        if tx.send(ClientMessage::Text(chunk.into())).is_err() {
-                            if tap {
-                                eprintln!("shell_stream: send failed for rid {rid}, exiting");
+                match cached {
+                    Ok(Some((sequence, snapshot_json))) => {
+                        if sequence != last_sent_sequence {
+                            sequence_changed = true;
+                            last_sent_sequence = sequence;
+                            let chunk = format!(
+                                "{{\"_tag\":\"Chunk\",\"requestId\":{},\"values\":[{{\"kind\":\"snapshot\",\"snapshot\":{}}}]}}",
+                                rid, snapshot_json
+                            );
+                            if tx.send(ClientMessage::Text(chunk.into())).is_err() {
+                                if tap {
+                                    eprintln!("shell_stream: send failed for rid {rid}, exiting");
+                                }
+                                return;
                             }
-                            return;
-                        }
-                        if tap {
-                            eprintln!("shell_stream: sent snapshot seq {sequence} to rid {rid}");
+                            if tap {
+                                eprintln!("shell_stream: sent snapshot seq {sequence} to rid {rid}");
+                            }
                         }
                     }
-                } else if tap && last_sent_sequence < 0 {
-                    eprintln!("shell_stream: cache empty for rid {rid}");
+                    Ok(None) => {
+                        if tap && last_sent_sequence < 0 {
+                            eprintln!("shell_stream: cache empty for rid {rid}");
+                        }
+                    }
+                    Err(e) => {
+                        let reply = serde_json::json!({
+                            "_tag": "Exit", "requestId": rid,
+                            "exit": {
+                                "_tag": "Failure",
+                                "cause": [{"_tag": "Fail", "error": error_json(e)}],
+                            },
+                        });
+                        let _ = tx.send(ClientMessage::Text(reply.to_string().into()));
+                        return;
+                    }
                 }
                 if sequence_changed {
                     quiet_ticks = 0;
@@ -1578,21 +1594,34 @@ async fn intercept_todo(
                 // A missing thread yields no snapshot at all: emitting
                 // `snapshot: null` violates the stream schema and the client
                 // drops the whole socket as a protocol defect.
-                if let Ok(snapshot) = crate::orchestration_snapshot::get_thread_detail_snapshot(
+                match crate::orchestration_snapshot::get_thread_detail_snapshot(
                     &serde_json::json!({"threadId": thread_id}),
                 ) {
-                    if !snapshot.is_null() {
-                        last_seen = snapshot
-                            .get("snapshotSequence")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        let chunk = serde_json::json!({
-                            "_tag": "Chunk", "requestId": rid,
-                            "values": [{"kind": "snapshot", "snapshot": snapshot}],
-                        });
-                        if !send(&tx, chunk) {
-                            return;
+                    Ok(snapshot) => {
+                        if !snapshot.is_null() {
+                            last_seen = snapshot
+                                .get("snapshotSequence")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let chunk = serde_json::json!({
+                                "_tag": "Chunk", "requestId": rid,
+                                "values": [{"kind": "snapshot", "snapshot": snapshot}],
+                            });
+                            if !send(&tx, chunk) {
+                                return;
+                            }
                         }
+                    }
+                    Err(e) => {
+                        let reply = serde_json::json!({
+                            "_tag": "Exit", "requestId": rid,
+                            "exit": {
+                                "_tag": "Failure",
+                                "cause": [{"_tag": "Fail", "error": error_json(e)}],
+                            },
+                        });
+                        let _ = send(&tx, reply);
+                        return;
                     }
                 }
             }

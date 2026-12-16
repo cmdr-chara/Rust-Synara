@@ -502,15 +502,26 @@ fn valid_task_model_selection(value: &Value) -> Result<Option<Value>, WsErr> {
 
 
 /// Bot mutations write project rows outside the event projection, so the
-/// shell-snapshot sequence (MAX projection_state.last_applied_sequence) never
-/// moves and stream subscribers keep a stale project list. Stamp a dedicated
-/// cursor so the next stream tick rebuilds and pushes the snapshot.
+/// shell-snapshot sequence (the minimum required projector cursor) never
+/// moves and stream subscribers keep a stale project list. Advance every
+/// required snapshot cursor so the next stream tick rebuilds and pushes the
+/// snapshot.
 fn bump_shell_sequence(conn: &Connection) {
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO projection_state (projector, last_applied_sequence, updated_at) \
-         VALUES ('synbot_meta', (SELECT COALESCE(MAX(last_applied_sequence),0)+1 FROM projection_state), ?1)",
-        params![now()],
-    );
+    let next = conn
+        .query_row(
+            "SELECT COALESCE(MAX(last_applied_sequence),0)+1 FROM projection_state",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1);
+    let stamp = now();
+    for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO projection_state (projector, last_applied_sequence, updated_at) \
+             VALUES (?1, ?2, ?3)",
+            params![*projector, next, stamp.as_str()],
+        );
+    }
 }
 
 const ROLE_VERBS: &[&str] = &[

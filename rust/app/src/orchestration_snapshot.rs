@@ -1120,13 +1120,102 @@ fn load_threads(conn: &Connection, link_turn_requests: bool) -> Vec<Value> {
     threads
 }
 
-pub(crate) fn snapshot_sequence(conn: &Connection) -> i64 {
-    conn.query_row(
-        "SELECT COALESCE(MAX(last_applied_sequence), 0) FROM projection_state",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap_or(0)
+/// Upstream `REQUIRED_SNAPSHOT_PROJECTORS`: the snapshot fence is the minimum
+/// applied cursor among these projectors, never the highest metadata row.
+pub(crate) const REQUIRED_SNAPSHOT_PROJECTORS: &[&str] = &[
+    "projection.hot",
+    "projection.thread-shell-summaries",
+];
+
+const PROJECTION_STATE_INCOMPLETE_CODE: &str = "ORCHESTRATION_PROJECTION_STATE_INCOMPLETE";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectionStateIncomplete {
+    missing_projectors: Vec<String>,
+    known_projectors: Vec<String>,
+}
+
+impl ProjectionStateIncomplete {
+    fn message(&self) -> String {
+        let present = if self.known_projectors.is_empty() {
+            "none".to_string()
+        } else {
+            self.known_projectors.join(", ")
+        };
+        format!(
+            "Projection state is incomplete: missing cursor rows for {} \
+             (present: {}). The snapshot sequence cannot be derived; restart the server \
+             so the projection bootstrap can rebuild the missing cursors, or run repair \
+             local state.",
+            self.missing_projectors.join(", "),
+            present
+        )
+    }
+
+    fn into_ws_err(self) -> WsErr {
+        WsErr(self.message(), Some(PROJECTION_STATE_INCOMPLETE_CODE))
+    }
+}
+
+fn projection_state_rows(conn: &Connection) -> Result<Vec<(String, i64)>, WsErr> {
+    let mut stmt = conn
+        .prepare("SELECT projector, last_applied_sequence FROM projection_state")
+        .map_err(|e| err(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| err(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| err(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+/// Mirrors upstream `computeSnapshotSequence`: an empty cursor table is a
+/// fresh database whose fence is legitimately 0; a non-empty table missing a
+/// required cursor is an interrupted projection whose fence is unknowable.
+fn compute_snapshot_sequence(
+    state_rows: &[(String, i64)],
+) -> Result<i64, ProjectionStateIncomplete> {
+    if state_rows.is_empty() {
+        return Ok(0);
+    }
+    let sequence_by_projector: HashMap<String, i64> = state_rows
+        .iter()
+        .map(|(projector, sequence)| (projector.clone(), *sequence))
+        .collect();
+    let mut min_sequence = i64::MAX;
+    let mut missing_projectors = Vec::new();
+    for projector in REQUIRED_SNAPSHOT_PROJECTORS {
+        let Some(sequence) = sequence_by_projector.get(*projector) else {
+            missing_projectors.push((*projector).to_string());
+            continue;
+        };
+        if *sequence < min_sequence {
+            min_sequence = *sequence;
+        }
+    }
+    if !missing_projectors.is_empty() {
+        return Err(ProjectionStateIncomplete {
+            missing_projectors,
+            known_projectors: state_rows
+                .iter()
+                .map(|(projector, _)| projector.clone())
+                .collect(),
+        });
+    }
+    Ok(if min_sequence == i64::MAX {
+        0
+    } else {
+        min_sequence
+    })
+}
+
+pub(crate) fn snapshot_sequence(conn: &Connection) -> Result<i64, WsErr> {
+    let rows = projection_state_rows(conn)?;
+    compute_snapshot_sequence(&rows).map_err(ProjectionStateIncomplete::into_ws_err)
 }
 
 /// Latest rollback/revert event applied at or below the snapshot fence, so
@@ -1331,12 +1420,6 @@ fn projection_state_updated_at(conn: &Connection) -> Option<String> {
     .filter(|value| !value.is_empty())
 }
 
-/// Cheap sequence probe for subscription pumps; avoids rebuilding a full
-/// snapshot merely to learn that no projection event landed.
-pub fn current_snapshot_sequence() -> Option<i64> {
-    open_state_copy().map(|copy| snapshot_sequence(&copy.conn))
-}
-
 /// Process-wide shell snapshot cache. Every websocket subscriber used to
 /// rebuild the full shell (a byte copy of state.sqlite plus a projection
 /// re-read) on its own poll timer; a handful of StrictMode-driven overlapping
@@ -1348,46 +1431,48 @@ static SHELL_SNAPSHOT_CACHE: std::sync::Mutex<Option<(i64, std::sync::Arc<String
     std::sync::Mutex::new(None);
 static SHELL_SNAPSHOT_REBUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn shell_snapshot_cached() -> Option<(i64, std::sync::Arc<String>)> {
-    let sequence = current_snapshot_sequence()?;
+pub fn shell_snapshot_cached() -> Result<Option<(i64, std::sync::Arc<String>)>, WsErr> {
+    let Some(copy) = open_state_copy() else {
+        return Ok(None);
+    };
+    let sequence = snapshot_sequence(&copy.conn)?;
     if let Ok(cache) = SHELL_SNAPSHOT_CACHE.lock() {
         if let Some((cached_sequence, json)) = cache.as_ref() {
             if *cached_sequence == sequence {
-                return Some((sequence, json.clone()));
+                return Ok(Some((sequence, json.clone())));
             }
         }
     }
     // Single-flight: only one thread rebuilds; the rest either serve the
     // refreshed cache or retry on their next poll tick.
     let Ok(_rebuild) = SHELL_SNAPSHOT_REBUILD.try_lock() else {
-        return None;
+        return Ok(None);
     };
     // Re-check after acquiring: another caller may have just refreshed.
     if let Ok(cache) = SHELL_SNAPSHOT_CACHE.lock() {
         if let Some((cached_sequence, json)) = cache.as_ref() {
             if *cached_sequence == sequence {
-                return Some((sequence, json.clone()));
+                return Ok(Some((sequence, json.clone())));
             }
         }
     }
-    let copy = open_state_copy()?;
-    let snapshot = build_shell_snapshot(&copy.conn, false);
-    let serialized = serde_json::to_string(&snapshot).ok()?;
+    let snapshot = build_shell_snapshot(&copy.conn, false)?;
+    let serialized = serde_json::to_string(&snapshot).map_err(|e| err(e.to_string()))?;
     let shared = std::sync::Arc::new(serialized);
     if let Ok(mut cache) = SHELL_SNAPSHOT_CACHE.lock() {
         *cache = Some((sequence, shared.clone()));
     }
-    Some((sequence, shared))
+    Ok(Some((sequence, shared)))
 }
 
-fn read_model(conn: &Connection) -> Value {
+fn read_model(conn: &Connection) -> Result<Value, WsErr> {
     let spaces = load_spaces(conn);
     let projects = load_projects(conn);
     let threads = load_threads(conn, false);
-    let sequence = snapshot_sequence(conn);
+    let sequence = snapshot_sequence(conn)?;
     let state_updated_at = projection_state_updated_at(conn);
     let history_updated_at = turn_history_updated_at(conn);
-    json!({
+    Ok(json!({
         "snapshotSequence": sequence,
         "spaces": spaces,
         "projects": projects,
@@ -1399,14 +1484,14 @@ fn read_model(conn: &Connection) -> Value {
             state_updated_at.as_deref(),
             history_updated_at.as_deref(),
         ),
-    })
+    }))
 }
 
 pub fn get_snapshot() -> Result<Value, WsErr> {
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let mut model = read_model(&copy.conn);
+    let mut model = read_model(&copy.conn)?;
     if let Some(threads) = model.get_mut("threads").and_then(Value::as_array_mut) {
         for thread in threads {
             apply_derived_thread_summary(thread);
@@ -2035,8 +2120,8 @@ fn shell_snapshot_from_read_model(
 /// Build the shell snapshot from a read model. The queried RPC snapshot proves
 /// an empty thread shell; subscription snapshots omit that proof to match the
 /// upstream `getShellSnapshot()` call without `verifyEmptyThreads`.
-fn build_shell_snapshot(conn: &Connection, verify_empty_threads: bool) -> Value {
-    let snap = read_model(conn);
+fn build_shell_snapshot(conn: &Connection, verify_empty_threads: bool) -> Result<Value, WsErr> {
+    let snap = read_model(conn)?;
     let (requires_empty_project_shell_repair, empty_thread_shell_verified) =
         shell_flags(&snap, conn, verify_empty_threads);
     // The shell projection excludes the heavy row families, so its fence comes
@@ -2056,20 +2141,20 @@ fn build_shell_snapshot(conn: &Connection, verify_empty_threads: bool) -> Value 
     if let Some(obj) = shell.as_object_mut() {
         obj.insert("updatedAt".into(), json!(updated_at));
     }
-    shell
+    Ok(shell)
 }
 
 pub fn get_shell_snapshot() -> Result<Value, WsErr> {
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    Ok(build_shell_snapshot(&copy.conn, true))
+    build_shell_snapshot(&copy.conn, true)
 }
 
 fn thread_detail_snapshot(conn: &Connection, thread_id: &str) -> Result<Value, WsErr> {
-    let sequence = snapshot_sequence(conn);
     for thread in load_threads(conn, true) {
         if get(&thread, "deletedAt").is_null() && get(&thread, "id").as_str() == Some(thread_id) {
+            let sequence = snapshot_sequence(conn)?;
             let mut thread = thread;
             apply_derived_thread_summary(&mut thread);
             let thread = to_projected_thread(&thread, true);
@@ -3422,12 +3507,15 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO projection_state (projector, last_applied_sequence, updated_at) \
-             VALUES ('thread', 7, '2026-07-24T00:00:10.000Z')",
+             VALUES \
+               ('projection.hot', 7, '2026-07-24T00:00:10.000Z'), \
+               ('projection.thread-shell-summaries', 7, '2026-07-24T00:00:10.000Z')",
             [],
         )
         .unwrap();
 
-        let model = read_model(&conn);
+        let model = read_model(&conn).unwrap();
+        assert_eq!(model["snapshotSequence"], json!(7));
         assert_eq!(model["updatedAt"], json!("2026-07-24T00:00:10.000Z"));
         assert_eq!(
             shell_updated_at(&model, projection_state_updated_at(&conn).as_deref(), None),
@@ -3437,7 +3525,7 @@ mod tests {
         // Without the cursor row the activity alone fences the full model while
         // the shell (which loads no activities) falls back to the thread row.
         conn.execute("DELETE FROM projection_state", []).unwrap();
-        let model = read_model(&conn);
+        let model = read_model(&conn).unwrap();
         assert_eq!(model["updatedAt"], json!("2026-07-24T00:00:09.000Z"));
         assert_eq!(
             shell_updated_at(&model, projection_state_updated_at(&conn).as_deref(), None),
@@ -3711,7 +3799,7 @@ mod tests {
             None,
         );
 
-        let model = read_model(&conn);
+        let model = read_model(&conn).unwrap();
         let thread = |id: &str| {
             model["threads"]
                 .as_array()
@@ -3751,7 +3839,7 @@ mod tests {
             Some("2026-09-10T00:00:12.000Z")
         );
         assert_eq!(
-            read_model(&conn)["updatedAt"],
+            read_model(&conn).unwrap()["updatedAt"],
             json!("2026-09-10T00:00:12.000Z")
         );
 
@@ -3761,6 +3849,129 @@ mod tests {
         )
         .unwrap();
         assert_eq!(turn_history_updated_at(&conn), None);
-        assert_eq!(read_model(&conn)["updatedAt"], json!(base));
+        assert_eq!(read_model(&conn).unwrap()["updatedAt"], json!(base));
+    }
+
+    #[test]
+    fn snapshot_sequence_is_minimum_required_cursor_or_zero_when_empty() {
+        assert_eq!(compute_snapshot_sequence(&[]).unwrap(), 0);
+
+        let rows = |pairs: &[(&str, i64)]| -> Vec<(String, i64)> {
+            pairs
+                .iter()
+                .map(|(projector, sequence)| ((*projector).to_string(), *sequence))
+                .collect()
+        };
+        // A stalled required projector lowers the fence; metadata cursors never raise it.
+        assert_eq!(
+            compute_snapshot_sequence(&rows(&[
+                ("projection.hot", 42),
+                ("projection.thread-shell-summaries", 7),
+                ("projection.threads", 99),
+            ]))
+            .unwrap(),
+            7
+        );
+        assert_eq!(
+            compute_snapshot_sequence(&rows(&[
+                ("projection.hot", 7),
+                ("projection.thread-shell-summaries", 42),
+            ]))
+            .unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn snapshot_sequence_rejects_non_empty_state_missing_a_required_cursor() {
+        let missing_hot = compute_snapshot_sequence(&[
+            ("projection.threads".to_string(), 12),
+            ("projection.thread-shell-summaries".to_string(), 953_667),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            missing_hot.missing_projectors,
+            vec!["projection.hot".to_string()]
+        );
+        assert_eq!(
+            missing_hot.known_projectors,
+            vec![
+                "projection.threads".to_string(),
+                "projection.thread-shell-summaries".to_string()
+            ]
+        );
+        let ws_err = missing_hot.into_ws_err();
+        assert_eq!(ws_err.1, Some("ORCHESTRATION_PROJECTION_STATE_INCOMPLETE"));
+        assert_eq!(
+            ws_err.0,
+            "Projection state is incomplete: missing cursor rows for projection.hot \
+             (present: projection.threads, projection.thread-shell-summaries). \
+             The snapshot sequence cannot be derived; restart the server so the \
+             projection bootstrap can rebuild the missing cursors, or run repair local state."
+        );
+
+        let missing_shell = compute_snapshot_sequence(&[("projection.hot".to_string(), 5)])
+            .unwrap_err();
+        assert_eq!(
+            missing_shell.missing_projectors,
+            vec!["projection.thread-shell-summaries".to_string()]
+        );
+        assert_eq!(
+            missing_shell.known_projectors,
+            vec!["projection.hot".to_string()]
+        );
+
+        let both_missing = compute_snapshot_sequence(&[("projection.projects".to_string(), 3)])
+            .unwrap_err();
+        assert_eq!(
+            both_missing.missing_projectors,
+            vec![
+                "projection.hot".to_string(),
+                "projection.thread-shell-summaries".to_string()
+            ]
+        );
+        assert!(both_missing.message().contains("(present: projection.projects)"));
+    }
+
+    #[test]
+    fn snapshot_read_paths_propagate_incomplete_projection_state() {
+        let conn = state_fixture();
+        seed_live_and_deleted_threads(&conn);
+        conn.execute(
+            "INSERT INTO projection_state (projector, last_applied_sequence, updated_at) \
+             VALUES ('projection.hot', 9, '2026-07-24T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+
+        let sequence_err = snapshot_sequence(&conn).unwrap_err();
+        assert_eq!(
+            sequence_err.1,
+            Some("ORCHESTRATION_PROJECTION_STATE_INCOMPLETE")
+        );
+        assert!(sequence_err.0.contains("projection.thread-shell-summaries"));
+
+        assert!(read_model(&conn).is_err());
+        assert!(build_shell_snapshot(&conn, true).is_err());
+        // Missing/deleted threads still resolve to null before the fence is derived.
+        assert!(thread_detail_snapshot(&conn, "thread-deleted").unwrap().is_null());
+        assert!(thread_detail_snapshot(&conn, "thread-missing").unwrap().is_null());
+        let detail_err = thread_detail_snapshot(&conn, "thread-live").unwrap_err();
+        assert_eq!(
+            detail_err.1,
+            Some("ORCHESTRATION_PROJECTION_STATE_INCOMPLETE")
+        );
+
+        // Once both required cursors exist the fence is the lower cursor.
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO projection_state (projector, last_applied_sequence, updated_at) \
+             VALUES \
+               ('projection.hot', 9, '2026-07-24T00:00:00.000Z'), \
+               ('projection.thread-shell-summaries', 4, '2026-07-24T00:00:00.000Z');",
+        )
+        .unwrap();
+        assert_eq!(snapshot_sequence(&conn).unwrap(), 4);
+        let detail = thread_detail_snapshot(&conn, "thread-live").unwrap();
+        assert_eq!(detail["snapshotSequence"], json!(4));
     }
 }

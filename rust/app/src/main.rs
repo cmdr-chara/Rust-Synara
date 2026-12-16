@@ -317,6 +317,10 @@ async fn main() {
             );
             std::process::exit(1);
         }
+        // Mirror upstream projection bootstrap cursor repair: legacy native
+        // state stamped only projection.hot, so seed the second required
+        // snapshot cursor at the same applied fence.
+        orchestration_engine::initialize_snapshot_cursor_rows();
         // Host identity is established once at startup like upstream: the
         // pairing scope, credential minting and tunnel admission all derive
         // from it, so a fresh home must have it before any remote surface is

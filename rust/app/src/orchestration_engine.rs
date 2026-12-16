@@ -730,6 +730,16 @@ mod persisted_metadata_tests {
             "threadId": "thread-1"
         });
         commit_events(&conn, &[event], command.as_object().unwrap()).unwrap();
+        for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
+            let cursor: i64 = conn
+                .query_row(
+                    "SELECT last_applied_sequence FROM projection_state WHERE projector = ?1",
+                    params![*projector],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(cursor, 1, "projector {projector} must share the dispatch fence");
+        }
         let receipt: (i64, String) = conn
             .query_row(
                 "SELECT fingerprint_version, command_fingerprint FROM orchestration_command_receipts",
@@ -751,6 +761,87 @@ mod persisted_metadata_tests {
             metadata.get(PERSISTED_EVENT_SCHEMA_VERSION_KEY),
             Some(&json!(CURRENT_PERSISTED_EVENT_SCHEMA_VERSION))
         );
+    }
+
+    #[test]
+    fn legacy_snapshot_cursor_repair_seeds_missing_shell_summary_cursor() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_state (
+                projector TEXT PRIMARY KEY, last_applied_sequence INTEGER, updated_at TEXT
+            );",
+        )
+        .unwrap();
+        // Fresh state stays empty so snapshotSequence legitimately reads 0.
+        repair_legacy_snapshot_cursor_rows(&conn);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projection_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Legacy native state stamped only projection.hot: repair seeds the
+        // shell summary cursor at the same applied fence and timestamp.
+        conn.execute(
+            "INSERT INTO projection_state (projector, last_applied_sequence, updated_at) \
+             VALUES ('projection.hot', 12, '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        repair_legacy_snapshot_cursor_rows(&conn);
+        let repaired: (i64, String) = conn
+            .query_row(
+                "SELECT last_applied_sequence, updated_at FROM projection_state \
+                 WHERE projector = 'projection.thread-shell-summaries'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(repaired, (12, "2026-01-01T00:00:00.000Z".to_string()));
+
+        // A present shell cursor is never overwritten by startup repair.
+        conn.execute(
+            "UPDATE projection_state SET last_applied_sequence = 4 \
+             WHERE projector = 'projection.thread-shell-summaries'",
+            [],
+        )
+        .unwrap();
+        repair_legacy_snapshot_cursor_rows(&conn);
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state \
+                 WHERE projector = 'projection.thread-shell-summaries'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 4);
+
+        // Upstream bootstrap also self-heals a non-empty metadata-only table:
+        // hot starts at zero instead of making the snapshot fence underivable.
+        conn.execute_batch("DELETE FROM projection_state").unwrap();
+        conn.execute(
+            "INSERT INTO projection_state (projector, last_applied_sequence, updated_at) \
+             VALUES ('shell.provider-events', 22, '2026-01-01T00:00:01.000Z')",
+            [],
+        )
+        .unwrap();
+        repair_legacy_snapshot_cursor_rows(&conn);
+        let hot_zero: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'projection.hot'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let shell_zero: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state \
+                 WHERE projector = 'projection.thread-shell-summaries'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((hot_zero, shell_zero), (0, 0));
     }
 
     #[test]
@@ -998,6 +1089,67 @@ pub fn handles(tag: &str) -> bool {
 pub(crate) fn open_state_rw() -> Result<Connection, WsErr> {
     let db = PathBuf::from(state_dir()).join("state.sqlite");
     Connection::open(&db).map_err(|e| err(format!("could not open state.sqlite: {e}")))
+}
+
+/// Mirrors upstream projection bootstrap cursor repair for the required
+/// snapshot projectors: a non-empty legacy cursor table with no hot rows gets
+/// a zero hot fence, while legacy native state that stamped only
+/// `projection.hot` gets `projection.thread-shell-summaries` at the same
+/// fence. A fully empty table stays empty because a fresh database reads as
+/// sequence zero without cursor rows.
+fn repair_legacy_snapshot_cursor_rows(conn: &Connection) {
+    let row_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM projection_state", [], |r| r.get(0))
+        .unwrap_or(0);
+    let hot_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM projection_state WHERE projector = 'projection.hot')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if row_count > 0 && hot_exists == 0 {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO projection_state \
+             (projector, last_applied_sequence, updated_at) \
+             VALUES ('projection.hot', 0, ?1)",
+            params![iso_now_ms()],
+        );
+    }
+    let shell_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM projection_state \
+             WHERE projector = 'projection.thread-shell-summaries')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if shell_exists != 0 {
+        return;
+    }
+    let hot: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT last_applied_sequence, updated_at FROM projection_state \
+             WHERE projector = 'projection.hot'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((sequence, updated_at)) = hot else {
+        return;
+    };
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO projection_state \
+         (projector, last_applied_sequence, updated_at) \
+         VALUES ('projection.thread-shell-summaries', ?1, ?2)",
+        params![sequence, updated_at],
+    );
+}
+
+pub fn initialize_snapshot_cursor_rows() {
+    if let Ok(conn) = open_state_rw() {
+        repair_legacy_snapshot_cursor_rows(&conn);
+    }
 }
 
 fn s(command: &Map<String, Value>, key: &str) -> Option<String> {
@@ -2846,16 +2998,19 @@ fn commit_events(
     let last = events
         .last()
         .ok_or_else(|| err("dispatch produced no events"))?;
-    // Advance the shared projection cursor so shell subscribers rebuild:
-    // snapshot_sequence() is MAX(projection_state.last_applied_sequence) and
-    // without this stamp it never moved outside the repair path, leaving
-    // subscribeShell permanently silent for every live mutation.
-    tx.execute(
-        "INSERT OR REPLACE INTO projection_state \
-         (projector, last_applied_sequence, updated_at) VALUES ('projection.hot', ?1, ?2)",
-        params![sequence, iso_now_ms()],
-    )
-    .map_err(|e| err(format!("stamp projection cursor: {e}")))?;
+    // Advance every required snapshot cursor together: the native engine
+    // applies all projections in this one transaction, so both required
+    // cursors share the applied fence (upstream advances `projection.hot` and
+    // `projection.thread-shell-summaries` on the same live event).
+    let stamped_at = iso_now_ms();
+    for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
+        tx.execute(
+            "INSERT OR REPLACE INTO projection_state \
+             (projector, last_applied_sequence, updated_at) VALUES (?1, ?2, ?3)",
+            params![*projector, sequence, stamped_at.as_str()],
+        )
+        .map_err(|e| err(format!("stamp projection cursor: {e}")))?;
+    }
     tx.execute(
         "INSERT INTO orchestration_command_receipts \
          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \

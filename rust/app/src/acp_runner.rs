@@ -259,14 +259,14 @@ pub(crate) fn append_event(
         ],
     )
     .map_err(|e| err(format!("append {event_type}: {e}")))?;
-    // Provider runners write the projection row directly before journaling the
-    // event. A dedicated invalidation cursor keeps that ordering honest while
-    // still advancing the MAX(projection_state) sequence observed by
-    // subscribeShell; otherwise live session/turn transitions never reach the
-    // shell list until an unrelated client command rebuilds it. Only shell-
-    // visible projection changes invalidate: per-delta messages and activity
-    // rows are already served by subscribeThread and would make the shared
-    // shell snapshot rebuild continuously during streaming.
+    // Provider runners write the projection rows directly before journaling the
+    // event. Advance every required snapshot cursor together so the shell
+    // snapshot fence (the minimum required projector cursor) moves with the
+    // change; otherwise live session/turn transitions never reach the shell
+    // list until an unrelated client command rebuilds it. Only shell-visible
+    // projection changes invalidate: per-delta messages and activity rows are
+    // already served by subscribeThread and would make the shared shell
+    // snapshot rebuild continuously during streaming.
     let invalidates_shell = match event_type {
         "thread.session-set" | "thread.turn-interrupted" | "thread.pending-interactions-settled" => {
             true
@@ -279,13 +279,15 @@ pub(crate) fn append_event(
     };
     if invalidates_shell {
         let event_sequence = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT OR REPLACE INTO projection_state \
-             (projector, last_applied_sequence, updated_at) \
-             VALUES ('shell.provider-events', ?1, ?2)",
-            params![event_sequence, occurred_at],
-        )
-        .map_err(|e| err(format!("shell snapshot invalidation: {e}")))?;
+        for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
+            conn.execute(
+                "INSERT OR REPLACE INTO projection_state \
+                 (projector, last_applied_sequence, updated_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![*projector, event_sequence, occurred_at],
+            )
+            .map_err(|e| err(format!("shell snapshot invalidation: {e}")))?;
+        }
     }
     crate::orchestration_reads::notify_domain_event();
     Ok(())
@@ -7166,14 +7168,16 @@ mod tests {
         let event_rowid: i64 = conn
             .query_row("SELECT MAX(rowid) FROM orchestration_events", [], |row| row.get(0))
             .unwrap();
-        let invalidation: i64 = conn
-            .query_row(
-                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'shell.provider-events'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(invalidation, event_rowid);
+        for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
+            let invalidation: i64 = conn
+                .query_row(
+                    "SELECT last_applied_sequence FROM projection_state WHERE projector = ?1",
+                    params![*projector],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(invalidation, event_rowid);
+        }
 
         append_event(
             &conn,
@@ -7186,14 +7190,16 @@ mod tests {
         let event_rowid: i64 = conn
             .query_row("SELECT MAX(rowid) FROM orchestration_events", [], |row| row.get(0))
             .unwrap();
-        let invalidation: i64 = conn
-            .query_row(
-                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'shell.provider-events'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(invalidation, event_rowid);
+        for projector in crate::orchestration_snapshot::REQUIRED_SNAPSHOT_PROJECTORS {
+            let invalidation: i64 = conn
+                .query_row(
+                    "SELECT last_applied_sequence FROM projection_state WHERE projector = ?1",
+                    params![*projector],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(invalidation, event_rowid);
+        }
     }
 
 }
