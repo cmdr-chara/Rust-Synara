@@ -3,8 +3,9 @@
 //! same roots the server scans (`~/.synara/skills`-equivalent plus every
 //! provider-native skills folder), without needing provider CLIs.
 
+use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -713,37 +714,637 @@ fn pi_ancestor_agents_skill_dirs(cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn pi_native_skill_roots(
+#[derive(Clone, Debug)]
+struct PiAutoSkillRoot {
+    path: PathBuf,
+    mode: PiSkillMode,
+    scope: &'static str,
+    base_dir: PathBuf,
+    rank: i32,
+}
+
+fn pi_auto_skill_roots(
     cwd: &Path,
     home_dir: &Path,
     agent_dir: &Path,
-) -> Vec<(PathBuf, PiSkillMode)> {
-    let cwd = absolute_skill_path(cwd);
-    let home_dir = absolute_skill_path(home_dir);
-    let agent_dir = absolute_skill_path(agent_dir);
+    project_trusted: bool,
+) -> Vec<PiAutoSkillRoot> {
+    let cwd = pi_lexical_normalize(&absolute_skill_path(cwd));
+    let home_dir = pi_lexical_normalize(&absolute_skill_path(home_dir));
+    let agent_dir = pi_lexical_normalize(&absolute_skill_path(agent_dir));
     let user_agents_skills = home_dir.join(".agents").join("skills");
     let mut candidates = Vec::new();
-    candidates.push((cwd.join(".pi").join("skills"), PiSkillMode::Pi));
-    for agents_dir in pi_ancestor_agents_skill_dirs(&cwd) {
-        if same_skill_path(&agents_dir, &user_agents_skills) {
-            continue;
+    if project_trusted {
+        let project_base = cwd.join(".pi");
+        candidates.push(PiAutoSkillRoot {
+            path: project_base.join("skills"),
+            mode: PiSkillMode::Pi,
+            scope: "project",
+            base_dir: project_base,
+            rank: 1,
+        });
+        for agents_dir in pi_ancestor_agents_skill_dirs(&cwd) {
+            if same_skill_path(&agents_dir, &user_agents_skills) {
+                continue;
+            }
+            let base_dir = agents_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| agents_dir.clone());
+            candidates.push(PiAutoSkillRoot {
+                path: agents_dir,
+                mode: PiSkillMode::Agents,
+                scope: "project",
+                base_dir,
+                rank: 1,
+            });
         }
-        candidates.push((agents_dir, PiSkillMode::Agents));
     }
-    candidates.push((agent_dir.join("skills"), PiSkillMode::Pi));
-    candidates.push((user_agents_skills, PiSkillMode::Agents));
+    candidates.push(PiAutoSkillRoot {
+        path: agent_dir.join("skills"),
+        mode: PiSkillMode::Pi,
+        scope: "user",
+        base_dir: agent_dir.clone(),
+        rank: 3,
+    });
+    candidates.push(PiAutoSkillRoot {
+        path: user_agents_skills,
+        mode: PiSkillMode::Agents,
+        scope: "user",
+        base_dir: home_dir.join(".agents"),
+        rank: 3,
+    });
 
-    let mut roots: Vec<(PathBuf, PiSkillMode)> = Vec::new();
+    let mut roots: Vec<PiAutoSkillRoot> = Vec::new();
     for candidate in candidates {
         if roots
             .iter()
-            .any(|(existing, _)| same_skill_path(existing, &candidate.0))
+            .any(|existing| same_skill_path(&existing.path, &candidate.path))
         {
             continue;
         }
         roots.push(candidate);
     }
     roots
+}
+
+fn pi_lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::Normal(_) => out.push(component.as_os_str()),
+        }
+    }
+    out
+}
+
+fn pi_strip_verbatim(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+fn pi_canonical_path(path: &Path) -> PathBuf {
+    let absolute = pi_lexical_normalize(&absolute_skill_path(path));
+    fs::canonicalize(&absolute)
+        .map(pi_strip_verbatim)
+        .unwrap_or(absolute)
+}
+
+fn pi_to_posix(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+fn pi_trust_key(path: &Path) -> String {
+    let canonical = pi_canonical_path(path);
+    let posix = pi_to_posix(&canonical);
+    if cfg!(windows) {
+        posix.to_lowercase()
+    } else {
+        posix
+    }
+}
+
+fn pi_normalize_path_text(input: &str, home_dir: &Path, trim: bool) -> String {
+    let mut value = if trim {
+        input.trim().to_string()
+    } else {
+        input.to_string()
+    };
+    if cfg!(windows)
+        && value.starts_with('/')
+        && !value.starts_with("//")
+        && !value.contains('\\')
+    {
+        let without = &value[1..];
+        let lower = without.to_ascii_lowercase();
+        let without = if lower.starts_with("mnt/") || lower.starts_with("cygdrive/") {
+            &without[without.find('/').unwrap_or(0) + 1..]
+        } else {
+            without
+        };
+        let mut chars = without.chars();
+        if let Some(letter) = chars.next() {
+            if letter.is_ascii_alphabetic() {
+                let remainder = chars.as_str();
+                if remainder.is_empty() || remainder.starts_with('/') {
+                    let suffix = remainder
+                        .strip_prefix('/')
+                        .unwrap_or(remainder)
+                        .replace('/', "\\");
+                    value = format!("{}:\\{}", letter.to_ascii_uppercase(), suffix);
+                }
+            }
+        }
+    }
+    let tilde_rest = if value == "~" {
+        Some("")
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        Some(rest)
+    } else if cfg!(windows) {
+        value.strip_prefix("~\\")
+    } else {
+        None
+    };
+    if let Some(rest) = tilde_rest {
+        if rest.is_empty() {
+            return home_dir.to_string_lossy().into_owned();
+        }
+        return home_dir.join(rest).to_string_lossy().into_owned();
+    }
+    value
+}
+
+fn pi_resolve_path(input: &str, base_dir: &Path, home_dir: &Path, trim: bool) -> PathBuf {
+    let normalized = pi_normalize_path_text(input, home_dir, trim);
+    let candidate = PathBuf::from(&normalized);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        base_dir.join(candidate)
+    };
+    pi_lexical_normalize(&joined)
+}
+
+fn pi_pattern_posix(pattern: &str, home_dir: &Path) -> String {
+    let normalized = pi_normalize_path_text(pattern, home_dir, false);
+    if cfg!(windows) {
+        normalized.replace('\\', "/")
+    } else {
+        normalized
+    }
+}
+
+fn pi_part_eq(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn pi_path_parts(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => parts.push(
+                prefix
+                    .as_os_str()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            std::path::Component::RootDir => parts.push("/".to_string()),
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_string_lossy().into_owned())
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => {}
+        }
+    }
+    parts
+}
+
+fn pi_relative_posix(base_dir: &Path, target: &Path) -> String {
+    let base = pi_lexical_normalize(&absolute_skill_path(base_dir));
+    let target = pi_lexical_normalize(&absolute_skill_path(target));
+    let base_parts = pi_path_parts(&base);
+    let target_parts = pi_path_parts(&target);
+    let mut common = 0usize;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && pi_part_eq(&base_parts[common], &target_parts[common])
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return pi_to_posix(&target);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..base_parts.len() {
+        parts.push("..".to_string());
+    }
+    for part in &target_parts[common..] {
+        parts.push(part.clone());
+    }
+    parts.join("/")
+}
+
+fn pi_regex_escape_char(ch: char) -> String {
+    if matches!(
+        ch,
+        '\\' | '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | ']'
+    ) {
+        format!("\\{ch}")
+    } else {
+        ch.to_string()
+    }
+}
+
+fn pi_glob_to_regex(pattern: &str) -> Option<Regex> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::from("^");
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '*' => {
+                let mut count = 0usize;
+                while index + count < chars.len() && chars[index + count] == '*' {
+                    count += 1;
+                }
+                index += count;
+                if count >= 2 {
+                    if index < chars.len() && chars[index] == '/' {
+                        out.push_str("(?:.*/)?");
+                        index += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                index += 1;
+            }
+            '[' => {
+                if let Some(close) = chars[index + 1..].iter().position(|&ch| ch == ']') {
+                    let end = index + 1 + close;
+                    let mut class = String::from("[");
+                    let mut start = index + 1;
+                    if start < end && (chars[start] == '!' || chars[start] == '^') {
+                        class.push('^');
+                        start += 1;
+                    }
+                    for &ch in &chars[start..end] {
+                        match ch {
+                            '\\' => class.push_str("\\\\"),
+                            ']' => class.push_str("\\]"),
+                            '^' => class.push_str("\\^"),
+                            _ => class.push(ch),
+                        }
+                    }
+                    class.push(']');
+                    out.push_str(&class);
+                    index = end + 1;
+                } else {
+                    out.push_str("\\[");
+                    index += 1;
+                }
+            }
+            other => {
+                out.push_str(&pi_regex_escape_char(other));
+                index += 1;
+            }
+        }
+    }
+    out.push('$');
+    Regex::new(&out).ok()
+}
+
+fn pi_minimatch(value: &str, pattern: &str) -> bool {
+    pi_glob_to_regex(pattern)
+        .map(|regex| regex.is_match(value))
+        .unwrap_or(false)
+}
+
+fn pi_matches_any_pattern(
+    file_path: &Path,
+    patterns: &[String],
+    base_dir: &Path,
+    home_dir: &Path,
+) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let file_posix = pi_to_posix(file_path);
+    let rel = pi_relative_posix(base_dir, file_path);
+    let name = file_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let is_skill_file = name == "SKILL.md";
+    let parent = file_path.parent();
+    let parent_rel = parent
+        .map(|path| pi_relative_posix(base_dir, path))
+        .unwrap_or_default();
+    let parent_name = parent
+        .and_then(Path::file_name)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent_posix = parent.map(pi_to_posix).unwrap_or_default();
+    patterns.iter().any(|pattern| {
+        let normalized = pi_pattern_posix(pattern, home_dir);
+        pi_minimatch(&rel, &normalized)
+            || pi_minimatch(&name, &normalized)
+            || pi_minimatch(&file_posix, &normalized)
+            || (is_skill_file
+                && (pi_minimatch(&parent_rel, &normalized)
+                    || pi_minimatch(&parent_name, &normalized)
+                    || pi_minimatch(&parent_posix, &normalized)))
+    })
+}
+
+fn pi_normalize_exact_pattern(pattern: &str, home_dir: &Path) -> String {
+    let stripped = pattern
+        .strip_prefix("./")
+        .or_else(|| pattern.strip_prefix(".\\"))
+        .unwrap_or(pattern);
+    pi_pattern_posix(stripped, home_dir)
+}
+
+fn pi_matches_any_exact_pattern(
+    file_path: &Path,
+    patterns: &[String],
+    base_dir: &Path,
+    home_dir: &Path,
+) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let file_posix = pi_to_posix(file_path);
+    let rel = pi_relative_posix(base_dir, file_path);
+    let name = file_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let is_skill_file = name == "SKILL.md";
+    let parent = file_path.parent();
+    let parent_rel = parent
+        .map(|path| pi_relative_posix(base_dir, path))
+        .unwrap_or_default();
+    let parent_posix = parent.map(pi_to_posix).unwrap_or_default();
+    patterns.iter().any(|pattern| {
+        let normalized = pi_normalize_exact_pattern(pattern, home_dir);
+        normalized == rel
+            || normalized == file_posix
+            || (is_skill_file
+                && (normalized == parent_rel || normalized == parent_posix))
+    })
+}
+
+fn pi_is_pattern_entry(entry: &str) -> bool {
+    entry.starts_with('!')
+        || entry.starts_with('+')
+        || entry.starts_with('-')
+        || entry.contains('*')
+        || entry.contains('?')
+}
+
+fn pi_overrides(entries: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut excludes = Vec::new();
+    let mut force_includes = Vec::new();
+    let mut force_excludes = Vec::new();
+    for entry in entries {
+        if let Some(rest) = entry.strip_prefix('!') {
+            excludes.push(rest.to_string());
+        } else if let Some(rest) = entry.strip_prefix('+') {
+            force_includes.push(rest.to_string());
+        } else if let Some(rest) = entry.strip_prefix('-') {
+            force_excludes.push(rest.to_string());
+        }
+    }
+    (excludes, force_includes, force_excludes)
+}
+
+fn pi_apply_patterns(
+    all_files: &[PathBuf],
+    patterns: &[String],
+    base_dir: &Path,
+    home_dir: &Path,
+) -> HashSet<PathBuf> {
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    let mut force_includes = Vec::new();
+    let mut force_excludes = Vec::new();
+    for pattern in patterns {
+        if let Some(rest) = pattern.strip_prefix('+') {
+            force_includes.push(rest.to_string());
+        } else if let Some(rest) = pattern.strip_prefix('-') {
+            force_excludes.push(rest.to_string());
+        } else if let Some(rest) = pattern.strip_prefix('!') {
+            excludes.push(rest.to_string());
+        } else {
+            includes.push(pattern.clone());
+        }
+    }
+    let mut result: Vec<PathBuf> = if includes.is_empty() {
+        all_files.to_vec()
+    } else {
+        all_files
+            .iter()
+            .filter(|file| pi_matches_any_pattern(file, &includes, base_dir, home_dir))
+            .cloned()
+            .collect()
+    };
+    if !excludes.is_empty() {
+        result.retain(|file| !pi_matches_any_pattern(file, &excludes, base_dir, home_dir));
+    }
+    if !force_includes.is_empty() {
+        for file in all_files {
+            if !result.contains(file)
+                && pi_matches_any_exact_pattern(file, &force_includes, base_dir, home_dir)
+            {
+                result.push(file.clone());
+            }
+        }
+    }
+    if !force_excludes.is_empty() {
+        result.retain(|file| {
+            !pi_matches_any_exact_pattern(file, &force_excludes, base_dir, home_dir)
+        });
+    }
+    result.into_iter().collect()
+}
+
+fn pi_is_enabled_by_overrides(
+    file_path: &Path,
+    entries: &[String],
+    base_dir: &Path,
+    home_dir: &Path,
+) -> bool {
+    let (excludes, force_includes, force_excludes) = pi_overrides(entries);
+    let mut enabled = true;
+    if !excludes.is_empty() && pi_matches_any_pattern(file_path, &excludes, base_dir, home_dir) {
+        enabled = false;
+    }
+    if !force_includes.is_empty()
+        && pi_matches_any_exact_pattern(file_path, &force_includes, base_dir, home_dir)
+    {
+        enabled = true;
+    }
+    if !force_excludes.is_empty()
+        && pi_matches_any_exact_pattern(file_path, &force_excludes, base_dir, home_dir)
+    {
+        enabled = false;
+    }
+    enabled
+}
+
+fn pi_migrate_settings(value: &mut Value) {
+    let Some(record) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(skills_value) = record.get("skills").cloned() {
+        if let Some(skills) = skills_value.as_object() {
+            if record.get("enableSkillCommands").is_none() {
+                if let Some(enable) = skills.get("enableSkillCommands").cloned() {
+                    record.insert("enableSkillCommands".to_string(), enable);
+                }
+            }
+            if let Some(directories) = skills
+                .get("customDirectories")
+                .and_then(Value::as_array)
+                .filter(|entries| !entries.is_empty())
+                .cloned()
+            {
+                record.insert("skills".to_string(), Value::Array(directories));
+            } else {
+                record.remove("skills");
+            }
+        }
+    }
+}
+
+fn pi_settings_record(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut value: Value = serde_json::from_str(raw).ok()?;
+    pi_migrate_settings(&mut value);
+    value.as_object().cloned()
+}
+
+fn pi_settings_skill_entries(record: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
+    record
+        .and_then(|settings| settings.get("skills"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pi_trust_store_decision(agent_dir: &Path, cwd: &str) -> Option<bool> {
+    let trust_path = pi_lexical_normalize(&absolute_skill_path(agent_dir)).join("trust.json");
+    let raw = fs::read_to_string(&trust_path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let record = value.as_object()?;
+    let mut decisions: HashMap<String, bool> = HashMap::new();
+    for (key, decision) in record {
+        match decision {
+            Value::Bool(flag) => {
+                decisions.insert(pi_trust_key(Path::new(key)), *flag);
+            }
+            Value::Null => {}
+            _ => return None,
+        }
+    }
+    let mut current = pi_canonical_path(Path::new(cwd));
+    loop {
+        if let Some(decision) = decisions.get(&pi_trust_key(&current)) {
+            return Some(*decision);
+        }
+        let parent = match current.parent() {
+            Some(parent) if parent != current => parent.to_path_buf(),
+            _ => return None,
+        };
+        current = parent;
+    }
+}
+
+fn pi_has_trust_requiring_project_resources(cwd: &str, home_dir: &Path) -> bool {
+    let cwd_path = pi_canonical_path(Path::new(cwd));
+    let home_path = pi_canonical_path(home_dir);
+    let user_agents_skills = home_path.join(".agents").join("skills");
+    let config_dir = cwd_path.join(".pi");
+    for entry in [
+        "settings.json",
+        "mcp.json",
+        "extensions",
+        "skills",
+        "prompts",
+        "themes",
+        "SYSTEM.md",
+        "APPEND_SYSTEM.md",
+    ] {
+        if config_dir.join(entry).exists() {
+            return true;
+        }
+    }
+    let mut current = cwd_path;
+    loop {
+        let agents_skills = current.join(".agents").join("skills");
+        if !same_skill_path(&agents_skills, &user_agents_skills) && agents_skills.exists() {
+            return true;
+        }
+        let parent = match current.parent() {
+            Some(parent) if parent != current => parent.to_path_buf(),
+            _ => return false,
+        };
+        current = parent;
+    }
+}
+
+fn resolve_pi_project_trusted(cwd: &str, home_dir: &Path, agent_dir: &Path) -> bool {
+    if !pi_has_trust_requiring_project_resources(cwd, home_dir) {
+        return true;
+    }
+    if let Some(decision) = pi_trust_store_decision(agent_dir, cwd) {
+        return decision;
+    }
+    let settings = pi_settings_record(
+        &pi_lexical_normalize(&absolute_skill_path(agent_dir)).join("settings.json"),
+    );
+    match settings
+        .as_ref()
+        .and_then(|record| record.get("defaultProjectTrust"))
+        .and_then(Value::as_str)
+    {
+        Some("always") => true,
+        _ => false,
+    }
 }
 
 fn collect_pi_skill_files_in(dir: &Path, root: &Path, mode: PiSkillMode, out: &mut Vec<PathBuf>) {
@@ -859,7 +1460,7 @@ fn parse_pi_frontmatter(markdown: &str) -> Option<Vec<(String, Value)>> {
     Some(parse_frontmatter_block(&block))
 }
 
-fn read_pi_skill_descriptor(path: &Path) -> Option<Value> {
+fn read_pi_skill_descriptor(path: &Path, scope: &str) -> Option<Value> {
     let bytes = fs::read(path).ok()?;
     let raw = String::from_utf8_lossy(&bytes);
     let fields = parse_pi_frontmatter(&raw)?;
@@ -879,17 +1480,168 @@ fn read_pi_skill_descriptor(path: &Path) -> Option<Value> {
         "description": description,
         "path": path.to_string_lossy(),
         "enabled": !disabled,
-        "scope": "auto",
+        "scope": scope,
     }))
 }
 
+struct PiSkillResource {
+    path: PathBuf,
+    source: &'static str,
+    rank: i32,
+    enabled: bool,
+}
+
+struct PiSkillAccumulator {
+    resources: Vec<PiSkillResource>,
+    seen_paths: HashSet<PathBuf>,
+}
+
+impl PiSkillAccumulator {
+    fn new() -> Self {
+        Self {
+            resources: Vec::new(),
+            seen_paths: HashSet::new(),
+        }
+    }
+
+    fn add(&mut self, path: PathBuf, source: &'static str, rank: i32, enabled: bool) {
+        if !self.seen_paths.insert(path.clone()) {
+            return;
+        }
+        self.resources.push(PiSkillResource {
+            path,
+            source,
+            rank,
+            enabled,
+        });
+    }
+}
+
+fn pi_add_local_skill_resources(
+    accumulator: &mut PiSkillAccumulator,
+    entries: &[String],
+    base_dir: &Path,
+    home_dir: &Path,
+    rank: i32,
+) {
+    let mut plain: Vec<&str> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    for entry in entries {
+        if pi_is_pattern_entry(entry) {
+            patterns.push(entry.clone());
+        } else {
+            plain.push(entry.as_str());
+        }
+    }
+    let mut all_files: Vec<PathBuf> = Vec::new();
+    for entry in plain {
+        let resolved = pi_resolve_path(entry, base_dir, home_dir, true);
+        let Ok(metadata) = fs::metadata(&resolved) else {
+            continue;
+        };
+        if metadata.is_file() {
+            all_files.push(resolved);
+        } else if metadata.is_dir() {
+            all_files.extend(collect_pi_skill_files(&resolved, PiSkillMode::Pi));
+        }
+    }
+    let enabled = pi_apply_patterns(&all_files, &patterns, base_dir, home_dir);
+    for file in all_files {
+        let is_enabled = enabled.contains(&file);
+        accumulator.add(file, "local", rank, is_enabled);
+    }
+}
+
+fn pi_skill_resources(
+    cwd: &str,
+    home_dir: &Path,
+    agent_dir: &Path,
+    project_trusted: bool,
+) -> Vec<PiSkillResource> {
+    let cwd_path = pi_lexical_normalize(&absolute_skill_path(Path::new(cwd)));
+    let home_path = pi_lexical_normalize(&absolute_skill_path(home_dir));
+    let agent_path = pi_lexical_normalize(&absolute_skill_path(agent_dir));
+    let project_base = cwd_path.join(".pi");
+    let global_base = agent_path.clone();
+    let global_settings = pi_settings_record(&global_base.join("settings.json"));
+    let project_settings = if project_trusted {
+        pi_settings_record(&project_base.join("settings.json"))
+    } else {
+        None
+    };
+    let global_entries = pi_settings_skill_entries(global_settings.as_ref());
+    let project_entries = pi_settings_skill_entries(project_settings.as_ref());
+
+    let mut accumulator = PiSkillAccumulator::new();
+    if project_trusted {
+        pi_add_local_skill_resources(
+            &mut accumulator,
+            &project_entries,
+            &project_base,
+            &home_path,
+            0,
+        );
+    }
+    pi_add_local_skill_resources(
+        &mut accumulator,
+        &global_entries,
+        &global_base,
+        &home_path,
+        2,
+    );
+    for root in pi_auto_skill_roots(&cwd_path, &home_path, &agent_path, project_trusted) {
+        let overrides = if root.scope == "project" {
+            &project_entries
+        } else {
+            &global_entries
+        };
+        for file in collect_pi_skill_files(&root.path, root.mode) {
+            let enabled =
+                pi_is_enabled_by_overrides(&file, overrides, &root.base_dir, &home_path);
+            accumulator.add(file, "auto", root.rank, enabled);
+        }
+    }
+
+    let mut resources = accumulator.resources;
+    resources.sort_by_key(|resource| resource.rank);
+    let mut seen = HashSet::new();
+    resources.retain(|resource| seen.insert(pi_trust_key(&resource.path)));
+    resources
+}
+
+fn pi_skill_files_for_resource(path: &Path) -> Vec<PathBuf> {
+    let Ok(metadata) = fs::metadata(path) else {
+        return Vec::new();
+    };
+    if metadata.is_file() {
+        if path.to_string_lossy().ends_with(".md") {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        }
+    } else if metadata.is_dir() {
+        collect_pi_skill_files(path, PiSkillMode::Pi)
+    } else {
+        Vec::new()
+    }
+}
+
 fn native_pi_skills(cwd: &str, home_dir: &Path, agent_dir: &Path) -> Vec<Value> {
+    let project_trusted = resolve_pi_project_trusted(cwd, home_dir, agent_dir);
+    let resources = pi_skill_resources(cwd, home_dir, agent_dir, project_trusted);
     let mut out = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut real_paths: HashSet<PathBuf> = HashSet::new();
-    for (root, mode) in pi_native_skill_roots(Path::new(cwd), home_dir, agent_dir) {
-        for file in collect_pi_skill_files(&root, mode) {
-            let Some(descriptor) = read_pi_skill_descriptor(&file) else {
+    for resource in resources {
+        if !resource.enabled {
+            continue;
+        }
+        for file in pi_skill_files_for_resource(&resource.path) {
+            let real_path = canon(&file).unwrap_or_else(|| file.clone());
+            if real_paths.contains(&real_path) {
+                continue;
+            }
+            let Some(descriptor) = read_pi_skill_descriptor(&file, resource.source) else {
                 continue;
             };
             let Some(name) = descriptor
@@ -899,10 +1651,6 @@ fn native_pi_skills(cwd: &str, home_dir: &Path, agent_dir: &Path) -> Vec<Value> 
             else {
                 continue;
             };
-            let real_path = canon(&file).unwrap_or_else(|| file.clone());
-            if real_paths.contains(&real_path) {
-                continue;
-            }
             if seen_names.contains(&name) {
                 continue;
             }
@@ -2135,7 +2883,7 @@ mod tests {
             "SKILL.md",
             "name: native-review\ndescription: Review changes\ndisable-model-invocation: true",
         );
-        let descriptor = read_pi_skill_descriptor(&valid).expect("valid pi descriptor");
+        let descriptor = read_pi_skill_descriptor(&valid, "auto").expect("valid pi descriptor");
         assert_eq!(descriptor["name"], json!("native-review"));
         assert_eq!(descriptor["description"], json!("Review changes"));
         assert_eq!(descriptor["enabled"], json!(false));
@@ -2143,14 +2891,14 @@ mod tests {
         assert_eq!(descriptor["path"], json!(valid.to_string_lossy()));
 
         let missing = write_test_skill(&root.join("skills/missing"), "SKILL.md", "name: missing");
-        assert!(read_pi_skill_descriptor(&missing).is_none());
+        assert!(read_pi_skill_descriptor(&missing, "auto").is_none());
 
         let malformed = write_test_skill(
             &root.join("skills/malformed"),
             "SKILL.md",
             "name: malformed\ndescription: Use when: the user asks for it",
         );
-        assert!(read_pi_skill_descriptor(&malformed).is_none());
+        assert!(read_pi_skill_descriptor(&malformed, "auto").is_none());
 
         let direct_dir = root.join("direct");
         fs::create_dir_all(&direct_dir).expect("create direct dir");
@@ -2161,9 +2909,10 @@ mod tests {
         )
         .expect("write direct");
         let direct_descriptor =
-            read_pi_skill_descriptor(&direct).expect("direct markdown descriptor");
+            read_pi_skill_descriptor(&direct, "local").expect("direct markdown descriptor");
         assert_eq!(direct_descriptor["name"], json!("direct"));
         assert_eq!(direct_descriptor["enabled"], json!(true));
+        assert_eq!(direct_descriptor["scope"], json!("local"));
 
         let catalog_descriptor =
             read_skill_descriptor(&direct, "pi", None).expect("catalog direct descriptor");
@@ -2181,7 +2930,11 @@ mod tests {
         fs::create_dir_all(&cwd).expect("create cwd");
         fs::create_dir_all(repo.join(".git")).expect("create git marker");
 
-        let roots = pi_native_skill_roots(&cwd, &home, &agent_dir);
+        let roots: Vec<(PathBuf, PiSkillMode)> =
+            pi_auto_skill_roots(&cwd, &home, &agent_dir, true)
+                .into_iter()
+                .map(|root| (root.path, root.mode))
+                .collect();
         let expected = vec![
             (cwd.join(".pi/skills"), PiSkillMode::Pi),
             (cwd.join(".agents/skills"), PiSkillMode::Agents),
@@ -2192,13 +2945,26 @@ mod tests {
         ];
         assert_eq!(roots, expected);
 
+        let untrusted_roots: Vec<(PathBuf, PiSkillMode)> =
+            pi_auto_skill_roots(&cwd, &home, &agent_dir, false)
+                .into_iter()
+                .map(|root| (root.path, root.mode))
+                .collect();
+        assert_eq!(
+            untrusted_roots,
+            vec![
+                (agent_dir.join("skills"), PiSkillMode::Pi),
+                (home.join(".agents/skills"), PiSkillMode::Agents),
+            ]
+        );
+
         let home_cwd = home.join("projects/app");
         fs::create_dir_all(&home_cwd).expect("create home cwd");
-        let home_roots = pi_native_skill_roots(&home_cwd, &home, &agent_dir);
+        let home_roots = pi_auto_skill_roots(&home_cwd, &home, &agent_dir, true);
         assert_eq!(
             home_roots
                 .iter()
-                .filter(|(path, _)| same_skill_path(path, &home.join(".agents/skills")))
+                .filter(|root| same_skill_path(&root.path, &home.join(".agents/skills")))
                 .count(),
             1
         );
@@ -2215,6 +2981,11 @@ mod tests {
 
         let direct_dir = agent_dir.join("skills");
         fs::create_dir_all(&direct_dir).expect("create agent skills");
+        fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"defaultProjectTrust":"always"}"#,
+        )
+        .expect("write agent settings");
         let direct = direct_dir.join("direct.md");
         fs::write(&direct, "---\nname: direct\ndescription: Direct\n---\n").expect("write direct");
         write_test_skill(
@@ -2286,6 +3057,395 @@ mod tests {
             1
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn pi_skill_names(skills: &[Value]) -> Vec<String> {
+        skills
+            .iter()
+            .filter_map(|skill| {
+                skill
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn pi_skill_by_name<'a>(skills: &'a [Value], name: &str) -> &'a Value {
+        skills
+            .iter()
+            .find(|skill| skill["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing pos skill {name}"))
+    }
+
+    fn write_pi_trust(agent_dir: &Path, decisions: &[(&Path, bool)]) {
+        let mut record = serde_json::Map::new();
+        for (path, trusted) in decisions {
+            record.insert(pi_trust_key(path), Value::Bool(*trusted));
+        }
+        fs::create_dir_all(agent_dir).expect("create agent dir");
+        fs::write(
+            agent_dir.join("trust.json"),
+            Value::Object(record).to_string(),
+        )
+        .expect("write pi trust store");
+    }
+
+    #[test]
+    fn pi_settings_paths_trust_and_precedence_match_pi_resource_order() {
+        let root = test_root("pi-settings");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&agent_dir).expect("create agent dir");
+        fs::create_dir_all(&home).expect("create home");
+
+        let project_dir = cwd.join(".pi");
+        fs::create_dir_all(&project_dir).expect("create project config");
+        let project_settings = json!({
+            "skills": [
+                "project-extra",
+                "project-extra/**",
+                "!draft",
+                "!forced",
+                "+skills/forced",
+                "-skills/blocked-auto",
+                "-skills/agents-blocked",
+                "-project-extra/project-blocked/SKILL.md",
+            ]
+        });
+        fs::write(
+            project_dir.join("settings.json"),
+            project_settings.to_string(),
+        )
+        .expect("write project settings");
+        write_test_skill(
+            &project_dir.join("project-extra").join("local-skill"),
+            "SKILL.md",
+            "name: local-skill\ndescription: Project local",
+        );
+        write_test_skill(
+            &project_dir.join("project-extra").join("project-blocked"),
+            "SKILL.md",
+            "name: project-blocked\ndescription: Excluded project local",
+        );
+        write_test_skill(
+            &project_dir.join("project-extra").join("shared"),
+            "SKILL.md",
+            "name: shared\ndescription: Project local shared",
+        );
+        let project_shared = project_dir
+            .join("project-extra")
+            .join("shared")
+            .join("SKILL.md");
+        write_test_skill(
+            &project_dir.join("skills").join("auto-project"),
+            "SKILL.md",
+            "name: auto-project\ndescription: Project auto",
+        );
+        write_test_skill(
+            &project_dir.join("skills").join("blocked-auto"),
+            "SKILL.md",
+            "name: blocked-auto\ndescription: Excluded project auto",
+        );
+        write_test_skill(
+            &project_dir.join("skills").join("draft"),
+            "SKILL.md",
+            "name: draft\ndescription: Excluded draft",
+        );
+        write_test_skill(
+            &project_dir.join("skills").join("forced"),
+            "SKILL.md",
+            "name: forced\ndescription: Force included",
+        );
+        write_test_skill(
+            &project_dir.join("skills").join("shared"),
+            "SKILL.md",
+            "name: shared\ndescription: Project auto shared",
+        );
+        write_test_skill(
+            &cwd.join(".agents").join("skills").join("agents-blocked"),
+            "SKILL.md",
+            "name: agents-blocked\ndescription: Excluded agents",
+        );
+        write_test_skill(
+            &cwd.join(".agents").join("skills").join("agents-project"),
+            "SKILL.md",
+            "name: agents-project\ndescription: Project agents",
+        );
+
+        let agent_settings = json!({
+            "skills": [
+                "user-extra",
+                "~/global-extra",
+                "!user-draft",
+                "-skills/user-blocked",
+                "-skills/home-blocked",
+                "-user-extra/drop.md",
+            ]
+        });
+        fs::write(agent_dir.join("settings.json"), agent_settings.to_string())
+            .expect("write agent settings");
+        write_test_skill(
+            &agent_dir.join("user-extra").join("user-local"),
+            "SKILL.md",
+            "name: user-local\ndescription: User local",
+        );
+        write_test_skill(
+            &agent_dir.join("user-extra"),
+            "drop.md",
+            "name: drop\ndescription: Excluded drop",
+        );
+        write_test_skill(
+            &agent_dir.join("user-extra").join("shared"),
+            "SKILL.md",
+            "name: shared\ndescription: User local shared",
+        );
+        write_test_skill(
+            &home.join("global-extra").join("tilde-skill"),
+            "SKILL.md",
+            "name: tilde-skill\ndescription: Tilde expanded",
+        );
+        write_test_skill(
+            &agent_dir.join("skills").join("user-auto"),
+            "SKILL.md",
+            "name: user-auto\ndescription: User auto",
+        );
+        write_test_skill(
+            &agent_dir.join("skills").join("user-draft"),
+            "SKILL.md",
+            "name: user-draft\ndescription: Excluded user draft",
+        );
+        write_test_skill(
+            &agent_dir.join("skills").join("user-blocked"),
+            "SKILL.md",
+            "name: user-blocked\ndescription: Excluded user blocked",
+        );
+        write_test_skill(
+            &agent_dir.join("skills").join("shared"),
+            "SKILL.md",
+            "name: shared\ndescription: User auto shared",
+        );
+        write_test_skill(
+            &home
+                .join(".agents")
+                .join("skills")
+                .join("home-agents"),
+            "SKILL.md",
+            "name: home-agents\ndescription: Home agents",
+        );
+        write_test_skill(
+            &home
+                .join(".agents")
+                .join("skills")
+                .join("home-blocked"),
+            "SKILL.md",
+            "name: home-blocked\ndescription: Excluded home agents",
+        );
+
+        write_pi_trust(&agent_dir, &[(&cwd, true)]);
+        let skills = native_pi_skills(&cwd.to_string_lossy(), &home, &agent_dir);
+        assert_eq!(
+            pi_skill_names(&skills),
+            vec![
+                "local-skill",
+                "shared",
+                "auto-project",
+                "forced",
+                "agents-project",
+                "user-local",
+                "tilde-skill",
+                "user-auto",
+                "home-agents",
+            ]
+        );
+        assert_eq!(pi_skill_by_name(&skills, "local-skill")["scope"], json!("local"));
+        assert_eq!(pi_skill_by_name(&skills, "shared")["scope"], json!("local"));
+        assert_eq!(
+            pi_skill_by_name(&skills, "shared")["path"],
+            json!(project_shared.to_string_lossy())
+        );
+        assert_eq!(pi_skill_by_name(&skills, "auto-project")["scope"], json!("auto"));
+        assert_eq!(pi_skill_by_name(&skills, "forced")["scope"], json!("auto"));
+        assert_eq!(pi_skill_by_name(&skills, "agents-project")["scope"], json!("auto"));
+        assert_eq!(pi_skill_by_name(&skills, "user-local")["scope"], json!("local"));
+        assert_eq!(pi_skill_by_name(&skills, "tilde-skill")["scope"], json!("local"));
+        assert_eq!(pi_skill_by_name(&skills, "user-auto")["scope"], json!("auto"));
+        assert_eq!(pi_skill_by_name(&skills, "home-agents")["scope"], json!("auto"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_project_trust_gates_settings_and_project_resources_reversibly() {
+        let root = test_root("pi-trust");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        fs::create_dir_all(&cwd).expect("create cwd");
+        fs::create_dir_all(&agent_dir).expect("create agent dir");
+        fs::create_dir_all(&home).expect("create home");
+
+        fs::create_dir_all(cwd.join(".pi")).expect("create project config dir");
+        fs::write(
+            cwd.join(".pi").join("settings.json"),
+            json!({"skills": ["project-extra"]}).to_string(),
+        )
+        .expect("write project settings");
+        write_test_skill(
+            &cwd.join(".pi").join("project-extra").join("local-project"),
+            "SKILL.md",
+            "name: local-project\ndescription: Project local",
+        );
+        write_test_skill(
+            &cwd.join(".pi").join("skills").join("auto-project"),
+            "SKILL.md",
+            "name: auto-project\ndescription: Project auto",
+        );
+        write_test_skill(
+            &cwd.join(".agents").join("skills").join("agents-project"),
+            "SKILL.md",
+            "name: agents-project\ndescription: Project agents",
+        );
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"skills": ["user-extra"]}).to_string(),
+        )
+        .expect("write agent settings");
+        write_test_skill(
+            &agent_dir.join("user-extra").join("user-local"),
+            "SKILL.md",
+            "name: user-local\ndescription: User local",
+        );
+        write_test_skill(
+            &agent_dir.join("skills").join("user-auto"),
+            "SKILL.md",
+            "name: user-auto\ndescription: User auto",
+        );
+        write_test_skill(
+            &home.join(".agents").join("skills").join("home-agents"),
+            "SKILL.md",
+            "name: home-agents\ndescription: Home agents",
+        );
+
+        assert!(!resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+        let untrusted = native_pi_skills(&cwd.to_string_lossy(), &home, &agent_dir);
+        assert_eq!(
+            pi_skill_names(&untrusted),
+            vec!["user-local", "user-auto", "home-agents"]
+        );
+
+        write_pi_trust(&agent_dir, &[(&cwd, true)]);
+        assert!(resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+        let trusted = native_pi_skills(&cwd.to_string_lossy(), &home, &agent_dir);
+        assert_eq!(
+            pi_skill_names(&trusted),
+            vec![
+                "local-project",
+                "auto-project",
+                "agents-project",
+                "user-local",
+                "user-auto",
+                "home-agents",
+            ]
+        );
+        assert_eq!(pi_skill_by_name(&trusted, "local-project")["scope"], json!("local"));
+        assert_eq!(pi_skill_by_name(&trusted, "auto-project")["scope"], json!("auto"));
+
+        write_pi_trust(&agent_dir, &[(&cwd, false)]);
+        let denied = native_pi_skills(&cwd.to_string_lossy(), &home, &agent_dir);
+        assert_eq!(
+            pi_skill_names(&denied),
+            vec!["user-local", "user-auto", "home-agents"]
+        );
+
+        write_pi_trust(&agent_dir, &[(&root, true)]);
+        assert!(resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+        write_pi_trust(&agent_dir, &[(&root, true), (&cwd, false)]);
+        assert!(!resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+
+        fs::write(agent_dir.join("trust.json"), "{}").expect("clear trust store");
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"defaultProjectTrust": "always", "skills": ["user-extra"]}).to_string(),
+        )
+        .expect("write always trust settings");
+        assert!(resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"defaultProjectTrust": "never", "skills": ["user-extra"]}).to_string(),
+        )
+        .expect("write never trust settings");
+        assert!(!resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({"defaultProjectTrust": "ask", "skills": ["user-extra"]}).to_string(),
+        )
+        .expect("write ask trust settings");
+        assert!(!resolve_pi_project_trusted(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+
+        let bare = root.join("bare");
+        fs::create_dir_all(bare.join(".pi")).expect("create bare pi dir");
+        assert!(!pi_has_trust_requiring_project_resources(
+            &bare.to_string_lossy(),
+            &home
+        ));
+        assert!(resolve_pi_project_trusted(
+            &bare.to_string_lossy(),
+            &home,
+            &agent_dir
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_settings_migration_preserves_legacy_skill_directories() {
+        let mut value = json!({
+            "skills": {
+                "enableSkillCommands": false,
+                "customDirectories": ["legacy", "more"],
+            }
+        });
+        pi_migrate_settings(&mut value);
+        assert_eq!(value["skills"], json!(["legacy", "more"]));
+        assert_eq!(value["enableSkillCommands"], json!(false));
+
+        let mut legacy = json!({"skills": {"customDirectories": []}});
+        pi_migrate_settings(&mut legacy);
+        assert!(legacy.get("skills").is_none());
+
+        let mut array = json!({"skills": ["a"], "enableSkillCommands": true});
+        pi_migrate_settings(&mut array);
+        assert_eq!(array["skills"], json!(["a"]));
+        assert_eq!(array["enableSkillCommands"], json!(true));
     }
 
     #[test]
@@ -2411,6 +3571,12 @@ mod tests {
         let custom_pi_agent = root.join("custom-pi-agent");
         fs::create_dir_all(&cwd).expect("create cwd");
         fs::create_dir_all(&state).expect("create state");
+        fs::create_dir_all(&custom_pi_agent).expect("create custom pi agent");
+        fs::write(
+            custom_pi_agent.join("settings.json"),
+            r#"{"defaultProjectTrust":"always"}"#,
+        )
+        .expect("write custom pi settings");
 
         let native_pi_skill = custom_pi_agent
             .join("skills")
