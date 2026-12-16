@@ -8,11 +8,11 @@
 //! entry path, best score first.
 
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::process_command::{
@@ -24,7 +24,8 @@ const QUERY_MAX: usize = 256;
 const SEARCH_ENTRIES_MAX_LIMIT: usize = 200;
 const SEARCH_LOCAL_MAX_LIMIT: usize = 100;
 const LOCAL_DEFAULT_LIMIT: usize = 50;
-const INDEX_TTL: Duration = Duration::from_secs(30);
+const INDEX_TTL: Duration = Duration::from_secs(15);
+const WORKSPACE_CACHE_MAX_KEYS: usize = 4;
 const WORKSPACE_INDEX_MAX_ENTRIES: usize = 25_000;
 const WORKSPACE_SCAN_READDIR_CONCURRENCY: usize = 32;
 const WORKSPACE_GIT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -61,8 +62,48 @@ struct Index {
     truncated: bool,
 }
 
-static INDEXES: LazyLock<Mutex<HashMap<PathBuf, Index>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct InFlightBuild {
+    result: Mutex<Option<Result<Arc<Index>, WsErr>>>,
+    done: Condvar,
+}
+
+impl InFlightBuild {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        }
+    }
+}
+
+struct CacheState {
+    entries: HashMap<PathBuf, Arc<Index>>,
+    order: VecDeque<PathBuf>,
+    in_flight: HashMap<PathBuf, Arc<InFlightBuild>>,
+    generations: HashMap<PathBuf, u64>,
+}
+
+static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(|| {
+    Mutex::new(CacheState {
+        entries: HashMap::new(),
+        order: VecDeque::new(),
+        in_flight: HashMap::new(),
+        generations: HashMap::new(),
+    })
+});
+
+enum IndexLookup {
+    Ready(Arc<Index>),
+    Wait(Arc<InFlightBuild>),
+    Build {
+        in_flight: Arc<InFlightBuild>,
+        generation: u64,
+    },
+}
+
+fn lock_cache() -> std::sync::MutexGuard<'static, CacheState> {
+    CACHE.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 fn is_path_in_ignored_directory(relative_path: &str) -> bool {
     let first = relative_path.split('/').next().unwrap_or("");
@@ -466,41 +507,138 @@ fn index_fresh(index: &Index) -> bool {
     index.built_at.elapsed() < INDEX_TTL
 }
 
+fn insert_cache_entry(state: &mut CacheState, root: PathBuf, index: Arc<Index>) {
+    let existing = state.entries.contains_key(&root);
+    state.entries.insert(root.clone(), index);
+    if existing {
+        return;
+    }
+    state.order.push_back(root);
+    while state.entries.len() > WORKSPACE_CACHE_MAX_KEYS {
+        let Some(oldest) = state.order.pop_front() else {
+            break;
+        };
+        state.entries.remove(&oldest);
+    }
+}
+
+fn lookup_or_reserve_index(root: &Path) -> IndexLookup {
+    let mut state = lock_cache();
+    if let Some(index) = state.entries.get(root) {
+        if index_fresh(index) {
+            return IndexLookup::Ready(Arc::clone(index));
+        }
+    }
+    if let Some(in_flight) = state.in_flight.get(root) {
+        return IndexLookup::Wait(Arc::clone(in_flight));
+    }
+    let generation = state.generations.get(root).copied().unwrap_or(0);
+    let in_flight = Arc::new(InFlightBuild::new());
+    state
+        .in_flight
+        .insert(root.to_path_buf(), Arc::clone(&in_flight));
+    IndexLookup::Build {
+        in_flight,
+        generation,
+    }
+}
+
+fn wait_for_in_flight(in_flight: Arc<InFlightBuild>) -> Result<Arc<Index>, WsErr> {
+    let mut guard = in_flight
+        .result
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    loop {
+        if let Some(result) = guard.as_ref() {
+            return match result {
+                Ok(index) => Ok(Arc::clone(index)),
+                Err(error) => Err(WsErr(error.0.clone(), error.1)),
+            };
+        }
+        guard = in_flight
+            .done
+            .wait(guard)
+            .unwrap_or_else(|error| error.into_inner());
+    }
+}
+
+fn finish_in_flight_build(
+    root: &Path,
+    in_flight: &Arc<InFlightBuild>,
+    generation: u64,
+    result: Result<Index, WsErr>,
+) -> Result<Arc<Index>, WsErr> {
+    let shared = result.map(Arc::new);
+    {
+        let mut state = lock_cache();
+        if let Ok(index) = &shared {
+            if state.generations.get(root).copied().unwrap_or(0) == generation {
+                insert_cache_entry(&mut state, root.to_path_buf(), Arc::clone(index));
+            }
+        }
+        if state
+            .in_flight
+            .get(root)
+            .is_some_and(|current| Arc::ptr_eq(current, in_flight))
+        {
+            state.in_flight.remove(root);
+        }
+    }
+    let published = match &shared {
+        Ok(index) => Ok(Arc::clone(index)),
+        Err(error) => Err(WsErr(error.0.clone(), error.1)),
+    };
+    {
+        let mut slot = in_flight
+            .result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(published);
+    }
+    in_flight.done.notify_all();
+    shared
+}
+
+fn get_workspace_index(root: &Path) -> Result<Arc<Index>, WsErr> {
+    match lookup_or_reserve_index(root) {
+        IndexLookup::Ready(index) => Ok(index),
+        IndexLookup::Wait(in_flight) => wait_for_in_flight(in_flight),
+        IndexLookup::Build {
+            in_flight,
+            generation,
+        } => {
+            let result = build_index(root);
+            finish_in_flight_build(root, &in_flight, generation, result)
+        }
+    }
+}
+
+pub(crate) fn clear_workspace_index_cache(root: &Path) {
+    let mut state = lock_cache();
+    if state.entries.remove(root).is_some() {
+        state.order.retain(|key| key != root);
+    }
+    state.in_flight.remove(root);
+    let generation = state.generations.entry(root.to_path_buf()).or_insert(0);
+    *generation += 1;
+}
+
 /// The index entries for `root`, building or refreshing the cache entry.
 /// Index-build failures (an unreadable workspace root) return an empty list
 /// here so the infallible file-reference/content callers keep their existing
 /// shape; the search RPCs use the fallible path below.
 pub fn index_entries(root: &Path) -> Vec<IndexEntry> {
-    if index_for(root).is_err() {
+    let Ok(index) = get_workspace_index(root) else {
         return Vec::new();
-    }
-    INDEXES
-        .lock()
-        .unwrap()
-        .get(root)
-        .map(|i| {
-            i.entries
-                .iter()
-                .map(|e| IndexEntry {
-                    rel: e.rel.clone(),
-                    kind: e.kind,
-                })
-                .collect()
+    };
+    index
+        .entries
+        .iter()
+        .map(|entry| IndexEntry {
+            rel: entry.rel.clone(),
+            kind: entry.kind,
         })
-        .unwrap_or_default()
-}
-
-fn index_for(root: &Path) -> Result<usize, WsErr> {
-    let mut map = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(index) = map.get(root) {
-        if index_fresh(index) {
-            return Ok(index.entries.len());
-        }
-    }
-    let built = build_index(root)?;
-    let len = built.entries.len();
-    map.insert(root.to_path_buf(), built);
-    Ok(len)
+        .collect()
 }
 
 /// Rank a query against a candidate path: `Some(score)` when every query
@@ -552,11 +690,7 @@ fn search_ranked(
     root: &Path,
     query: &str,
 ) -> Result<(Vec<(u64, String, &'static str)>, bool), WsErr> {
-    index_for(root)?;
-    let map = INDEXES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(index) = map.get(root) else {
-        return Ok((Vec::new(), false));
-    };
+    let index = get_workspace_index(root)?;
     let query_chars = norm_chars(query);
     let mut scored: Vec<(u64, String, &'static str)> = index
         .entries
@@ -572,32 +706,17 @@ fn search_ranked(
 
 pub fn prewarm_search_index(payload: &Value) -> Result<Value, WsErr> {
     let root = required_cwd(payload)?;
-    if !root.is_dir() {
-        return Err(WsErr(
-            format!("No such directory: {}", root.display()),
-            Some("FS_BROWSE_FAILED"),
-        ));
+    if let IndexLookup::Build {
+        in_flight,
+        generation,
+    } = lookup_or_reserve_index(&root)
+    {
+        let root_clone = root.clone();
+        std::thread::spawn(move || {
+            let result = build_index(&root_clone);
+            let _ = finish_in_flight_build(&root_clone, &in_flight, generation, result);
+        });
     }
-    let fresh = INDEXES
-        .lock()
-        .unwrap()
-        .get(&root)
-        .map(index_fresh)
-        .unwrap_or(false);
-    if fresh {
-        return Ok(json!({ "started": false }));
-    }
-    let root_clone = root.clone();
-    std::thread::spawn(move || {
-        // Best-effort warm-up: an index-build failure stays uncached so the
-        // first real query retries it, matching upstream's swallowed prewarm.
-        if let Ok(built) = build_index(&root_clone) {
-            INDEXES
-                .lock()
-                .unwrap()
-                .insert(root_clone.to_path_buf(), built);
-        }
-    });
     Ok(json!({ "started": true }))
 }
 
@@ -1010,5 +1129,131 @@ mod tests {
             vec!["src/keep.ts".to_string(), "docs/readme.md".to_string()]
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn test_index(built_at: Instant) -> Arc<Index> {
+        Arc::new(Index {
+            entries: Vec::new(),
+            built_at,
+            truncated: false,
+        })
+    }
+
+    fn test_cache_state() -> CacheState {
+        CacheState {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            in_flight: HashMap::new(),
+            generations: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn cache_evicts_oldest_key_beyond_max_entries() {
+        let mut state = test_cache_state();
+        let roots: Vec<PathBuf> = (0..WORKSPACE_CACHE_MAX_KEYS + 1)
+            .map(|index| PathBuf::from(format!("root-{index}")))
+            .collect();
+        for (index, root) in roots.iter().enumerate() {
+            insert_cache_entry(&mut state, root.clone(), test_index(Instant::now()));
+            if index == 0 {
+                // Re-inserting an existing key must not refresh its age.
+                insert_cache_entry(&mut state, root.clone(), test_index(Instant::now()));
+            }
+        }
+        assert_eq!(state.entries.len(), WORKSPACE_CACHE_MAX_KEYS);
+        assert_eq!(state.order.len(), WORKSPACE_CACHE_MAX_KEYS);
+        assert!(!state.entries.contains_key(&roots[0]));
+        for root in &roots[1..] {
+            assert!(state.entries.contains_key(root));
+        }
+    }
+
+    #[test]
+    fn stale_cache_entries_are_not_fresh() {
+        let fresh = Index {
+            entries: Vec::new(),
+            built_at: Instant::now(),
+            truncated: false,
+        };
+        assert!(index_fresh(&fresh));
+        let stale = Index {
+            entries: Vec::new(),
+            built_at: Instant::now() - INDEX_TTL - Duration::from_millis(1),
+            truncated: false,
+        };
+        assert!(!index_fresh(&stale));
+    }
+
+    #[test]
+    fn in_flight_build_is_shared_and_then_cached() {
+        let root = temp_dir("cache-share");
+        let lookup = lookup_or_reserve_index(&root);
+        let IndexLookup::Build {
+            in_flight,
+            generation,
+        } = lookup
+        else {
+            panic!("expected initial build reservation");
+        };
+        let IndexLookup::Wait(waiting) = lookup_or_reserve_index(&root) else {
+            panic!("expected shared in-flight build");
+        };
+        assert!(Arc::ptr_eq(&in_flight, &waiting));
+
+        let built = Index {
+            entries: Vec::new(),
+            built_at: Instant::now(),
+            truncated: false,
+        };
+        let finished = finish_in_flight_build(&root, &in_flight, generation, Ok(built))
+            .expect("build result");
+        let IndexLookup::Ready(cached) = lookup_or_reserve_index(&root) else {
+            panic!("expected cached index after build");
+        };
+        assert!(Arc::ptr_eq(&finished, &cached));
+        clear_workspace_index_cache(&root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn build_started_before_invalidation_does_not_repopulate_cache() {
+        let root = temp_dir("cache-invalidate");
+        clear_workspace_index_cache(&root);
+        let IndexLookup::Build {
+            in_flight,
+            generation,
+        } = lookup_or_reserve_index(&root)
+        else {
+            panic!("expected initial build reservation");
+        };
+        clear_workspace_index_cache(&root);
+        let built = Index {
+            entries: Vec::new(),
+            built_at: Instant::now(),
+            truncated: false,
+        };
+        let _ = finish_in_flight_build(&root, &in_flight, generation, Ok(built))
+            .expect("stale build still returns");
+        assert!(lock_cache().entries.get(&root).is_none());
+        assert!(matches!(
+            lookup_or_reserve_index(&root),
+            IndexLookup::Build { .. }
+        ));
+        clear_workspace_index_cache(&root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prewarm_reports_started_for_fresh_cache() {
+        let root = temp_dir("prewarm-fresh");
+        clear_workspace_index_cache(&root);
+        let mut cache = lock_cache();
+        insert_cache_entry(&mut cache, root.clone(), test_index(Instant::now()));
+        drop(cache);
+        let result = prewarm_search_index(&json!({ "cwd": root })).expect("prewarm result");
+        assert_eq!(result, json!({ "started": true }));
+        clear_workspace_index_cache(&root);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

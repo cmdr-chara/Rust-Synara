@@ -348,6 +348,7 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
     let Some(_commit) = commit else {
         return Ok(());
     };
+    crate::projects_search::clear_workspace_index_cache(root);
 
     // The base state of the thread: the first turn's parent commit. Upstream
     // uses dedicated turn-start refs; the Rust port anchors the full-thread
@@ -456,6 +457,7 @@ pub(crate) fn spawn_capture(thread_id: String, turn_id: String, root: PathBuf) {
 pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
     std::thread::spawn(move || {
         let outcome = revert_inner(&thread_id, turn_count, &root);
+        crate::projects_search::clear_workspace_index_cache(&root);
         let now = crate::todo::iso_now_ms();
         let mut command = serde_json::Map::new();
         command.insert("type".into(), json!("thread.revert.complete"));
