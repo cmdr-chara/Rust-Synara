@@ -350,6 +350,140 @@ where
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayEnd {
+    Completed,
+    Closed,
+    Expired,
+    Io,
+}
+
+struct ResourceStreamLifecycle {
+    session_id: Option<String>,
+    lease: Option<crate::remote_attachment_session::BoundRemoteLease>,
+}
+
+impl ResourceStreamLifecycle {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id: Some(session_id),
+            lease: None,
+        }
+    }
+
+    fn install_lease(&mut self, lease: crate::remote_attachment_session::BoundRemoteLease) {
+        self.lease = Some(lease);
+    }
+
+    fn lease_token(&self) -> String {
+        self.lease
+            .as_ref()
+            .map(|lease| lease.token().to_string())
+            .unwrap_or_default()
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(session_id) = self.session_id.take() {
+            crate::remote_sessions::remove(&session_id);
+        }
+        drop(self.lease.take());
+    }
+}
+
+impl Drop for ResourceStreamLifecycle {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn close_requested(close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<u16>) -> bool {
+    match close_rx.try_recv() {
+        Ok(_) => true,
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => false,
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => true,
+    }
+}
+
+async fn wait_for<F>(
+    future: F,
+    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<u16>,
+    deadline: tokio::time::Instant,
+) -> Result<F::Output, RelayEnd>
+where
+    F: std::future::Future,
+{
+    tokio::select! {
+        _ = close_rx.recv() => Err(RelayEnd::Closed),
+        output = tokio::time::timeout_at(deadline, future) => match output {
+            Ok(value) => Ok(value),
+            Err(_) => Err(RelayEnd::Expired),
+        },
+    }
+}
+
+async fn relay_exchange<S, L>(
+    stream: &mut S,
+    loopback: &mut L,
+    upload_remaining: u64,
+    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<u16>,
+    deadline: tokio::time::Instant,
+) -> RelayEnd
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    L: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut remaining = upload_remaining;
+    let mut chunk = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let take = remaining.min(chunk.len() as u64) as usize;
+        match wait_for(stream.read_exact(&mut chunk[..take]), close_rx, deadline).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return RelayEnd::Io,
+            Err(stop) => return stop,
+        }
+        match wait_for(loopback.write_all(&chunk[..take]), close_rx, deadline).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return RelayEnd::Io,
+            Err(stop) => return stop,
+        }
+        remaining -= take as u64;
+    }
+    let mut response_buf = [0u8; 16 * 1024];
+    loop {
+        let count = match wait_for(loopback.read(&mut response_buf), close_rx, deadline).await {
+            Ok(Ok(0)) => return RelayEnd::Completed,
+            Ok(Ok(count)) => count,
+            Ok(Err(_)) => return RelayEnd::Io,
+            Err(stop) => return stop,
+        };
+        match wait_for(stream.write_all(&response_buf[..count]), close_rx, deadline).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return RelayEnd::Io,
+            Err(stop) => return stop,
+        }
+    }
+}
+
+fn authorize_resource_trust(
+    secrets_dir: &str,
+    scope: &crate::remote_attachment_session::RemoteAttachmentScope,
+) -> Result<(), String> {
+    let conn = crate::remote_pairing::open()?;
+    let trust_scope = crate::remote_pairing::local_scope(secrets_dir, &scope.environment_id)
+        .ok_or_else(|| "scope unavailable".to_string())?;
+    if trust_scope.root_fingerprint != scope.root_fingerprint {
+        return Err("device approval is missing or revoked on this host".to_string());
+    }
+    crate::remote_pairing::authorize_trusted_device(
+        &conn,
+        &trust_scope,
+        &scope.user_id,
+        &scope.device_jkt,
+        Some(scope.trust_generation),
+    )?;
+    Ok(())
+}
+
 /// Serves one inner `/v2/resource` request: validate, verify the credential,
 /// check trust, then stream the exchange with the loopback surface. Returns
 /// after the response is fully relayed. Any refusal answers 403 like upstream.
@@ -368,6 +502,9 @@ async fn serve_resource_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let state_dir = crate::todo::state_dir();
+    let secrets_dir = format!("{state_dir}/secrets");
+    let environment_id = crate::server_env::environment_id(&state_dir).unwrap_or_default();
     let validated = (
         || -> Result<
             (
@@ -378,9 +515,6 @@ where
             String,
         > {
             let (encoded, reference) = extract_reference(&head.path)?;
-            let state_dir = crate::todo::state_dir();
-            let secrets_dir = format!("{state_dir}/secrets");
-            let environment_id = crate::server_env::environment_id(&state_dir).unwrap_or_default();
             let claimed_env = reference
                 .get("environmentId")
                 .and_then(Value::as_str)
@@ -456,10 +590,36 @@ where
             return Ok(());
         }
     };
+
+    let (session_id, mut close_rx) = crate::remote_sessions::add(
+        &attachment_scope.device_jkt,
+        &attachment_scope.user_id,
+        "direct",
+    );
+    let mut lifecycle = ResourceStreamLifecycle::new(session_id);
+
+    if close_requested(&mut close_rx) {
+        lifecycle.cleanup();
+        return Ok(());
+    }
+    if authorize_resource_trust(&secrets_dir, &attachment_scope).is_err() {
+        let closed = close_requested(&mut close_rx);
+        lifecycle.cleanup();
+        if !closed {
+            write_refusal(stream).await;
+        }
+        return Ok(());
+    }
+    if close_requested(&mut close_rx) {
+        lifecycle.cleanup();
+        return Ok(());
+    }
+
     let ttl_ms = crate::remote_attachment_session::remaining_credential_ttl_ms(
         expires_at_seconds,
         1000,
     );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ttl_ms);
     let lease_subject = attachment_scope.user_id.clone();
     let remote_lease = match crate::remote_attachment_session::issue_bound_remote_lease(
         &lease_subject,
@@ -469,23 +629,45 @@ where
     ) {
         Some(lease) => lease,
         None => {
-            write_refusal(stream).await;
+            let closed = close_requested(&mut close_rx);
+            lifecycle.cleanup();
+            if !closed {
+                write_refusal(stream).await;
+            }
             return Ok(());
         }
     };
+    lifecycle.install_lease(remote_lease);
+
+    if close_requested(&mut close_rx) || tokio::time::Instant::now() >= deadline {
+        lifecycle.cleanup();
+        return Ok(());
+    }
+
     headers.push((
         "authorization".to_string(),
-        format!("Bearer {}", remote_lease.token()),
+        format!("Bearer {}", lifecycle.lease_token()),
     ));
     headers.push((
         "origin".to_string(),
         format!("http://127.0.0.1:{listening_port}"),
     ));
 
-    let mut loopback = match tokio::net::TcpStream::connect(("127.0.0.1", listening_port)).await {
-        Ok(value) => value,
-        Err(_) => {
+    let mut loopback = match wait_for(
+        tokio::net::TcpStream::connect(("127.0.0.1", listening_port)),
+        &mut close_rx,
+        deadline,
+    )
+    .await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_)) => {
+            lifecycle.cleanup();
             write_refusal(stream).await;
+            return Ok(());
+        }
+        Err(_) => {
+            lifecycle.cleanup();
             return Ok(());
         }
     };
@@ -498,9 +680,23 @@ where
         forwarded.push_str(&format!("{name}: {value}\r\n"));
     }
     forwarded.push_str("\r\n");
-    if loopback.write_all(forwarded.as_bytes()).await.is_err() {
-        write_refusal(stream).await;
-        return Ok(());
+    match wait_for(
+        loopback.write_all(forwarded.as_bytes()),
+        &mut close_rx,
+        deadline,
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            lifecycle.cleanup();
+            write_refusal(stream).await;
+            return Ok(());
+        }
+        Err(_) => {
+            lifecycle.cleanup();
+            return Ok(());
+        }
     }
 
     // Stream the bounded upload body across, then relay the response verbatim.
@@ -508,33 +704,15 @@ where
         .header("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let mut remaining = content_length;
-    let mut chunk = [0u8; 16 * 1024];
-    while remaining > 0 {
-        let take = remaining.min(chunk.len() as u64) as usize;
-        match stream.read_exact(&mut chunk[..take]).await {
-            Ok(_) => {
-                if loopback.write_all(&chunk[..take]).await.is_err() {
-                    return Ok(());
-                }
-            }
-            Err(_) => return Ok(()),
-        }
-        remaining -= take as u64;
-    }
-
-    let mut response_buf = [0u8; 16 * 1024];
-    loop {
-        match loopback.read(&mut response_buf).await {
-            Ok(0) => break,
-            Ok(count) => {
-                if stream.write_all(&response_buf[..count]).await.is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
+    let _ = relay_exchange(
+        stream,
+        &mut loopback,
+        content_length,
+        &mut close_rx,
+        deadline,
+    )
+    .await;
+    lifecycle.cleanup();
     Ok(())
 }
 
@@ -693,5 +871,125 @@ mod tests {
             ],
         };
         assert!(rebuild_headers(&head, 4096).is_err());
+    }
+
+    #[test]
+    fn close_requested_detects_signal_and_disconnect() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        assert!(!close_requested(&mut rx));
+        tx.send(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            .unwrap();
+        assert!(close_requested(&mut rx));
+        drop(tx);
+        assert!(close_requested(&mut rx));
+    }
+
+    #[test]
+    fn resource_session_lifecycle_removes_session_on_cleanup() {
+        let device_jkt = format!(
+            "resource-jkt-{}",
+            crate::orchestration_engine::uuid_v4()
+        );
+        let (id, mut close_rx) = crate::remote_sessions::add(&device_jkt, "user-1", "direct");
+        let mut lifecycle = ResourceStreamLifecycle::new(id.clone());
+        assert!(
+            crate::remote_sessions::list()
+                .iter()
+                .any(|session| session["id"] == id)
+        );
+        crate::remote_sessions::close_for_device(&device_jkt);
+        assert_eq!(
+            close_rx.try_recv().ok(),
+            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+        );
+        lifecycle.cleanup();
+        assert!(
+            !crate::remote_sessions::list()
+                .iter()
+                .any(|session| session["id"] == id)
+        );
+        lifecycle.cleanup();
+    }
+
+    #[tokio::test]
+    async fn relay_exchange_streams_upload_and_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let upload = b"upload-bytes".to_vec();
+        let response = b"HTTP/1.1 200 OK\r\n\r\npayload".to_vec();
+        let (mut remote, mut gateway_stream) = tokio::io::duplex(1024);
+        let (mut gateway_loopback, mut local) = tokio::io::duplex(1024);
+        let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let relay = relay_exchange(
+            &mut gateway_stream,
+            &mut gateway_loopback,
+            upload.len() as u64,
+            &mut close_rx,
+            deadline,
+        );
+        let client = async {
+            remote.write_all(&upload).await.unwrap();
+            let mut body = vec![0u8; response.len()];
+            remote.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, response);
+        };
+        let local_server = async {
+            let mut received = vec![0u8; upload.len()];
+            local.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, upload);
+            local.write_all(&response).await.unwrap();
+            local.shutdown().await.unwrap();
+        };
+        let (outcome, _, _) = tokio::join!(relay, client, local_server);
+        assert_eq!(outcome, RelayEnd::Completed);
+    }
+
+    #[tokio::test]
+    async fn relay_exchange_stops_on_device_close_signal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let first = b"HTTP/1.1 200 OK\r\n\r\nfirst".to_vec();
+        let (mut remote, mut gateway_stream) = tokio::io::duplex(1024);
+        let (mut gateway_loopback, mut local) = tokio::io::duplex(1024);
+        local.write_all(&first).await.unwrap();
+        let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let relay = relay_exchange(
+            &mut gateway_stream,
+            &mut gateway_loopback,
+            0,
+            &mut close_rx,
+            deadline,
+        );
+        let driver = async {
+            let mut received = vec![0u8; first.len()];
+            remote.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, first);
+            close_tx
+                .send(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+                .unwrap();
+        };
+        let (outcome, _) = tokio::join!(relay, driver);
+        assert_eq!(outcome, RelayEnd::Closed);
+    }
+
+    #[tokio::test]
+    async fn relay_exchange_stops_at_credential_expiry() {
+        let (_remote, mut gateway_stream) = tokio::io::duplex(1024);
+        let (mut gateway_loopback, _local) = tokio::io::duplex(1024);
+        let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            relay_exchange(
+                &mut gateway_stream,
+                &mut gateway_loopback,
+                0,
+                &mut close_rx,
+                deadline,
+            ),
+        )
+        .await
+        .expect("relay deadline");
+        assert_eq!(outcome, RelayEnd::Expired);
     }
 }
