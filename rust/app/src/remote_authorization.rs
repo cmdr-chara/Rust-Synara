@@ -13,8 +13,8 @@
 //! link and a host identity exists. A loopback-only install therefore never
 //! contacts the account service and never touches remote sessions.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -28,6 +28,12 @@ pub const REMOTE_AUTHORIZATION_LEASE_MS: u64 = 60_000;
 pub const REMOTE_REVOCATION_POLL_MS: u64 = 10_000;
 /// Refusal backoff ceiling.
 pub const REMOTE_REFUSED_POLL_MAX_MS: u64 = 60_000;
+/// Cadence without open remote connections: admission fetches a fresh snapshot
+/// instead of keeping the lease renewed.
+pub const REMOTE_IDLE_POLL_MS: u64 = 5 * 60_000;
+/// How long one snapshot request on the poll path may take. Every attempt is
+/// bounded by this, and a timeout or transport failure is retried once at once.
+pub const REMOTE_AUTHORIZATION_ATTEMPT_TIMEOUT_MS: u64 = 5_000;
 /// Ownership denials must repeat this many times...
 pub const REMOTE_PERMANENT_DENIAL_CONFIRMATIONS: u32 = 3;
 /// ...and keep recurring across this window before trust is retired.
@@ -116,7 +122,11 @@ impl AuthorizationError {
 
 /// The fake seam used by tests and the live account client.
 pub trait AccountAuthorizationClient: Send + Sync {
-    fn fetch_authorization(&self, host_id: &str) -> Result<HostAuthorization, AuthorizationError>;
+    fn fetch_authorization(
+        &self,
+        host_id: &str,
+        attempt_timeout: Duration,
+    ) -> Result<HostAuthorization, AuthorizationError>;
 
     /// Acknowledges delivered revocations so the account service can stop
     /// replaying them. Best-effort, exactly upstream.
@@ -139,20 +149,24 @@ pub trait AuthorizationTrust: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PollConfig {
     pub poll_interval_ms: u64,
+    pub idle_poll_interval_ms: u64,
     pub lease_ms: u64,
     pub refused_poll_max_ms: u64,
     pub permanent_denial_confirmations: u32,
     pub permanent_denial_ms: u64,
+    pub attempt_timeout_ms: u64,
 }
 
 impl Default for PollConfig {
     fn default() -> Self {
         Self {
             poll_interval_ms: REMOTE_REVOCATION_POLL_MS,
+            idle_poll_interval_ms: REMOTE_IDLE_POLL_MS,
             lease_ms: REMOTE_AUTHORIZATION_LEASE_MS,
             refused_poll_max_ms: REMOTE_REFUSED_POLL_MAX_MS,
             permanent_denial_confirmations: REMOTE_PERMANENT_DENIAL_CONFIRMATIONS,
             permanent_denial_ms: REMOTE_PERMANENT_DENIAL_MS,
+            attempt_timeout_ms: REMOTE_AUTHORIZATION_ATTEMPT_TIMEOUT_MS,
         }
     }
 }
@@ -171,6 +185,81 @@ struct Denial {
     count: u32,
 }
 
+#[derive(Default)]
+struct WakeState {
+    generation: u64,
+    check_requested: bool,
+    stopped: bool,
+}
+
+/// Abortable sleep seam shared by the live loop and external nudges. Upstream
+/// uses AbortController + timers; here a Condvar lets `wake` re-read the cadence
+/// and `checkSoon` request an immediate check without polling.
+struct WakeSignal {
+    state: Mutex<WakeState>,
+    changed: Condvar,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WakeState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WakeState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn update(&self, change: impl FnOnce(&mut WakeState)) {
+        let mut state = self.lock();
+        change(&mut state);
+        state.generation = state.generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    fn check_requested(&self) -> bool {
+        self.lock().check_requested
+    }
+
+    fn take_check_requested(&self) -> bool {
+        std::mem::replace(&mut self.lock().check_requested, false)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    fn wait_for_change(&self, generation: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        loop {
+            if state.generation != generation || state.stopped {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|error| error.into_inner());
+            state = guard;
+        }
+    }
+}
+
+fn process_monotonic_now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 /// One poll's worth of state. `check_once` is the deterministic unit tests
 /// drive; `spawn` is the live loop that supplies the wall clock.
 pub struct AuthorizationPoller {
@@ -179,6 +268,11 @@ pub struct AuthorizationPoller {
     trust: Arc<dyn AuthorizationTrust>,
     config: PollConfig,
     lease_until_ms: u64,
+    monotonic_lease_until_ms: u64,
+    monotonic_now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+    wake_signal: Arc<WakeSignal>,
+    last_check_settled_mono_ms: Option<u64>,
     expired: bool,
     permanently_denied: bool,
     refusals: u32,
@@ -192,12 +286,21 @@ impl AuthorizationPoller {
         trust: Arc<dyn AuthorizationTrust>,
         config: PollConfig,
     ) -> Self {
+        let mut config = config;
+        config.poll_interval_ms = config.poll_interval_ms.max(1);
+        config.refused_poll_max_ms = config.refused_poll_max_ms.max(config.poll_interval_ms);
+        config.idle_poll_interval_ms = config.idle_poll_interval_ms.max(config.poll_interval_ms);
         Self {
             host_id,
             client,
             trust,
             config,
             lease_until_ms: 0,
+            monotonic_lease_until_ms: 0,
+            monotonic_now: Arc::new(process_monotonic_now_ms),
+            active: Arc::new(|| true),
+            wake_signal: Arc::new(WakeSignal::new()),
+            last_check_settled_mono_ms: None,
             expired: true,
             permanently_denied: false,
             refusals: 0,
@@ -205,20 +308,52 @@ impl AuthorizationPoller {
         }
     }
 
+    /// Overrides the "remote connections are open" predicate. Upstream defaults
+    /// omitted `active` to always true and lets host connectivity supply
+    /// `remoteSessions.remoteConnectionsOpen`.
+    pub fn with_active(mut self, active: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Overrides the monotonic clock used to bound the lease against wall-clock
+    /// rollback. Primarily a test seam.
+    #[allow(dead_code)]
+    pub fn with_monotonic_now(
+        mut self,
+        monotonic_now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        self.monotonic_now = monotonic_now;
+        self
+    }
+
+    /// A wall-clock jump cannot extend an authenticated lease: both the wall
+    /// deadline and the monotonic deadline must still be ahead.
     #[allow(dead_code)]
     pub fn available(&self, now_ms: u64) -> bool {
-        !self.permanently_denied && !self.expired && now_ms < self.lease_until_ms
+        !self.permanently_denied
+            && !self.expired
+            && !self.is_stopped()
+            && now_ms < self.lease_until_ms
+            && (self.monotonic_now)() < self.monotonic_lease_until_ms
     }
 
     pub fn permanently_denied(&self) -> bool {
         self.permanently_denied
     }
 
-    /// Next cadence: permanent denial stops polling; consecutive refusals
-    /// back off exponentially; every other answer restores the base cadence.
+    /// Next cadence: permanent denial stops polling; `checkSoon` asks for an
+    /// immediate check; an idle host uses its slower cadence; otherwise
+    /// consecutive refusals back off exponentially.
     pub fn next_delay_ms(&self) -> Option<u64> {
         if self.permanently_denied {
             return None;
+        }
+        if self.wake_signal.check_requested() {
+            return Some(0);
+        }
+        if !(self.active)() {
+            return Some(self.config.idle_poll_interval_ms);
         }
         if self.refusals > 0 {
             Some(exponential_backoff_ms(
@@ -231,11 +366,77 @@ impl AuthorizationPoller {
         }
     }
 
-    /// Fetches one snapshot, applies it, and updates the lease/denial state.
-    /// An ownership denial re-applies the snapshot first, exactly upstream:
-    /// `ownerInOrg: false` must reach `reverify` before admission closes.
+    /// How long the loop should sleep before the next check, measured from the
+    /// previous check's settle time so waking onto a faster cadence checks at
+    /// once instead of waiting a fresh interval.
+    pub fn wait_ms(&self) -> Option<u64> {
+        let delay = self.next_delay_ms()?;
+        if delay == 0 {
+            return Some(0);
+        }
+        let Some(settled) = self.last_check_settled_mono_ms else {
+            return Some(0);
+        };
+        let due = settled.saturating_add(delay);
+        Some(due.saturating_sub((self.monotonic_now)()))
+    }
+
+    /// Re-reads the cadence now, for example when a remote connection opens.
+    #[allow(dead_code)]
+    pub fn wake(&self) {
+        self.wake_signal.update(|_| {});
+    }
+
+    /// Checks as soon as any check in flight settles.
+    #[allow(dead_code)]
+    pub fn check_soon(&self) {
+        self.wake_signal
+            .update(|state| state.check_requested = true);
+    }
+
+    #[allow(dead_code)]
+    pub fn stop(&self) {
+        self.wake_signal.update(|state| state.stopped = true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.wake_signal.is_stopped()
+    }
+
+    fn wake_generation(&self) -> u64 {
+        self.wake_signal.generation()
+    }
+
+    fn wait_for_wake(&self, generation: u64, timeout_ms: u64) {
+        self.wake_signal
+            .wait_for_change(generation, Duration::from_millis(timeout_ms));
+    }
+
+    /// Fetches one snapshot (with the per-attempt timeout and single retry),
+    /// applies it, and updates the lease/denial state. An ownership denial
+    /// re-applies the snapshot first, exactly upstream: `ownerInOrg: false`
+    /// must reach `reverify` before admission closes.
     pub fn check_once(&mut self, now_ms: u64) -> CheckOutcome {
-        match self.client.fetch_authorization(&self.host_id) {
+        self.wake_signal.take_check_requested();
+        let outcome = self.run_check(now_ms);
+        let settled = (self.monotonic_now)();
+        self.last_check_settled_mono_ms = Some(settled);
+        outcome
+    }
+
+    fn run_check(&mut self, now_ms: u64) -> CheckOutcome {
+        if self.is_stopped() {
+            return CheckOutcome::Failed;
+        }
+        let host_id = self.host_id.clone();
+        let client = self.client.clone();
+        let attempt_timeout = Duration::from_millis(self.config.attempt_timeout_ms);
+        let result = request_authorization_snapshot(
+            attempt_timeout,
+            || self.is_stopped(),
+            |timeout| client.fetch_authorization(&host_id, timeout),
+        );
+        match result {
             Ok(authorization) => {
                 self.apply(&authorization);
                 // Any answer restores the normal cadence, including an
@@ -246,7 +447,10 @@ impl AuthorizationPoller {
                     return CheckOutcome::OwnershipDenied;
                 }
                 self.denial = None;
+                let monotonic = (self.monotonic_now)();
                 self.lease_until_ms = now_ms.saturating_add(self.config.lease_ms);
+                self.monotonic_lease_until_ms =
+                    monotonic.saturating_add(self.config.lease_ms);
                 self.expired = false;
                 CheckOutcome::Granted
             }
@@ -254,6 +458,7 @@ impl AuthorizationPoller {
                 if error.is_remote_access_refusal() {
                     self.refusals = self.refusals.saturating_add(1);
                     self.denial = None;
+                    self.clear_lease();
                     self.close_unavailable(false);
                     CheckOutcome::Refused
                 } else if error.is_ownership_denial() {
@@ -272,7 +477,10 @@ impl AuthorizationPoller {
     /// Closes connected work once an uninterrupted lease runs out. Repeated
     /// calls are harmless until a later success re-establishes the lease.
     pub fn expire_if_due(&mut self, now_ms: u64) {
-        if self.expired || self.permanently_denied || now_ms < self.lease_until_ms {
+        if self.expired || self.permanently_denied || self.is_stopped() {
+            return;
+        }
+        if self.available(now_ms) {
             return;
         }
         self.expired = true;
@@ -316,8 +524,7 @@ impl AuthorizationPoller {
                 (next.count, next.since_ms)
             }
         };
-        self.expired = true;
-        self.lease_until_ms = 0;
+        self.clear_lease();
         let confirmed = count >= self.config.permanent_denial_confirmations
             && now_ms.saturating_sub(since_ms) >= self.config.permanent_denial_ms;
         if !confirmed {
@@ -329,6 +536,12 @@ impl AuthorizationPoller {
         self.close_unavailable(true);
     }
 
+    fn clear_lease(&mut self) {
+        self.expired = true;
+        self.lease_until_ms = 0;
+        self.monotonic_lease_until_ms = 0;
+    }
+
     fn close_unavailable(&self, permanent: bool) {
         remote_sessions::close_all_with(
             "Remote authorization unavailable",
@@ -338,6 +551,36 @@ impl AuthorizationPoller {
                 REMOTE_SESSION_RESTART_CLOSE_CODE
             },
         );
+    }
+}
+
+/// Account answers that mean the snapshot request went unanswered: a dropped
+/// or reset connection (status 0) or the attempt's own timeout (408). Any other
+/// typed answer — refusals, ownership denials, 5xx — is returned unretried so
+/// denial confirmation and refusal backoff count exactly one answer.
+fn authorization_error_is_unanswered(error: &AuthorizationError) -> bool {
+    error.code == "internal_error" && matches!(error.status, 0 | 408)
+}
+
+/// One snapshot request bounded per attempt, retried once at once when the
+/// attempt timed out or failed in transport. Mirrors upstream's
+/// `requestAuthorizationSnapshot`.
+fn request_authorization_snapshot<T>(
+    attempt_timeout: Duration,
+    should_stop: impl Fn() -> bool,
+    mut attempt: impl FnMut(Duration) -> Result<T, AuthorizationError>,
+) -> Result<T, AuthorizationError> {
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        match attempt(attempt_timeout) {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attempts >= 2 || should_stop() || !authorization_error_is_unanswered(&error) {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
@@ -406,14 +649,19 @@ impl LiveAccountAuthorizationClient {
 }
 
 impl AccountAuthorizationClient for LiveAccountAuthorizationClient {
-    fn fetch_authorization(&self, host_id: &str) -> Result<HostAuthorization, AuthorizationError> {
+    fn fetch_authorization(
+        &self,
+        host_id: &str,
+        attempt_timeout: Duration,
+    ) -> Result<HostAuthorization, AuthorizationError> {
         let proof = self.host_proof(host_id)?;
         let value = crate::account::AccountClient::new(&self.account_url)
-            .request_host_proof(
+            .request_host_proof_with_timeout(
                 reqwest::Method::GET,
                 &format!("/api/v1/hosts/{host_id}/authorization"),
                 &proof,
                 None,
+                attempt_timeout,
             )
             .map_err(Self::account_error)?;
         HostAuthorization::from_value(&value).ok_or_else(|| AuthorizationError {
@@ -529,24 +777,39 @@ pub fn spawn_if_linked() {
     });
     let trust = Arc::new(LiveAuthorizationTrust);
     let host_id = link.host_id;
+    let active: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(|| !crate::remote_sessions::list().is_empty());
     std::thread::spawn(move || {
-        let mut poller = AuthorizationPoller::new(host_id, client, trust, PollConfig::default());
-        loop {
-            poller.check_once(now_ms());
-            let Some(delay) = poller.next_delay_ms() else {
+        let mut poller = AuthorizationPoller::new(host_id, client, trust, PollConfig::default())
+            .with_active(active);
+        'poll: loop {
+            if poller.is_stopped() {
                 break;
-            };
-            let deadline = now_ms().saturating_add(delay);
+            }
+            poller.check_once(now_ms());
+            if poller.permanently_denied() || poller.is_stopped() {
+                break;
+            }
             loop {
-                let now = now_ms();
-                poller.expire_if_due(now);
-                if poller.permanently_denied() || now >= deadline {
+                let Some(wait) = poller.wait_ms() else {
+                    break 'poll;
+                };
+                if poller.is_stopped() {
+                    break 'poll;
+                }
+                if wait == 0 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis((deadline - now).min(250)));
-            }
-            if poller.permanently_denied() {
-                break;
+                poller.expire_if_due(now_ms());
+                if poller.permanently_denied() || poller.is_stopped() {
+                    break 'poll;
+                }
+                let generation = poller.wake_generation();
+                poller.wait_for_wake(generation, wait.min(250));
+                if poller.wake_generation() != generation {
+                    // `wake`/`checkSoon`: re-read the cadence instead of forcing a check.
+                    continue;
+                }
             }
         }
     });
@@ -556,7 +819,7 @@ pub fn spawn_if_linked() {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct FakeClient {
         response: Mutex<Result<HostAuthorization, AuthorizationError>>,
@@ -580,6 +843,7 @@ mod tests {
         fn fetch_authorization(
             &self,
             _host_id: &str,
+            _attempt_timeout: Duration,
         ) -> Result<HostAuthorization, AuthorizationError> {
             self.response.lock().unwrap().clone()
         }
@@ -628,10 +892,12 @@ mod tests {
     fn config() -> PollConfig {
         PollConfig {
             poll_interval_ms: 10,
+            idle_poll_interval_ms: 500,
             lease_ms: REMOTE_AUTHORIZATION_LEASE_MS,
             refused_poll_max_ms: 80,
             permanent_denial_confirmations: REMOTE_PERMANENT_DENIAL_CONFIRMATIONS,
             permanent_denial_ms: REMOTE_PERMANENT_DENIAL_MS,
+            attempt_timeout_ms: 50,
         }
     }
 
@@ -863,5 +1129,265 @@ mod tests {
         // One expiry close only.
         poller.expire_if_due(1_000 + REMOTE_AUTHORIZATION_LEASE_MS + 10_000);
         assert!(rx.try_recv().is_err());
+    }
+
+    fn timeout_error() -> AuthorizationError {
+        AuthorizationError {
+            status: 408,
+            code: "internal_error".to_string(),
+            message: "Request timed out".to_string(),
+        }
+    }
+
+    fn dropped_connection_error() -> AuthorizationError {
+        AuthorizationError {
+            status: 0,
+            code: "internal_error".to_string(),
+            message: "Request failed".to_string(),
+        }
+    }
+
+    struct FlakyClient {
+        responses: Mutex<Vec<Result<HostAuthorization, AuthorizationError>>>,
+        timeouts: Mutex<Vec<Duration>>,
+    }
+
+    impl AccountAuthorizationClient for FlakyClient {
+        fn fetch_authorization(
+            &self,
+            _host_id: &str,
+            attempt_timeout: Duration,
+        ) -> Result<HostAuthorization, AuthorizationError> {
+            self.timeouts.lock().unwrap().push(attempt_timeout);
+            let mut responses = self.responses.lock().unwrap();
+            if responses.len() > 1 {
+                responses.remove(0)
+            } else {
+                responses[0].clone()
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_backoff_applies_while_active_and_idle_cadence_takes_over() {
+        let _guard = crate::remote_sessions::test_lock();
+        let active = Arc::new(AtomicBool::new(true));
+        let flag = active.clone();
+        let client = FakeClient::new(Err(AuthorizationError {
+            status: 403,
+            code: "subscription_required".to_string(),
+            message: "The host owner's remote subscription is required".to_string(),
+        }));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client,
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_active(Arc::new(move || flag.load(Ordering::SeqCst)));
+
+        assert_eq!(poller.check_once(0), CheckOutcome::Refused);
+        assert_eq!(poller.next_delay_ms(), Some(10));
+        assert_eq!(poller.check_once(1), CheckOutcome::Refused);
+        assert_eq!(poller.next_delay_ms(), Some(20));
+        active.store(false, Ordering::SeqCst);
+        assert_eq!(poller.next_delay_ms(), Some(500));
+    }
+
+    #[test]
+    fn wake_rereads_cadence_and_check_soon_requests_an_immediate_check() {
+        let _guard = crate::remote_sessions::test_lock();
+        let active = Arc::new(AtomicBool::new(false));
+        let active_flag = active.clone();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization(true, true, vec![], vec![])));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client,
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_active(Arc::new(move || active_flag.load(Ordering::SeqCst)))
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert_eq!(poller.wait_ms(), Some(500));
+
+        // A connection opens long after the last check: wake re-reads the
+        // active cadence and the check is already due (past poll interval).
+        monotonic.store(100, Ordering::SeqCst);
+        active.store(true, Ordering::SeqCst);
+        poller.wake();
+        assert_eq!(poller.wait_ms(), Some(0));
+
+        assert_eq!(poller.check_once(1_010), CheckOutcome::Granted);
+        assert_eq!(poller.wait_ms(), Some(10));
+
+        poller.check_soon();
+        assert_eq!(poller.next_delay_ms(), Some(0));
+        assert_eq!(poller.wait_ms(), Some(0));
+        assert_eq!(poller.check_once(1_020), CheckOutcome::Granted);
+        assert_eq!(poller.next_delay_ms(), Some(10));
+        assert_eq!(poller.wait_ms(), Some(10));
+    }
+
+    #[test]
+    fn monotonic_lease_resists_wall_clock_rollback() {
+        let _guard = crate::remote_sessions::test_lock();
+        let monotonic = Arc::new(AtomicU64::new(0));
+        let clock = monotonic.clone();
+        let client = FakeClient::new(Ok(authorization(true, true, vec![], vec![])));
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client,
+            Arc::new(FakeTrust::default()),
+            config(),
+        )
+        .with_monotonic_now(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let (id, mut rx) = remote_sessions::add("owner-device", "owner", "relay", u64::MAX);
+
+        assert_eq!(poller.check_once(10_000), CheckOutcome::Granted);
+        assert!(poller.available(10_000));
+
+        monotonic.store(REMOTE_AUTHORIZATION_LEASE_MS - 1, Ordering::SeqCst);
+        assert!(poller.available(1_000));
+        monotonic.store(REMOTE_AUTHORIZATION_LEASE_MS, Ordering::SeqCst);
+        assert!(!poller.available(1_000));
+
+        poller.expire_if_due(1_000);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(remote_sessions::SessionClose::new(
+                REMOTE_SESSION_RESTART_CLOSE_CODE,
+                "Remote authorization unavailable"
+            ))
+        );
+        assert!(!remote_sessions::list().iter().any(|s| s["id"] == id));
+    }
+
+    #[test]
+    fn poll_retries_a_timed_out_attempt_once_with_the_configured_timeout() {
+        let _guard = crate::remote_sessions::test_lock();
+        let client = Arc::new(FlakyClient {
+            responses: Mutex::new(vec![
+                Err(timeout_error()),
+                Ok(authorization(true, true, vec![], vec![])),
+            ]),
+            timeouts: Mutex::new(Vec::new()),
+        });
+        let mut poller = AuthorizationPoller::new(
+            "host-1".to_string(),
+            client.clone(),
+            Arc::new(FakeTrust::default()),
+            config(),
+        );
+        assert_eq!(poller.check_once(1_000), CheckOutcome::Granted);
+        assert_eq!(
+            client.timeouts.lock().unwrap().as_slice(),
+            &[Duration::from_millis(50), Duration::from_millis(50)]
+        );
+    }
+
+    #[test]
+    fn snapshot_request_retries_once_on_timeout_or_dropped_connection() {
+        let mut calls = 0;
+        let mut timeouts = Vec::new();
+        let result = request_authorization_snapshot(
+            Duration::from_millis(50),
+            || false,
+            |timeout| {
+                calls += 1;
+                timeouts.push(timeout);
+                if calls == 1 {
+                    Err(timeout_error())
+                } else {
+                    Ok(authorization(true, true, vec![], vec![]))
+                }
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+        assert_eq!(timeouts, vec![Duration::from_millis(50); 2]);
+
+        calls = 0;
+        let result = request_authorization_snapshot(
+            Duration::from_millis(50),
+            || false,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(dropped_connection_error())
+                } else {
+                    Ok(authorization(true, true, vec![], vec![]))
+                }
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn snapshot_request_fails_after_two_stalled_attempts() {
+        let mut calls = 0;
+        let error = request_authorization_snapshot(
+            Duration::from_millis(20),
+            || false,
+            |_| {
+                calls += 1;
+                Err::<HostAuthorization, _>(timeout_error())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert_eq!(error.status, 408);
+    }
+
+    #[test]
+    fn snapshot_request_does_not_retry_account_answers() {
+        for (status, code) in [
+            (403, "not_host_owner"),
+            (403, "subscription_required"),
+            (404, "host_not_found"),
+            (503, "internal_error"),
+        ] {
+            let mut calls = 0;
+            let error = request_authorization_snapshot(
+                Duration::from_millis(50),
+                || false,
+                |_| {
+                    calls += 1;
+                    Err::<HostAuthorization, _>(AuthorizationError {
+                        status,
+                        code: code.to_string(),
+                        message: "Refused".to_string(),
+                    })
+                },
+            )
+            .unwrap_err();
+            assert_eq!(calls, 1, "answered {status} {code} must not retry");
+            assert_eq!(error.status, status);
+            assert_eq!(error.code, code);
+        }
+    }
+
+    #[test]
+    fn snapshot_request_does_not_retry_after_stop() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopped.clone();
+        let attempt_flag = stopped.clone();
+        let mut calls = 0;
+        let error = request_authorization_snapshot(
+            Duration::from_millis(50),
+            move || stop_flag.load(Ordering::SeqCst),
+            |_| {
+                calls += 1;
+                attempt_flag.store(true, Ordering::SeqCst);
+                Err::<HostAuthorization, _>(timeout_error())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.status, 408);
     }
 }

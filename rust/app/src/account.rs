@@ -175,13 +175,26 @@ impl AccountClient {
         proof: &str,
         body: Option<Value>,
     ) -> Result<Value, AccountError> {
+        self.request_host_proof_with_timeout(method, path, proof, body, REQUEST_TIMEOUT)
+    }
+
+    /// Host-proof request with an explicit per-attempt bound, so the
+    /// authorization poll can use its tighter snapshot attempt timeout.
+    pub(crate) fn request_host_proof_with_timeout(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        proof: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, AccountError> {
         self.request_with_authorization(
             method,
             path,
             Some(format!("HostProof {proof}")),
             body,
             None,
-            REQUEST_TIMEOUT,
+            timeout,
         )
     }
 
