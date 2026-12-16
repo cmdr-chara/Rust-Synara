@@ -1507,20 +1507,11 @@ fn provider_display_name(provider: &str) -> &str {
     }
 }
 
-pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) -> Option<String> {
-    let model_selection = &definition.model_selection;
-    let provider = model_selection
-        .get("provider")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("codex");
-    let instance_id = model_selection
-        .get("instanceId")
-        .and_then(Value::as_str)
-        .unwrap_or(provider)
-        .to_string();
-    let settings = crate::server_settings::current();
-    let instance = crate::provider_instances::resolve_instance(&settings, Some(&instance_id), None);
+pub(crate) fn provider_instance_unavailable_reason(
+    settings: &Value,
+    instance_id: &str,
+) -> Option<String> {
+    let instance = crate::provider_instances::resolve_instance(settings, Some(instance_id), None);
     let Some(instance) = instance else {
         return Some(format!(
             "Provider instance '{instance_id}' is not configured."
@@ -1540,6 +1531,21 @@ pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) ->
             instance.display_name
         ))
     }
+}
+
+pub(crate) fn provider_disabled_reason(definition: &AutomationDefinitionData) -> Option<String> {
+    let model_selection = &definition.model_selection;
+    let provider = model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("codex");
+    let instance_id = model_selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .unwrap_or(provider);
+    let settings = crate::server_settings::current();
+    provider_instance_unavailable_reason(&settings, instance_id)
 }
 
 /// Upstream `restartExhaustedBoundedDefinition`: a manual run on an exhausted

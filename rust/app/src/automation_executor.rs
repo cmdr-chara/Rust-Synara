@@ -899,6 +899,522 @@ fn same_ai_completion_policy(left: &Value, right: &Value) -> bool {
             == right.get("confidenceThreshold").and_then(Value::as_f64)
 }
 
+const AUTOMATION_COMPLETION_EVALUATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(30_000);
+
+/// Upstream `GIT_TEXT_GENERATION_PROVIDERS`.
+const GIT_TEXT_GENERATION_PROVIDERS: &[&str] = &["codex", "claudeAgent", "cursor", "opencode", "droid"];
+
+fn has_dedicated_text_generation_provider(provider: Option<&str>) -> bool {
+    provider.is_some_and(|provider| GIT_TEXT_GENERATION_PROVIDERS.contains(&provider))
+}
+
+fn trimmed_json_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_model_selection_instance_id(selection: Option<&Value>) -> String {
+    trimmed_json_str(selection.and_then(|selection| selection.get("instanceId")))
+        .or_else(|| trimmed_json_str(selection.and_then(|selection| selection.get("provider"))))
+        .unwrap_or("codex")
+        .to_string()
+}
+
+fn resolve_enabled_provider_instance(
+    settings: &Value,
+    instance_id: &str,
+) -> Option<crate::provider_instances::ResolvedInstance> {
+    crate::provider_instances::resolve_instance(settings, Some(instance_id), None)
+        .filter(|instance| instance.enabled)
+}
+
+fn config_trim(config: &Value, key: &str) -> Option<String> {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn normalized_binary_path_override(driver: &str, value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let default_binary = match driver {
+        "codex" => "codex",
+        "claudeAgent" => "claude",
+        "cursor" => "cursor-agent",
+        "devin" => "devin",
+        "antigravity" => "agy",
+        "grok" => "grok",
+        "droid" => "droid",
+        "opencode" => "opencode",
+        "pi" => "pi",
+        "omp" => "omp",
+        _ => "",
+    };
+    (trimmed != default_binary).then(|| trimmed.to_string())
+}
+
+fn provider_environment_option(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    let profile_dir = config_trim(&instance.config, "profileDir").unwrap_or_default();
+    let mut map = Map::new();
+    for (key, value) in &instance.environment {
+        map.insert(key.clone(), json!(value));
+    }
+    for (key, value) in
+        crate::provider_instances::profile_directory_environment(&instance.driver, &profile_dir)
+    {
+        map.insert(key, json!(value));
+    }
+    (instance.has_environment || !map.is_empty()).then_some(Value::Object(map))
+}
+
+/// Upstream `providerStartOptionsFromInstance` reduced to the JSON contract
+/// shape consumed by the text-generation payload.
+fn provider_start_options_from_instance(
+    instance: &crate::provider_instances::ResolvedInstance,
+) -> Option<Value> {
+    let config = &instance.config;
+    let profile_dir = config_trim(config, "profileDir").unwrap_or_default();
+    let environment = provider_environment_option(instance);
+    let binary_path = normalized_binary_path_override(
+        &instance.driver,
+        config.get("binaryPath").and_then(Value::as_str),
+    );
+    let mut fields = Map::new();
+    match instance.driver.as_str() {
+        "codex" => {
+            let home_path = config_trim(config, "homePath")
+                .or_else(|| (!profile_dir.is_empty()).then(|| profile_dir.clone()));
+            let shadow_home_path = config_trim(config, "shadowHomePath");
+            let account_id = config_trim(config, "accountId").or_else(|| {
+                if instance.is_default || shadow_home_path.is_some() {
+                    None
+                } else {
+                    Some(instance.instance_id.clone())
+                }
+            });
+            if let Some(environment) = environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+            if let Some(home_path) = home_path {
+                fields.insert("homePath".to_string(), json!(home_path));
+            }
+            if let Some(shadow_home_path) = shadow_home_path {
+                fields.insert("shadowHomePath".to_string(), json!(shadow_home_path));
+            }
+            if let Some(account_id) = account_id {
+                fields.insert("accountId".to_string(), json!(account_id));
+            }
+        }
+        "claudeAgent" => {
+            let home_path = config_trim(config, "homePath");
+            let config_dir = config_trim(config, "configDir")
+                .or_else(|| (!profile_dir.is_empty()).then(|| profile_dir.clone()));
+            let secure_storage_dir = config_trim(config, "secureStorageDir");
+            let claude_environment = if config_dir.is_some() || secure_storage_dir.is_some() {
+                let mut map = environment
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(config_dir) = config_dir {
+                    map.insert("CLAUDE_CONFIG_DIR".to_string(), json!(config_dir));
+                }
+                if let Some(secure_storage_dir) = secure_storage_dir {
+                    map.insert(
+                        "CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(),
+                        json!(secure_storage_dir),
+                    );
+                }
+                Some(Value::Object(map))
+            } else {
+                environment
+            };
+            if let Some(environment) = claude_environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+            if let Some(home_path) = home_path {
+                fields.insert("homePath".to_string(), json!(home_path));
+            }
+        }
+        "cursor" => {
+            if let Some(environment) = environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+            if let Some(api_endpoint) = config_trim(config, "apiEndpoint") {
+                fields.insert("apiEndpoint".to_string(), json!(api_endpoint));
+            }
+        }
+        "devin" | "antigravity" | "grok" | "droid" => {
+            if let Some(environment) = environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+        }
+        "opencode" => {
+            if let Some(environment) = environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+            if let Some(server_url) = config_trim(config, "serverUrl") {
+                fields.insert("serverUrl".to_string(), json!(server_url));
+            }
+            if let Some(server_password) = config_trim(config, "serverPassword") {
+                fields.insert("serverPassword".to_string(), json!(server_password));
+            }
+            if config.get("experimentalWebSockets").and_then(Value::as_bool) == Some(true) {
+                fields.insert("experimentalWebSockets".to_string(), json!(true));
+            }
+        }
+        "pi" | "omp" => {
+            let agent_dir = config_trim(config, "agentDir")
+                .or_else(|| (!profile_dir.is_empty()).then(|| profile_dir.clone()));
+            if let Some(environment) = environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+            if let Some(agent_dir) = agent_dir {
+                fields.insert("agentDir".to_string(), json!(agent_dir));
+            }
+        }
+        _ => {
+            if let Some(environment) = environment {
+                fields.insert("environment".to_string(), environment);
+            }
+            if let Some(binary_path) = binary_path {
+                fields.insert("binaryPath".to_string(), json!(binary_path));
+            }
+        }
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        let mut provider = Map::new();
+        provider.insert(instance.driver.clone(), Value::Object(fields));
+        Some(Value::Object(provider))
+    }
+}
+
+fn merge_provider_start_options(
+    base: Option<&Value>,
+    overlay: Option<&Value>,
+) -> Option<Value> {
+    match (base, overlay) {
+        (None, None) => None,
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(overlay)) => Some(overlay.clone()),
+        (Some(base), Some(overlay)) => {
+            let base_obj = base.as_object();
+            let overlay_obj = overlay.as_object();
+            let mut merged = Map::new();
+            for provider in crate::provider_instances::BUILT_IN_PROVIDER_KINDS {
+                let base_options = base_obj
+                    .and_then(|map| map.get(*provider))
+                    .and_then(Value::as_object);
+                let overlay_options = overlay_obj
+                    .and_then(|map| map.get(*provider))
+                    .and_then(Value::as_object);
+                if base_options.is_none() && overlay_options.is_none() {
+                    continue;
+                }
+                let mut options = Map::new();
+                if let Some(base_options) = base_options {
+                    for (key, value) in base_options {
+                        options.insert(key.clone(), value.clone());
+                    }
+                }
+                if let Some(overlay_options) = overlay_options {
+                    for (key, value) in overlay_options {
+                        options.insert(key.clone(), value.clone());
+                    }
+                }
+                merged.insert((*provider).to_string(), Value::Object(options));
+            }
+            Some(Value::Object(merged))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CompletionTextGenerationInput {
+    model_selection: Option<Value>,
+    provider_options: Option<Value>,
+    codex_home_path: Option<String>,
+}
+
+/// Upstream `resolveTextGenerationInputForSelection`.
+fn resolve_text_generation_input_for_selection(
+    selection: &Value,
+    provider_options: Option<&Value>,
+    resolved_provider: &str,
+) -> Option<CompletionTextGenerationInput> {
+    if !selection.is_object() {
+        return None;
+    }
+    let provider = selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let routed_selection = if resolved_provider != provider {
+        let mut routed = Map::new();
+        routed.insert("provider".to_string(), json!(resolved_provider));
+        if let Some(instance_id) = selection.get("instanceId").filter(|value| !value.is_null()) {
+            routed.insert("instanceId".to_string(), instance_id.clone());
+        }
+        if let Some(model) = selection.get("model") {
+            routed.insert("model".to_string(), model.clone());
+        }
+        Value::Object(routed)
+    } else {
+        selection.clone()
+    };
+    let routed_provider = routed_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !has_dedicated_text_generation_provider(Some(routed_provider)) {
+        return None;
+    }
+    let codex_home_path = if routed_provider == "codex" {
+        provider_options
+            .and_then(|options| options.pointer("/codex/homePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    Some(CompletionTextGenerationInput {
+        model_selection: Some(routed_selection),
+        provider_options: provider_options.cloned(),
+        codex_home_path,
+    })
+}
+
+/// ProviderTextGeneration's second routing pass: resolve the selected live
+/// instance, rewrite provider/instanceId, and merge instance start options.
+fn finalize_completion_text_generation_input(
+    mut input: CompletionTextGenerationInput,
+    settings: &Value,
+) -> CompletionTextGenerationInput {
+    let Some(selection) = input.model_selection.clone() else {
+        return input;
+    };
+    let selected_instance_id = resolve_model_selection_instance_id(Some(&selection));
+    let Some(instance) = resolve_enabled_provider_instance(settings, &selected_instance_id) else {
+        return input;
+    };
+    if let Some(routed) = selection.as_object() {
+        let mut routed = routed.clone();
+        routed.insert("provider".to_string(), json!(instance.driver));
+        routed.insert("instanceId".to_string(), json!(instance.instance_id));
+        input.model_selection = Some(Value::Object(routed));
+    }
+    let instance_options = provider_start_options_from_instance(&instance);
+    input.provider_options =
+        merge_provider_start_options(input.provider_options.as_ref(), instance_options.as_ref());
+    let provider = input
+        .model_selection
+        .as_ref()
+        .and_then(|selection| selection.get("provider"))
+        .and_then(Value::as_str);
+    input.codex_home_path = if provider == Some("codex") {
+        input
+            .provider_options
+            .as_ref()
+            .and_then(|options| options.pointer("/codex/homePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    input
+}
+
+/// Upstream `resolveAutomationCompletionTextGenerationInputForSettings`.
+fn resolve_completion_text_generation_input(
+    definition_model_selection: Option<&Value>,
+    definition_provider_options: Option<&Value>,
+    settings: &Value,
+) -> CompletionTextGenerationInput {
+    let direct_selection = definition_model_selection.filter(|value| value.is_object());
+    let direct_instance = direct_selection.and_then(|selection| {
+        let instance_id = resolve_model_selection_instance_id(Some(selection));
+        resolve_enabled_provider_instance(settings, &instance_id)
+    });
+    let direct_provider_options = if direct_selection.is_some() {
+        direct_instance
+            .as_ref()
+            .and_then(provider_start_options_from_instance)
+    } else {
+        definition_provider_options
+            .filter(|value| value.is_object())
+            .cloned()
+    };
+    if let (Some(selection), Some(instance)) = (direct_selection, direct_instance.as_ref())
+        && let Some(input) = resolve_text_generation_input_for_selection(
+            selection,
+            direct_provider_options.as_ref(),
+            &instance.driver,
+        )
+    {
+        return finalize_completion_text_generation_input(input, settings);
+    }
+
+    let fallback_selection = settings
+        .get("textGenerationModelSelection")
+        .filter(|value| value.is_object());
+    let fallback_instance_id = resolve_model_selection_instance_id(fallback_selection);
+    let Some(fallback_instance) = resolve_enabled_provider_instance(settings, &fallback_instance_id)
+    else {
+        return CompletionTextGenerationInput::default();
+    };
+    let fallback_provider_options = provider_start_options_from_instance(&fallback_instance);
+    match fallback_selection.and_then(|selection| {
+        resolve_text_generation_input_for_selection(
+            selection,
+            fallback_provider_options.as_ref(),
+            &fallback_instance.driver,
+        )
+    }) {
+        Some(input) => finalize_completion_text_generation_input(input, settings),
+        None => CompletionTextGenerationInput::default(),
+    }
+}
+
+/// Upstream `completionEvaluationProviderDisabledReason`: returns `Some` when
+/// neither the automation selection nor the router fallback resolves to a
+/// usable text-generation provider. Stop evaluation then defers instead of
+/// recording a failed check.
+fn completion_evaluation_provider_disabled_reason(
+    definition_model_selection: Option<&Value>,
+    settings: &Value,
+) -> Option<String> {
+    let direct_selection = definition_model_selection.filter(|value| value.is_object());
+    if let Some(selection) = direct_selection {
+        let instance_id = resolve_model_selection_instance_id(Some(selection));
+        if let Some(instance) = resolve_enabled_provider_instance(settings, &instance_id) {
+            let options = provider_start_options_from_instance(&instance);
+            if resolve_text_generation_input_for_selection(
+                selection,
+                options.as_ref(),
+                &instance.driver,
+            )
+            .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    let fallback_selection = settings
+        .get("textGenerationModelSelection")
+        .filter(|value| value.is_object());
+    let fallback_instance_id = resolve_model_selection_instance_id(fallback_selection);
+    if let Some(instance) = resolve_enabled_provider_instance(settings, &fallback_instance_id) {
+        let options = provider_start_options_from_instance(&instance);
+        if fallback_selection
+            .and_then(|selection| {
+                resolve_text_generation_input_for_selection(
+                    selection,
+                    options.as_ref(),
+                    &instance.driver,
+                )
+            })
+            .is_some()
+        {
+            return None;
+        }
+    }
+    let fallback_provider = trimmed_json_str(
+        fallback_selection.and_then(|selection| selection.get("provider")),
+    );
+    let instance_id = if has_dedicated_text_generation_provider(fallback_provider) {
+        fallback_instance_id
+    } else {
+        "codex".to_string()
+    };
+    crate::automation::provider_instance_unavailable_reason(settings, &instance_id)
+}
+
+fn completion_evaluation_payload(input: &CompletionTextGenerationInput) -> Value {
+    let provider = input
+        .model_selection
+        .as_ref()
+        .and_then(|selection| selection.get("provider"))
+        .and_then(Value::as_str);
+    if provider == Some("claudeAgent") {
+        let mut payload = json!({
+            "textGenerationModelSelection": input
+                .model_selection
+                .clone()
+                .unwrap_or(Value::Null),
+        });
+        if let Some(provider_options) = &input.provider_options {
+            payload["providerOptions"] = provider_options.clone();
+        }
+        payload
+    } else {
+        // Transitional Rune fallback: non-Claude text-generation backends are
+        // not ported yet, so keep the historical Claude path when resolution
+        // lands on another provider or an empty router input.
+        json!({})
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CompletionEvaluationAttempt {
+    Evaluated(Value),
+    TimedOut,
+    Failed(String),
+}
+
+fn run_completion_evaluation_textgen(
+    input: &CompletionTextGenerationInput,
+    prompt: &str,
+    schema: &Value,
+) -> CompletionEvaluationAttempt {
+    let payload = completion_evaluation_payload(input);
+    match crate::textgen::claude_json_generate_with_payload_timeout(
+        prompt,
+        schema,
+        &payload,
+        AUTOMATION_COMPLETION_EVALUATION_TIMEOUT,
+    ) {
+        Ok(value) => CompletionEvaluationAttempt::Evaluated(value),
+        Err(error) if crate::textgen::is_claude_textgen_timeout(&error) => {
+            CompletionEvaluationAttempt::TimedOut
+        }
+        Err(error) => CompletionEvaluationAttempt::Failed(error.0),
+    }
+}
+
 fn record_completion_evaluation(
     conn: &rusqlite::Connection,
     run_id: &str,
@@ -973,30 +1489,76 @@ struct PendingCompletionRun {
     prompt: String,
     policy: Value,
     original_updated_at: String,
+    model_selection: Option<Value>,
+    provider_options: Option<Value>,
 }
 
-fn process_pending_completion_evaluations(
+#[derive(Debug, PartialEq)]
+enum CompletionEvaluationDisposition {
+    Evaluated,
+    Deferred,
+}
+
+fn process_pending_completion_evaluations_with<F>(
     conn: &rusqlite::Connection,
     now: &str,
-) -> Result<usize, WsErr> {
+    settings: &Value,
+    evaluate: &mut F,
+) -> Result<usize, WsErr>
+where
+    F: FnMut(&CompletionTextGenerationInput, &str, &Value) -> CompletionEvaluationAttempt,
+{
     let pending: Vec<PendingCompletionRun> = {
         let mut stmt = conn
             .prepare(
                 "SELECT runs.run_id, runs.automation_id, runs.thread_id, runs.turn_id, \
                         runs.message_id, definitions.name, definitions.prompt, \
                         COALESCE(definitions.completion_policy_json, '{\"type\":\"none\"}'), \
-                        COALESCE(definitions.updated_at, definitions.created_at, '') \
-                 FROM automation_pending_completion_evaluations pending \
-                 INNER JOIN automation_runs runs ON runs.run_id = pending.run_id \
+                        COALESCE(definitions.updated_at, definitions.created_at, ''), \
+                        definitions.model_selection_json, definitions.provider_options_json \
+                 FROM automation_runs runs \
                  INNER JOIN automation_definitions definitions \
                    ON definitions.automation_id = runs.automation_id \
-                 ORDER BY pending.finished_at ASC, pending.run_id ASC \
+                 WHERE runs.status = 'succeeded' \
+                   AND definitions.enabled = 1 \
+                   AND definitions.archived_at IS NULL \
+                   AND json_extract(COALESCE(definitions.completion_policy_json, '{\"type\":\"none\"}'), '$.type') = 'ai-evaluated' \
+                   AND ( \
+                     EXISTS ( \
+                       SELECT 1 FROM automation_pending_completion_evaluations pending \
+                       WHERE pending.run_id = runs.run_id \
+                     ) \
+                     OR ( \
+                       runs.finished_at IS NOT NULL \
+                       AND ( \
+                         json_extract(runs.permission_snapshot_json, '$.completionPolicyVersion') = \
+                           definitions.completion_policy_version \
+                         OR ( \
+                           json_type(runs.permission_snapshot_json, '$.completionPolicyVersion') IS NULL \
+                           AND COALESCE(runs.started_at, runs.created_at) > \
+                             COALESCE( \
+                               definitions.completion_policy_updated_at, \
+                               definitions.updated_at, \
+                               definitions.created_at, \
+                               '1970-01-01T00:00:00.000Z' \
+                             ) \
+                         ) \
+                       ) \
+                     ) \
+                   ) \
+                   AND ( \
+                     runs.result_json IS NULL \
+                     OR json_type(runs.result_json, '$.completionEvaluation') IS NULL \
+                   ) \
+                 ORDER BY runs.finished_at ASC, runs.run_id ASC \
                  LIMIT 100",
             )
             .map_err(|e| err(format!("Failed to list pending stop evaluations. {e}")))?;
         let rows = stmt
             .query_map([], |row| {
                 let policy_json: String = row.get(7)?;
+                let model_selection_json: Option<String> = row.get(9)?;
+                let provider_options_json: Option<String> = row.get(10)?;
                 Ok(PendingCompletionRun {
                     run_id: row.get(0)?,
                     automation_id: row.get(1)?,
@@ -1008,6 +1570,12 @@ fn process_pending_completion_evaluations(
                     policy: serde_json::from_str(&policy_json)
                         .unwrap_or_else(|_| json!({"type": "none"})),
                     original_updated_at: row.get(8)?,
+                    model_selection: model_selection_json
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .filter(|value| value.is_object()),
+                    provider_options: provider_options_json
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .filter(|value| value.is_object()),
                 })
             })
             .map_err(|e| err(format!("Failed to list pending stop evaluations. {e}")))?;
@@ -1026,10 +1594,30 @@ fn process_pending_completion_evaluations(
             .get("confidenceThreshold")
             .and_then(Value::as_f64)
             .unwrap_or(1.0);
-        evaluate_pending_completion(conn, &run, stop_when, threshold, now);
-        completed += 1;
+        if evaluate_pending_completion(
+            conn,
+            &run,
+            stop_when,
+            threshold,
+            now,
+            settings,
+            evaluate,
+        ) == CompletionEvaluationDisposition::Evaluated
+        {
+            completed += 1;
+        }
     }
     Ok(completed)
+}
+
+fn process_pending_completion_evaluations(
+    conn: &rusqlite::Connection,
+    now: &str,
+) -> Result<usize, WsErr> {
+    let settings = crate::server_settings::current();
+    process_pending_completion_evaluations_with(conn, now, &settings, &mut |input, prompt, schema| {
+        run_completion_evaluation_textgen(input, prompt, schema)
+    })
 }
 
 fn completion_pass() -> Result<(), WsErr> {
@@ -1039,13 +1627,58 @@ fn completion_pass() -> Result<(), WsErr> {
     Ok(())
 }
 
-fn evaluate_pending_completion(
+fn completion_policy_still_current(
+    conn: &rusqlite::Connection,
+    automation_id: &str,
+    expected_updated_at: &str,
+    policy: &Value,
+) -> bool {
+    let current: Option<(String, bool, Option<String>, Value)> = conn
+        .query_row(
+            "SELECT COALESCE(updated_at, created_at, ''), enabled, archived_at, \
+                    COALESCE(completion_policy_json, '{\"type\":\"none\"}') \
+             FROM automation_definitions WHERE automation_id = ?1",
+            params![automation_id],
+            |row| {
+                let policy_json: String = row.get(3)?;
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get(2)?,
+                    serde_json::from_str::<Value>(&policy_json)
+                        .unwrap_or_else(|_| json!({"type": "none"})),
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    current.is_some_and(|(updated_at, enabled, archived_at, current_policy)| {
+        updated_at == expected_updated_at
+            && enabled
+            && archived_at.is_none()
+            && same_ai_completion_policy(&current_policy, policy)
+    })
+}
+
+fn evaluate_pending_completion<F>(
     conn: &rusqlite::Connection,
     run: &PendingCompletionRun,
     stop_when: &str,
     threshold: f64,
     now: &str,
-) {
+    settings: &Value,
+    evaluate: &mut F,
+) -> CompletionEvaluationDisposition
+where
+    F: FnMut(&CompletionTextGenerationInput, &str, &Value) -> CompletionEvaluationAttempt,
+{
+    let model_selection = run.model_selection.as_ref();
+    if completion_evaluation_provider_disabled_reason(model_selection, settings).is_some() {
+        // Provider-disabled stop checks stay pending so heartbeats defer and
+        // retry once settings make a text-generation provider usable again.
+        return CompletionEvaluationDisposition::Deferred;
+    }
     let Some(thread_id) = run.thread_id.as_deref().filter(|value| !value.is_empty()) else {
         let reason = "Stop check skipped because the automation run has no target thread.";
         let evaluation = failed_evaluation(reason);
@@ -1058,7 +1691,7 @@ fn evaluate_pending_completion(
             Some("warning"),
             now,
         );
-        return;
+        return CompletionEvaluationDisposition::Evaluated;
     };
     let thread_exists: bool = conn
         .query_row(
@@ -1081,7 +1714,7 @@ fn evaluate_pending_completion(
             Some("warning"),
             now,
         );
-        return;
+        return CompletionEvaluationDisposition::Evaluated;
     }
     let messages: Vec<(String, String, String)> = {
         let mut stmt = match conn.prepare(
@@ -1092,7 +1725,7 @@ fn evaluate_pending_completion(
              ORDER BY created_at ASC, message_id ASC",
         ) {
             Ok(stmt) => stmt,
-            Err(_) => return,
+            Err(_) => return CompletionEvaluationDisposition::Evaluated,
         };
         let rows = stmt.query_map(
             params![thread_id, run.message_id, run.turn_id],
@@ -1177,75 +1810,88 @@ fn evaluate_pending_completion(
         "required": ["stopMatched", "confidence", "reason"],
     });
 
-    let (stop_matched, confidence, reason) =
-        match crate::textgen::claude_json_generate(&eval_prompt, &schema, None) {
-            Ok(value) => (
+    let textgen_input = resolve_completion_text_generation_input(
+        model_selection,
+        run.provider_options.as_ref(),
+        settings,
+    );
+    let attempt = evaluate(&textgen_input, &eval_prompt, &schema);
+    let (stop_matched, confidence, reason) = match attempt {
+        CompletionEvaluationAttempt::Evaluated(value) => (
+            value
+                .get("stopMatched")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            clamp_confidence(
                 value
-                    .get("stopMatched")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                clamp_confidence(
-                    value
-                        .get("confidence")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0),
-                ),
-                normalize_reason(
-                    value
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                ),
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
             ),
-            Err(error) => {
-                let reason = normalize_reason(&format!("Stop check failed: {}", error.0));
-                let evaluation = failed_evaluation(&reason);
+            normalize_reason(value.get("reason").and_then(Value::as_str).unwrap_or("")),
+        ),
+        CompletionEvaluationAttempt::TimedOut => {
+            let reason = normalize_reason("Stop check timed out.");
+            let timed_out = failed_evaluation(&reason);
+            let still_current = completion_policy_still_current(
+                conn,
+                &run.automation_id,
+                &run.original_updated_at,
+                &run.policy,
+            );
+            if still_current {
                 let _ = record_completion_evaluation(
                     conn,
                     &run.run_id,
-                    &evaluation,
+                    &timed_out,
                     false,
                     Some(&reason),
                     Some("warning"),
                     now,
                 );
-                return;
+            } else {
+                let _ = record_completion_evaluation(
+                    conn,
+                    &run.run_id,
+                    &stale_evaluation(&timed_out),
+                    false,
+                    None,
+                    None,
+                    now,
+                );
             }
-        };
+            return CompletionEvaluationDisposition::Evaluated;
+        }
+        CompletionEvaluationAttempt::Failed(message) => {
+            if completion_evaluation_provider_disabled_reason(model_selection, settings).is_some() {
+                return CompletionEvaluationDisposition::Deferred;
+            }
+            let reason = normalize_reason(&format!("Stop check failed: {}", message));
+            let evaluation = failed_evaluation(&reason);
+            let _ = record_completion_evaluation(
+                conn,
+                &run.run_id,
+                &evaluation,
+                false,
+                Some(&reason),
+                Some("warning"),
+                now,
+            );
+            return CompletionEvaluationDisposition::Evaluated;
+        }
+    };
     let raw_evaluation = json!({
         "stopMatched": stop_matched,
         "confidence": confidence,
         "reason": reason,
     });
 
-    let current_definition: Option<(String, bool, Option<String>, Value)> = conn
-        .query_row(
-            "SELECT COALESCE(updated_at, created_at, ''), enabled, archived_at, \
-                    COALESCE(completion_policy_json, '{\"type\":\"none\"}') \
-             FROM automation_definitions WHERE automation_id = ?1",
-            params![run.automation_id],
-            |row| {
-                let policy_json: String = row.get(3)?;
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get(2)?,
-                    serde_json::from_str::<Value>(&policy_json)
-                        .unwrap_or_else(|_| json!({"type": "none"})),
-                ))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let policy_still_current = current_definition
-        .as_ref()
-        .is_some_and(|(updated_at, enabled, archived_at, policy)| {
-            *updated_at == run.original_updated_at
-                && *enabled
-                && archived_at.is_none()
-                && same_ai_completion_policy(policy, &run.policy)
-        });
+    let policy_still_current = completion_policy_still_current(
+        conn,
+        &run.automation_id,
+        &run.original_updated_at,
+        &run.policy,
+    );
     let evaluation = if policy_still_current {
         raw_evaluation.clone()
     } else {
@@ -1262,7 +1908,7 @@ fn evaluate_pending_completion(
             None,
             now,
         );
-        return;
+        return CompletionEvaluationDisposition::Evaluated;
     }
     let changed = conn
         .execute(
@@ -1285,7 +1931,7 @@ fn evaluate_pending_completion(
             None,
             now,
         );
-        return;
+        return CompletionEvaluationDisposition::Evaluated;
     }
     let _ = record_completion_evaluation(
         conn,
@@ -1304,6 +1950,7 @@ fn evaluate_pending_completion(
             .and_then(Value::as_str)
             .unwrap_or("")
     );
+    CompletionEvaluationDisposition::Evaluated
 }
 
 fn limit_section(text: &str, max: usize) -> String {
@@ -1587,5 +2234,537 @@ mod tests {
             json!("Stop check skipped because the automation run has no target thread.")
         );
         assert_eq!(result["completionEvaluation"]["stopMatched"], json!(false));
+    }
+
+    fn insert_completed_run_for_completion(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        automation_id: &str,
+        thread_id: Option<&str>,
+        now: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, trigger_type, status, scheduled_for, \
+              message_id, finished_at, permission_snapshot_json, created_at, updated_at) \
+             VALUES (?1, ?2, 'project-1', ?3, 'manual', 'succeeded', ?4, ?5, ?4, '{}', ?4, ?4)",
+            params![
+                run_id,
+                automation_id,
+                thread_id,
+                now,
+                format!("{run_id}-message")
+            ],
+        )
+        .unwrap();
+    }
+
+    fn set_completion_policy(conn: &rusqlite::Connection, automation_id: &str) {
+        conn.execute(
+            "UPDATE automation_definitions \
+             SET completion_policy_json = '{\"type\":\"ai-evaluated\",\"stopWhen\":\"done\",\"confidenceThreshold\":0.8}' \
+             WHERE automation_id = ?1",
+            params![automation_id],
+        )
+        .unwrap();
+    }
+
+    fn run_result(conn: &rusqlite::Connection, run_id: &str) -> Option<Value> {
+        conn.query_row(
+            "SELECT result_json FROM automation_runs WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+    }
+
+    #[test]
+    fn completion_textgen_resolution_matches_upstream_provider_instance_routing() {
+        let codex_work_settings = json!({
+            "providers": {"codex": {"enabled": true}, "cursor": {"enabled": true}},
+            "providerInstances": {
+                "codex_work": {
+                    "driver": "codex",
+                    "displayName": "Codex Work",
+                    "config": {"homePath": "/tmp/codex-work-home", "accountId": "work"}
+                }
+            },
+            "textGenerationModelSelection": {"provider": "cursor", "instanceId": "cursor", "model": "composer-2"}
+        });
+        let codex_work_selection = json!({
+            "provider": "codex",
+            "instanceId": "codex_work",
+            "model": "gpt-5-codex"
+        });
+        let stale_options = json!({
+            "codex": {"homePath": "/tmp/stale-codex-home", "environment": {"STALE_CODEX_ENV": "must-not-leak"}},
+            "claudeAgent": {"homePath": "/tmp/stale-claude-home"}
+        });
+        let input = resolve_completion_text_generation_input(
+            Some(&codex_work_selection),
+            Some(&stale_options),
+            &codex_work_settings,
+        );
+        assert_eq!(input.model_selection, Some(codex_work_selection.clone()));
+        assert_eq!(
+            input.provider_options,
+            Some(json!({"codex": {"homePath": "/tmp/codex-work-home", "accountId": "work"}}))
+        );
+        assert_eq!(input.codex_home_path.as_deref(), Some("/tmp/codex-work-home"));
+        assert_eq!(completion_evaluation_payload(&input), json!({}));
+
+        let claude_settings = json!({
+            "providers": {"claudeAgent": {"enabled": true}},
+            "providerInstances": {
+                "claude_work": {
+                    "driver": "claudeAgent",
+                    "config": {
+                        "homePath": "/tmp/claude-work-home",
+                        "configDir": "/tmp/claude-work-cfg",
+                        "binaryPath": "claude-work"
+                    }
+                }
+            }
+        });
+        let claude_selection = json!({
+            "provider": "claudeAgent",
+            "instanceId": "claude_work",
+            "model": "claude-opus-5-5"
+        });
+        let claude_input =
+            resolve_completion_text_generation_input(Some(&claude_selection), None, &claude_settings);
+        assert_eq!(claude_input.model_selection, Some(claude_selection.clone()));
+        assert_eq!(
+            claude_input.provider_options,
+            Some(json!({
+                "claudeAgent": {
+                    "environment": {"CLAUDE_CONFIG_DIR": "/tmp/claude-work-cfg"},
+                    "binaryPath": "claude-work",
+                    "homePath": "/tmp/claude-work-home"
+                }
+            }))
+        );
+        let claude_payload = completion_evaluation_payload(&claude_input);
+        assert_eq!(claude_payload["textGenerationModelSelection"], claude_selection);
+        assert_eq!(
+            claude_payload["providerOptions"],
+            claude_input.provider_options.clone().unwrap()
+        );
+
+        let fallback_settings = json!({
+            "providers": {"cursor": {"enabled": true}, "antigravity": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "cursor", "model": "composer-2"}
+        });
+        let antigravity_selection =
+            json!({"provider": "antigravity", "model": "Gemini 3.5 Flash"});
+        let fallback_input = resolve_completion_text_generation_input(
+            Some(&antigravity_selection),
+            None,
+            &fallback_settings,
+        );
+        assert_eq!(
+            fallback_input.model_selection,
+            Some(json!({"provider": "cursor", "instanceId": "cursor", "model": "composer-2"}))
+        );
+        assert_eq!(fallback_input.provider_options, None);
+        assert_eq!(
+            completion_evaluation_provider_disabled_reason(
+                Some(&antigravity_selection),
+                &fallback_settings
+            ),
+            None
+        );
+
+        let removed_settings = json!({
+            "providers": {"cursor": {"enabled": true}},
+            "providerInstances": {},
+            "textGenerationModelSelection": {"provider": "cursor", "instanceId": "cursor", "model": "composer-2"}
+        });
+        let removed_selection = json!({
+            "provider": "codex",
+            "instanceId": "codex_removed",
+            "model": "gpt-5-codex"
+        });
+        let removed_input = resolve_completion_text_generation_input(
+            Some(&removed_selection),
+            Some(&stale_options),
+            &removed_settings,
+        );
+        assert_eq!(
+            removed_input.model_selection,
+            Some(json!({"provider": "cursor", "instanceId": "cursor", "model": "composer-2"}))
+        );
+        assert_eq!(removed_input.provider_options, None);
+
+        let disabled_settings = json!({
+            "providers": {"cursor": {"enabled": true}},
+            "providerInstances": {
+                "codex_disabled_completion": {
+                    "driver": "codex",
+                    "displayName": "Codex Disabled Completion",
+                    "enabled": false,
+                    "config": {"homePath": "/tmp/disabled-home", "accountId": "disabled"}
+                }
+            },
+            "textGenerationModelSelection": {"provider": "cursor", "instanceId": "cursor", "model": "composer-2"}
+        });
+        let disabled_selection = json!({
+            "provider": "codex",
+            "instanceId": "codex_disabled_completion",
+            "model": "gpt-5-codex"
+        });
+        let disabled_input = resolve_completion_text_generation_input(
+            Some(&disabled_selection),
+            Some(&stale_options),
+            &disabled_settings,
+        );
+        assert_eq!(
+            disabled_input.model_selection,
+            Some(json!({"provider": "cursor", "instanceId": "cursor", "model": "composer-2"}))
+        );
+        assert_eq!(disabled_input.provider_options, None);
+
+        let missing_fallback_settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {
+                "provider": "codex",
+                "instanceId": "codex_fallback_removed",
+                "model": "gpt-5-codex"
+            }
+        });
+        let gemini_selection = json!({
+            "provider": "antigravity",
+            "instanceId": "gemini",
+            "model": "gemini-2.5-pro"
+        });
+        assert_eq!(
+            completion_evaluation_provider_disabled_reason(
+                Some(&gemini_selection),
+                &missing_fallback_settings
+            ),
+            Some("Provider instance 'codex_fallback_removed' is not configured.".to_string())
+        );
+        assert_eq!(
+            resolve_completion_text_generation_input(
+                Some(&gemini_selection),
+                Some(&stale_options),
+                &missing_fallback_settings
+            ),
+            CompletionTextGenerationInput::default()
+        );
+
+        let disabled_all_settings = json!({
+            "providers": {"codex": {"enabled": false}},
+            "providerInstances": {"codex": {"driver": "codex", "enabled": false}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5.6-luna"}
+        });
+        assert_eq!(
+            completion_evaluation_provider_disabled_reason(
+                Some(&antigravity_selection),
+                &disabled_all_settings
+            ),
+            Some("Codex is disabled in Settings > Providers.".to_string())
+        );
+    }
+
+    #[test]
+    fn completion_timeout_records_warning_without_disabling_and_does_not_retry() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-eval", "heartbeat", Some("target-thread"));
+        set_completion_policy(&conn, "auto-eval");
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('target-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-timeout",
+            "auto-eval",
+            Some("target-thread"),
+            now,
+        );
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let mut calls = 0;
+        let processed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                calls += 1;
+                CompletionEvaluationAttempt::TimedOut
+            },
+        )
+        .unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(calls, 1);
+        let result = run_result(&conn, "run-timeout").unwrap();
+        assert_eq!(result["completionEvaluation"]["stopMatched"], json!(false));
+        assert_eq!(result["completionEvaluation"]["confidence"], json!(0.0));
+        assert_eq!(
+            result["completionEvaluation"]["reason"],
+            json!("Stop check timed out.")
+        );
+        assert_eq!(result["summary"], json!("Stop check timed out."));
+        assert_eq!(result["severity"], json!("warning"));
+        let enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM automation_definitions WHERE automation_id = 'auto-eval'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+
+        let again = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                calls += 1;
+                CompletionEvaluationAttempt::TimedOut
+            },
+        )
+        .unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn stale_timed_out_stop_check_records_stale_reason_not_timeout_warning() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-eval", "heartbeat", Some("target-thread"));
+        set_completion_policy(&conn, "auto-eval");
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('target-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-stale-timeout",
+            "auto-eval",
+            Some("target-thread"),
+            now,
+        );
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let processed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                conn.execute(
+                    "UPDATE automation_definitions \
+                     SET name = 'Retitled heartbeat monitor', updated_at = '2026-06-16T10:00:05.000Z' \
+                     WHERE automation_id = 'auto-eval'",
+                    [],
+                )
+                .unwrap();
+                CompletionEvaluationAttempt::TimedOut
+            },
+        )
+        .unwrap();
+        assert_eq!(processed, 1);
+        let result = run_result(&conn, "run-stale-timeout").unwrap();
+        let stale_reason =
+            "Stop check ignored because the automation changed before evaluation finished.";
+        assert_eq!(result["completionEvaluation"]["stopMatched"], json!(false));
+        assert_eq!(result["completionEvaluation"]["reason"], json!(stale_reason));
+        assert_eq!(result["summary"], json!(stale_reason));
+        assert!(
+            !result["summary"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("timed out")
+        );
+        let enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM automation_definitions WHERE automation_id = 'auto-eval'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+    }
+
+    #[test]
+    fn provider_disabled_stop_evaluation_defers_then_resumes() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-eval", "heartbeat", Some("target-thread"));
+        set_completion_policy(&conn, "auto-eval");
+        conn.execute(
+            "UPDATE automation_definitions SET model_selection_json = \
+             '{\"provider\":\"antigravity\",\"model\":\"Gemini 3.5 Flash\"}' \
+             WHERE automation_id = 'auto-eval'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('target-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-deferred-eval",
+            "auto-eval",
+            Some("target-thread"),
+            now,
+        );
+
+        let disabled_settings = json!({
+            "providers": {
+                "codex": {"enabled": false},
+                "claudeAgent": {"enabled": false},
+                "cursor": {"enabled": false},
+                "opencode": {"enabled": false},
+                "droid": {"enabled": false}
+            },
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": false},
+                "claudeAgent": {"driver": "claudeAgent", "enabled": false},
+                "cursor": {"driver": "cursor", "enabled": false},
+                "opencode": {"driver": "opencode", "enabled": false},
+                "droid": {"driver": "droid", "enabled": false}
+            },
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5.6-luna"}
+        });
+        let mut calls = 0;
+        let deferred = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &disabled_settings,
+            &mut |_input, _prompt, _schema| {
+                calls += 1;
+                CompletionEvaluationAttempt::Evaluated(
+                    json!({"stopMatched": true, "confidence": 0.95, "reason": "done"}),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(deferred, 0);
+        assert_eq!(calls, 0);
+        assert_eq!(run_result(&conn, "run-deferred-eval"), None);
+        let enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM automation_definitions WHERE automation_id = 'auto-eval'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(enabled, 1);
+
+        let enabled_settings = json!({
+            "providers": {
+                "codex": {"enabled": true},
+                "claudeAgent": {"enabled": false},
+                "cursor": {"enabled": false},
+                "opencode": {"enabled": false},
+                "droid": {"enabled": false},
+                "antigravity": {"enabled": true}
+            },
+            "providerInstances": {
+                "codex": {"driver": "codex", "enabled": true},
+                "claudeAgent": {"driver": "claudeAgent", "enabled": false},
+                "cursor": {"driver": "cursor", "enabled": false},
+                "opencode": {"driver": "opencode", "enabled": false},
+                "droid": {"driver": "droid", "enabled": false}
+            },
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5.6-luna"}
+        });
+        let mut seen: Option<CompletionTextGenerationInput> = None;
+        let resumed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &enabled_settings,
+            &mut |input, _prompt, _schema| {
+                seen = Some(input.clone());
+                CompletionEvaluationAttempt::Evaluated(
+                    json!({"stopMatched": true, "confidence": 0.95, "reason": "the PR is ready"}),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed, 1);
+        let seen = seen.unwrap();
+        assert_eq!(
+            seen.model_selection,
+            Some(json!({"provider": "codex", "instanceId": "codex", "model": "gpt-5.6-luna"}))
+        );
+        assert_eq!(seen.provider_options, None);
+        let result = run_result(&conn, "run-deferred-eval").unwrap();
+        assert_eq!(result["completionEvaluation"]["stopMatched"], json!(true));
+        assert_eq!(
+            result["summary"],
+            json!("Stopped: the PR is ready")
+        );
+        let (enabled, disabled_reason): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT enabled, disabled_reason FROM automation_definitions WHERE automation_id = 'auto-eval'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        assert_eq!(disabled_reason.as_deref(), Some("completion"));
+    }
+
+    #[test]
+    fn standalone_stop_evaluation_is_discovered_and_disables_at_match() {
+        let conn = test_conn();
+        let now = "2026-06-16T10:00:00.000Z";
+        insert_definition(&conn, "auto-standalone", "standalone", None);
+        set_completion_policy(&conn, "auto-standalone");
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('standalone-thread')",
+            [],
+        )
+        .unwrap();
+        insert_completed_run_for_completion(
+            &conn,
+            "run-standalone",
+            "auto-standalone",
+            Some("standalone-thread"),
+            now,
+        );
+        let settings = json!({
+            "providers": {"codex": {"enabled": true}},
+            "textGenerationModelSelection": {"provider": "codex", "model": "gpt-5-codex"}
+        });
+        let processed = process_pending_completion_evaluations_with(
+            &conn,
+            now,
+            &settings,
+            &mut |_input, _prompt, _schema| {
+                CompletionEvaluationAttempt::Evaluated(
+                    json!({"stopMatched": true, "confidence": 0.9, "reason": "goal met"}),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(processed, 1);
+        let result = run_result(&conn, "run-standalone").unwrap();
+        assert_eq!(result["completionEvaluation"]["stopMatched"], json!(true));
+        assert_eq!(result["outcome"], json!("no-findings"));
+        let (enabled, disabled_reason): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT enabled, disabled_reason FROM automation_definitions WHERE automation_id = 'auto-standalone'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(enabled, 0);
+        assert_eq!(disabled_reason.as_deref(), Some("completion"));
     }
 }

@@ -561,6 +561,29 @@ pub(crate) fn claude_json_generate_with_payload(
     schema: &Value,
     payload: &Value,
 ) -> Result<Value, WsErr> {
+    claude_json_generate_with_payload_timeout(
+        prompt,
+        schema,
+        payload,
+        std::time::Duration::from_secs(180),
+    )
+}
+
+const CLAUDE_TEXTGEN_TIMEOUT_MESSAGE: &str = "Claude CLI request timed out.";
+
+pub(crate) fn is_claude_textgen_timeout(error: &WsErr) -> bool {
+    error.0 == CLAUDE_TEXTGEN_TIMEOUT_MESSAGE
+}
+
+/// Same as `claude_json_generate_with_payload` but with an explicit hard
+/// deadline, matching upstream callers that impose their own timeout (the
+/// automation stop check uses 30s). On expiry the child process tree is killed.
+pub(crate) fn claude_json_generate_with_payload_timeout(
+    prompt: &str,
+    schema: &Value,
+    payload: &Value,
+    timeout: std::time::Duration,
+) -> Result<Value, WsErr> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -652,7 +675,7 @@ pub(crate) fn claude_json_generate_with_payload(
             let _ = stdin.write_all(prompt.as_bytes());
         }
 
-        // 180s deadline like upstream; kill hard on timeout since auxiliary
+        // Caller-provided deadline; kill hard on timeout since auxiliary
         // generation has no state worth preserving.
         let (tx, rx) = std::sync::mpsc::channel();
         let pid = child.id();
@@ -660,12 +683,12 @@ pub(crate) fn claude_json_generate_with_payload(
             let out = child.wait_with_output();
             let _ = tx.send(out);
         });
-        let output = match rx.recv_timeout(std::time::Duration::from_secs(180)) {
+        let output = match rx.recv_timeout(timeout) {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return Err(err(&format!("failed to read Claude CLI output: {e}"))),
             Err(_) => {
                 let _ = unsafe { libc_kill(pid) };
-                return Err(err("Claude CLI request timed out."));
+                return Err(err(CLAUDE_TEXTGEN_TIMEOUT_MESSAGE));
             }
         };
         if !output.status.success() {
