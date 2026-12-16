@@ -2450,7 +2450,16 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "thread.turn.resume" => thread_turn_resume(command),
         "thread.turn.interrupt" => {
             if let Some(t) = s(command, "threadId") {
-                cancel_any_provider_turn(&t);
+                let requested_turn_id = s(command, "turnId");
+                let should_cancel = match open_state_rw() {
+                    Ok(conn) => {
+                        should_cancel_active_turn(&conn, &t, requested_turn_id.as_deref())
+                    }
+                    Err(_) => requested_turn_id.is_none(),
+                };
+                if should_cancel {
+                    cancel_any_provider_turn(&t);
+                }
             }
             thread_simple(command, "thread.turn-interrupt-requested")
         }
@@ -5700,6 +5709,29 @@ pub fn consume_quit_resume_record() -> usize {
     }
     let _ = std::fs::remove_file(&path);
     resumed
+}
+
+/// Upstream `interruptProviderTurn`: a turn-targeted interrupt only controls the
+/// exact active provider turn. A stale or mismatched `turnId` is a safe no-op,
+/// while a `thread.turn.interrupt` without `turnId` keeps cancelling the
+/// thread's active turn as before.
+fn should_cancel_active_turn(
+    conn: &Connection,
+    thread_id: &str,
+    requested_turn_id: Option<&str>,
+) -> bool {
+    match requested_turn_id {
+        None => true,
+        Some(requested) => conn
+            .query_row(
+                "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|active| !active.is_empty() && active == requested),
+    }
 }
 
 fn cancel_any_provider_turn(thread_id: &str) {
@@ -14293,5 +14325,63 @@ mod claude_cache_review_assessment_tests {
         value["observedAt"] = json!(crate::todo::iso_from_ms(now + 1_000));
         assert_eq!(assess_claude_cache(&value, now).0, "unknown");
         assert!(!assess_claude_cache(&value, now).2);
+    }
+}
+
+#[cfg(test)]
+mod turn_interrupt_tests {
+    use super::*;
+
+    fn interrupt_test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_sessions (
+               thread_id TEXT PRIMARY KEY,
+               active_turn_id TEXT
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn turn_targeted_interrupt_cancels_only_the_matching_active_turn() {
+        let conn = interrupt_test_conn();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions (thread_id, active_turn_id) VALUES ('t', 'turn-live')",
+            [],
+        )
+        .unwrap();
+        assert!(should_cancel_active_turn(&conn, "t", Some("turn-live")));
+        assert!(!should_cancel_active_turn(&conn, "t", Some("turn-stale")));
+    }
+
+    #[test]
+    fn thread_level_interrupt_without_turn_id_still_cancels_active_turn() {
+        let conn = interrupt_test_conn();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions (thread_id, active_turn_id) VALUES ('t', 'turn-live')",
+            [],
+        )
+        .unwrap();
+        assert!(should_cancel_active_turn(&conn, "t", None));
+        assert!(should_cancel_active_turn(&conn, "missing-thread", None));
+    }
+
+    #[test]
+    fn turn_targeted_interrupt_is_noop_when_no_active_turn_matches() {
+        let conn = interrupt_test_conn();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions (thread_id, active_turn_id) VALUES ('t', NULL), ('empty', '')",
+            [],
+        )
+        .unwrap();
+        assert!(!should_cancel_active_turn(&conn, "t", Some("turn-1")));
+        assert!(!should_cancel_active_turn(&conn, "empty", Some("turn-1")));
+        assert!(!should_cancel_active_turn(
+            &conn,
+            "missing-thread",
+            Some("turn-1")
+        ));
     }
 }
