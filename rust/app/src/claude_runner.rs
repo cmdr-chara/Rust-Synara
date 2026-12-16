@@ -1074,6 +1074,171 @@ fn claude_data_warning(subtype: &str) -> Option<&'static str> {
     }
 }
 
+/// SDK system subtypes this adapter recognizes, even when the Rust runner does
+/// not project them yet. Unknown-subtype diagnostics must stay silent for them
+/// so an unported-but-known message never reads like SDK drift.
+const KNOWN_CLAUDE_SYSTEM_SUBTYPES: &[&str] = &[
+    "init",
+    "api_retry",
+    "informational",
+    "model_refusal_no_fallback",
+    "permission_denied",
+    "status",
+    "compact_boundary",
+    "hook_started",
+    "hook_progress",
+    "hook_response",
+    "task_started",
+    "task_progress",
+    "task_notification",
+    "task_updated",
+    "files_persisted",
+    "background_tasks_changed",
+    "commands_changed",
+    "model_refusal_fallback",
+    "vcs_state_changed",
+    "code_change_published",
+];
+
+fn is_known_claude_system_subtype(subtype: &str) -> bool {
+    KNOWN_CLAUDE_SYSTEM_SUBTYPES.contains(&subtype)
+}
+
+/// Upstream `case "informational"`: Claude Code shows `info` lines only in its
+/// verbose view, and a Stop hook's "Stop says:" feedback only when it blocked
+/// the turn. Everything else is a visible notice.
+fn claude_informational_warning(frame: &Value) -> Option<&str> {
+    let content = frame.get("content").and_then(Value::as_str)?.trim();
+    if content.is_empty() || frame.get("level").and_then(Value::as_str) == Some("info") {
+        return None;
+    }
+    if content.to_ascii_lowercase().starts_with("stop says:")
+        && frame.get("prevent_continuation").and_then(Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    Some(content)
+}
+
+/// Upstream `case "model_refusal_no_fallback"`: nothing was retried, so the
+/// reply ends here and the refusal text explains why.
+fn claude_model_refusal_warning(frame: &Value) -> Option<&str> {
+    frame
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|content| !content.is_empty())
+}
+
+/// Upstream `case "permission_denied"`: name the denied tool and prefer the
+/// automatic reviewer's reason over the terse SDK message.
+fn claude_permission_denied_warning(frame: &Value) -> String {
+    let reason = frame
+        .get("decision_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| {
+            frame
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+        })
+        .unwrap_or("Claude's automatic permission reviewer denied this action.");
+    let tool_name = frame.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    format!("{tool_name} was denied: {reason}")
+}
+
+fn claude_background_task_is_ambient(task: &Value) -> bool {
+    task.get("ambient").and_then(Value::as_bool) == Some(true)
+}
+
+/// Upstream `case "background_tasks_changed"`: REPLACE semantics. The SDK
+/// sends the full live background set; only newly backgrounded, non-ambient
+/// work is announced, and the notice carries the full (non-ambient) set so
+/// ingestion can fold outstanding background tasks. Removals settle through
+/// their own task lifecycle events and announce nothing.
+fn claude_background_task_notice(
+    known_task_ids: &mut HashSet<String>,
+    terminal_task_ids: &HashSet<String>,
+    frame: &Value,
+) -> Option<(String, Value)> {
+    let tasks: Vec<Value> = frame
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter(|task| {
+                    task.get("task_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|task_id| !terminal_task_ids.contains(task_id))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let added: Vec<Value> = tasks
+        .iter()
+        .filter(|task| {
+            task.get("task_id")
+                .and_then(Value::as_str)
+                .is_none_or(|task_id| !known_task_ids.contains(task_id))
+        })
+        .cloned()
+        .collect();
+    known_task_ids.clear();
+    for task in &tasks {
+        if let Some(task_id) = task.get("task_id").and_then(Value::as_str) {
+            known_task_ids.insert(task_id.to_string());
+        }
+    }
+    // Ambient tasks are Claude's own housekeeping: tracked above for turn-end
+    // settling, but never announced or listed.
+    let announced: Vec<&Value> = added
+        .iter()
+        .filter(|task| !claude_background_task_is_ambient(task))
+        .collect();
+    if announced.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = announced
+        .iter()
+        .map(|task| {
+            task.get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    task.get("task_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+        })
+        .collect();
+    let notice = if announced.len() == 1 {
+        labels[0].clone()
+    } else {
+        format!("{} tasks: {}", announced.len(), labels.join(", "))
+            .chars()
+            .take(200)
+            .collect()
+    };
+    let mut detail = frame.clone();
+    let owned_tasks: Vec<Value> = tasks
+        .iter()
+        .filter(|task| !claude_background_task_is_ambient(task))
+        .cloned()
+        .collect();
+    if let Some(object) = detail.as_object_mut() {
+        object.insert("tasks".to_string(), Value::Array(owned_tasks));
+    }
+    Some((notice, detail))
+}
+
 fn claude_api_retry_warning(frame: &Value) -> Option<(String, Value)> {
     let error = frame.get("error").and_then(Value::as_str).unwrap_or("");
     let attempt = frame.get("attempt").and_then(Value::as_f64);
@@ -1110,6 +1275,9 @@ fn claude_runtime_warning_activity(message: &str, detail: Option<&Value>) -> (St
         .and_then(|value| value.get("subtype"))
         .and_then(Value::as_str);
     let is_claude_retry = detail_subtype == Some("api_retry");
+    // Backgrounding notices ride on the SDK `background_tasks_changed` message
+    // but present as a plain info line, not a runtime warning.
+    let is_background_move = detail_subtype == Some("background_tasks_changed");
     let will_retry = detail
         .and_then(|value| value.get("willRetry"))
         .and_then(Value::as_bool)
@@ -1118,6 +1286,8 @@ fn claude_runtime_warning_activity(message: &str, detail: Option<&Value>) -> (St
         "Provider retrying".to_string()
     } else if is_claude_retry {
         truncated.clone()
+    } else if is_background_move {
+        "Moved to background".to_string()
     } else {
         "Runtime warning".to_string()
     };
@@ -1127,8 +1297,10 @@ fn claude_runtime_warning_activity(message: &str, detail: Option<&Value>) -> (St
     if will_retry {
         payload.insert("willRetry".to_string(), json!(true));
     }
-    if detail_subtype == Some("api_retry") {
-        payload.insert("nativeEventType".to_string(), json!("api_retry"));
+    if is_claude_retry || is_background_move {
+        if let Some(subtype) = detail_subtype {
+            payload.insert("nativeEventType".to_string(), json!(subtype));
+        }
     }
     if let Some(detail) = detail {
         payload.insert("data".to_string(), detail.clone());
@@ -1298,6 +1470,15 @@ struct ParkedClaude {
     flag_state: ClaudeFlagState,
     api_model: Option<String>,
     context_usage: ClaudeContextUsageState,
+    /// Last background-task snapshot (REPLACE semantics), so only newly
+    /// backgrounded work is announced.
+    known_background_task_ids: HashSet<String>,
+    /// Tasks whose lifecycle already ended; a later background snapshot must
+    /// not resurrect them as a "Moved to background" notice.
+    terminal_task_ids: HashSet<String>,
+    /// Unrecognized SDK message kinds already logged for this session, so one
+    /// unknown kind cannot flood the server log.
+    warned_unhandled_sdk_kinds: HashSet<String>,
 }
 
 static PARKED: LazyLock<Mutex<HashMap<String, ParkedClaude>>> =
@@ -5430,6 +5611,9 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                     selected_model.as_deref(),
                     &selected_settings,
                 ),
+                known_background_task_ids: HashSet::new(),
+                terminal_task_ids: HashSet::new(),
+                warned_unhandled_sdk_kinds: HashSet::new(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -5743,6 +5927,18 @@ fn run_turn(
     let mut last_result_uuid = parked
         .as_ref()
         .and_then(|parked| parked.last_result_uuid.clone());
+    let mut known_background_task_ids = parked
+        .as_ref()
+        .map(|parked| parked.known_background_task_ids.clone())
+        .unwrap_or_default();
+    let mut terminal_task_ids = parked
+        .as_ref()
+        .map(|parked| parked.terminal_task_ids.clone())
+        .unwrap_or_default();
+    let mut warned_unhandled_sdk_kinds = parked
+        .as_ref()
+        .map(|parked| parked.warned_unhandled_sdk_kinds.clone())
+        .unwrap_or_default();
     let mut monitor_cursor = crate::claude_monitor::MonitorCursor::default();
     let turn_started_at = {
         let now = std::time::SystemTime::now()
@@ -6152,7 +6348,63 @@ fn run_turn(
                                 "detail": v.clone(),
                             }),
                         );
+                    } else if subtype == "informational" {
+                        // Upstream `case "informational"`: `info` lines and an
+                        // unblocking Stop hook's feedback stay out of the
+                        // transcript; warnings and blocking Stop feedback show.
+                        if let Some(content) = claude_informational_warning(&v) {
+                            append_claude_runtime_warning(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                content,
+                                Some(&v),
+                            );
+                        }
+                    } else if subtype == "model_refusal_no_fallback" {
+                        // Nothing was retried: the reply ends here, so the
+                        // refusal text has to explain why.
+                        if let Some(content) = claude_model_refusal_warning(&v) {
+                            append_claude_runtime_warning(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                content,
+                                Some(&v),
+                            );
+                        }
+                    } else if subtype == "permission_denied" {
+                        let warning = claude_permission_denied_warning(&v);
+                        append_claude_runtime_warning(
+                            &conn,
+                            thread_id,
+                            &turn_id,
+                            &warning,
+                            Some(&v),
+                        );
+                    } else if subtype == "background_tasks_changed" {
+                        if let Some((notice, detail)) = claude_background_task_notice(
+                            &mut known_background_task_ids,
+                            &terminal_task_ids,
+                            &v,
+                        ) {
+                            append_claude_runtime_warning(
+                                &conn,
+                                thread_id,
+                                &turn_id,
+                                &notice,
+                                Some(&detail),
+                            );
+                        }
                     } else if subtype == "task_progress" || subtype == "task_notification" {
+                        if subtype == "task_notification" {
+                            // Terminal evidence retires the task from future
+                            // background snapshots.
+                            if let Some(task_id) = v.get("task_id").and_then(Value::as_str) {
+                                terminal_task_ids.insert(task_id.to_string());
+                                known_background_task_ids.remove(task_id);
+                            }
+                        }
                         // Subagent progress/terminal, sliced from upstream
                         // ClaudeAdapter: emit only when the event's tool_use_id
                         // matches an in-flight tool call — unattributable events
@@ -6228,6 +6480,18 @@ fn run_turn(
                                     );
                                 }
                             }
+                        }
+                    } else if !is_known_claude_system_subtype(subtype) {
+                        // Kinds this adapter does not model are Claude's own
+                        // bookkeeping or features newer than the adapter: Claude
+                        // Code does not show them either, so they go to the
+                        // server log at most once per kind instead of the
+                        // transcript, where they would split the streamed reply.
+                        let kind = format!("system:{subtype}");
+                        if warned_unhandled_sdk_kinds.insert(kind.clone()) {
+                            eprintln!(
+                                "claude.sdk.unhandled_kind kind={kind} message=Unhandled Claude system message subtype '{subtype}'."
+                            );
                         }
                     }
                 }
@@ -6916,7 +7180,23 @@ fn run_turn(
                     );
                     break Err(err(msg));
                 }
-                _ => {}
+                // SDK telemetry frames the adapter does not project as
+                // transcript content yet. They are known kinds, not drift.
+                "tool_progress"
+                | "tool_use_summary"
+                | "auth_status"
+                | "rate_limit_event"
+                | "rate_limit_info"
+                | "control_request"
+                | "control_response" => {}
+                _ => {
+                    let kind = format!("type:{base_type}");
+                    if warned_unhandled_sdk_kinds.insert(kind.clone()) {
+                        eprintln!(
+                            "claude.sdk.unhandled_kind kind={kind} message=Unhandled Claude SDK message type '{base_type}'."
+                        );
+                    }
+                }
             }
         }
     })();
@@ -7166,6 +7446,9 @@ fn run_turn(
                 flag_state: current_flag_state.clone(),
                 api_model: current_api_model.clone(),
                 context_usage: context_usage_state.clone(),
+                known_background_task_ids: known_background_task_ids.clone(),
+                terminal_task_ids: terminal_task_ids.clone(),
+                warned_unhandled_sdk_kinds: warned_unhandled_sdk_kinds.clone(),
             };
             let registered = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
@@ -8986,6 +9269,237 @@ for line in sys.stdin:
         assert!(payload.get("nativeEventType").is_none());
     }
 
+    #[test]
+    fn claude_informational_warning_filters_like_upstream() {
+        let frame = |level: &str, content: &str, prevent: Option<bool>| {
+            let mut frame = serde_json::json!({"type": "system", "subtype": "informational"});
+            if !level.is_empty() {
+                frame["level"] = serde_json::json!(level);
+            }
+            frame["content"] = serde_json::json!(content);
+            if let Some(prevent) = prevent {
+                frame["prevent_continuation"] = serde_json::json!(prevent);
+            }
+            frame
+        };
+        // Info lines only exist in Claude Code's verbose view.
+        assert_eq!(super::claude_informational_warning(&frame("info", "Checking hooks", None)), None);
+        // Empty content carries nothing to show.
+        assert_eq!(super::claude_informational_warning(&frame("warning", "   ", None)), None);
+        // A Stop hook's feedback is hidden unless it blocked continuation.
+        assert_eq!(
+            super::claude_informational_warning(&frame("notice", "Stop says: all good", None)),
+            None
+        );
+        assert_eq!(
+            super::claude_informational_warning(&frame(
+                "notice",
+                "  Stop says: tests still fail  ",
+                Some(true),
+            )),
+            Some("Stop says: tests still fail")
+        );
+        assert_eq!(
+            super::claude_informational_warning(&frame("warning", "PostToolUse hook flagged lint errors", None)),
+            Some("PostToolUse hook flagged lint errors")
+        );
+        // Missing content never panics.
+        assert_eq!(
+            super::claude_informational_warning(&serde_json::json!({"type": "system"})),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_model_refusal_and_permission_warnings_match_upstream() {
+        assert_eq!(
+            super::claude_model_refusal_warning(
+                &serde_json::json!({"subtype": "model_refusal_no_fallback", "content": "  The model declined this request.  "})
+            ),
+            Some("The model declined this request.")
+        );
+        assert_eq!(
+            super::claude_model_refusal_warning(
+                &serde_json::json!({"subtype": "model_refusal_no_fallback", "content": "  "})
+            ),
+            None
+        );
+        assert_eq!(
+            super::claude_permission_denied_warning(&serde_json::json!({
+                "subtype": "permission_denied",
+                "tool_name": "Bash",
+                "decision_reason": "The command could modify system settings.",
+                "message": "Permission denied",
+            })),
+            "Bash was denied: The command could modify system settings."
+        );
+        // Falls back to the terse SDK message when no reviewer reason exists.
+        assert_eq!(
+            super::claude_permission_denied_warning(&serde_json::json!({
+                "subtype": "permission_denied",
+                "tool_name": "Bash",
+                "decision_reason": "   ",
+                "message": "Permission denied",
+            })),
+            "Bash was denied: Permission denied"
+        );
+        assert_eq!(
+            super::claude_permission_denied_warning(&serde_json::json!({
+                "subtype": "permission_denied",
+                "tool_name": "Edit",
+            })),
+            "Edit was denied: Claude's automatic permission reviewer denied this action."
+        );
+    }
+
+    #[test]
+    fn claude_known_system_subtypes_cover_upstream_switch() {
+        for subtype in [
+            "init",
+            "api_retry",
+            "informational",
+            "model_refusal_no_fallback",
+            "permission_denied",
+            "status",
+            "compact_boundary",
+            "hook_started",
+            "hook_progress",
+            "hook_response",
+            "task_started",
+            "task_progress",
+            "task_notification",
+            "task_updated",
+            "files_persisted",
+            "background_tasks_changed",
+            "commands_changed",
+            "model_refusal_fallback",
+            "vcs_state_changed",
+            "code_change_published",
+        ] {
+            assert!(super::is_known_claude_system_subtype(subtype), "{subtype}");
+        }
+        assert!(!super::is_known_claude_system_subtype("future_unknown_subtype"));
+    }
+
+    #[test]
+    fn claude_background_task_notice_announces_only_non_ambient_additions() {
+        let mut known = std::collections::HashSet::new();
+        let terminal = std::collections::HashSet::new();
+        let snapshot = |tasks: serde_json::Value| {
+            serde_json::json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": tasks,
+            })
+        };
+
+        let (notice, detail) = super::claude_background_task_notice(
+            &mut known,
+            &terminal,
+            &snapshot(serde_json::json!([
+                {"task_id": "bg-1", "task_type": "local_bash", "description": "sleep 120"}
+            ])),
+        )
+        .expect("first snapshot announces");
+        assert_eq!(notice, "sleep 120");
+        assert_eq!(detail["tasks"][0]["task_id"], serde_json::json!("bg-1"));
+        assert_eq!(detail["subtype"], serde_json::json!("background_tasks_changed"));
+
+        // Same task plus one ambient addition: only the non-ambient addition is
+        // announced, and the ambient task is left out of the notice's task list.
+        let (notice, detail) = super::claude_background_task_notice(
+            &mut known,
+            &terminal,
+            &snapshot(serde_json::json!([
+                {"task_id": "bg-1", "task_type": "local_bash", "description": "sleep 120"},
+                {"task_id": "bg-2", "task_type": "subagent", "description": "beta"},
+                {"task_id": "bg-amb", "task_type": "monitor", "description": "watch logs", "ambient": true}
+            ])),
+        )
+        .expect("only bg-2 is announced");
+        assert_eq!(notice, "beta");
+        let task_ids: Vec<&str> = detail["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|task| task["task_id"].as_str())
+            .collect();
+        assert_eq!(task_ids, vec!["bg-1", "bg-2"]);
+
+        // An ambient-only addition announces nothing.
+        assert!(super::claude_background_task_notice(
+            &mut known,
+            &terminal,
+            &snapshot(serde_json::json!([
+                {"task_id": "bg-1", "task_type": "local_bash", "description": "sleep 120"},
+                {"task_id": "bg-2", "task_type": "subagent", "description": "beta"},
+                {"task_id": "bg-amb", "task_type": "monitor", "description": "watch logs", "ambient": true},
+                {"task_id": "bg-amb-2", "task_type": "local_bash", "description": "index", "ambient": true}
+            ])),
+        )
+        .is_none());
+
+        // Removal-only change announces nothing.
+        assert!(super::claude_background_task_notice(
+            &mut known,
+            &terminal,
+            &snapshot(serde_json::json!([
+                {"task_id": "bg-2", "task_type": "subagent", "description": "beta"}
+            ])),
+        )
+        .is_none());
+
+        // A terminal task never resurrects in a later snapshot.
+        let mut terminal = std::collections::HashSet::new();
+        terminal.insert("bg-2".to_string());
+        assert!(super::claude_background_task_notice(
+            &mut known,
+            &terminal,
+            &snapshot(serde_json::json!([
+                {"task_id": "bg-2", "task_type": "subagent", "description": "beta"}
+            ])),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn claude_background_task_notice_collapses_multiple_additions() {
+        let mut known = std::collections::HashSet::new();
+        let terminal = std::collections::HashSet::new();
+        let (notice, _) = super::claude_background_task_notice(
+            &mut known,
+            &terminal,
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [
+                    {"task_id": "a", "task_type": "local_bash", "description": "one"},
+                    {"task_id": "b", "task_type": "local_bash", "description": "two"},
+                    {"task_id": "c", "task_type": "local_bash"}
+                ]
+            }),
+        )
+        .expect("multiple additions announce together");
+        assert_eq!(notice, "3 tasks: one, two, local_bash");
+    }
+
+    #[test]
+    fn claude_background_notice_projects_as_moved_to_background() {
+        let detail = serde_json::json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": [{"task_id": "bg-1"}],
+        });
+        let (summary, payload) =
+            super::claude_runtime_warning_activity("sleep 120", Some(&detail));
+        assert_eq!(summary, "Moved to background");
+        assert_eq!(
+            payload["nativeEventType"],
+            serde_json::json!("background_tasks_changed")
+        );
+        assert_eq!(payload["data"], detail);
+    }
+
     fn claude_warning_keys(
         usage: serde_json::Value,
         budget: Option<f64>,
@@ -10283,6 +10797,80 @@ try:
                 "result": "done",
                 "session_id": "fake-claude-session",
             })
+        elif "warningnotices" in text:
+            for line in (
+                {"level": "info", "content": "Checking hooks"},
+                {"level": "notice", "content": "Stop says: all good"},
+                {"level": "warning", "content": "PostToolUse hook flagged lint errors"},
+                {"level": "notice", "content": "Stop says: tests still fail", "prevent_continuation": True},
+            ):
+                emit({
+                    "type": "system",
+                    "subtype": "informational",
+                    "session_id": "fake-claude-session",
+                    **line,
+                })
+            emit({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bg-1", "task_type": "local_bash", "description": "sleep 120"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [
+                    {"task_id": "bg-1", "task_type": "local_bash", "description": "sleep 120"},
+                    {"task_id": "bg-2", "task_type": "subagent", "description": "beta"},
+                    {"task_id": "bg-amb", "task_type": "monitor", "description": "watch logs", "ambient": True},
+                ],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [
+                    {"task_id": "bg-1", "task_type": "local_bash", "description": "sleep 120"},
+                    {"task_id": "bg-2", "task_type": "subagent", "description": "beta"},
+                    {"task_id": "bg-amb", "task_type": "monitor", "description": "watch logs", "ambient": True},
+                    {"task_id": "bg-amb-2", "task_type": "local_bash", "description": "index", "ambient": True},
+                ],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [{"task_id": "bg-2", "task_type": "subagent", "description": "beta"}],
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system",
+                "subtype": "permission_denied",
+                "tool_name": "Sentinel",
+                "decision_reason": "end of stream",
+                "session_id": "fake-claude-session",
+            })
+            emit({
+                "type": "system",
+                "subtype": "model_refusal_no_fallback",
+                "original_model": "claude-fable-5-2",
+                "content": "The model declined this request.",
+                "session_id": "fake-claude-session",
+            })
+            for _ in range(2):
+                emit({"type": "system", "subtype": "future_unknown_subtype", "session_id": "fake-claude-session"})
+                emit({"type": "not_a_real_message_type", "session_id": "fake-claude-session"})
+            emit({
+                "type": "assistant",
+                "message": {"id": "msg-ok", "model": "claude-opus-5", "content": [
+                    {"type": "text", "text": "claude done"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "result": "done",
+                "session_id": "fake-claude-session",
+            })
         elif "contextwarn" in text:
             for suffix in ("1", "2"):
                 emit({
@@ -11221,6 +11809,101 @@ finally:
                 .all(|warning| warning.sequence < completed.sequence)
         );
         harness.wait_parked("thread-data-warn");
+    }
+
+    #[test]
+    fn claude_info_permission_refusal_and_background_warnings_match_upstream() {
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let Some(mut harness) = FakeClaudeHarness::new("claude-warning-notices") else {
+            eprintln!("skipping: python unavailable");
+            return;
+        };
+        harness.create_thread("thread-notice-warn");
+        harness.start_turn("thread-notice-warn", "turn-notice-warn", "warningnotices");
+        assert_eq!(
+            harness.wait_turn_state("thread-notice-warn", "turn-notice-warn"),
+            "completed"
+        );
+        let rows = claude_turn_activity_rows("thread-notice-warn", "turn-notice-warn");
+        let warnings: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind == "runtime.warning")
+            .collect();
+        let messages: Vec<&str> = warnings
+            .iter()
+            .map(|row| row.payload["message"].as_str().unwrap_or(""))
+            .collect();
+        // Info/unblocking Stop feedback stay out; the removal-only and
+        // ambient-only background snapshots announce nothing; unknown
+        // subtypes and message types never reach the transcript.
+        assert_eq!(
+            messages,
+            vec![
+                "PostToolUse hook flagged lint errors",
+                "Stop says: tests still fail",
+                "sleep 120",
+                "beta",
+                "Sentinel was denied: end of stream",
+                "The model declined this request.",
+            ]
+        );
+        for warning in &warnings {
+            assert_eq!(warning.tone, "info");
+        }
+        let summaries: Vec<&str> = warnings.iter().map(|row| row.summary.as_str()).collect();
+        assert_eq!(
+            summaries,
+            vec![
+                "Runtime warning",
+                "Runtime warning",
+                "Moved to background",
+                "Moved to background",
+                "Runtime warning",
+                "Runtime warning",
+            ]
+        );
+        // Background notices carry the SDK message on `data` so ingestion can
+        // fold outstanding tasks; only the second snapshot has two live tasks.
+        assert_eq!(
+            warnings[2].payload["nativeEventType"],
+            serde_json::json!("background_tasks_changed")
+        );
+        assert_eq!(
+            warnings[3].payload["nativeEventType"],
+            serde_json::json!("background_tasks_changed")
+        );
+        let second_task_ids: Vec<&str> = warnings[3].payload["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|task| task["task_id"].as_str())
+            .collect();
+        assert_eq!(second_task_ids, vec!["bg-1", "bg-2"]);
+        assert_eq!(
+            warnings[4].payload["data"]["tool_name"],
+            serde_json::json!("Sentinel")
+        );
+        assert_eq!(
+            warnings[5].payload["data"]["subtype"],
+            serde_json::json!("model_refusal_no_fallback")
+        );
+        for warning in &warnings[..2] {
+            assert!(warning.payload.get("nativeEventType").is_none());
+        }
+        assert!(warnings[4].payload.get("nativeEventType").is_none());
+        assert!(warnings[5].payload.get("nativeEventType").is_none());
+        let completed = rows
+            .iter()
+            .find(|row| row.kind == "turn.completed")
+            .expect("turn.completed row");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.sequence < completed.sequence)
+        );
+        harness.wait_parked("thread-notice-warn");
     }
 
     #[test]
