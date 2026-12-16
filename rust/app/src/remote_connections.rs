@@ -244,7 +244,23 @@ fn retry_delay_seconds(failures: u32) -> u64 {
     (500u64 << failures.min(6)).min(30_000) / 1000
 }
 
+fn close_code(error: &str) -> Option<u16> {
+    let marker = "(close ";
+    let start = error.find(marker)? + marker.len();
+    let digits: String = error[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn classify_failure(error: &str) -> &'static str {
+    if matches!(close_code(error), Some(4501 | 4503)) {
+        return "revoked";
+    }
     let lower = error.to_ascii_lowercase();
     if lower.contains("incompatible") {
         "incompatible"
@@ -471,8 +487,15 @@ pub async fn unary_rpc(
                 .map_err(|_| {
                     "Remote connection closed; do not replay mutations automatically.".to_string()
                 })?;
-            let WsMessage::Text(text) = message else {
-                continue;
+            let text = match message {
+                WsMessage::Text(text) => text,
+                WsMessage::Close(frame) => {
+                    return Err(format!(
+                        "{}; do not replay mutations automatically.",
+                        crate::remote_client::close_description(&frame)
+                    ));
+                }
+                _ => continue,
             };
             let parsed: Value = serde_json::from_str(&text)
                 .map_err(|_| "Invalid remote tool response.".to_string())?;
@@ -667,4 +690,29 @@ pub async fn attach(
         mark_state(host_id, "idle");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_failure_treats_session_close_codes_as_revoked() {
+        assert_eq!(
+            classify_failure("Remote peer closed the session (close 4503): ended by host owner"),
+            "revoked"
+        );
+        assert_eq!(
+            classify_failure("Remote peer closed the session (close 4501): invalid credential"),
+            "revoked"
+        );
+        assert_eq!(
+            classify_failure("Remote peer closed the session (close 1012): host connectivity stopped"),
+            "reconnecting"
+        );
+        assert_eq!(
+            classify_failure("Remote peer closed the session (close 1000): detached"),
+            "reconnecting"
+        );
+    }
 }

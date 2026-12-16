@@ -2666,6 +2666,14 @@ mod admission_tests {
         ));
         assert!(super::owner_only_rpc("hosts.list", &serde_json::json!({})));
         assert!(super::owner_only_rpc(
+            "hosts.listSessions",
+            &serde_json::json!({})
+        ));
+        assert!(super::owner_only_rpc(
+            "hosts.endSession",
+            &serde_json::json!({"sessionId": "session-1"})
+        ));
+        assert!(super::owner_only_rpc(
             "stats.getUsageAnalytics",
             &serde_json::json!({"scope": "mac"})
         ));
@@ -2807,6 +2815,65 @@ mod admission_tests {
             _ => panic!("expected text refusal"),
         };
         assert!(text.contains("Owner authorization is required"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_owner_can_end_remote_session() {
+        let _guard = crate::remote_sessions::test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "synara-ws-end-session-test-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        let todos = crate::todo::TodoStore::open(dir.to_str().unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let streams = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (session_id, mut close_rx) = crate::remote_sessions::add("jkt-owner", "user-1", "direct");
+        let request = serde_json::json!({
+            "_tag": "Request",
+            "id": "end-client",
+            "tag": "hosts.endSession",
+            "payload": {"sessionId": session_id},
+        })
+        .to_string();
+        let principal = crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
+        let refused = super::intercept_todo(
+            &request, &todos, &tx, &streams, "test", None, "client", &principal,
+        )
+        .await
+        .flatten()
+        .expect("owner-only RPC should produce a refusal");
+        let refused_text = match refused {
+            super::ClientMessage::Text(text) => text.to_string(),
+            _ => panic!("expected text refusal"),
+        };
+        assert!(refused_text.contains("Owner authorization is required"));
+        assert!(close_rx.try_recv().is_err());
+        assert!(crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == session_id));
+
+        let accepted = super::intercept_todo(
+            &request, &todos, &tx, &streams, "test", None, "owner", &principal,
+        )
+        .await
+        .flatten()
+        .expect("owner endSession should be handled natively");
+        let accepted_text = match accepted {
+            super::ClientMessage::Text(text) => text.to_string(),
+            _ => panic!("expected text reply"),
+        };
+        assert!(accepted_text.contains("end-client"));
+        assert_eq!(
+            close_rx.try_recv().ok(),
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "ended by host owner"
+            ))
+        );
+        assert!(!crate::remote_sessions::list()
+            .iter()
+            .any(|session| session["id"] == session_id));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -221,6 +221,32 @@ fn ws_accept_key(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(h.finalize())
 }
 
+fn bounded_close_reason(message: &str) -> String {
+    let mut reason = String::new();
+    for character in message.chars() {
+        if reason.len() + character.len_utf8() > 120 {
+            break;
+        }
+        reason.push(character);
+    }
+    reason
+}
+
+async fn send_inner_close<S>(sink: &mut S, code: u16, reason: &str)
+where
+    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+{
+    let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        code: code.into(),
+        reason: bounded_close_reason(reason).into(),
+    };
+    let _ = sink
+        .send(tokio_tungstenite::tungstenite::Message::Close(Some(
+            frame,
+        )))
+        .await;
+}
+
 /// Minimal HTTP upgrade parser: the inner protocol only ever opens websocket
 /// upgrades at the two fixed paths, so a bounded header read suffices — the
 /// same surface node http exposes upstream before handleUpgrade.
@@ -314,7 +340,10 @@ pub async fn serve_inner(
         }
         return;
     }
-    let mut session_registration: Option<(String, tokio::sync::mpsc::UnboundedReceiver<u16>)> =
+    let mut session_registration: Option<(
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<crate::remote_sessions::SessionClose>,
+    )> =
         None;
     let mut attachment_principal =
         crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
@@ -340,23 +369,47 @@ pub async fn serve_inner(
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
                     text.to_string()
                 }
-                _ => return,
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))) => {
+                    send_inner_close(
+                        &mut client_tx,
+                        1009,
+                        "Remote authorization frame limit exceeded",
+                    )
+                    .await;
+                    return;
+                }
+                Ok(_) => return,
+                Err(_) => {
+                    send_inner_close(
+                        &mut client_tx,
+                        crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE,
+                        "Remote authorization timed out",
+                    )
+                    .await;
+                    return;
+                }
             };
             frames_seen += 1;
             if frames_seen > 8 || frame.len() > 64 * 1024 {
-                let _ = client_tx
-                    .send(tokio_tungstenite::tungstenite::Message::Close(Some(
-                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                            code: 1009u16.into(),
-                            reason: "Remote authorization frame limit exceeded".into(),
-                        },
-                    )))
-                    .await;
+                send_inner_close(
+                    &mut client_tx,
+                    1009,
+                    "Remote authorization frame limit exceeded",
+                )
+                .await;
                 return;
             }
             let parsed: serde_json::Value = match serde_json::from_str(&frame) {
                 Ok(value) => value,
-                Err(_) => return,
+                Err(_) => {
+                    send_inner_close(
+                        &mut client_tx,
+                        crate::remote_sessions::HOST_SESSION_CLOSE_AUTH_FAILED,
+                        "remote authentication failed",
+                    )
+                    .await;
+                    return;
+                }
             };
             let frame_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if state == "mint" && frame_type == "mint_request" {
@@ -424,7 +477,18 @@ pub async fn serve_inner(
                 )
                 .await
                 .unwrap_or_else(|_| Err("remote authorization worker failed".to_string()));
-                let Ok(minted) = minted else { return };
+                let minted = match minted {
+                    Ok(minted) => minted,
+                    Err(error) => {
+                        let code = if error == "Remote authorization unavailable" {
+                            crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE
+                        } else {
+                            crate::remote_sessions::HOST_SESSION_CLOSE_AUTH_FAILED
+                        };
+                        send_inner_close(&mut client_tx, code, &error).await;
+                        return;
+                    }
+                };
                 let reply = serde_json::json!({
                     "v": 1,
                     "type": "session_credential",
@@ -444,6 +508,17 @@ pub async fn serve_inner(
                 continue;
             }
             if frame_type != "session_authorize" {
+                let reason = if state == "mint" {
+                    "expected mint_request or session_authorize frame"
+                } else {
+                    "expected session_authorize frame"
+                };
+                send_inner_close(
+                    &mut client_tx,
+                    crate::remote_sessions::HOST_SESSION_CLOSE_AUTH_FAILED,
+                    reason,
+                )
+                .await;
                 return;
             }
             let credential = parsed
@@ -474,7 +549,18 @@ pub async fn serve_inner(
                         None,
                     )
                 })();
-            let Ok(verified) = verified else { return };
+            let verified = match verified {
+                Ok(verified) => verified,
+                Err(error) => {
+                    send_inner_close(
+                        &mut client_tx,
+                        crate::remote_sessions::HOST_SESSION_CLOSE_AUTH_FAILED,
+                        &error,
+                    )
+                    .await;
+                    return;
+                }
+            };
             let trusted = (|| -> Result<crate::remote_pairing::TrustScope, String> {
                 let conn = crate::remote_pairing::open()?;
                 let scope = crate::remote_pairing::local_scope(&secrets_dir, &environment_id)
@@ -488,7 +574,18 @@ pub async fn serve_inner(
                 )?;
                 Ok(scope)
             })();
-            let Ok(trust_scope) = trusted else { return };
+            let trust_scope = match trusted {
+                Ok(trust_scope) => trust_scope,
+                Err(error) => {
+                    send_inner_close(
+                        &mut client_tx,
+                        crate::remote_sessions::HOST_SESSION_CLOSE_AUTH_FAILED,
+                        &error,
+                    )
+                    .await;
+                    return;
+                }
+            };
             let (session_id, close_rx) =
                 crate::remote_sessions::add(&verified.device_jkt, &verified.user_id, "direct");
             session_registration = Some((session_id, close_rx));
@@ -532,6 +629,7 @@ pub async fn serve_inner(
                         frame.to_string().into(),
                     ))
                     .await;
+                send_inner_close(&mut client_tx, 1008, "Incompatible renderer protocol").await;
                 if let Some((registration_id, _)) = session_registration.take() {
                     crate::remote_sessions::remove(&registration_id);
                 }
@@ -557,6 +655,12 @@ pub async fn serve_inner(
                 if let Some((registration_id, _)) = session_registration.take() {
                     crate::remote_sessions::remove(&registration_id);
                 }
+                send_inner_close(
+                    &mut client_tx,
+                    crate::remote_sessions::HOST_SESSION_CLOSE_PROTOCOL_ERROR,
+                    "Remote session setup failed",
+                )
+                .await;
                 return;
             };
             attachment_principal = lease.principal();
@@ -592,26 +696,43 @@ pub async fn serve_inner(
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let streams_in = streams.clone();
     let stream_namespace = format!("remote-ws-{}", crate::os_random::uuid_v4());
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(m) = native_rx.recv().await {
-            let text = match m {
-                axum::extract::ws::Message::Text(t) => t.to_string(),
-                _ => continue,
-            };
-            if client_tx
-                .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
-                .await
-                .is_err()
-            {
-                break;
+            match m {
+                axum::extract::ws::Message::Text(t) => {
+                    if client_tx
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            t.to_string().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                axum::extract::ws::Message::Close(frame) => {
+                    let frame = frame.map(|frame| {
+                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                            code: frame.code.into(),
+                            reason: frame.reason.to_string().into(),
+                        }
+                    });
+                    let _ = client_tx
+                        .send(tokio_tungstenite::tungstenite::Message::Close(frame))
+                        .await;
+                    break;
+                }
+                _ => {}
             }
         }
     });
     let mut close_rx = session_registration.as_mut().map(|(_, rx)| rx);
+    let mut close_after: Option<crate::remote_sessions::SessionClose> = None;
     loop {
         let msg = if let Some(rx) = close_rx.as_mut() {
             tokio::select! {
-                _signal = rx.recv() => {
+                signal = rx.recv() => {
+                    close_after = signal;
                     break;
                 }
                 frame = client_rx.next() => match frame {
@@ -686,15 +807,47 @@ pub async fn serve_inner(
             _ => {}
         }
     }
+    let had_close = close_after.is_some();
+    if let Some(close) = close_after {
+        let frame = axum::extract::ws::CloseFrame {
+            code: close.code,
+            reason: bounded_close_reason(&close.reason).into(),
+        };
+        let _ = native_tx.send(axum::extract::ws::Message::Close(Some(frame)));
+    }
     if let Ok(mut map) = streams.lock() {
         for (key, task) in map.drain() {
             crate::projects_provision::cancel_stream(&format!("{stream_namespace}:{key}"));
             task.abort();
         }
     }
+    drop(native_tx);
+    if had_close {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            &mut writer,
+        )
+        .await;
+    }
     writer.abort();
     if let Some((session_id, _)) = session_registration {
         crate::server_desktop_update::revoke_remote_session(&session_id);
         crate::remote_sessions::remove(&session_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_close_reason_limits_utf8_bytes_without_splitting() {
+        let message =
+            "Sign-in failed: 身份验证服务暂时不可用，请稍后重试。如果问题仍然存在，请重新登录账户并联系管理员。";
+        let reason = bounded_close_reason(message);
+        assert!(reason.starts_with("Sign-in failed: 身份验证"));
+        assert!(message.starts_with(&reason));
+        assert!(reason.len() <= 120);
+        assert!(reason.is_char_boundary(reason.len()));
     }
 }

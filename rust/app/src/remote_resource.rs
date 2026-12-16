@@ -350,10 +350,16 @@ where
     let _ = stream.write_all(response.as_bytes()).await;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CloseRequest {
+    Signaled(crate::remote_sessions::SessionClose),
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RelayEnd {
     Completed,
-    Closed,
+    Closed(CloseRequest),
     Expired,
     Io,
 }
@@ -396,24 +402,31 @@ impl Drop for ResourceStreamLifecycle {
     }
 }
 
-fn close_requested(close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<u16>) -> bool {
+fn close_requested(
+    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::remote_sessions::SessionClose>,
+) -> Option<CloseRequest> {
     match close_rx.try_recv() {
-        Ok(_) => true,
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => false,
-        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => true,
+        Ok(close) => Some(CloseRequest::Signaled(close)),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            Some(CloseRequest::Disconnected)
+        }
     }
 }
 
 async fn wait_for<F>(
     future: F,
-    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<u16>,
+    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::remote_sessions::SessionClose>,
     deadline: tokio::time::Instant,
 ) -> Result<F::Output, RelayEnd>
 where
     F: std::future::Future,
 {
     tokio::select! {
-        _ = close_rx.recv() => Err(RelayEnd::Closed),
+        signal = close_rx.recv() => Err(RelayEnd::Closed(match signal {
+            Some(close) => CloseRequest::Signaled(close),
+            None => CloseRequest::Disconnected,
+        })),
         output = tokio::time::timeout_at(deadline, future) => match output {
             Ok(value) => Ok(value),
             Err(_) => Err(RelayEnd::Expired),
@@ -425,7 +438,7 @@ async fn relay_exchange<S, L>(
     stream: &mut S,
     loopback: &mut L,
     upload_remaining: u64,
-    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<u16>,
+    close_rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::remote_sessions::SessionClose>,
     deadline: tokio::time::Instant,
 ) -> RelayEnd
 where
@@ -598,19 +611,19 @@ where
     );
     let mut lifecycle = ResourceStreamLifecycle::new(session_id);
 
-    if close_requested(&mut close_rx) {
+    if close_requested(&mut close_rx).is_some() {
         lifecycle.cleanup();
         return Ok(());
     }
     if authorize_resource_trust(&secrets_dir, &attachment_scope).is_err() {
         let closed = close_requested(&mut close_rx);
         lifecycle.cleanup();
-        if !closed {
+        if closed.is_none() {
             write_refusal(stream).await;
         }
         return Ok(());
     }
-    if close_requested(&mut close_rx) {
+    if close_requested(&mut close_rx).is_some() {
         lifecycle.cleanup();
         return Ok(());
     }
@@ -631,7 +644,7 @@ where
         None => {
             let closed = close_requested(&mut close_rx);
             lifecycle.cleanup();
-            if !closed {
+            if closed.is_none() {
                 write_refusal(stream).await;
             }
             return Ok(());
@@ -639,7 +652,7 @@ where
     };
     lifecycle.install_lease(remote_lease);
 
-    if close_requested(&mut close_rx) || tokio::time::Instant::now() >= deadline {
+    if close_requested(&mut close_rx).is_some() || tokio::time::Instant::now() >= deadline {
         lifecycle.cleanup();
         return Ok(());
     }
@@ -874,14 +887,19 @@ mod tests {
     }
 
     #[test]
-    fn close_requested_detects_signal_and_disconnect() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
-        assert!(!close_requested(&mut rx));
-        tx.send(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
-            .unwrap();
-        assert!(close_requested(&mut rx));
+    fn close_requested_carries_reason_and_detects_disconnect() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+            crate::remote_sessions::SessionClose,
+        >();
+        assert!(close_requested(&mut rx).is_none());
+        let close = crate::remote_sessions::SessionClose::new(
+            crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+            "device revoked on host",
+        );
+        tx.send(close.clone()).unwrap();
+        assert_eq!(close_requested(&mut rx), Some(CloseRequest::Signaled(close)));
         drop(tx);
-        assert!(close_requested(&mut rx));
+        assert_eq!(close_requested(&mut rx), Some(CloseRequest::Disconnected));
     }
 
     #[test]
@@ -901,7 +919,10 @@ mod tests {
         crate::remote_sessions::close_for_device(&device_jkt);
         assert_eq!(
             close_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "device revoked on host"
+            ))
         );
         lifecycle.cleanup();
         assert!(
@@ -927,7 +948,10 @@ mod tests {
         crate::remote_sessions::close_all();
         assert_eq!(
             close_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::REMOTE_SESSION_RESTART_CLOSE_CODE,
+                "host connectivity stopped"
+            ))
         );
         assert!(!crate::remote_sessions::list()
             .iter()
@@ -943,7 +967,8 @@ mod tests {
         let response = b"HTTP/1.1 200 OK\r\n\r\npayload".to_vec();
         let (mut remote, mut gateway_stream) = tokio::io::duplex(1024);
         let (mut gateway_loopback, mut local) = tokio::io::duplex(1024);
-        let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let (_close_tx, mut close_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::remote_sessions::SessionClose>();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let relay = relay_exchange(
             &mut gateway_stream,
@@ -976,7 +1001,8 @@ mod tests {
         let (mut remote, mut gateway_stream) = tokio::io::duplex(1024);
         let (mut gateway_loopback, mut local) = tokio::io::duplex(1024);
         local.write_all(&first).await.unwrap();
-        let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let (close_tx, mut close_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::remote_sessions::SessionClose>();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let relay = relay_exchange(
             &mut gateway_stream,
@@ -990,18 +1016,30 @@ mod tests {
             remote.read_exact(&mut received).await.unwrap();
             assert_eq!(received, first);
             close_tx
-                .send(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+                .send(crate::remote_sessions::SessionClose::new(
+                    crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                    "device revoked on host",
+                ))
                 .unwrap();
         };
         let (outcome, _) = tokio::join!(relay, driver);
-        assert_eq!(outcome, RelayEnd::Closed);
+        assert_eq!(
+            outcome,
+            RelayEnd::Closed(CloseRequest::Signaled(
+                crate::remote_sessions::SessionClose::new(
+                    crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                    "device revoked on host"
+                )
+            ))
+        );
     }
 
     #[tokio::test]
     async fn relay_exchange_stops_at_credential_expiry() {
         let (_remote, mut gateway_stream) = tokio::io::duplex(1024);
         let (mut gateway_loopback, _local) = tokio::io::duplex(1024);
-        let (_close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let (_close_tx, mut close_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::remote_sessions::SessionClose>();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(2),

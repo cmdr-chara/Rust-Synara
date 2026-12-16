@@ -25,6 +25,21 @@ const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 const STREAM_CHUNK: usize = 64 * 1024;
 
+pub(crate) fn close_description(
+    frame: &Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) -> String {
+    let Some(frame) = frame else {
+        return "Remote peer closed the session".to_string();
+    };
+    let code: u16 = frame.code.into();
+    let reason = frame.reason.to_string();
+    if reason.is_empty() {
+        format!("Remote peer closed the session (close {code})")
+    } else {
+        format!("Remote peer closed the session (close {code}): {reason}")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RemoteEndpoint {
     pub transport: String,
@@ -167,6 +182,12 @@ where
             }
             match self.ws.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(Message::Binary(data)))) => self.incoming.extend(data.iter()),
+                Poll::Ready(Some(Ok(Message::Close(frame)))) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        close_description(&frame),
+                    )));
+                }
                 Poll::Ready(Some(Ok(_))) => continue,
                 Poll::Ready(Some(Err(error))) => {
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)));
@@ -439,8 +460,10 @@ where
         .map_err(|_| "Remote handshake timed out".to_string())?
         .ok_or_else(|| "Remote peer refused the session".to_string())?
         .map_err(|error| format!("Remote handshake failed: {error}"))?;
-    let Message::Text(text) = frame else {
-        return Err("Unexpected remote handshake response".to_string());
+    let text = match frame {
+        Message::Text(text) => text,
+        Message::Close(frame) => return Err(close_description(&frame)),
+        _ => return Err("Unexpected remote handshake response".to_string()),
     };
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|_| "Unexpected remote handshake response".to_string())?;
@@ -716,4 +739,34 @@ pub async fn dial_remote_host(
         credential_expires_at_seconds,
         compatibility,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    #[test]
+    fn close_description_preserves_code_and_reason() {
+        let frame = Some(CloseFrame {
+            code: 4503u16.into(),
+            reason: "ended by host owner".into(),
+        });
+        assert_eq!(
+            close_description(&frame),
+            "Remote peer closed the session (close 4503): ended by host owner"
+        );
+        let bare = Some(CloseFrame {
+            code: 1012u16.into(),
+            reason: "".into(),
+        });
+        assert_eq!(
+            close_description(&bare),
+            "Remote peer closed the session (close 1012)"
+        );
+        assert_eq!(
+            close_description(&None),
+            "Remote peer closed the session"
+        );
+    }
 }

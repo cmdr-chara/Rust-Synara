@@ -452,7 +452,10 @@ pub fn reset_environment(conn: &Connection, environment_id: &str, now: &str) -> 
     tx.commit().map_err(|e| e.to_string())?;
     // Retiring the environment closes every live remote socket and resource
     // stream in this process, matching upstream's closeAll revocation path.
-    crate::remote_sessions::close_all();
+    crate::remote_sessions::close_all_with(
+        "remote access disabled",
+        crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+    );
     Ok(())
 }
 
@@ -645,7 +648,10 @@ mod tests {
     fn session_for(
         device_jkt: &str,
         via: &str,
-    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<u16>) {
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<crate::remote_sessions::SessionClose>,
+    ) {
         crate::remote_sessions::add(device_jkt, "user-1", via)
     }
 
@@ -784,11 +790,17 @@ mod tests {
         revoke_device(&conn, &scope, &device_a).unwrap();
         assert_eq!(
             a_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "device revoked on host"
+            ))
         );
         assert_eq!(
             a_resource_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "device revoked on host"
+            ))
         );
         assert!(b_rx.try_recv().is_err());
         assert!(!crate::remote_sessions::list()
@@ -859,11 +871,17 @@ mod tests {
         set_allow_connections(&conn, &scope, false).unwrap();
         assert_eq!(
             a_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "device revoked on host"
+            ))
         );
         assert_eq!(
             b_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "device revoked on host"
+            ))
         );
         assert!(other_rx.try_recv().is_err());
         assert!(!crate::remote_sessions::list()
@@ -890,7 +908,10 @@ mod tests {
         set_allow_connections(&conn, &scope, false).unwrap();
         assert_eq!(
             fresh_a_rx.try_recv().ok(),
-            Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+            Some(crate::remote_sessions::SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "device revoked on host"
+            ))
         );
         assert!(!crate::remote_sessions::list()
             .iter()
@@ -939,7 +960,10 @@ mod tests {
         for rx in [&mut a_rx, &mut resource_rx, &mut b_rx] {
             assert_eq!(
                 rx.try_recv().ok(),
-                Some(crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED)
+                Some(crate::remote_sessions::SessionClose::new(
+                    crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                    "remote access disabled"
+                ))
             );
         }
         assert!(!crate::remote_sessions::list()

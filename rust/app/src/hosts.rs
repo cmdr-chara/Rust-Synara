@@ -13,13 +13,13 @@ pub fn handles(tag: &str) -> bool {
 pub fn handle(tag: &str, payload: &Value) -> Result<Value, crate::todo::WsErr> {
     let err = |m: &str| crate::todo::WsErr(m.to_string(), None);
     match tag {
-        "hosts.listSessions" => Ok(json!({"sessions": []})),
+        "hosts.listSessions" => Ok(json!({"sessions": crate::remote_sessions::list()})),
         "hosts.listConnections" => Ok(json!({
             "connections": crate::remote_connections::list(),
             "pairedHosts": paired_host_rows(),
             "desiredHosts": desired_host_rows(),
         })),
-        "hosts.endSession" => Ok(json!({})),
+        "hosts.endSession" => end_session(payload),
         "hosts.remoteAccess" => remote_access(payload).map_err(|m| err(&m)),
         "hosts.list" => authed(
             reqwest::Method::GET,
@@ -141,6 +141,18 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, crate::todo::WsErr> {
 /// Owner-side remote pairing management, mirroring upstream
 /// remotePairing/management.ts. Pairing previews are deliberately in-memory:
 /// a restart requires redeeming a fresh public code.
+fn end_session(payload: &Value) -> Result<Value, crate::todo::WsErr> {
+    let request = payload.get("request").unwrap_or(payload);
+    let session_id = request
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+        .ok_or_else(|| crate::todo::WsErr("Failed to end the session".into(), None))?;
+    crate::remote_sessions::end(session_id);
+    Ok(json!({}))
+}
+
 fn controller_binding(
     account: &Value,
     environment_id: &str,
@@ -1607,4 +1619,50 @@ fn revoke_device(payload: &Value) -> Result<Value, crate::todo::WsErr> {
     persist_pending(&account_url, &user_id, &old_key, &pending)?;
     continue_rotation(&account_url, &user_id, &old_key, pending)?;
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod remote_session_tests {
+    use super::*;
+    use crate::remote_sessions::SessionClose;
+
+    #[test]
+    fn list_sessions_and_end_session_reflect_the_registry() {
+        let _guard = crate::remote_sessions::test_lock();
+        let (id, mut close_rx) =
+            crate::remote_sessions::add("jkt-hosts", "user-1", "relay");
+        let listed = handle("hosts.listSessions", &json!({})).expect("list sessions");
+        let sessions = listed["sessions"].as_array().expect("session array");
+        let session = sessions
+            .iter()
+            .find(|session| session["id"] == id)
+            .expect("live session projected");
+        assert_eq!(session["userId"], "user-1");
+        assert_eq!(session["deviceJkt"], "jkt-hosts");
+        assert_eq!(session["transport"], "relay");
+        assert!(session.get("via").is_none());
+
+        let ended = handle("hosts.endSession", &json!({"sessionId": id})).expect("end session");
+        assert_eq!(ended, json!({}));
+        assert_eq!(
+            close_rx.try_recv().ok(),
+            Some(SessionClose::new(
+                crate::remote_sessions::HOST_SESSION_CLOSE_REVOKED,
+                "ended by host owner"
+            ))
+        );
+        let listed = handle("hosts.listSessions", &json!({})).expect("list sessions");
+        assert!(!listed["sessions"]
+            .as_array()
+            .expect("session array")
+            .iter()
+            .any(|session| session["id"] == id));
+
+        handle("hosts.endSession", &json!({"sessionId": id})).expect("idempotent end");
+        assert!(close_rx.try_recv().is_err());
+        handle("hosts.endSession", &json!({"request": {"sessionId": id}}))
+            .expect("request envelope accepted");
+        assert!(handle("hosts.endSession", &json!({})).is_err());
+        assert!(handle("hosts.endSession", &json!({"sessionId": "   "})).is_err());
+    }
 }
