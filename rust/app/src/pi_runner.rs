@@ -114,6 +114,112 @@ fn pi_binary_for_instance(instance_id: Option<&str>) -> String {
     crate::acp_runner::provider_instance_binary_path("pi", instance_id).unwrap_or_else(pi_binary)
 }
 
+const PI_CODING_AGENT_DIR_ENV: &str = "PI_CODING_AGENT_DIR";
+
+fn pi_environment_key_eq(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn pi_environment_value<'a>(environment: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    environment
+        .iter()
+        .find(|(name, _)| pi_environment_key_eq(name, key))
+        .map(|(_, value)| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn upsert_pi_environment_value(environment: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some((_, existing)) = environment
+        .iter_mut()
+        .find(|(name, _)| pi_environment_key_eq(name, key))
+    {
+        *existing = value.to_string();
+    } else {
+        environment.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn pi_path_is_absolute(value: &str) -> bool {
+    if std::path::Path::new(value).is_absolute() {
+        return true;
+    }
+    if cfg!(windows) {
+        let chars: Vec<char> = value.chars().take(3).collect();
+        return value.starts_with('/')
+            || value.starts_with('\\')
+            || (chars.len() >= 3
+                && chars[0].is_ascii_alphabetic()
+                && chars[1] == ':'
+                && matches!(chars[2], '\\' | '/'));
+    }
+    false
+}
+
+/// Effective Pi agent directory for one resolved account. Mirrors upstream:
+/// `agentDir` first, then `profileDir`; `~` expands against the account home;
+/// an isolated account ignores relative configured paths instead of pointing
+/// the CLI at a cwd-relative directory.
+fn pi_effective_agent_dir(
+    instance: &crate::provider_instances::ResolvedInstance,
+    environment: &[(String, String)],
+) -> Option<String> {
+    let raw = ["agentDir", "profileDir"].iter().find_map(|key| {
+        instance
+            .config
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })?;
+    let home = pi_environment_value(environment, "HOME")
+        .or_else(|| pi_environment_value(environment, "USERPROFILE"))
+        .map(str::to_string)
+        .unwrap_or_else(crate::claude_runner::user_home_dir);
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        return Some(crate::claude_environment::expand_account_home_path(
+            raw, &home,
+        ));
+    }
+    let boundary = instance.has_environment || instance.instance_id != "pi";
+    if boundary && !pi_path_is_absolute(raw) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn apply_pi_agent_dir_environment(
+    environment: &mut Vec<(String, String)>,
+    instance: &crate::provider_instances::ResolvedInstance,
+) {
+    if let Some(agent_dir) = pi_effective_agent_dir(instance, environment) {
+        upsert_pi_environment_value(environment, PI_CODING_AGENT_DIR_ENV, &agent_dir);
+    }
+}
+
+fn pi_process_environment_for_instance(
+    instance_id: Option<&str>,
+) -> Result<Vec<(String, String)>, WsErr> {
+    let settings = crate::server_settings::current();
+    let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("pi"))
+    else {
+        return crate::acp_runner::provider_process_environment_for_instance("pi", instance_id);
+    };
+    let mut environment =
+        crate::provider_cache::provider_process_environment(&instance).map_err(|cause| {
+            err(format!(
+                "Failed to prepare the private provider account home. {cause}"
+            ))
+        })?;
+    apply_pi_agent_dir_environment(&mut environment, &instance);
+    Ok(environment)
+}
+
 fn pi_launch_key(
     cwd: &str,
     runtime_mode: &str,
@@ -217,12 +323,12 @@ fn spawn_pi(
         args.push(model.to_string());
     }
     let binary = pi_binary_for_instance(instance_id);
-    let mut command = crate::acp_runner::provider_process_command_for_provider_instance(
-        "pi",
+    let environment = pi_process_environment_for_instance(instance_id)?;
+    let mut command = crate::acp_runner::provider_process_command_in_environment(
         &binary,
-        instance_id,
+        &environment,
         Some(std::path::Path::new(cwd)),
-    )?;
+    );
     let mut child = command
         .args(&args)
         .current_dir(cwd)
@@ -241,12 +347,12 @@ fn spawn_pi(
 fn rpc_query(cwd: &str, command: &str, instance_id: Option<&str>) -> Result<Value, WsErr> {
     let working_dir = if cwd.is_empty() { "/" } else { cwd };
     let binary = pi_binary_for_instance(instance_id);
-    let mut cmd = crate::acp_runner::provider_process_command_for_provider_instance(
-        "pi",
+    let environment = pi_process_environment_for_instance(instance_id)?;
+    let mut cmd = crate::acp_runner::provider_process_command_in_environment(
         &binary,
-        instance_id,
+        &environment,
         Some(std::path::Path::new(working_dir)),
-    )?;
+    );
     cmd.arg("--mode")
         .arg("rpc")
         .arg("--no-session")
@@ -788,5 +894,145 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider_instances::ResolvedInstance;
+
+    fn pi_instance(instance_id: &str, config: Value) -> ResolvedInstance {
+        ResolvedInstance {
+            instance_id: instance_id.to_string(),
+            driver: "pi".to_string(),
+            display_name: "Pi".to_string(),
+            enabled: true,
+            is_default: instance_id == "pi",
+            config,
+            environment: Vec::new(),
+            has_environment: false,
+        }
+    }
+
+    #[test]
+    fn configured_agent_dir_sets_pi_coding_agent_dir() {
+        let agent_dir = std::env::temp_dir()
+            .join("synara-pi-agent-dir")
+            .to_string_lossy()
+            .to_string();
+        let mut environment = vec![("HOME".to_string(), "/accounts/pi-work".to_string())];
+        apply_pi_agent_dir_environment(
+            &mut environment,
+            &pi_instance("pi_work", json!({"agentDir": agent_dir})),
+        );
+        assert_eq!(
+            pi_environment_value(&environment, PI_CODING_AGENT_DIR_ENV),
+            Some(agent_dir.as_str())
+        );
+    }
+
+    #[test]
+    fn configured_agent_dir_expands_tilde_against_account_home() {
+        let home = std::env::temp_dir()
+            .join("synara-pi-home")
+            .to_string_lossy()
+            .to_string();
+        let mut environment = vec![("HOME".to_string(), home.clone())];
+        apply_pi_agent_dir_environment(
+            &mut environment,
+            &pi_instance("pi_work", json!({"agentDir": "~/profiles/pi"})),
+        );
+        let expected = std::path::PathBuf::from(&home)
+            .join("profiles")
+            .join("pi")
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            pi_environment_value(&environment, PI_CODING_AGENT_DIR_ENV),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn profile_dir_is_the_fallback_when_agent_dir_is_unset_or_blank() {
+        let profile_dir = std::env::temp_dir()
+            .join("synara-pi-profile-dir")
+            .to_string_lossy()
+            .to_string();
+        for config in [
+            json!({"profileDir": profile_dir}),
+            json!({"agentDir": "   ", "profileDir": profile_dir}),
+        ] {
+            let mut environment = Vec::new();
+            apply_pi_agent_dir_environment(&mut environment, &pi_instance("pi_work", config));
+            assert_eq!(
+                pi_environment_value(&environment, PI_CODING_AGENT_DIR_ENV),
+                Some(profile_dir.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn configured_agent_dir_overrides_existing_environment_value() {
+        let agent_dir = std::env::temp_dir()
+            .join("synara-pi-override-dir")
+            .to_string_lossy()
+            .to_string();
+        let mut environment = vec![
+            ("HOME".to_string(), "/accounts/pi-work".to_string()),
+            (
+                PI_CODING_AGENT_DIR_ENV.to_string(),
+                "/stale/agent".to_string(),
+            ),
+        ];
+        apply_pi_agent_dir_environment(
+            &mut environment,
+            &pi_instance("pi_work", json!({"agentDir": agent_dir})),
+        );
+        assert_eq!(
+            pi_environment_value(&environment, PI_CODING_AGENT_DIR_ENV),
+            Some(agent_dir.as_str())
+        );
+        assert_eq!(
+            environment
+                .iter()
+                .filter(|(name, _)| pi_environment_key_eq(name, PI_CODING_AGENT_DIR_ENV))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn unconfigured_agent_dir_leaves_existing_environment_untouched() {
+        let mut environment = vec![(
+            PI_CODING_AGENT_DIR_ENV.to_string(),
+            "/ambient/agent".to_string(),
+        )];
+        apply_pi_agent_dir_environment(&mut environment, &pi_instance("pi", json!({})));
+        assert_eq!(
+            pi_environment_value(&environment, PI_CODING_AGENT_DIR_ENV),
+            Some("/ambient/agent")
+        );
+    }
+
+    #[test]
+    fn isolated_instances_ignore_relative_configured_agent_dirs() {
+        let mut isolated = Vec::new();
+        apply_pi_agent_dir_environment(
+            &mut isolated,
+            &pi_instance("pi_work", json!({"agentDir": "relative/agent"})),
+        );
+        assert!(pi_environment_value(&isolated, PI_CODING_AGENT_DIR_ENV).is_none());
+
+        let mut default = Vec::new();
+        apply_pi_agent_dir_environment(
+            &mut default,
+            &pi_instance("pi", json!({"agentDir": "relative/agent"})),
+        );
+        assert_eq!(
+            pi_environment_value(&default, PI_CODING_AGENT_DIR_ENV),
+            Some("relative/agent")
+        );
     }
 }
