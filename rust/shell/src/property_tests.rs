@@ -7282,3 +7282,307 @@ fn composer_attachment_content_is_sendable_and_rendered_in_started_thread() {
     rt.frame(0.368);
     assert!(rt.state.attachments.is_empty(), "keyboard activates the chip remove action");
 }
+
+fn composer_menu_test_state() -> crate::state::ShellState {
+    let mut state = crate::state::ShellState::default();
+    state.dark_theme = true;
+    state.tour_step = -1;
+    state.onboarding_step = -1;
+    state.surface = "chat".into();
+    state
+}
+
+#[test]
+fn composer_menu_highlight_resolution_and_arrow_nudging_match_upstream() {
+    use crate::composer::{
+        nudge_composer_menu_highlight, resolve_composer_highlight_index, slash_menu_items,
+        ComposerMenuItem, ComposerMenuNudge,
+    };
+
+    let items = slash_menu_items("/");
+    assert_eq!(items.len(), 8);
+    assert_eq!(items[0].id, "slash:fork");
+    assert_eq!(resolve_composer_highlight_index(None, &items), Some(0));
+    assert_eq!(
+        resolve_composer_highlight_index(Some("slash:goal"), &items),
+        Some(3)
+    );
+    assert_eq!(
+        resolve_composer_highlight_index(Some("slash:missing"), &items),
+        Some(0),
+        "a highlight whose item disappeared falls back to the first row"
+    );
+    assert_eq!(resolve_composer_highlight_index(None, &[]), None);
+
+    assert_eq!(
+        nudge_composer_menu_highlight(None, &items, ComposerMenuNudge::Down).as_deref(),
+        Some("slash:side"),
+        "ArrowDown from the resolved first row advances to the second row"
+    );
+    assert_eq!(
+        nudge_composer_menu_highlight(None, &items, ComposerMenuNudge::Up).as_deref(),
+        Some("slash:automation"),
+        "ArrowUp from the resolved first row wraps to the last row"
+    );
+    assert_eq!(
+        nudge_composer_menu_highlight(Some("slash:goal"), &items, ComposerMenuNudge::Down)
+            .as_deref(),
+        Some("slash:debug")
+    );
+    assert_eq!(
+        nudge_composer_menu_highlight(Some("slash:goal"), &items, ComposerMenuNudge::Up)
+            .as_deref(),
+        Some("slash:export")
+    );
+
+    let single = vec![ComposerMenuItem {
+        id: "slash:only".into(),
+        label: "Only".into(),
+        description: String::new(),
+        insert: "/only".into(),
+    }];
+    assert_eq!(
+        nudge_composer_menu_highlight(Some("slash:only"), &single, ComposerMenuNudge::Down)
+            .as_deref(),
+        Some("slash:only")
+    );
+    assert_eq!(
+        nudge_composer_menu_highlight(None, &[], ComposerMenuNudge::Down),
+        None
+    );
+
+    for len in 1..=12usize {
+        let rows: Vec<ComposerMenuItem> = (0..len)
+            .map(|index| ComposerMenuItem {
+                id: format!("item:{index}"),
+                label: format!("Item {index}"),
+                description: String::new(),
+                insert: format!("/{index}"),
+            })
+            .collect();
+        let mut current = Some(rows[0].id.clone());
+        for _ in 0..len {
+            current =
+                nudge_composer_menu_highlight(current.as_deref(), &rows, ComposerMenuNudge::Down);
+        }
+        assert_eq!(
+            current,
+            Some(rows[0].id.clone()),
+            "nudging down wraps across {len} rows"
+        );
+        for _ in 0..len {
+            current = nudge_composer_menu_highlight(current.as_deref(), &rows, ComposerMenuNudge::Up);
+        }
+        assert_eq!(
+            current,
+            Some(rows[0].id.clone()),
+            "nudging up wraps across {len} rows"
+        );
+    }
+}
+
+#[test]
+fn composer_menu_selection_updates_prompt_and_keeps_existing_attachments() {
+    use crate::composer::{choose_mention_menu_item, choose_slash_menu_item};
+
+    let mut state = composer_menu_test_state();
+    state.attachments.push("pasted.png".into());
+    state.composer_menu_highlighted_id = Some("slash:goal".into());
+    choose_slash_menu_item(&mut state, "/goal");
+    assert_eq!(state.prompt.text, "/goal ");
+    assert_eq!(state.composer_menu_highlighted_id, None);
+    assert_eq!(
+        state.attachments,
+        vec!["pasted.png".to_string()],
+        "slash selection must not clear existing attachments"
+    );
+
+    state.prompt = rune::TextEdit::new("check @ma");
+    state.composer_menu_highlighted_id = Some("mention:src/main.rs".into());
+    choose_mention_menu_item(&mut state, 6, "src/main.rs");
+    assert_eq!(state.prompt.text, "check @src/main.rs ");
+    assert_eq!(state.composer_menu_highlighted_id, None);
+    assert_eq!(
+        state.attachments,
+        vec!["pasted.png".to_string(), "@src/main.rs".to_string()]
+    );
+    choose_mention_menu_item(&mut state, 6, "src/main.rs");
+    assert_eq!(
+        state.attachments,
+        vec!["pasted.png".to_string(), "@src/main.rs".to_string()],
+        "re-selecting an attachment tag does not duplicate it"
+    );
+}
+
+#[test]
+fn composer_slash_menu_keyboard_navigation_and_enter_tab_selection() {
+    let mut state = composer_menu_test_state();
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some("prompt"));
+
+    rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer_menu_highlighted_id.as_deref(), Some("slash:side"));
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/side ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
+
+#[test]
+fn composer_slash_menu_arrow_up_enter_and_default_tab_selection() {
+    let mut state = composer_menu_test_state();
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Up, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.composer_menu_highlighted_id.as_deref(),
+        Some("slash:automation"),
+        "ArrowUp wraps to the last slash command"
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/automation ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+
+    let mut state = composer_menu_test_state();
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/fork ");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
+
+#[test]
+fn composer_slash_key_dismisses_lone_slash_and_shift_tab_falls_through() {
+    let mut state = composer_menu_test_state();
+    state.prompt = rune::TextEdit::new("/");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("/".into()), mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "");
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}
+
+#[test]
+fn composer_slash_key_mid_line_types_through_and_shift_tab_does_not_select() {
+    let mut state = composer_menu_test_state();
+    state.prompt = rune::TextEdit::new("abc /");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("/".into()), mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "abc //", "mid-line slash types through");
+
+    let mut state = composer_menu_test_state();
+    state.prompt = rune::TextEdit::new("/go");
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    let shift_tab = rune::Mods { shift: true, ..Default::default() };
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: shift_tab });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, "/go", "Shift+Tab must not select a menu row");
+}
+
+struct ComposerTempProject(std::path::PathBuf);
+
+impl Drop for ComposerTempProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn composer_mention_menu_keyboard_navigation_and_tab_enter_selection() {
+    use crate::composer::{active_composer_menu, ComposerMenuKind};
+
+    let unique = format!(
+        "synara-composer-menu-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let project = ComposerTempProject(std::env::temp_dir().join(unique));
+    std::fs::create_dir_all(&project.0).unwrap();
+    std::fs::write(project.0.join("alpha.txt"), "a").unwrap();
+    std::fs::write(project.0.join("beta.txt"), "b").unwrap();
+
+    let mut state = composer_menu_test_state();
+    state.projects.push(crate::state::ProjectRow {
+        id: "p-menu".into(),
+        name: "MenuProj".into(),
+        root: project.0.to_string_lossy().into(),
+        kind: "project".into(),
+        ..Default::default()
+    });
+    state.prompt = rune::TextEdit::new("inspect @a");
+    state.attachments.push("pasted.png".into());
+    let menu = active_composer_menu(&state).expect("mention menu");
+    assert_eq!(menu.kind, ComposerMenuKind::Mention);
+    assert_eq!(menu.items.len(), 2);
+    let first_insert = menu.items[0].insert.clone();
+    let second_insert = menu.items[1].insert.clone();
+    assert_eq!(menu.items[0].id, format!("mention:{}", first_insert));
+    assert_eq!(menu.items[1].id, format!("mention:{}", second_insert));
+
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, format!("inspect @{first_insert} "));
+    assert_eq!(
+        rt.state.attachments,
+        vec!["pasted.png".to_string(), format!("@{first_insert}")],
+        "mention selection keeps existing attachments and records the mention tag"
+    );
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+
+    let mut state = composer_menu_test_state();
+    state.projects.push(crate::state::ProjectRow {
+        id: "p-menu".into(),
+        name: "MenuProj".into(),
+        root: project.0.to_string_lossy().into(),
+        kind: "project".into(),
+        ..Default::default()
+    });
+    state.prompt = rune::TextEdit::new("inspect @a");
+    let menu = active_composer_menu(&state).expect("mention menu");
+    let selected_insert = menu.items[1].insert.clone();
+    let mut rt = rune::Runtime::new(state, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_s, tx| tx.focus("prompt", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Down, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.composer_menu_highlighted_id.as_deref(),
+        Some(format!("mention:{}", selected_insert).as_str())
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.prompt.text, format!("inspect @{selected_insert} "));
+    assert_eq!(rt.state.composer_menu_highlighted_id, None);
+}

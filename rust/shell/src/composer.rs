@@ -1282,6 +1282,230 @@ pub fn mention_candidates(s: &ShellState, query: &str) -> Vec<(String, String)> 
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerMenuKind {
+    Slash,
+    Mention,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerMenuNudge {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerMenuItem {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) description: String,
+    pub(crate) insert: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerMenuSnapshot {
+    pub(crate) kind: ComposerMenuKind,
+    pub(crate) at_byte: usize,
+    pub(crate) items: Vec<ComposerMenuItem>,
+}
+
+const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
+    ("Fork", "Fork this thread into local or a new worktree", "/fork"),
+    ("Sidechat", "Open a guarded Side from this thread", "/side"),
+    ("Export", "Download this thread as a ZIP archive (thread.json + transcript.md)", "/export"),
+    ("Goal", "Set, edit, pause, resume, or clear this thread's persistent goal", "/goal"),
+    ("Debug Mode", "Switch this thread into evidence-first debug mode", "/debug"),
+    ("Default Mode", "Switch this thread back to normal chat mode", "/default"),
+    ("Feedback Synara", "Send feedback to the Synara team", "/feedback"),
+    ("Automation", "Create a scheduled automation from this prompt", "/automation"),
+];
+
+pub(crate) fn slash_menu_items(prompt: &str) -> Vec<ComposerMenuItem> {
+    let trimmed = prompt.trim_start();
+    if !trimmed.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    let query = trimmed[1..].to_lowercase();
+    if query.contains('/') {
+        return Vec::new();
+    }
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(label, _, command)| {
+            query.is_empty()
+                || label.to_lowercase().contains(&query)
+                || command.to_lowercase().contains(&query)
+        })
+        .map(|(label, description, command)| ComposerMenuItem {
+            id: format!("slash:{}", command.trim_start_matches('/')),
+            label: label.to_string(),
+            description: description.to_string(),
+            insert: command.to_string(),
+        })
+        .collect()
+}
+
+pub(crate) fn mention_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
+    let (at_byte, query) = active_mention_query(&s.prompt.text)?;
+    let items = mention_candidates(s, query);
+    if items.is_empty() {
+        return None;
+    }
+    Some(ComposerMenuSnapshot {
+        kind: ComposerMenuKind::Mention,
+        at_byte,
+        items: items
+            .into_iter()
+            .map(|(label, insert)| ComposerMenuItem {
+                id: format!("mention:{insert}"),
+                label,
+                description: String::new(),
+                insert,
+            })
+            .collect(),
+    })
+}
+
+pub(crate) fn slash_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
+    let items = slash_menu_items(&s.prompt.text);
+    if items.is_empty() {
+        return None;
+    }
+    Some(ComposerMenuSnapshot {
+        kind: ComposerMenuKind::Slash,
+        at_byte: 0,
+        items,
+    })
+}
+
+pub(crate) fn active_composer_menu(s: &ShellState) -> Option<ComposerMenuSnapshot> {
+    slash_menu(s).or_else(|| mention_menu(s))
+}
+
+pub(crate) fn resolve_composer_highlight_index(
+    highlighted_item_id: Option<&str>,
+    items: &[ComposerMenuItem],
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    if let Some(id) = highlighted_item_id {
+        if let Some(index) = items.iter().position(|item| item.id == id) {
+            return Some(index);
+        }
+    }
+    Some(0)
+}
+
+pub(crate) fn nudge_composer_menu_highlight(
+    highlighted_item_id: Option<&str>,
+    items: &[ComposerMenuItem],
+    nudge: ComposerMenuNudge,
+) -> Option<String> {
+    let current = resolve_composer_highlight_index(highlighted_item_id, items)?;
+    let len = items.len();
+    let next = match nudge {
+        ComposerMenuNudge::Down => (current + 1) % len,
+        ComposerMenuNudge::Up => (current + len - 1) % len,
+    };
+    items.get(next).map(|item| item.id.clone())
+}
+
+pub(crate) fn choose_mention_menu_item(s: &mut ShellState, at_byte: usize, insert: &str) {
+    let next = apply_mention_completion(&s.prompt.text, at_byte, insert);
+    s.prompt = rune::TextEdit::new(next);
+    let tag = format!("@{insert}");
+    if !s.attachments.contains(&tag) {
+        s.attachments.push(tag);
+    }
+    s.composer_menu_highlighted_id = None;
+}
+
+pub(crate) fn choose_slash_menu_item(s: &mut ShellState, command: &str) {
+    s.prompt = rune::TextEdit::new(format!("{command} "));
+    s.composer_menu_highlighted_id = None;
+}
+
+pub(crate) fn select_composer_menu_item(
+    s: &mut ShellState,
+    menu: &ComposerMenuSnapshot,
+    item: &ComposerMenuItem,
+) {
+    match menu.kind {
+        ComposerMenuKind::Slash => choose_slash_menu_item(s, &item.insert),
+        ComposerMenuKind::Mention => choose_mention_menu_item(s, menu.at_byte, &item.insert),
+    }
+}
+
+pub(crate) fn sync_composer_menu_highlight(s: &mut ShellState) {
+    let Some(menu) = active_composer_menu(s) else {
+        s.composer_menu_highlighted_id = None;
+        return;
+    };
+    let resolved = resolve_composer_highlight_index(
+        s.composer_menu_highlighted_id.as_deref(),
+        &menu.items,
+    )
+    .map(|index| menu.items[index].id.clone());
+    if s.composer_menu_highlighted_id != resolved {
+        s.composer_menu_highlighted_id = resolved;
+    }
+}
+
+pub(crate) fn handle_composer_input_key(s: &mut ShellState, ev: &rune::KeyEvent) -> bool {
+    let bare_slash = matches!(&ev.key, rune::Key::Text(text) if text == "/")
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.logo;
+    if bare_slash && s.prompt.text == "/" {
+        s.prompt = rune::TextEdit::new("");
+        s.composer_menu_highlighted_id = None;
+        return true;
+    }
+    if ev.key == rune::Key::Tab && ev.mods.shift {
+        return false;
+    }
+    let Some(menu) = active_composer_menu(s) else {
+        return false;
+    };
+    match ev.key {
+        rune::Key::Down => {
+            if let Some(id) = nudge_composer_menu_highlight(
+                s.composer_menu_highlighted_id.as_deref(),
+                &menu.items,
+                ComposerMenuNudge::Down,
+            ) {
+                s.composer_menu_highlighted_id = Some(id);
+                return true;
+            }
+        }
+        rune::Key::Up => {
+            if let Some(id) = nudge_composer_menu_highlight(
+                s.composer_menu_highlighted_id.as_deref(),
+                &menu.items,
+                ComposerMenuNudge::Up,
+            ) {
+                s.composer_menu_highlighted_id = Some(id);
+                return true;
+            }
+        }
+        rune::Key::Tab | rune::Key::Enter => {
+            if let Some(index) = resolve_composer_highlight_index(
+                s.composer_menu_highlighted_id.as_deref(),
+                &menu.items,
+            ) {
+                let item = menu.items[index].clone();
+                select_composer_menu_item(s, &menu, &item);
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 /// Capture an image from the macOS pasteboard (PNG/TIFF) into the flavor-owned
 /// `paste-cache/` directory and return the saved file path if the clipboard contains an image.
 pub fn paste_clipboard_image() -> Option<String> {
@@ -1316,13 +1540,19 @@ pub fn paste_clipboard_image() -> Option<String> {
 }
 
 fn mentions_popover(s: &ShellState, t: &Synara) -> El {
-    let Some((at_byte, query)) = active_mention_query(&s.prompt.text) else {
-        return el().key("composer-mentions-none");
+    let Some(menu) = mention_menu(s) else {
+        let has_trigger = active_mention_query(&s.prompt.text).is_some();
+        return el().key(if has_trigger {
+            "composer-mentions-empty"
+        } else {
+            "composer-mentions-none"
+        });
     };
-    let items = mention_candidates(s, query);
-    if items.is_empty() {
-        return el().key("composer-mentions-empty");
-    }
+    let active_index = resolve_composer_highlight_index(
+        s.composer_menu_highlighted_id.as_deref(),
+        &menu.items,
+    );
+    let at_byte = menu.at_byte;
     let mut list = col()
         .key("composer-mentions-popover")
         .w_full()
@@ -1334,32 +1564,33 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
         .fill(t.card.alpha(0.86))
         .backdrop_blur(14.0)
         .border(1.0, t.border);
-    for (idx, (label, insert)) in items.into_iter().enumerate() {
-        let ins = insert.clone();
+    for (idx, item) in menu.items.iter().enumerate() {
+        let label = item.label.clone();
+        let ins = item.insert.clone();
+        let active = active_index == Some(idx);
+        let row_el = row()
+            .key(format!("composer-mention-{idx}"))
+            .role("button")
+            .label(format!("Mention {label}"))
+            .w_full()
+            .px(8.0)
+            .py(5.0)
+            .gap(6.0)
+            .radius(6.0)
+            .items_center()
+            .fill(if active {
+                t.button_secondary_hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(text("@").font(type_::MONO_CAPTION).color(t.accent_orange))
+            .child(text(label).font(type_::LABEL).color(t.foreground));
         list = list.child(
-            crate::motion::interactive_row(
-                row()
-                    .key(format!("composer-mention-{idx}"))
-                    .role("button")
-                    .label(format!("Mention {label}"))
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(6.0)
-                    .radius(6.0)
-                    .items_center()
-                    .child(text("@").font(type_::MONO_CAPTION).color(t.accent_orange))
-                    .child(text(label).font(type_::LABEL).color(t.foreground)),
-                t.chip_fill,
-            )
-            .on_press(move |s: &mut ShellState| {
-                let next = apply_mention_completion(&s.prompt.text, at_byte, &ins);
-                s.prompt = rune::TextEdit::new(next);
-                let tag = format!("@{ins}");
-                if !s.attachments.contains(&tag) {
-                    s.attachments.push(tag);
-                }
-            }),
+            crate::motion::interactive_row(row_el, t.chip_fill).on_press(
+                move |s: &mut ShellState| {
+                    choose_mention_menu_item(s, at_byte, &ins);
+                },
+            ),
         );
     }
     list.into()
@@ -2559,6 +2790,12 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .w_full()
         .placeholder(placeholder, placeholder_color)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
+        .on_input_change(|s: &mut ShellState, _tx: &mut rune::Tx| {
+            crate::composer::sync_composer_menu_highlight(s);
+        })
+        .on_input_key(|s: &mut ShellState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| {
+            crate::composer::handle_composer_input_key(s, ev)
+        })
         .on_submit(|s: &mut ShellState, _tx| match composer_submit_intent(s) {
             ComposerSubmitIntent::Send => {
                 let text = s.prompt.text.clone();
@@ -3042,33 +3279,21 @@ pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,
 /// matching upstream `composerPickerStyles.ts` (`bg-popover/70` + `backdrop-blur-2xl`).
 pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
-    let trimmed = s.prompt.text.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
-        return el().key("slash-popover-none");
+    let items = slash_menu_items(&s.prompt.text);
+    if items.is_empty() {
+        let trimmed = s.prompt.text.trim_start();
+        let trigger =
+            trimmed.starts_with('/') && !trimmed.chars().any(char::is_whitespace);
+        return el().key(if trigger {
+            "slash-popover-empty"
+        } else {
+            "slash-popover-none"
+        });
     }
-    let query = trimmed[1..].to_lowercase();
-    const BUILTIN: &[(&str, &str, &str)] = &[
-        ("Fork", "Fork this thread into local or a new worktree", "/fork"),
-        ("Sidechat", "Open a guarded Side from this thread", "/side"),
-        ("Export", "Download this thread as a ZIP archive (thread.json + transcript.md)", "/export"),
-        ("Goal", "Set, edit, pause, resume, or clear this thread's persistent goal", "/goal"),
-        ("Debug Mode", "Switch this thread into evidence-first debug mode", "/debug"),
-        ("Default Mode", "Switch this thread back to normal chat mode", "/default"),
-        ("Feedback Synara", "Send feedback to the Synara team", "/feedback"),
-        ("Automation", "Create a scheduled automation from this prompt", "/automation"),
-    ];
-    let matches: Vec<(&str, &str, &str)> = BUILTIN
-        .iter()
-        .copied()
-        .filter(|(name, _, cmd)| {
-            query.is_empty()
-                || name.to_lowercase().contains(&query)
-                || cmd.to_lowercase().contains(&query)
-        })
-        .collect();
-    if matches.is_empty() {
-        return el().key("slash-popover-empty");
-    }
+    let active_index = resolve_composer_highlight_index(
+        s.composer_menu_highlighted_id.as_deref(),
+        &items,
+    );
     let icons: [&'static rune::Icon; 8] = [
         &crate::central_icons::CI_EXTERNAL,
         &crate::central_icons::CI_FILE_READ,
@@ -3096,9 +3321,11 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 .pb(5.0)
                 .child(text("Built-in").font(type_::MONO_CAPTION).color(t.muted_foreground)),
         );
-    for (idx, (name, desc, cmd)) in matches.into_iter().enumerate() {
-        let cmd_str = cmd.to_string();
-        let active_bg = if cmd == "/goal" {
+    for (idx, item) in items.iter().enumerate() {
+        let name = item.label.clone();
+        let desc = item.description.clone();
+        let cmd = item.insert.clone();
+        let active_bg = if active_index == Some(idx) {
             crate::theme::c(if s.ui_dark_theme() { "#ffffff" } else { "#000000" }).alpha(0.08)
         } else {
             Color::TRANSPARENT
@@ -3109,7 +3336,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 row()
                     .key(format!("slash-cmd-{idx}"))
                     .role("button")
-                    .label(name)
+                    .label(name.clone())
                     .w_full()
                     .px(8.0)
                     .py(6.0)
@@ -3125,11 +3352,11 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                             .min_w(0.0)
                             .child(text(desc).font(type_::MONO_CAPTION).color(t.muted_foreground).truncate()),
                     )
-                    .child(text(cmd).font(type_::MONO_CAPTION).color(t.muted_foreground)),
+                    .child(text(cmd.clone()).font(type_::MONO_CAPTION).color(t.muted_foreground)),
                 t.chip_fill,
             )
             .on_press(move |s: &mut ShellState| {
-                s.prompt = rune::TextEdit::new(format!("{cmd_str} "));
+                choose_slash_menu_item(s, &cmd);
             }),
         );
     }
