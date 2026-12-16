@@ -2012,8 +2012,30 @@ fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
         .collect()
 }
 
-fn list_git_tree_entries(cwd: &str, treeish: &str) -> Vec<GitTreeEntry> {
-    run(cwd, &["ls-tree", "-z", treeish])
+fn resolve_pr_template_tree_id(cwd: &str, treeish: &str) -> Option<String> {
+    let tree_object = format!("{treeish}^{{tree}}");
+    let output = run(
+        cwd,
+        &["rev-parse", "--verify", "--end-of-options", &tree_object],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    if output.stdout.len() > 256 {
+        return None;
+    }
+    let object_id = String::from_utf8(output.stdout).ok()?;
+    let object_id = object_id.trim();
+    let valid = (40..=64).contains(&object_id.len())
+        && object_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    valid.then(|| object_id.to_string())
+}
+
+fn list_git_tree_entries(cwd: &str, object_id: &str) -> Vec<GitTreeEntry> {
+    run(cwd, &["ls-tree", "-z", object_id])
         .ok()
         .filter(|output| output.status.success())
         .map(|output| parse_git_tree_entries(&output.stdout))
@@ -2092,7 +2114,8 @@ fn select_pr_template(cwd: &str, candidates: Vec<&GitTreeEntry>) -> PrTemplateSe
 }
 
 fn detect_pr_template(cwd: &str, treeish: &str) -> Option<String> {
-    let root_entries = list_git_tree_entries(cwd, treeish);
+    let root_tree_id = resolve_pr_template_tree_id(cwd, treeish)?;
+    let root_entries = list_git_tree_entries(cwd, &root_tree_id);
     if root_entries.is_empty() {
         return None;
     }
@@ -5116,6 +5139,22 @@ a
         std::fs::write(dir.join(".github/PULL_REQUEST_TEMPLATE/b.md"), "B\n").unwrap();
         commit_all(&dir);
         assert_eq!(detect_pr_template(dir.to_str().unwrap(), "HEAD"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_template_detection_validates_treeish_before_listing() {
+        let dir = init_template_repo("treeish");
+        std::fs::create_dir_all(dir.join(".github")).unwrap();
+        std::fs::write(dir.join(".github/pull_request_template.md"), "template\n").unwrap();
+        commit_all(&dir);
+        let cwd = dir.to_str().unwrap();
+        assert_eq!(detect_pr_template(cwd, "not-a-ref"), None);
+        assert_eq!(detect_pr_template(cwd, "--help"), None);
+        assert_eq!(
+            detect_pr_template(cwd, "HEAD").as_deref(),
+            Some("template")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
