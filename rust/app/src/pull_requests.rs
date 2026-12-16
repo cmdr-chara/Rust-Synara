@@ -450,13 +450,13 @@ pub(crate) fn invalidate_repository_inventories() {
 fn validate_project_repository(project: &Project, repo: &str) -> Result<String, WsErr> {
     if let Some(reference) = crate::gitlab_mrs::parse_gitlab_repository_reference(repo) {
         let repository = crate::gitlab_mrs::gitlab_repository_reference(&reference);
-        if crate::gitlab_mrs::resolve_gitlab_project_in_cwd(&project.workspace_root)
-            .is_some_and(|resolved| {
-                crate::gitlab_mrs::gitlab_repository_reference(&resolved)
-                    .eq_ignore_ascii_case(&repository)
-            })
+        if let Some(resolved) =
+            crate::gitlab_mrs::resolve_gitlab_project_in_cwd(&project.workspace_root)
         {
-            return Ok(repository);
+            let resolved_repository = crate::gitlab_mrs::gitlab_repository_reference(&resolved);
+            if resolved_repository.eq_ignore_ascii_case(&repository) {
+                return Ok(resolved_repository);
+            }
         }
         return Err(err("GitLab project does not belong to the selected project."));
     }

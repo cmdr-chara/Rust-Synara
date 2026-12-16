@@ -1,21 +1,16 @@
-//! GitLab merge-request support mirroring the `pullRequests.*` read/action
-//! surface for repositories whose remote is not GitHub. Community invention
-//! (upstream t3code has no GitLab support): there is no upstream reference
-//! implementation, so the contract mirrored here is the *response shape* the
-//! shell already consumes, populated from GitLab REST v4 JSON.
+//! GitLab support: upstream-compatible read-only inbox issues plus the
+//! merge-request read/action surface used by this port. Issue identity,
+//! resolution, transport, and normalization follow upstream. Merge-request
+//! support remains a Rune extension and mirrors the shell's pull-request
+//! response shape from GitLab REST v4 JSON.
 //!
-//! Repository identity encoding: GitHub repos stay `owner/name` (two path
-//! segments). GitLab repos encode as `host/group[/subgroup...]/name` (three
-//! or more segments, first segment the host), which keeps nested groups
-//! representable and self-hosted instances addressable. Detection keying on
-//! segment count is unambiguous because GitHub forbids `/` inside owner and
-//! repo names.
+//! Repository identity encoding: GitHub repos stay `owner/name`. GitLab repos
+//! are `host/group[/subgroup...]/name`, where the host is a validated dotted
+//! hostname with an optional HTTP(S) port. That keeps nested groups and
+//! self-hosted instances representable without ambiguity.
 //!
-//! All transport goes through the `glab` CLI exactly like the GitHub paths
-//! use `gh`, so the user's own authentication and host configuration apply
-//! without the app ever touching tokens. Untestable end-to-end without a
-//! GitLab instance; normalization logic carries unit tests from REST v4
-//! fixtures instead.
+//! Transport goes through the `glab` CLI so the user's own authentication and
+//! host configuration apply without the app touching tokens.
 
 use serde_json::{json, Value};
 use std::process::{Command, Stdio};
@@ -301,6 +296,21 @@ fn isolated_glab_directory(host: &str) -> Option<(std::path::PathBuf, String)> {
     ));
     std::fs::create_dir(&directory).ok()?;
     let directory = directory.canonicalize().unwrap_or(directory);
+    #[cfg(windows)]
+    let directory = {
+        // Node's realpath does not expose the Win32 verbatim prefix. Keep the
+        // ceiling spelling comparable with the process cwd on Windows.
+        let text = directory.to_string_lossy().to_string();
+        if let Some(stripped) = text.strip_prefix("\\\\?\\") {
+            if let Some(unc) = stripped.strip_prefix("UNC\\") {
+                std::path::PathBuf::from(format!("\\\\{unc}"))
+            } else {
+                std::path::PathBuf::from(stripped)
+            }
+        } else {
+            directory
+        }
+    };
     let ceiling = directory.parent()?.to_string_lossy().to_string();
     #[cfg(windows)]
     let delimiter = ';';
@@ -596,66 +606,325 @@ pub fn normalize_detail(
 // read-only issue transport for githubInbox
 // ---------------------------------------------------------------------------
 
-fn project_web_url(repo: &str) -> Option<String> {
-    let (host, path) = split_repo(repo)?;
-    Some(format!("https://{host}/{path}"))
+const GITLAB_ISSUE_LIST_LIMIT: usize = 100;
+const GITLAB_ISSUE_LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_LINE_LENGTH: usize = 300;
+
+fn non_empty_string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
-/// List issues through `glab` without ever holding a token in Synara. Output is
-/// the raw REST-like JSON array produced by the CLI; normalization lives in
-/// github_inbox beside the GitHub row normalization.
+fn iso_date(value: &Value) -> Option<String> {
+    let text = non_empty_string(value)?;
+    chrono::DateTime::parse_from_rfc3339(&text)
+        .ok()
+        .map(|time| {
+            time.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
+}
+
+fn js_safe_integer(value: &Value) -> Option<i64> {
+    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+    if let Some(number) = value.as_i64() {
+        return (number.unsigned_abs() <= MAX_SAFE_INTEGER as u64).then_some(number);
+    }
+    let number = value.as_f64()?;
+    if number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER as f64 {
+        Some(number as i64)
+    } else {
+        None
+    }
+}
+
+fn valid_http_url(text: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(text).ok()?;
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    Some(url)
+}
+
+/// Only absolute http(s) links on the project's own host are kept, so `glab`
+/// output cannot point the "Open in GitLab" action anywhere else.
+fn same_host_web_url(value: &Value, host: &str) -> Option<String> {
+    let text = non_empty_string(value)?;
+    let url = valid_http_url(&text)?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host_name = url.host_str()?.to_ascii_lowercase();
+    let url_host = match url.port() {
+        Some(port) => format!("{host_name}:{port}"),
+        None => host_name.clone(),
+    };
+    let expected = host.to_ascii_lowercase();
+    if url_host == expected || host_name == expected {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn https_url(value: &Value) -> Option<String> {
+    let text = non_empty_string(value)?;
+    valid_http_url(&text).map(|url| url.to_string())
+}
+
+fn parse_glab_actor(value: &Value, host: &str) -> Value {
+    let Some(login) = non_empty_string(get(value, "username")) else {
+        return Value::Null;
+    };
+    json!({
+        "login": login,
+        "name": non_empty_string(get(value, "name")),
+        "avatarUrl": https_url(get(value, "avatar_url")),
+        "url": same_host_web_url(get(value, "web_url"), host),
+    })
+}
+
+fn parse_glab_label(value: &Value) -> Option<Value> {
+    let name = value
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty_string(get(value, "name")))?;
+    let color = non_empty_string(get(value, "color")).and_then(|color| {
+        let hex = color.strip_prefix('#').unwrap_or(&color);
+        if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Some(hex.to_string())
+        } else {
+            None
+        }
+    });
+    Some(json!({"name": name, "color": color}))
+}
+
+fn parse_glab_array(value: &Value, parse: impl Fn(&Value) -> Option<Value>) -> Vec<Value> {
+    value
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(parse)
+        .collect()
+}
+
+fn project_web_url(project: &GitLabProjectRef) -> String {
+    format!("https://{}/{}", project.host, project.path)
+}
+
+fn parse_project_reference(repo: &str) -> Result<GitLabProjectRef, WsErr> {
+    parse_gitlab_repository_reference(repo).ok_or_else(|| err("invalid GitLab repository encoding"))
+}
+
+/// Normalize one untrusted GitLab API issue object from `glab --output json`.
+/// Unusable rows are dropped by list parsing; detail treats them as not found.
+pub(crate) fn parse_glab_issue(value: &Value, project: &GitLabProjectRef) -> Option<Value> {
+    let number = js_safe_integer(get(value, "iid")).filter(|number| *number > 0)?;
+    let title = non_empty_string(get(value, "title"))?;
+    let created_at = iso_date(get(value, "created_at"))?;
+    let notes = js_safe_integer(get(value, "user_notes_count")).unwrap_or(0);
+    Some(json!({
+        "number": number,
+        "title": title,
+        "url": same_host_web_url(get(value, "web_url"), &project.host)
+            .unwrap_or_else(|| format!("{}/-/issues/{}", project_web_url(project), number)),
+        "author": parse_glab_actor(get(value, "author"), &project.host),
+        "state": if str_at(value, "state") == "closed" { "closed" } else { "open" },
+        "labels": parse_glab_array(get(value, "labels"), parse_glab_label),
+        "assignees": parse_glab_array(get(value, "assignees"), |assignee| {
+            let actor = parse_glab_actor(assignee, &project.host);
+            if actor.is_null() { None } else { Some(actor) }
+        }),
+        "commentCount": if notes > 0 { notes } else { 0 },
+        "createdAt": created_at,
+        "updatedAt": iso_date(get(value, "updated_at")).unwrap_or_else(|| created_at.clone()),
+        "closedAt": iso_date(get(value, "closed_at")),
+        "body": get(value, "description").as_str().unwrap_or(""),
+    }))
+}
+
+fn unreadable_glab_output() -> WsErr {
+    err("GitLab CLI returned output Synara could not read. Update `glab` and retry.")
+}
+
+fn parse_glab_json(stdout: &str) -> Result<Value, WsErr> {
+    serde_json::from_str(stdout).map_err(|_| unreadable_glab_output())
+}
+
+fn parse_glab_issue_list(stdout: &str, project: &GitLabProjectRef) -> Result<(Vec<Value>, bool), WsErr> {
+    if stdout.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let parsed = parse_glab_json(stdout)?;
+    let Some(rows) = parsed.as_array() else {
+        return Err(unreadable_glab_output());
+    };
+    let issues = rows
+        .iter()
+        .filter_map(|row| parse_glab_issue(row, project))
+        .collect::<Vec<_>>();
+    Ok((issues, rows.len() >= GITLAB_ISSUE_LIST_LIMIT))
+}
+
+fn stderr_summary(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .last()
+        .unwrap_or("");
+    static PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:glab:\s*)?(?:error:\s*)?").unwrap()
+    });
+    let summary = PREFIX.replace(line, "").to_string();
+    if summary.chars().count() > MAX_ERROR_LINE_LENGTH {
+        let mut truncated = summary.chars().take(MAX_ERROR_LINE_LENGTH - 3).collect::<String>();
+        truncated.push_str("...");
+        truncated
+    } else {
+        summary
+    }
+}
+
+fn normalize_glab_failure(host: &str, stderr: &str, timed_out: bool) -> WsErr {
+    let lower = stderr.to_lowercase();
+    if lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("glab auth login")
+        || lower.contains("not authenticated")
+        || lower.contains("no token")
+        || lower.contains("token is invalid")
+        || lower.contains("invalid_token")
+    {
+        return err(format!(
+            "GitLab CLI is not signed in to {host}. Run `glab auth login --hostname {host}`, then retry."
+        ));
+    }
+    if lower.contains("404") || lower.contains("not found") {
+        return err(format!(
+            "GitLab project or issue not found on {host}, or this account cannot see it."
+        ));
+    }
+    let summary = if timed_out {
+        "glab timed out.".to_string()
+    } else {
+        stderr_summary(stderr)
+    };
+    if summary.is_empty() {
+        err("GitLab CLI failed.")
+    } else {
+        err(format!("GitLab CLI failed: {summary}"))
+    }
+}
+
+fn normalize_glab_launch_error(message: &str) -> WsErr {
+    let lower = message.to_lowercase();
+    if lower.contains("os error 2")
+        || lower.contains("program not found")
+        || lower.contains("cannot find the file")
+    {
+        return err("GitLab CLI (`glab`) is required to list GitLab issues. Install it, then retry.");
+    }
+    let summary = stderr_summary(message);
+    if summary.is_empty() {
+        err("GitLab CLI failed.")
+    } else {
+        err(format!("GitLab CLI failed: {summary}"))
+    }
+}
+
+fn run_read_glab(
+    args: &[String],
+    host: &str,
+    max_buffer_bytes: usize,
+) -> Result<crate::process_command::CliCommandCapture, WsErr> {
+    let Some((cwd, ceiling)) = isolated_glab_directory(host) else {
+        return Err(err("GitLab CLI could not start in an isolated directory."));
+    };
+    let mut command = Command::new("glab");
+    command
+        .args(args)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_glab_process(&mut command, &ceiling, host);
+    let output = crate::process_command::run_command_capture_with_timeout(
+        command,
+        std::time::Duration::from_secs(30),
+        None,
+        crate::process_command::CliCommandOptions {
+            max_buffer_bytes,
+            output_mode: crate::process_command::CliOutputMode::Error,
+        },
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+    let output = output.map_err(|error| normalize_glab_launch_error(error.message()))?;
+    if output.timed_out || output.code != 0 {
+        return Err(normalize_glab_failure(host, &output.stderr, output.timed_out));
+    }
+    Ok(output)
+}
+
+/// List issues through `glab` without ever holding a token in Synara. Rows are
+/// normalized here because the GitLab CLI owns parsing of its untrusted output.
 pub fn list_issues(
     repo: &str,
     state: &str,
     sort: &str,
-    cwd: &str,
+    _cwd: &str,
 ) -> Result<(Vec<Value>, bool), WsErr> {
-    let web = project_web_url(repo).ok_or_else(|| err("invalid GitLab repository encoding"))?;
+    let project = parse_project_reference(repo)?;
     let mut args = vec![
         "issue".into(),
         "list".into(),
         "--repo".into(),
-        web,
+        project_web_url(&project),
         "--output".into(),
         "json".into(),
         "--per-page".into(),
-        "100".into(),
+        GITLAB_ISSUE_LIST_LIMIT.to_string(),
         "--order".into(),
-        if sort == "created" {
-            "created_at"
-        } else {
-            "updated_at"
-        }
-        .into(),
+        if sort == "created" { "created_at" } else { "updated_at" }.into(),
         "--sort".into(),
         "desc".into(),
     ];
     if state == "closed" {
         args.push("--closed".into());
     }
-    let value = glab(&args, cwd, "Failed to list GitLab issues")?;
-    let issues = value.as_array().cloned().unwrap_or_default();
-    let truncated = issues.len() >= 100;
-    Ok((issues, truncated))
+    let output = run_read_glab(&args, &project.host, GITLAB_ISSUE_LIST_MAX_BYTES)?;
+    parse_glab_issue_list(&output.stdout, &project)
 }
 
 /// Read one issue. Comments intentionally stay in GitLab for the read-only
-/// panel; `user_notes_count` preserves the fact that more discussion exists.
-pub fn issue_view(repo: &str, number: i64, cwd: &str) -> Result<Value, WsErr> {
-    let web = project_web_url(repo).ok_or_else(|| err("invalid GitLab repository encoding"))?;
-    glab(
-        &[
-            "issue".into(),
-            "view".into(),
-            number.to_string(),
-            "--repo".into(),
-            web,
-            "--output".into(),
-            "json".into(),
-        ],
-        cwd,
-        "Failed to load GitLab issue",
-    )
+/// panel; `commentCount` preserves the fact that more discussion exists.
+pub fn issue_view(repo: &str, number: i64, _cwd: &str) -> Result<Value, WsErr> {
+    let project = parse_project_reference(repo)?;
+    let args = vec![
+        "issue".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        project_web_url(&project),
+        "--output".into(),
+        "json".into(),
+    ];
+    let output = run_read_glab(&args, &project.host, crate::process_command::CliCommandOptions::default().max_buffer_bytes)?;
+    let parsed = parse_glab_json(&output.stdout)?;
+    let Some(issue) = parse_glab_issue(&parsed, &project) else {
+        return Err(err(format!("GitLab issue #{number} could not be read.")));
+    };
+    if get(&issue, "number").as_i64() != Some(number) {
+        return Err(err(format!("GitLab issue #{number} could not be read.")));
+    }
+    Ok(issue)
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1144,78 @@ mod tests {
         );
         assert!(resolve_gitlab_project_with(&["git@local-alias:group/app.git"], |_| true).is_none());
         assert!(resolve_gitlab_project_with(&["https://git.example.com/group/app.git"], |_| false).is_none());
+    }
+
+    #[test]
+    fn parses_glab_issue_list_with_upstream_normalization() {
+        let project = project("gitlab.example.com:8443", "group/sub/app");
+        let rows = json!([
+            {
+                "iid": 7,
+                "title": "  GitLab inbox issue  ",
+                "web_url": "https://evil.example/group/sub/app/-/issues/7",
+                "author": {
+                    "username": "ada",
+                    "name": " Ada ",
+                    "avatar_url": "https://cdn.example/ada.png",
+                    "web_url": "https://gitlab.example.com:8443/ada"
+                },
+                "state": "opened",
+                "labels": ["bug", {"name": "backend", "color": "#a1B2c3"}, {"name": "bad", "color": "red"}],
+                "assignees": [{"username": "grace", "web_url": "https://evil.example/grace"}],
+                "user_notes_count": 2.0,
+                "created_at": "2026-12-15T00:00:00.000Z",
+                "updated_at": "2026-12-15T01:00:00.000Z",
+                "closed_at": null,
+                "description": "body"
+            },
+            {"iid": 8, "title": "", "created_at": "2026-12-15T00:00:00Z"}
+        ]);
+        let (issues, truncated) = parse_glab_issue_list(&rows.to_string(), &project).unwrap();
+        assert!(!truncated);
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue["number"], 7);
+        assert_eq!(issue["title"], "GitLab inbox issue");
+        assert_eq!(
+            issue["url"],
+            "https://gitlab.example.com:8443/group/sub/app/-/issues/7"
+        );
+        assert_eq!(issue["author"]["login"], "ada");
+        assert_eq!(issue["author"]["name"], "Ada");
+        assert_eq!(issue["author"]["url"], "https://gitlab.example.com:8443/ada");
+        assert_eq!(issue["state"], "open");
+        assert_eq!(issue["labels"].as_array().unwrap().len(), 3);
+        assert_eq!(issue["labels"][1]["color"], "a1B2c3");
+        assert!(issue["labels"][2]["color"].is_null());
+        assert_eq!(issue["commentCount"], 2);
+        assert_eq!(issue["createdAt"], "2026-12-15T00:00:00.000Z");
+        assert_eq!(issue["updatedAt"], "2026-12-15T01:00:00.000Z");
+        assert_eq!(issue["body"], "body");
+    }
+
+    #[test]
+    fn glab_issue_list_rejects_non_arrays_and_error_messages_are_upstream() {
+        let project = project("gitlab.example.com", "group/app");
+        assert!(parse_glab_issue_list("{}", &project).is_err());
+        assert!(parse_glab_issue_list("not json", &project).is_err());
+        assert_eq!(stderr_summary("noise\nglab: error: boom\n"), "boom");
+        let auth = normalize_glab_failure("gitlab.example.com", "401 unauthorized", false);
+        assert_eq!(
+            auth.0,
+            "GitLab CLI is not signed in to gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`, then retry."
+        );
+        let missing = normalize_glab_failure("gitlab.example.com", "404 not found", false);
+        assert_eq!(
+            missing.0,
+            "GitLab project or issue not found on gitlab.example.com, or this account cannot see it."
+        );
+        assert_eq!(normalize_glab_failure("h", "", true).0, "GitLab CLI failed: glab timed out.");
+        assert_eq!(normalize_glab_failure("h", "", false).0, "GitLab CLI failed.");
+        let max_buffer = normalize_glab_launch_error(
+            "glab issue list --repo https://gitlab.example.com/group/app exceeded stdout buffer limit (16777216 bytes).",
+        );
+        assert!(max_buffer.0.contains("exceeded stdout buffer limit"));
     }
 
     #[test]

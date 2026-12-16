@@ -690,11 +690,11 @@ fn project_by_id(id: &str) -> Option<Project> {
 fn validate_project_repository(project: &Project, input: &str) -> Result<String, WsErr> {
     if let Some(reference) = crate::gitlab_mrs::parse_gitlab_repository_reference(input.trim()) {
         let repository = crate::gitlab_mrs::gitlab_repository_reference(&reference);
-        if resolve_gitlab_project_cached(project).is_some_and(|resolved| {
-            crate::gitlab_mrs::gitlab_repository_reference(&resolved)
-                .eq_ignore_ascii_case(&repository)
-        }) {
-            return Ok(repository);
+        if let Some(resolved) = resolve_gitlab_project_cached(project) {
+            let resolved_repository = crate::gitlab_mrs::gitlab_repository_reference(&resolved);
+            if resolved_repository.eq_ignore_ascii_case(&repository) {
+                return Ok(resolved_repository);
+            }
         }
         return Err(err("GitLab project does not belong to the selected project."));
     }
@@ -1008,77 +1008,40 @@ fn issue_entry(
     Value::Object(e)
 }
 
-// GitLab REST/`glab` issue JSON is translated into the small GraphQL-shaped
-// node `issue_entry` already consumes, keeping one row contract for both forges.
-fn same_host_url(value: &Value, host: &str) -> Option<String> {
-    let text = opt_str(value)?;
-    let lower_host = host.to_ascii_lowercase();
-    for scheme in ["https://", "http://"] {
-        let prefix = format!("{scheme}{lower_host}/");
-        if text.to_ascii_lowercase().starts_with(&prefix)
-            && !text[..scheme.len() + host.len()].contains('@')
-        {
-            return Some(text);
-        }
+fn gitlab_issue_entry(issue: &Value, repo: &str, projects: &[&Project]) -> Value {
+    let number = non_negative(get(issue, "number"));
+    // Upstream pins are GitHub-only; GitLab rows never carry them.
+    let no_pins = HashSet::new();
+    let ctxs = contexts(projects, repo, number, &no_pins);
+    let first = projects[0];
+    let mut entry = Map::new();
+    entry.insert("kind".into(), json!("issue"));
+    entry.insert("projectId".into(), json!(first.id));
+    entry.insert("projectTitle".into(), json!(first.title));
+    entry.insert("projectContexts".into(), Value::Array(ctxs));
+    entry.insert("repository".into(), json!(repo));
+    for key in [
+        "number",
+        "title",
+        "url",
+        "author",
+        "state",
+        "labels",
+        "assignees",
+        "commentCount",
+        "createdAt",
+        "updatedAt",
+        "closedAt",
+    ] {
+        entry.insert(key.to_string(), get(issue, key).clone());
     }
-    None
-}
-
-fn gitlab_actor_node(node: &Value, host: &str) -> Value {
-    let Some(login) = opt_str(get(node, "username")) else {
-        return Value::Null;
-    };
-    json!({
-        "login": login,
-        "name": opt_str(get(node, "name")),
-        "avatarUrl": opt_str(get(node, "avatar_url")),
-        "url": same_host_url(get(node, "web_url"), host),
-    })
-}
-
-fn gitlab_issue_node(node: &Value, repo: &str) -> Value {
-    let host = repo.split('/').next().unwrap_or("");
-    let labels = get(node, "labels")
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|label| {
-            let name = label
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| opt_str(get(&label, "name")))?;
-            Some(json!({"name": name, "color": opt_str(get(&label, "color"))}))
-        })
-        .collect::<Vec<_>>();
-    let assignees = get(node, "assignees")
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .map(|assignee| gitlab_actor_node(assignee, host))
-        .filter(|assignee| !assignee.is_null())
-        .collect::<Vec<_>>();
-    let number = get(node, "iid")
-        .as_i64()
-        .unwrap_or_else(|| non_negative(get(node, "number")));
-    let web_url = same_host_url(get(node, "web_url"), host)
-        .unwrap_or_else(|| format!("https://{repo}/-/issues/{number}"));
-    json!({
-        "number": number,
-        "title": str_at(node, "title"),
-        "url": web_url,
-        "author": gitlab_actor_node(get(node, "author"), host),
-        "state": if str_at(node, "state") == "closed" { "CLOSED" } else { "OPEN" },
-        "stateReason": Value::Null,
-        "labels": {"nodes": labels},
-        "assignees": {"nodes": assignees},
-        "comments": {"totalCount": non_negative(get(node, "user_notes_count"))},
-        "createdAt": str_at(node, "created_at"),
-        "updatedAt": str_at(node, "updated_at"),
-        "closedAt": opt_str(get(node, "closed_at")),
-        "body": str_at(node, "description"),
-    })
+    entry.insert("stateReason".into(), Value::Null);
+    entry.insert("isPinned".into(), json!(false));
+    entry.insert(
+        "viewerInvolvement".into(),
+        json!({"authored": false, "assigned": false, "involved": false}),
+    );
+    Value::Object(entry)
 }
 
 fn inbox_snapshot_key(repository: &str, state: &str, sort: &str) -> String {
@@ -2049,6 +2012,24 @@ static GITLAB_PROJECT_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSing
         )
     });
 
+const GITLAB_LIST_CACHE_CAPACITY: usize = 64;
+const GITLAB_DETAIL_CACHE_CAPACITY: usize = 64;
+
+static GITLAB_LIST_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            std::time::Duration::from_millis(GITHUB_INBOX_SNAPSHOT_TTL_MS),
+            GITLAB_LIST_CACHE_CAPACITY,
+        )
+    });
+static GITLAB_ISSUE_DETAIL_CACHE: std::sync::LazyLock<crate::pull_requests::KeyedSingleFlightCache> =
+    std::sync::LazyLock::new(|| {
+        crate::pull_requests::KeyedSingleFlightCache::new(
+            std::time::Duration::from_millis(GITHUB_ITEM_DETAIL_CACHE_TTL_MS),
+            GITLAB_DETAIL_CACHE_CAPACITY,
+        )
+    });
+
 pub(crate) fn invalidate_gitlab_project_inventories() {
     GITLAB_PROJECT_CACHE.invalidate_where(|_| true);
 }
@@ -2110,6 +2091,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             crate::pull_requests::invalidate_repository_inventory(&project.workspace_root);
         }
         GITLAB_PROJECT_CACHE.invalidate_where(|_| true);
+        GITLAB_LIST_CACHE.invalidate_where(|_| true);
     }
     let include_upstreams = crate::server_settings::current()
         .get("githubInboxIncludeUpstreams")
@@ -2119,7 +2101,8 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let pin_rows = pin_rows();
     let pin_set = pins_from_rows(&pin_rows);
     let mut repo_projects: BTreeMap<String, Vec<&Project>> = BTreeMap::new();
-    let mut gitlab_repo_projects: BTreeMap<String, (String, Vec<&Project>)> = BTreeMap::new();
+    let mut gitlab_repo_projects: Vec<(String, Vec<&Project>)> = Vec::new();
+    let mut gitlab_group_indexes: HashMap<String, usize> = HashMap::new();
     let gitlab_references = run_indexed_jobs(projects.len(), 6, &|index| {
         resolve_gitlab_project_cached(&projects[index])
     });
@@ -2127,9 +2110,16 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
         if let Some(reference) = reference {
             let repository = crate::gitlab_mrs::gitlab_repository_reference(&reference);
             let key = repository.to_lowercase();
-            let (_, owners) = gitlab_repo_projects
-                .entry(key)
-                .or_insert_with(|| (repository, Vec::new()));
+            let group_index = match gitlab_group_indexes.get(&key) {
+                Some(index) => *index,
+                None => {
+                    let index = gitlab_repo_projects.len();
+                    gitlab_group_indexes.insert(key, index);
+                    gitlab_repo_projects.push((repository, Vec::new()));
+                    index
+                }
+            };
+            let owners = &mut gitlab_repo_projects[group_index].1;
             if !owners.iter().any(|owner| owner.id == project.id) {
                 owners.push(project);
             }
@@ -2224,6 +2214,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
 
     let mut items: Vec<Value> = Vec::new();
     let mut batches: Vec<Value> = Vec::new();
+    let mut gitlab_batches: Vec<Value> = Vec::new();
     let mut viewer: Option<String> = None;
     let mut rate_limit: Option<Value> = None;
     let mut review_requested_count: i64 = 0;
@@ -2235,35 +2226,32 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     let mut rate_limited_empty_count = 0usize;
     let mut rate_limit_retry_at_ms = 0u64;
 
-    for (_, (repo, owners)) in &gitlab_repo_projects {
-        let cwd = &owners[0].workspace_root;
-        match crate::gitlab_mrs::list_issues(repo, state, sort, cwd) {
-            Ok((issues, truncated)) => {
+    let gitlab_loads = run_indexed_jobs(gitlab_repo_projects.len(), 4, &|index| {
+        let (repo, owners) = &gitlab_repo_projects[index];
+        let cache_key = format!("{}\u{0}{}\u{0}{}", repo.to_lowercase(), state, sort);
+        GITLAB_LIST_CACHE.get(&cache_key, || {
+            crate::gitlab_mrs::list_issues(repo, state, sort, &owners[0].workspace_root).map(
+                |(issues, truncated)| json!({"issues": issues, "truncated": truncated}),
+            )
+        })
+    });
+    for ((repo, owners), load) in gitlab_repo_projects.iter().zip(gitlab_loads) {
+        match load {
+            Ok(value) => {
+                let issues = get(&value, "issues").as_array().cloned().unwrap_or_default();
+                let truncated = get(&value, "truncated").as_bool().unwrap_or(false);
                 if !issues.is_empty() {
                     has_gitlab_rows = true;
                 }
-                batches.push(json!({
+                gitlab_batches.push(json!({
                     "repository": repo,
                     "projectIds": owners.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),
                     "truncatedPullRequests": false,
                     "truncatedIssues": truncated,
-                    "totalPullRequests": 0,
-                    "totalIssues": issues.len() as i64,
                     "fetchedAt": now_iso(),
                 }));
-                let no_involvement = HashSet::new();
-                // Upstream pins are GitHub-only; GitLab rows never carry them.
-                let no_pins = HashSet::new();
                 for issue in &issues {
-                    let node = gitlab_issue_node(issue, repo);
-                    items.push(issue_entry(
-                        &node,
-                        repo,
-                        owners,
-                        "",
-                        &no_involvement,
-                        &no_pins,
-                    ));
+                    items.push(gitlab_issue_entry(issue, repo, owners));
                 }
             }
             Err(e) => {
@@ -2664,6 +2652,7 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
     });
 
 
+    batches.extend(gitlab_batches);
     Ok(json!({
         "viewer": viewer,
         "items": items,
@@ -2704,22 +2693,16 @@ fn issue_detail(payload: &Value) -> Result<Value, WsErr> {
     };
     let repo = validate_project_repository(&project, str_at(payload, "repository"))?;
     let detail_key = issue_detail_cache_key(&repo, number);
-    if get(payload, "forceRefresh").as_bool().unwrap_or(false) {
-        ISSUE_DETAIL_CACHE.invalidate(&detail_key);
-    }
+    let force_refresh = get(payload, "forceRefresh").as_bool().unwrap_or(false);
     if crate::gitlab_mrs::is_gitlab_repo(&repo) {
-        let raw = ISSUE_DETAIL_CACHE.get(&detail_key, || {
+        if force_refresh {
+            GITLAB_ISSUE_DETAIL_CACHE.invalidate(&detail_key);
+        }
+        let issue = GITLAB_ISSUE_DETAIL_CACHE.get(&detail_key, || {
             crate::gitlab_mrs::issue_view(&repo, number, &project.workspace_root)
                 .map_err(|e| detail_error(e.0))
         })?;
-        let issue = gitlab_issue_node(&raw, &repo);
-        if non_negative(get(&issue, "number")) != number {
-            return Err(detail_error(format!(
-                "GitLab issue #{number} could not be read."
-            )));
-        }
-        let state = issue_state(&issue);
-        let comment_count = non_negative(get(get(&issue, "comments"), "totalCount"));
+        let comment_count = non_negative(get(&issue, "commentCount"));
         return Ok(json!({
             "projectId": project.id,
             "projectTitle": project.title,
@@ -2728,20 +2711,22 @@ fn issue_detail(payload: &Value) -> Result<Value, WsErr> {
             "number": number,
             "title": get(&issue, "title"),
             "url": get(&issue, "url"),
-            "author": actor(get(&issue, "author")),
-            "state": state,
+            "author": get(&issue, "author"),
+            "state": get(&issue, "state"),
             "stateReason": Value::Null,
-            "labels": labels(&issue),
-            "assignees": inbox_actors(&issue, "assignees"),
+            "labels": get(&issue, "labels"),
+            "assignees": get(&issue, "assignees"),
             "commentCount": comment_count,
             "createdAt": get(&issue, "createdAt"),
             "updatedAt": get(&issue, "updatedAt"),
             "closedAt": get(&issue, "closedAt"),
-            "body": str_at(&issue, "body"),
+            "body": get(&issue, "body"),
             "comments": [],
             "commentsTruncated": comment_count > 0,
-            "forge": "gitlab",
         }));
+    }
+    if force_refresh {
+        ISSUE_DETAIL_CACHE.invalidate(&detail_key);
     }
     let (owner, name) = repo.split_once('/').unwrap_or(("", ""));
     let response = ISSUE_DETAIL_CACHE.get(&detail_key, || {
@@ -2970,32 +2955,40 @@ ETag: W/\"def\"
     }
 
     #[test]
-    fn gitlab_issue_normalizes_to_inbox_node() {
-        let raw = json!({
-            "iid": 7,
-            "title": "Broken pipeline",
-            "web_url": "https://evil.example/group/repo/-/issues/7",
-            "author": {"username": "ada", "name": "Ada", "avatar_url": "https://gitlab.com/a.png", "web_url": "https://gitlab.com/ada"},
-            "state": "closed",
-            "labels": ["bug", {"name": "backend", "color": "#ff0000"}],
-            "assignees": [{"username": "grace", "name": "Grace", "web_url": "https://gitlab.com/grace"}],
-            "user_notes_count": 4,
-            "created_at": "2026-01-01T00:00:00.000Z",
-            "updated_at": "2026-01-02T00:00:00.000Z",
-            "closed_at": "2026-01-03T00:00:00.000Z",
-            "description": "body",
+    fn gitlab_rows_are_unpinned_and_uninvolved() {
+        let first = Project {
+            id: "p1".into(),
+            title: "One".into(),
+            workspace_root: "/one".into(),
+        };
+        let second = Project {
+            id: "p2".into(),
+            title: "Two".into(),
+            workspace_root: "/two".into(),
+        };
+        let projects = [&first, &second];
+        let issue = json!({
+            "number": 7,
+            "title": "Issue",
+            "url": "https://gitlab.example.com/group/app/-/issues/7",
+            "author": Value::Null,
+            "state": "open",
+            "labels": [],
+            "assignees": [],
+            "commentCount": 0,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "closedAt": Value::Null,
         });
-        let node = gitlab_issue_node(&raw, "gitlab.com/group/repo");
-        assert_eq!(non_negative(get(&node, "number")), 7);
-        assert_eq!(
-            str_at(&node, "url"),
-            "https://gitlab.com/group/repo/-/issues/7"
-        );
-        assert_eq!(issue_state(&node), "closed");
-        assert_eq!(non_negative(get(get(&node, "comments"), "totalCount")), 4);
-        assert_eq!(labels(&node).len(), 2);
-        assert_eq!(inbox_actors(&node, "assignees").len(), 1);
-        assert_eq!(str_at(&node, "body"), "body");
+        let row = gitlab_issue_entry(&issue, "gitlab.example.com/group/app", &projects);
+        assert_eq!(row["isPinned"], false);
+        assert_eq!(row["viewerInvolvement"]["involved"], false);
+        assert_eq!(row["projectContexts"].as_array().unwrap().len(), 2);
+        assert!(row["projectContexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|context| context["isPinned"] == false));
     }
 
     #[test]
@@ -3090,21 +3083,6 @@ ETag: W/\"def\"
         assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) <= GITHUB_READ_SLOTS);
     }
 
-    #[test]
-    fn same_host_url_rejects_other_hosts() {
-        assert_eq!(
-            same_host_url(&json!("https://gitlab.com/group/repo"), "gitlab.com"),
-            Some("https://gitlab.com/group/repo".to_string())
-        );
-        assert_eq!(
-            same_host_url(&json!("https://evil.example/group/repo"), "gitlab.com"),
-            None
-        );
-        assert_eq!(
-            same_host_url(&json!("javascript:alert(1)"), "gitlab.com"),
-            None
-        );
-    }
 }
 
 #[allow(dead_code)]
