@@ -3,6 +3,7 @@
 //! task keys freeze at first decision so retries replay the same workers,
 //! claims are atomic FIFO per project, reconcile keeps queue reasons honest.
 
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 fn err(msg: impl Into<String>) -> crate::todo::WsErr {
@@ -471,12 +472,12 @@ pub(crate) fn submit(
 fn has_available_capacity(conn: &rusqlite::Connection, project_id: &str) -> bool {
     let cap: i64 = conn
         .query_row(
-            "SELECT MIN(8, COALESCE(json_extract(limits_json, '$.maxConcurrentWorkers'), 3)) \
+            "SELECT MIN(8, COALESCE(json_extract(limits_json, '$.maxConcurrentWorkers'), 8)) \
              FROM project_agent_configs WHERE project_id = ?1",
             [project_id],
             |r| r.get(0),
         )
-        .unwrap_or(3)
+        .unwrap_or(8)
         .clamp(1, 8);
     let held: i64 = conn
         .query_row(
@@ -503,7 +504,25 @@ fn has_available_capacity(conn: &rusqlite::Connection, project_id: &str) -> bool
             |r| r.get(0),
         )
         .unwrap_or(0);
-    held + legacy < cap && held < max_parallel_tasks(conn)
+    let within_project_cap = held + legacy < cap;
+    let is_shared_bot = conn
+        .query_row(
+            "SELECT 1 FROM bot_profiles WHERE project_id = ?1",
+            [project_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    let within_shared_cap = !is_shared_bot || {
+        let shared_held: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_agent_work_items held                  JOIN bot_profiles held_bot ON held_bot.project_id = held.project_id                  WHERE held.slot_held = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        shared_held < max_parallel_tasks(conn)
+    };
+    within_project_cap && within_shared_cap
 }
 
 fn hub_config_active(conn: &rusqlite::Connection, project_id: &str) -> bool {
@@ -582,6 +601,404 @@ pub(crate) fn claim_next(project_id: &str) -> Result<Option<Value>, crate::todo:
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     claim_next_in(&mut conn, project_id)
+}
+
+/// Shared capacity predicate from the upstream hub work repository: a worker
+/// would fit when held slots plus untracked legacy running workers are below the
+/// hub limit, and SynBot projects also respect the shared parallel-task cap.
+const AVAILABLE_CAPACITY_SQL: &str = r#"
+(
+  (
+    (SELECT COUNT(*) FROM project_agent_work_items held
+      WHERE held.project_id = queued.project_id AND held.slot_held = 1)
+    + (SELECT COUNT(*) FROM (
+        SELECT assigned_thread_id AS thread_id FROM project_agent_tasks
+          WHERE project_id = queued.project_id AND status = 'running' AND archived_at IS NULL
+            AND assigned_thread_id IS NOT NULL
+        UNION
+        SELECT thread_id FROM project_agent_managed_workers
+          WHERE project_id = queued.project_id AND settled_at IS NULL
+      ) legacy WHERE NOT EXISTS (
+        SELECT 1 FROM project_agent_work_items tracked
+        WHERE tracked.worker_thread_id = legacy.thread_id
+      ))
+  ) < MIN(8, COALESCE(json_extract(config.limits_json, '$.maxConcurrentWorkers'), 8))
+  AND (
+    NOT EXISTS (SELECT 1 FROM bot_profiles bot WHERE bot.project_id = queued.project_id)
+    OR (SELECT COUNT(*) FROM project_agent_work_items held
+          JOIN bot_profiles held_bot ON held_bot.project_id = held.project_id
+          WHERE held.slot_held = 1)
+      < COALESCE(
+          (SELECT json_extract(settings_json, '$.maxParallelTasks') FROM bot_settings WHERE id = 1),
+          3
+        )
+  )
+)
+"#;
+
+fn reserve_worker_on(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    command_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, crate::todo::WsErr> {
+    let sql = format!(
+        "UPDATE project_agent_work_items \
+         SET state = 'starting', slot_held = 1, revision = revision + 1, \
+             record_json = json_set(record_json, \
+               '$.state', 'starting', \
+               '$.slotHeld', json('true'), \
+               '$.queueReason', NULL, \
+               '$.revision', revision + 1, \
+               '$.updatedAt', ?1, \
+               '$.admittedAt', ?1, \
+               '$.admissionCommandId', ?2, \
+               '$.admissionMessageId', ?3, \
+               '$.admissionPreviousState', state, \
+               '$.admissionPreviousSlotHeld', json(CASE WHEN slot_held = 1 THEN 'true' ELSE 'false' END)) \
+         WHERE work_item_id = ( \
+           SELECT queued.work_item_id FROM project_agent_work_items queued \
+           JOIN project_agent_configs config ON config.project_id = queued.project_id \
+           WHERE queued.worker_thread_id = ?4 \
+             AND (queued.state != 'starting' \
+               OR json_extract(queued.record_json, '$.admissionCommandId') IS NULL) \
+             AND queued.state IN ('idle','completed','failed','waiting','working','starting') \
+             AND config.enabled = 1 AND config.paused_at IS NULL AND config.archived_at IS NULL \
+             AND ( \
+               json_extract(queued.record_json, '$.targetProjectId') = queued.project_id \
+               OR EXISTS ( \
+                 SELECT 1 FROM project_agent_linked_projects linked \
+                 WHERE linked.project_id = queued.project_id \
+                   AND linked.linked_project_id = \
+                     json_extract(queued.record_json, '$.targetProjectId') \
+               ) \
+             ) \
+             AND (queued.slot_held = 1 OR {AVAILABLE_CAPACITY_SQL}) \
+         ) RETURNING record_json"
+    );
+    let now = crate::todo::iso_now_ms();
+    let raw: Option<String> = conn
+        .query_row(
+            &sql,
+            rusqlite::params![now, command_id, message_id, thread_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    Ok(raw.map(|raw| {
+        let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+        if !record.is_object() {
+            record = json!({});
+        }
+        record
+    }))
+}
+
+/// Re-admit an existing worker thread for a follow-up turn, atomically
+/// reserving a slot under the same capacity boundary as queued claims and
+/// recording the previous state so a failed dispatch can be rolled back.
+pub(crate) fn reserve_worker(
+    thread_id: &str,
+    command_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    reserve_worker_on(&conn, thread_id, command_id, message_id)
+}
+
+fn receipt_status(
+    conn: &rusqlite::Connection,
+    command_id: &str,
+) -> Result<Option<String>, crate::todo::WsErr> {
+    conn.query_row(
+        "SELECT status FROM orchestration_command_receipts WHERE command_id = ?1",
+        [command_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| err(e.to_string()))
+}
+
+fn restore_followup_admission_on(
+    conn: &rusqlite::Connection,
+    work_item_id: &str,
+    record: &Value,
+    revision: i64,
+) -> Result<(), crate::todo::WsErr> {
+    let previous_state = record
+        .get("admissionPreviousState")
+        .and_then(Value::as_str)
+        .filter(|state| !state.is_empty())
+        .unwrap_or("idle")
+        .to_string();
+    let previous_slot_held = record
+        .get("admissionPreviousSlotHeld")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let next_revision = revision + 1;
+    let now = crate::todo::iso_now_ms();
+    let mut restored = record.clone();
+    if let Some(object) = restored.as_object_mut() {
+        object.insert("state".into(), json!(previous_state));
+        object.insert("slotHeld".into(), json!(previous_slot_held));
+        object.insert("admittedAt".into(), Value::Null);
+        object.insert("admissionCommandId".into(), Value::Null);
+        object.insert("admissionMessageId".into(), Value::Null);
+        object.insert("admissionPreviousState".into(), Value::Null);
+        object.insert("admissionPreviousSlotHeld".into(), json!(false));
+        object.insert("revision".into(), json!(next_revision));
+        object.insert("updatedAt".into(), json!(now));
+    }
+    let updated = conn
+        .execute(
+            "UPDATE project_agent_work_items SET state = ?1, slot_held = ?2, \
+             revision = ?3, record_json = ?4 WHERE work_item_id = ?5 AND revision = ?6",
+            rusqlite::params![
+                previous_state,
+                if previous_slot_held { 1 } else { 0 },
+                next_revision,
+                restored.to_string(),
+                work_item_id,
+                revision,
+            ],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    if updated == 0 {
+        return Err(err("Hub work changed. Reload and retry."));
+    }
+    Ok(())
+}
+
+/// Re-admit a hub follow-up for an existing worker: validates the hub and task
+/// state, replays a repeated admission command, and otherwise reserves a slot.
+pub(crate) fn admit_followup(
+    thread_id: &str,
+    command_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    admit_followup_on(&conn, thread_id, command_id, message_id)
+}
+
+fn admit_followup_on(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    command_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, crate::todo::WsErr> {
+    let row: Option<(String, String, String, i64)> = conn
+        .query_row(
+            "SELECT work_item_id, project_id, record_json, revision \
+             FROM project_agent_work_items WHERE worker_thread_id = ?1 LIMIT 1",
+            [thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some((work_item_id, column_project_id, raw, _revision)) = row else {
+        return Ok(None);
+    };
+    let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    if !record.is_object() {
+        record = json!({});
+    }
+    let project_id = record
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or(column_project_id);
+    let config: Option<(i64, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT enabled, paused_at, archived_at FROM project_agent_configs \
+             WHERE project_id = ?1",
+            [&project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some((enabled, paused_at, archived_at)) = config else {
+        return Err(err("Hub was not found."));
+    };
+    if enabled == 0 || paused_at.is_some() || archived_at.is_some() {
+        return Err(err("Resume this hub before starting work."));
+    }
+    if record.get("state").and_then(Value::as_str) == Some("cancelled") {
+        return Err(err("This hub task was cancelled."));
+    }
+    let target_project = record
+        .get("targetProjectId")
+        .and_then(Value::as_str)
+        .unwrap_or(&project_id);
+    if target_project != project_id {
+        let linked: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM project_agent_linked_projects \
+                 WHERE project_id = ?1 AND linked_project_id = ?2",
+                rusqlite::params![project_id, target_project],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| err(e.to_string()))?;
+        if linked.is_none() {
+            return Err(err(format!(
+                "The coordinator can only create threads in this hub or its linked repositories. Allowed: {project_id}."
+            )));
+        }
+    }
+    if record.get("admissionCommandId").and_then(Value::as_str) == Some(command_id) {
+        return Ok(Some(record));
+    }
+    if let Some(admitted) = reserve_worker_on(conn, thread_id, command_id, message_id)? {
+        return Ok(Some(admitted));
+    }
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT record_json FROM project_agent_work_items WHERE work_item_id = ?1",
+            [&work_item_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    if let Some(raw) = current {
+        let current = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+        if current.get("admissionCommandId").and_then(Value::as_str) == Some(command_id) {
+            return Ok(Some(current));
+        }
+    }
+    Err(err(
+        "All hub worker slots are busy. Try again when a worker finishes.",
+    ))
+}
+
+/// Roll back a reserved follow-up admission when its command failed to start,
+/// unless the command already has an accepted receipt.
+pub(crate) fn release_failed_followup(
+    work_item_id: &str,
+    admitted_at: Option<&str>,
+    _expected_revision: i64,
+    command_id: &str,
+) -> Result<(), crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    release_failed_followup_on(
+        &conn,
+        work_item_id,
+        admitted_at,
+        _expected_revision,
+        command_id,
+    )
+}
+
+fn release_failed_followup_on(
+    conn: &rusqlite::Connection,
+    work_item_id: &str,
+    admitted_at: Option<&str>,
+    _expected_revision: i64,
+    command_id: &str,
+) -> Result<(), crate::todo::WsErr> {
+    let row: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT project_id, record_json, revision \
+             FROM project_agent_work_items WHERE work_item_id = ?1",
+            [work_item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let Some((project_id, raw, revision)) = row else {
+        return Err(err("Hub work was not found."));
+    };
+    let config_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM project_agent_configs WHERE project_id = ?1",
+            [&project_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    if config_exists.is_none() {
+        return Err(err("Hub was not found."));
+    }
+    let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+    if !record.is_object() {
+        record = json!({});
+    }
+    if record.get("state").and_then(Value::as_str) != Some("starting")
+        || record.get("admissionCommandId").and_then(Value::as_str) != Some(command_id)
+        || record.get("admittedAt").and_then(Value::as_str) != admitted_at
+    {
+        return Ok(());
+    }
+    if receipt_status(conn, command_id)?.as_deref() == Some("accepted") {
+        return Ok(());
+    }
+    restore_followup_admission_on(conn, work_item_id, &record, revision)
+}
+
+/// Restore starting follow-up admissions whose command receipt is missing or
+/// rejected, so a crash between reservation and dispatch never pins a slot.
+pub(crate) fn recover_followup_admissions(project_id: &str) -> Result<(), crate::todo::WsErr> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    recover_followup_admissions_on(&conn, project_id)
+}
+
+fn recover_followup_admissions_on(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<(), crate::todo::WsErr> {
+    let config_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM project_agent_configs WHERE project_id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    if config_exists.is_none() {
+        return Err(err("Hub was not found."));
+    }
+    let rows: Vec<(String, String, i64)> = conn
+        .prepare(
+            "SELECT work_item_id, record_json, revision FROM project_agent_work_items \
+             WHERE project_id = ?1 ORDER BY sequence",
+        )
+        .map_err(|e| err(e.to_string()))?
+        .query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(|e| err(e.to_string()))?
+        .filter_map(|r| r.ok())
+        .collect();
+    for (work_item_id, raw, revision) in rows {
+        let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
+        if !record.is_object() {
+            record = json!({});
+        }
+        if record.get("state").and_then(Value::as_str) != Some("starting") {
+            continue;
+        }
+        let worker = record
+            .get("workerThreadId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let command_id = record
+            .get("admissionCommandId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if worker.is_empty() || command_id.is_empty() {
+            continue;
+        }
+        let status = receipt_status(conn, command_id)?;
+        if status.is_none() || status.as_deref() == Some("rejected") {
+            restore_followup_admission_on(conn, &work_item_id, &record, revision)?;
+        }
+    }
+    Ok(())
 }
 
 /// Keep queue reasons honest for queued work: paused hubs and unlinked target
@@ -916,6 +1333,7 @@ pub(crate) fn spawn_admission_loop() {
             };
             drop(conn);
             for project_id in projects {
+                let _ = recover_followup_admissions(&project_id);
                 let _ = reconcile_worker_states(&project_id);
                 let _ = reconcile_queue_reasons(&project_id);
                 let active = state_conn()
@@ -1045,6 +1463,7 @@ mod tests {
              CREATE TABLE project_agent_linked_projects (
                project_id TEXT NOT NULL, linked_project_id TEXT NOT NULL,
                PRIMARY KEY (project_id, linked_project_id));
+             CREATE TABLE bot_profiles (project_id TEXT PRIMARY KEY);
              CREATE TABLE bot_settings (id INTEGER PRIMARY KEY, settings_json TEXT NOT NULL);
              INSERT INTO bot_settings (id, settings_json)
                VALUES (1, '{\"maxParallelTasks\":8}');",
@@ -1201,5 +1620,376 @@ mod tests {
         )
         .unwrap();
         assert!(claim_next_in(&mut conn, "p").unwrap().is_some());
+    }
+
+    fn test_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE project_agent_configs (
+              project_id TEXT PRIMARY KEY,
+              limits_json TEXT NOT NULL,
+              enabled INTEGER NOT NULL,
+              paused_at TEXT,
+              archived_at TEXT
+            );
+            CREATE TABLE project_agent_work_items (
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+              work_item_id TEXT NOT NULL UNIQUE,
+              project_id TEXT NOT NULL,
+              scope_key TEXT NOT NULL DEFAULT '',
+              task_index INTEGER NOT NULL DEFAULT 0,
+              state TEXT NOT NULL,
+              worker_thread_id TEXT,
+              slot_held INTEGER NOT NULL DEFAULT 0,
+              revision INTEGER NOT NULL,
+              record_json TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_linked_projects (
+              project_id TEXT NOT NULL,
+              linked_project_id TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE project_agent_tasks (
+              task_id TEXT PRIMARY KEY,
+              project_id TEXT NOT NULL,
+              status TEXT NOT NULL,
+              archived_at TEXT,
+              assigned_thread_id TEXT
+            );
+            CREATE TABLE project_agent_managed_workers (
+              project_id TEXT NOT NULL,
+              thread_id TEXT NOT NULL,
+              settled_at TEXT
+            );
+            CREATE TABLE bot_profiles (project_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'main');
+            CREATE TABLE bot_settings (
+              id INTEGER PRIMARY KEY,
+              settings_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE orchestration_command_receipts (
+              command_id TEXT PRIMARY KEY,
+              status TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn configure(conn: &rusqlite::Connection, project_id: &str, max_concurrent: i64, enabled: i64) {
+        conn.execute(
+            "INSERT INTO project_agent_configs (project_id, limits_json, enabled) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                project_id,
+                json!({"maxConcurrentWorkers": max_concurrent}).to_string(),
+                enabled
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_work(
+        conn: &rusqlite::Connection,
+        work_item_id: &str,
+        project_id: &str,
+        state: &str,
+        worker_thread_id: Option<&str>,
+        slot_held: bool,
+        revision: i64,
+    ) {
+        let record = json!({
+            "workItemId": work_item_id,
+            "projectId": project_id,
+            "targetProjectId": project_id,
+            "state": state,
+            "slotHeld": slot_held,
+            "workerThreadId": worker_thread_id,
+            "revision": revision,
+            "admittedAt": Value::Null,
+            "admissionCommandId": Value::Null,
+            "admissionMessageId": Value::Null,
+            "admissionPreviousState": Value::Null,
+            "admissionPreviousSlotHeld": false,
+        });
+        conn.execute(
+            "INSERT INTO project_agent_work_items \
+             (work_item_id, project_id, state, worker_thread_id, slot_held, revision, record_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                work_item_id,
+                project_id,
+                state,
+                worker_thread_id,
+                if slot_held { 1 } else { 0 },
+                revision,
+                record.to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn load_record(conn: &rusqlite::Connection, work_item_id: &str) -> Value {
+        let raw: String = conn
+            .query_row(
+                "SELECT record_json FROM project_agent_work_items WHERE work_item_id = ?1",
+                [work_item_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn reserve_worker_re_admits_worker_with_previous_state_receipt() {
+        let conn = test_conn();
+        configure(&conn, "hub", 1, 1);
+        insert_work(&conn, "followup", "hub", "idle", Some("w1"), false, 2);
+        let admitted = reserve_worker_on(&conn, "w1", "cmd-1", "msg-1")
+            .unwrap()
+            .expect("idle worker should be re-admitted");
+        assert_eq!(admitted["state"], json!("starting"));
+        assert_eq!(admitted["slotHeld"], json!(true));
+        assert_eq!(admitted["revision"], json!(3));
+        assert_eq!(admitted["admissionCommandId"], json!("cmd-1"));
+        assert_eq!(admitted["admissionMessageId"], json!("msg-1"));
+        assert_eq!(admitted["admissionPreviousState"], json!("idle"));
+        assert_eq!(admitted["admissionPreviousSlotHeld"], json!(false));
+        assert!(admitted["admittedAt"].is_string());
+        assert!(
+            reserve_worker_on(&conn, "w1", "cmd-2", "msg-2")
+                .unwrap()
+                .is_none()
+        );
+        let (state, slot_held, revision): (String, i64, i64) = conn
+            .query_row(
+                "SELECT state, slot_held, revision FROM project_agent_work_items \
+                 WHERE work_item_id = 'followup'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), slot_held, revision), ("starting", 1, 3));
+    }
+
+    #[test]
+    fn reserve_worker_uses_capacity_boundary_unless_slot_already_held() {
+        let conn = test_conn();
+        configure(&conn, "hub", 1, 1);
+        insert_work(&conn, "followup", "hub", "idle", Some("w1"), false, 0);
+        insert_work(&conn, "held", "hub", "working", Some("w2"), true, 0);
+        assert!(
+            reserve_worker_on(&conn, "w1", "cmd-1", "msg-1")
+                .unwrap()
+                .is_none()
+        );
+        conn.execute(
+            "UPDATE project_agent_work_items SET state = 'working', slot_held = 1 \
+             WHERE work_item_id = 'followup'",
+            [],
+        )
+        .unwrap();
+        let continuing = reserve_worker_on(&conn, "w1", "cmd-2", "msg-2")
+            .unwrap()
+            .expect("a worker that already holds its slot continues");
+        assert_eq!(continuing["admissionPreviousState"], json!("working"));
+        assert_eq!(continuing["admissionPreviousSlotHeld"], json!(true));
+
+        let legacy = test_conn();
+        configure(&legacy, "hub", 1, 1);
+        insert_work(&legacy, "followup", "hub", "idle", Some("w1"), false, 0);
+        legacy
+            .execute(
+                "INSERT INTO project_agent_managed_workers (project_id, thread_id) \
+                 VALUES ('hub', 'legacy-worker')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            reserve_worker_on(&legacy, "w1", "cmd-1", "msg-1")
+                .unwrap()
+                .is_none()
+        );
+        legacy
+            .execute(
+                "UPDATE project_agent_managed_workers SET settled_at = '2026-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            reserve_worker_on(&legacy, "w1", "cmd-1", "msg-1")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn admit_followup_replays_command_and_guards_hub_state() {
+        let conn = test_conn();
+        configure(&conn, "hub", 1, 1);
+        insert_work(&conn, "followup", "hub", "idle", Some("w1"), false, 0);
+        let first = admit_followup_on(&conn, "w1", "cmd-1", "msg-1")
+            .unwrap()
+            .expect("admitted");
+        let replay = admit_followup_on(&conn, "w1", "cmd-1", "msg-1")
+            .unwrap()
+            .expect("replay");
+        assert_eq!(replay["revision"], first["revision"]);
+        assert_eq!(replay["admittedAt"], first["admittedAt"]);
+        let busy = admit_followup_on(&conn, "w1", "cmd-2", "msg-2").unwrap_err();
+        assert!(busy.0.contains("All hub worker slots are busy"));
+
+        conn.execute(
+            "UPDATE project_agent_work_items SET state = 'cancelled', \
+             record_json = json_set(record_json, '$.state', 'cancelled') \
+             WHERE work_item_id = 'followup'",
+            [],
+        )
+        .unwrap();
+        let cancelled = admit_followup_on(&conn, "w1", "cmd-3", "msg-3").unwrap_err();
+        assert!(cancelled.0.contains("cancelled"));
+
+        conn.execute(
+            "UPDATE project_agent_work_items SET state = 'idle', \
+             record_json = json_set(record_json, '$.state', 'idle', '$.admissionCommandId', NULL) \
+             WHERE work_item_id = 'followup'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_agent_configs SET paused_at = '2026-01-01T00:00:00.000Z' \
+             WHERE project_id = 'hub'",
+            [],
+        )
+        .unwrap();
+        let paused = admit_followup_on(&conn, "w1", "cmd-4", "msg-4").unwrap_err();
+        assert!(paused.0.contains("Resume this hub"));
+        assert!(
+            admit_followup_on(&conn, "missing-worker", "cmd-5", "msg-5")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn release_failed_followup_restores_previous_state_unless_accepted() {
+        let conn = test_conn();
+        configure(&conn, "hub", 1, 1);
+        insert_work(&conn, "followup", "hub", "idle", Some("w1"), false, 0);
+        let admitted = reserve_worker_on(&conn, "w1", "cmd-1", "msg-1")
+            .unwrap()
+            .expect("admitted");
+        let admitted_at = admitted["admittedAt"].as_str().unwrap().to_string();
+        let revision = admitted["revision"].as_i64().unwrap();
+        release_failed_followup_on(
+            &conn,
+            "followup",
+            Some(&admitted_at),
+            revision,
+            "stale-command",
+        )
+        .unwrap();
+        assert_eq!(load_record(&conn, "followup")["state"], json!("starting"));
+        assert_eq!(
+            load_record(&conn, "followup")["admissionCommandId"],
+            json!("cmd-1")
+        );
+
+        release_failed_followup_on(&conn, "followup", Some(&admitted_at), revision, "cmd-1")
+            .unwrap();
+        let restored = load_record(&conn, "followup");
+        assert_eq!(restored["state"], json!("idle"));
+        assert_eq!(restored["slotHeld"], json!(false));
+        assert_eq!(restored["admittedAt"], Value::Null);
+        assert_eq!(restored["admissionCommandId"], Value::Null);
+        assert_eq!(restored["admissionMessageId"], Value::Null);
+        assert_eq!(restored["admissionPreviousState"], Value::Null);
+        assert_eq!(restored["admissionPreviousSlotHeld"], json!(false));
+        assert_eq!(restored["revision"], json!(revision + 1));
+
+        let readmitted = reserve_worker_on(&conn, "w1", "cmd-2", "msg-2")
+            .unwrap()
+            .expect("re-admitted");
+        let readmitted_at = readmitted["admittedAt"].as_str().unwrap().to_string();
+        let readmitted_revision = readmitted["revision"].as_i64().unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_command_receipts (command_id, status) \
+             VALUES ('cmd-2', 'accepted')",
+            [],
+        )
+        .unwrap();
+        release_failed_followup_on(
+            &conn,
+            "followup",
+            Some(&readmitted_at),
+            readmitted_revision,
+            "cmd-2",
+        )
+        .unwrap();
+        let kept = load_record(&conn, "followup");
+        assert_eq!(kept["state"], json!("starting"));
+        assert_eq!(kept["slotHeld"], json!(true));
+        assert_eq!(kept["admissionCommandId"], json!("cmd-2"));
+    }
+
+    #[test]
+    fn recover_followup_admissions_restores_rows_without_accepted_receipt() {
+        let conn = test_conn();
+        configure(&conn, "hub", 1, 1);
+        insert_work(&conn, "missing", "hub", "starting", Some("w1"), true, 3);
+        conn.execute(
+            "UPDATE project_agent_work_items SET record_json = json_set(record_json, \
+               '$.admissionCommandId', 'cmd-missing', \
+               '$.admissionPreviousState', 'completed', \
+               '$.admissionPreviousSlotHeld', json('false'), \
+               '$.admittedAt', '2026-01-01T00:00:00.000Z') \
+             WHERE work_item_id = 'missing'",
+            [],
+        )
+        .unwrap();
+        insert_work(&conn, "accepted", "hub", "starting", Some("w2"), true, 4);
+        conn.execute(
+            "UPDATE project_agent_work_items SET record_json = json_set(record_json, \
+               '$.admissionCommandId', 'cmd-accepted', \
+               '$.admissionPreviousState', 'working', \
+               '$.admissionPreviousSlotHeld', json('true'), \
+               '$.admittedAt', '2026-01-01T00:00:00.000Z') \
+             WHERE work_item_id = 'accepted'",
+            [],
+        )
+        .unwrap();
+        insert_work(&conn, "rejected", "hub", "starting", Some("w3"), true, 5);
+        conn.execute(
+            "UPDATE project_agent_work_items SET record_json = json_set(record_json, \
+               '$.admissionCommandId', 'cmd-rejected', \
+               '$.admissionPreviousState', 'failed', \
+               '$.admissionPreviousSlotHeld', json('false'), \
+               '$.admittedAt', '2026-01-01T00:00:00.000Z') \
+             WHERE work_item_id = 'rejected'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO orchestration_command_receipts (command_id, status) \
+             VALUES ('cmd-accepted', 'accepted'), ('cmd-rejected', 'rejected');",
+        )
+        .unwrap();
+        recover_followup_admissions_on(&conn, "hub").unwrap();
+        let missing = load_record(&conn, "missing");
+        assert_eq!(missing["state"], json!("completed"));
+        assert_eq!(missing["slotHeld"], json!(false));
+        assert_eq!(missing["admissionCommandId"], Value::Null);
+        assert_eq!(missing["revision"], json!(4));
+        let accepted = load_record(&conn, "accepted");
+        assert_eq!(accepted["state"], json!("starting"));
+        assert_eq!(accepted["slotHeld"], json!(true));
+        assert_eq!(accepted["admissionCommandId"], json!("cmd-accepted"));
+        let rejected = load_record(&conn, "rejected");
+        assert_eq!(rejected["state"], json!("failed"));
+        assert_eq!(rejected["slotHeld"], json!(false));
+        assert_eq!(rejected["revision"], json!(6));
+        let unknown = recover_followup_admissions_on(&conn, "unknown").unwrap_err();
+        assert!(unknown.0.contains("Hub was not found"));
     }
 }
