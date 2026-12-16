@@ -2341,8 +2341,9 @@ fn require_project_access(
     project_id: &str,
 ) -> Result<(), WsErr> {
     if principal.kind != "user" && principal.project_id != project_id {
-        return Err(err(
-            "This thread cannot access another project's coordinator.",
+        return Err(WsErr(
+            "This thread cannot access another project's coordinator.".into(),
+            Some("forbidden"),
         ));
     }
     require_hub_project(conn, project_id)
@@ -2810,16 +2811,16 @@ fn replay_receipt(conn: &Connection, request_id: &str, project_id: &str) -> Opti
     .and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn store_receipt(
+fn save_receipt_row(
     conn: &Connection,
     request_id: &str,
     project_id: &str,
     operation: &str,
     result: &Value,
-) {
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO project_agent_receipts (request_id, project_id, operation, result_json, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO project_agent_receipts (request_id, project_id, operation, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (request_id) DO NOTHING",
         rusqlite::params![
             request_id,
             project_id,
@@ -2827,7 +2828,38 @@ fn store_receipt(
             result.to_string(),
             crate::todo::iso_now_ms()
         ],
-    );
+    )
+}
+
+fn store_receipt(
+    conn: &Connection,
+    request_id: &str,
+    project_id: &str,
+    operation: &str,
+    result: &Value,
+) {
+    let _ = save_receipt_row(conn, request_id, project_id, operation, result);
+}
+
+fn replay_task_receipt(
+    conn: &Connection,
+    request_id: &str,
+    project_id: &str,
+) -> Result<Option<Value>, WsErr> {
+    let raw = conn
+        .query_row(
+            "SELECT result_json FROM project_agent_receipts WHERE request_id = ?1 AND project_id = ?2",
+            rusqlite::params![request_id, project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| WsErr("Failed to load request receipt.".into(), Some("invalid")))?;
+    match raw {
+        None => Ok(None),
+        Some(json_text) => serde_json::from_str::<Value>(&json_text)
+            .map(Some)
+            .map_err(|_| WsErr("Failed to load request receipt.".into(), Some("invalid"))),
+    }
 }
 
 fn require_hub_project(conn: &Connection, project_id: &str) -> Result<(), WsErr> {
@@ -2840,10 +2872,16 @@ fn require_hub_project(conn: &Connection, project_id: &str) -> Result<(), WsErr>
         .optional()
         .map_err(|e| err(e.to_string()))?;
     let Some((kind, wroot)) = shell else {
-        return Err(err(format!("Project \"{project_id}\" was not found.")));
+        return Err(WsErr(
+            format!("Project \"{project_id}\" was not found."),
+            Some("not-found"),
+        ));
     };
     if !is_group_coordinator_host(kind.as_deref(), wroot.as_deref()) {
-        return Err(err("The coordinator is only available on hubs."));
+        return Err(WsErr(
+            "The coordinator is only available on hubs.".into(),
+            Some("forbidden"),
+        ));
     }
     Ok(())
 }
@@ -2863,56 +2901,152 @@ fn require_config_exists(conn: &Connection, project_id: &str) -> Result<(), WsEr
     Ok(())
 }
 
-fn create_task(payload: &Value) -> Result<Value, WsErr> {
-    let project_id = payload["projectId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let goal_id = payload["goalId"].as_str().unwrap_or_default().to_string();
-    let request_id = payload["requestId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let deps: Vec<String> = payload["dependsOnTaskIds"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let title = payload["title"].as_str().unwrap_or_default().to_string();
-    let description = payload["description"].as_str().map(str::to_string);
-    let criteria = payload["acceptanceCriteria"].as_str().map(str::to_string);
-    let conn = crate::orchestration_engine::open_state_rw()
-        .map_err(|_| err("Failed to create project task."))?;
-    if let Some(r) = replay_receipt(&conn, &request_id, &project_id) {
-        return Ok(r);
+#[derive(Clone)]
+struct CreateTaskInput {
+    request_id: String,
+    project_id: String,
+    goal_id: String,
+    title: String,
+    description: Option<String>,
+    acceptance_criteria: Option<String>,
+    depends_on_task_ids: Vec<String>,
+}
+
+fn create_task_required_string(
+    payload: &Value,
+    key: &str,
+    max_chars: Option<usize>,
+) -> Result<String, WsErr> {
+    let Some(raw) = payload.get(key).and_then(Value::as_str) else {
+        return Err(err(format!("Invalid tool input: {key}")));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_chars.is_some_and(|max| trimmed.chars().count() > max) {
+        return Err(err(format!("Invalid tool input: {key}")));
     }
-    let goal = get_goal(&conn, &goal_id)?.ok_or_else(|| err("Goal was not found."))?;
-    if goal["projectId"].as_str() != Some(project_id.as_str()) {
-        return Err(err("Goal does not belong to this project."));
+    Ok(trimmed.to_string())
+}
+
+fn create_task_optional_string(
+    payload: &Value,
+    key: &str,
+    max_chars: usize,
+) -> Result<Option<String>, WsErr> {
+    match payload.get(key) {
+        None => Ok(None),
+        Some(Value::String(raw)) if raw.chars().count() <= max_chars => Ok(Some(raw.clone())),
+        Some(_) => Err(err(format!("Invalid tool input: {key}"))),
+    }
+}
+
+fn parse_create_task_input(payload: &Value) -> Result<CreateTaskInput, WsErr> {
+    let request_id = create_task_required_string(payload, "requestId", Some(256))?;
+    let project_id = create_task_required_string(payload, "projectId", None)?;
+    let goal_id = create_task_required_string(payload, "goalId", None)?;
+    let title = create_task_required_string(payload, "title", Some(240))?;
+    let description = create_task_optional_string(payload, "description", 16_000)?;
+    let acceptance_criteria =
+        create_task_optional_string(payload, "acceptanceCriteria", 16_000)?;
+    let depends_on_task_ids = match payload.get("dependsOnTaskIds") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut deps = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(err("Invalid tool input: dependsOnTaskIds"));
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(err("Invalid tool input: dependsOnTaskIds"));
+                }
+                deps.push(trimmed.to_string());
+            }
+            deps
+        }
+        Some(_) => return Err(err("Invalid tool input: dependsOnTaskIds")),
+    };
+    Ok(CreateTaskInput {
+        request_id,
+        project_id,
+        goal_id,
+        title,
+        description,
+        acceptance_criteria,
+        depends_on_task_ids,
+    })
+}
+
+fn can_accept_task(principal: &ProjectAgentThreadPrincipal, project_id: &str) -> bool {
+    principal.kind == "user"
+        || (principal.kind == "coordinator" && principal.project_id == project_id)
+}
+
+fn create_task_with_principal(
+    conn: &Connection,
+    input: &CreateTaskInput,
+    principal: &ProjectAgentThreadPrincipal,
+    principal_thread_id: Option<&str>,
+) -> Result<Value, WsErr> {
+    require_project_access(conn, principal, &input.project_id)?;
+    if !can_accept_task(principal, &input.project_id) && principal.kind != "coordinator" {
+        return Err(WsErr(
+            "Workers cannot create tasks.".into(),
+            Some("forbidden"),
+        ));
+    }
+    if let Some(existing) = replay_task_receipt(conn, &input.request_id, &input.project_id)? {
+        return Ok(existing);
+    }
+    let goal = get_goal(conn, &input.goal_id)
+        .map_err(|_| WsErr("Failed to load project goal.".into(), Some("invalid")))?
+        .ok_or_else(|| WsErr("Goal was not found.".into(), Some("not-found")))?;
+    if goal["projectId"].as_str() != Some(input.project_id.as_str()) {
+        return Err(WsErr(
+            "Goal does not belong to this project.".into(),
+            Some("forbidden"),
+        ));
     }
     if goal["status"].as_str() != Some("active") {
-        return Err(err("Tasks can only be created for an active goal."));
+        return Err(WsErr(
+            "Tasks can only be created for an active goal.".into(),
+            Some("invalid"),
+        ));
     }
+    let edges = task_edges(conn, &input.project_id)
+        .map_err(|_| WsErr("Failed to load task dependencies.".into(), Some("invalid")))?;
     let task_id = crate::orchestration_engine::uuid_v4();
-    let edges =
-        task_edges(&conn, &project_id).map_err(|_| err("Failed to load task dependencies."))?;
-    if deps_cycle(&task_id, &deps, &edges) {
-        return Err(err("Task dependencies cannot form a cycle."));
+    if deps_cycle(&task_id, &input.depends_on_task_ids, &edges) {
+        return Err(WsErr(
+            "Task dependencies cannot form a cycle.".into(),
+            Some("cycle"),
+        ));
     }
     let mut all_done = true;
-    for dep in &deps {
-        match get_task(&conn, dep).map_err(|_| err("Failed to load task dependency."))? {
-            Some(t) if t["projectId"].as_str() == Some(project_id.as_str()) => {
-                if t["status"].as_str() != Some("done") {
+    for dependency_id in &input.depends_on_task_ids {
+        let dependency = get_task(conn, dependency_id)
+            .map_err(|_| WsErr("Failed to load task dependency.".into(), Some("invalid")))?;
+        match dependency {
+            Some(task)
+                if task["projectId"].as_str() == Some(input.project_id.as_str()) =>
+            {
+                if task["status"].as_str() != Some("done") {
                     all_done = false;
                 }
             }
-            _ => return Err(err("Task dependencies must belong to the same project.")),
+            _ => {
+                return Err(WsErr(
+                    "Task dependencies must belong to the same project.".into(),
+                    Some("invalid"),
+                ))
+            }
         }
     }
+    let project_id = input.project_id.clone();
+    let goal_id = input.goal_id.clone();
+    let title = input.title.clone();
+    let description = input.description.clone();
+    let criteria = input.acceptance_criteria.clone();
+    let deps = input.depends_on_task_ids.clone();
     let now = crate::todo::iso_now_ms();
     let task = json!({
         "id": task_id,
@@ -2930,23 +3064,45 @@ fn create_task(payload: &Value) -> Result<Value, WsErr> {
         "createdAt": now,
         "updatedAt": now,
     });
-    save_task(&conn, &task, None).map_err(|_| err("Failed to create project task."))?;
+    save_task(conn, &task, None)
+        .map_err(|_| WsErr("Failed to create project task.".into(), Some("invalid")))?;
+    let actor_kind = if principal.kind == "user" {
+        "user"
+    } else {
+        "coordinator"
+    };
+    let actor_thread_id = if principal.kind == "user" {
+        None
+    } else {
+        principal_thread_id
+    };
     append_activity(
-        &conn,
+        conn,
         &project_id,
         "task-created",
-        "user",
-        None,
+        actor_kind,
+        actor_thread_id,
         Some(&goal_id),
         Some(task["id"].as_str().unwrap_or_default()),
-        &format!(
-            "Created task: {}",
-            task["title"].as_str().unwrap_or_default()
-        ),
+        &format!("Created task: {title}"),
         &now,
-    )?;
-    store_receipt(&conn, &request_id, &project_id, "createTask", &task);
+    )
+    .map_err(|_| WsErr("Failed to record project activity.".into(), Some("invalid")))?;
+    save_receipt_row(conn, &input.request_id, &input.project_id, "createTask", &task)
+        .map_err(|_| WsErr("Failed to persist request receipt.".into(), Some("invalid")))?;
     Ok(task)
+}
+
+fn create_task(payload: &Value) -> Result<Value, WsErr> {
+    let input = parse_create_task_input(payload)?;
+    let conn = crate::orchestration_engine::open_state_rw()
+        .map_err(|_| err("Failed to create project task."))?;
+    let principal = ProjectAgentThreadPrincipal {
+        kind: "user".to_string(),
+        project_id: String::new(),
+        task_id: None,
+    };
+    create_task_with_principal(&conn, &input, &principal, None)
 }
 
 fn update_task(payload: &Value) -> Result<Value, WsErr> {
@@ -10077,5 +10233,407 @@ mod context_packet_tests {
         assert!(count <= 33);
         assert_eq!(count, utf16_len(&packet));
         assert!(packet.is_char_boundary(packet.len()));
+    }
+}
+
+#[cfg(test)]
+mod create_task_tests {
+    use super::*;
+
+    fn create_task_test_conn() -> (Connection, String) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+                workspace_root TEXT, deleted_at TEXT
+            );
+            CREATE TABLE project_agent_goals (
+                goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+                authorization_source TEXT NOT NULL, scope_version INTEGER NOT NULL,
+                acceptance_criteria TEXT, limits_json TEXT, status TEXT NOT NULL,
+                continuation_count INTEGER NOT NULL, worker_creation_count INTEGER NOT NULL,
+                authorized_at TEXT NOT NULL, revision INTEGER NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_tasks (
+                task_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, goal_id TEXT NOT NULL,
+                title TEXT NOT NULL, description TEXT, acceptance_criteria TEXT,
+                status TEXT NOT NULL, assigned_thread_id TEXT, repair_count INTEGER NOT NULL,
+                archived_at TEXT, revision INTEGER NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_task_dependencies (
+                task_id TEXT NOT NULL, depends_on_task_id TEXT NOT NULL, project_id TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_activity (
+                activity_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+                kind TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_thread_id TEXT,
+                goal_id TEXT, task_id TEXT, source_json TEXT, summary TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE project_agent_receipts (
+                request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, operation TEXT NOT NULL,
+                result_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        let (_, _, _, groups) = crate::server_lifecycle::canonical_workspace_roots();
+        let hub_id = format!("hub-{}", crate::orchestration_engine::uuid_v4());
+        let hub_root = groups.join(&hub_id);
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1,'group','Hub',?2,NULL)",
+            rusqlite::params![hub_id, hub_root.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_agent_goals
+                (goal_id, project_id, objective, authorization_source, scope_version,
+                 limits_json, status, continuation_count, worker_creation_count,
+                 authorized_at, revision, created_at, updated_at)
+             VALUES ('goal-1', ?1, 'Ship parity', 'user', 1, '{}', 'active', 0, 0,
+                     '2026-01-01T00:00:00.000Z', 1,
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [&hub_id],
+        )
+        .unwrap();
+        (conn, hub_id)
+    }
+
+    fn create_input(project_id: &str, request_id: &str, title: &str) -> CreateTaskInput {
+        CreateTaskInput {
+            request_id: request_id.to_string(),
+            project_id: project_id.to_string(),
+            goal_id: "goal-1".to_string(),
+            title: title.to_string(),
+            description: None,
+            acceptance_criteria: None,
+            depends_on_task_ids: Vec::new(),
+        }
+    }
+
+    fn user_principal() -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "user".to_string(),
+            project_id: String::new(),
+            task_id: None,
+        }
+    }
+
+    fn coordinator_principal(project_id: &str) -> ProjectAgentThreadPrincipal {
+        ProjectAgentThreadPrincipal {
+            kind: "coordinator".to_string(),
+            project_id: project_id.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn insert_task(conn: &Connection, id: &str, project_id: &str, status: &str) {
+        conn.execute(
+            "INSERT INTO project_agent_tasks
+                (task_id, project_id, goal_id, title, status, repair_count, revision,
+                 created_at, updated_at)
+             VALUES (?1, ?2, 'goal-1', ?3, ?4, 0, 1,
+                     '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            rusqlite::params![id, project_id, id, status],
+        )
+        .unwrap();
+    }
+
+    fn error_of(result: Result<Value, WsErr>) -> (String, Option<&'static str>) {
+        match result {
+            Ok(value) => panic!("expected an error, got {value}"),
+            Err(WsErr(message, code)) => (message, code),
+        }
+    }
+
+    #[test]
+    fn parse_create_task_input_matches_contract_validation() {
+        let parsed = parse_create_task_input(&json!({
+            "requestId": " req-1 ",
+            "projectId": " hub-1 ",
+            "goalId": " goal-1 ",
+            "title": " Build it ",
+            "description": "",
+            "acceptanceCriteria": "criteria",
+            "dependsOnTaskIds": [" task-a ", "task-b"]
+        }))
+        .unwrap();
+        assert_eq!(parsed.request_id, "req-1");
+        assert_eq!(parsed.project_id, "hub-1");
+        assert_eq!(parsed.goal_id, "goal-1");
+        assert_eq!(parsed.title, "Build it");
+        assert_eq!(parsed.description.as_deref(), Some(""));
+        assert_eq!(parsed.acceptance_criteria.as_deref(), Some("criteria"));
+        assert_eq!(parsed.depends_on_task_ids, vec!["task-a", "task-b"]);
+    }
+
+    #[test]
+    fn create_task_shape_activity_and_receipt() {
+        let (conn, hub_id) = create_task_test_conn();
+        let input = CreateTaskInput {
+            request_id: "req-create".to_string(),
+            project_id: hub_id.clone(),
+            goal_id: "goal-1".to_string(),
+            title: "Build parity".to_string(),
+            description: Some("Details".to_string()),
+            acceptance_criteria: Some("Pass tests".to_string()),
+            depends_on_task_ids: Vec::new(),
+        };
+        let task = create_task_with_principal(&conn, &input, &user_principal(), None).unwrap();
+        assert_eq!(task["projectId"], json!(hub_id));
+        assert_eq!(task["goalId"], json!("goal-1"));
+        assert_eq!(task["title"], json!("Build parity"));
+        assert_eq!(task["description"], json!("Details"));
+        assert_eq!(task["acceptanceCriteria"], json!("Pass tests"));
+        assert_eq!(task["status"], json!("ready"));
+        assert_eq!(task["dependsOnTaskIds"], json!([]));
+        assert_eq!(task["assignedThreadId"], json!(null));
+        assert_eq!(task["repairCount"], json!(0));
+        assert_eq!(task["archivedAt"], json!(null));
+        assert_eq!(task["revision"], json!(1));
+        assert_eq!(task["createdAt"], task["updatedAt"]);
+
+        let task_id = task["id"].as_str().unwrap();
+        let stored = get_task(&conn, task_id).unwrap().unwrap();
+        assert_eq!(stored, task);
+
+        let activity = conn
+            .query_row(
+                "SELECT kind, actor_kind, actor_thread_id, goal_id, task_id, summary \
+                 FROM project_agent_activity WHERE project_id = ?1",
+                [&hub_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(activity.0, "task-created");
+        assert_eq!(activity.1, "user");
+        assert_eq!(activity.2, None);
+        assert_eq!(activity.3.as_deref(), Some("goal-1"));
+        assert_eq!(activity.4.as_deref(), Some(task_id));
+        assert_eq!(activity.5, "Created task: Build parity");
+
+        let receipt = conn
+            .query_row(
+                "SELECT project_id, operation, result_json FROM project_agent_receipts WHERE request_id = ?1",
+                ["req-create"],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .unwrap();
+        assert_eq!(receipt.0, hub_id);
+        assert_eq!(receipt.1, "createTask");
+        let stored_task: Value = serde_json::from_str(&receipt.2).unwrap();
+        assert_eq!(stored_task, task);
+    }
+
+    #[test]
+    fn create_task_replays_request_id_and_rejects_workers_first() {
+        let (conn, hub_id) = create_task_test_conn();
+        let input = create_input(&hub_id, "req-replay", "First title");
+        let first = create_task_with_principal(&conn, &input, &user_principal(), None).unwrap();
+
+        conn.execute(
+            "UPDATE project_agent_goals SET status = 'paused' WHERE goal_id = 'goal-1'",
+            [],
+        )
+        .unwrap();
+
+        let mut altered = input.clone();
+        altered.title = "Changed title".to_string();
+        let replay = create_task_with_principal(&conn, &altered, &user_principal(), None).unwrap();
+        assert_eq!(replay, first);
+
+        let worker = ProjectAgentThreadPrincipal {
+            kind: "worker".to_string(),
+            project_id: hub_id.clone(),
+            task_id: None,
+        };
+        assert_eq!(
+            error_of(create_task_with_principal(
+                &conn,
+                &input,
+                &worker,
+                Some("worker-thread")
+            )),
+            (
+                "Workers cannot create tasks.".to_string(),
+                Some("forbidden")
+            )
+        );
+
+        let tasks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_agent_tasks", [], |r| r.get(0))
+            .unwrap();
+        let activity: i64 = conn
+            .query_row("SELECT COUNT(*) FROM project_agent_activity", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+        assert_eq!(activity, 1);
+    }
+
+    #[test]
+    fn create_task_enforces_goal_rules() {
+        let (conn, hub_id) = create_task_test_conn();
+
+        let mut missing = create_input(&hub_id, "req-missing-goal", "Missing goal");
+        missing.goal_id = "goal-missing".to_string();
+        assert_eq!(
+            error_of(create_task_with_principal(&conn, &missing, &user_principal(), None)),
+            ("Goal was not found.".to_string(), Some("not-found"))
+        );
+
+        conn.execute(
+            "UPDATE project_agent_goals SET project_id = 'other-hub' WHERE goal_id = 'goal-1'",
+            [],
+        )
+        .unwrap();
+        let wrong_project = create_input(&hub_id, "req-wrong-goal", "Wrong project");
+        assert_eq!(
+            error_of(create_task_with_principal(&conn, &wrong_project, &user_principal(), None)),
+            ("Goal does not belong to this project.".to_string(), Some("forbidden"))
+        );
+
+        conn.execute(
+            "UPDATE project_agent_goals SET project_id = ?1, status = 'paused' WHERE goal_id = 'goal-1'",
+            [&hub_id],
+        )
+        .unwrap();
+        let paused = create_input(&hub_id, "req-paused-goal", "Paused goal");
+        assert_eq!(
+            error_of(create_task_with_principal(&conn, &paused, &user_principal(), None)),
+            ("Tasks can only be created for an active goal.".to_string(), Some("invalid"))
+        );
+    }
+
+    #[test]
+    fn create_task_enforces_access_and_principal_rules() {
+        let (conn, hub_id) = create_task_test_conn();
+        let input = create_input(&hub_id, "req-access", "Access");
+        let worker = ProjectAgentThreadPrincipal {
+            kind: "worker".to_string(),
+            project_id: hub_id.clone(),
+            task_id: None,
+        };
+        assert_eq!(
+            error_of(create_task_with_principal(&conn, &input, &worker, Some("w1"))),
+            ("Workers cannot create tasks.".to_string(), Some("forbidden"))
+        );
+    }
+
+    #[test]
+    fn create_task_rejects_member_and_cross_project_principal() {
+        let (conn, hub_id) = create_task_test_conn();
+        let input = create_input(&hub_id, "req-access-2", "Access 2");
+
+        for kind in ["group-member", "unmanaged"] {
+            let principal = ProjectAgentThreadPrincipal {
+                kind: kind.to_string(),
+                project_id: hub_id.clone(),
+                task_id: None,
+            };
+            assert_eq!(
+                error_of(create_task_with_principal(
+                    &conn,
+                    &input,
+                    &principal,
+                    Some("t1")
+                )),
+                ("Workers cannot create tasks.".to_string(), Some("forbidden"))
+            );
+        }
+
+        let other = coordinator_principal("other-hub");
+        assert_eq!(
+            error_of(create_task_with_principal(
+                &conn,
+                &input,
+                &other,
+                Some("coord-other")
+            )),
+            (
+                "This thread cannot access another project's coordinator.".to_string(),
+                Some("forbidden")
+            )
+        );
+    }
+
+    #[test]
+    fn create_task_dependency_status_rules() {
+        let (conn, hub_id) = create_task_test_conn();
+        insert_task(&conn, "dep-done", &hub_id, "done");
+        insert_task(&conn, "dep-planned", &hub_id, "planned");
+
+        let mut planned = create_input(&hub_id, "req-planned-dependency", "Dependent");
+        planned.depends_on_task_ids = vec!["dep-done".to_string(), "dep-planned".to_string()];
+        let task = create_task_with_principal(&conn, &planned, &user_principal(), None).unwrap();
+        assert_eq!(task["status"], json!("planned"));
+        assert_eq!(task["dependsOnTaskIds"], json!(["dep-done", "dep-planned"]));
+
+        let mut stmt = conn
+            .prepare("SELECT depends_on_task_id FROM project_agent_task_dependencies WHERE task_id = ?1 ORDER BY rowid")
+            .unwrap();
+        let task_id = task["id"].as_str().unwrap();
+        let deps: Vec<String> = stmt
+            .query_map([task_id], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(deps, vec!["dep-done", "dep-planned"]);
+
+        let mut ready = create_input(&hub_id, "req-ready-dependency", "Ready");
+        ready.depends_on_task_ids = vec!["dep-done".to_string()];
+        let task = create_task_with_principal(&conn, &ready, &user_principal(), None).unwrap();
+        assert_eq!(task["status"], json!("ready"));
+    }
+
+    #[test]
+    fn create_task_rejects_foreign_or_missing_dependency() {
+        let (conn, hub_id) = create_task_test_conn();
+        insert_task(&conn, "foreign-task", "other-hub", "done");
+        for dependency_id in ["missing-task", "foreign-task"] {
+            let mut input = create_input(&hub_id, "req-bad-dep", "Bad dep");
+            input.depends_on_task_ids = vec![dependency_id.to_string()];
+            assert_eq!(
+                error_of(create_task_with_principal(&conn, &input, &user_principal(), None)),
+                (
+                    "Task dependencies must belong to the same project.".to_string(),
+                    Some("invalid")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn create_task_rejects_dependency_cycles_from_existing_edges() {
+        let (conn, hub_id) = create_task_test_conn();
+        conn.execute(
+            "INSERT INTO project_agent_task_dependencies (task_id, depends_on_task_id, project_id) VALUES
+             ('cycle-a', 'cycle-b', ?1),
+             ('cycle-b', 'cycle-a', ?1)",
+            [&hub_id],
+        )
+        .unwrap();
+        let mut input = create_input(&hub_id, "req-cycle", "Cycle");
+        input.depends_on_task_ids = vec!["cycle-a".to_string()];
+        assert_eq!(
+            error_of(create_task_with_principal(&conn, &input, &user_principal(), None)),
+            (
+                "Task dependencies cannot form a cycle.".to_string(),
+                Some("cycle")
+            )
+        );
+    }
+
+    #[test]
+    fn parse_create_task_input_rejects_invalid_payloads() {
+        assert!(parse_create_task_input(&json!({"projectId": "hub-1", "goalId": "g", "title": "T"})).is_err());
     }
 }
