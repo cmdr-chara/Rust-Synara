@@ -3293,6 +3293,21 @@ fn m153(conn: &Connection) -> Result<(), WsErr> {
 }
 
 
+// 156 ManagedAttachmentThumbnailQuota
+//
+// Upstream 147_ManagedAttachmentThumbnailQuota, renumbered after the local
+// 147-155 range: charge optional thumbnails to the same storage quota as the
+// original by adding thumbnail_bytes to managed_attachment_blobs.
+fn m156(conn: &Connection) -> Result<(), WsErr> {
+    if !column_exists(conn, "managed_attachment_blobs", "thumbnail_bytes") {
+        execute(
+            conn,
+            "ALTER TABLE managed_attachment_blobs\n      ADD COLUMN thumbnail_bytes INTEGER NOT NULL DEFAULT 0 CHECK (thumbnail_bytes >= 0)",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
     vec![
         (1, "OrchestrationEvents", m001),
@@ -3450,5 +3465,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (153, "ExternalMcpOptionalConcurrency", m153),
         (154, "ProjectionThreadsAutoReview", m154),
         (155, "ProjectionThreadsMethodology", m155),
+        (156, "ManagedAttachmentThumbnailQuota", m156),
     ]
 }

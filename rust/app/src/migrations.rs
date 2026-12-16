@@ -2000,4 +2000,41 @@ mod tests {
             assert_eq!(*id as usize, index + 1, "migration ids must be contiguous");
         }
     }
+
+    #[test]
+    fn managed_attachment_thumbnail_quota_adds_charge_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_pending(&conn).map_err(|e| e.0).expect("run_pending");
+        assert_eq!(
+            canonical_migration_name(156),
+            Some("ManagedAttachmentThumbnailQuota")
+        );
+        assert!(column_exists(
+            &conn,
+            "managed_attachment_blobs",
+            "thumbnail_bytes"
+        ));
+        let (notnull, default_value): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT \"notnull\", dflt_value FROM pragma_table_info('managed_attachment_blobs') WHERE name = 'thumbnail_bytes'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(notnull, 1);
+        assert_eq!(default_value.as_deref(), Some("0"));
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES ('att','thread','local-loopback','local-loopback','image','a.png','image/png',1,'objects/aa/att.png','uploading','now','now')",
+            [],
+        )
+        .unwrap();
+        let charge: i64 = conn
+            .query_row(
+                "SELECT thumbnail_bytes FROM managed_attachment_blobs WHERE attachment_id = 'att'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(charge, 0);
+    }
 }

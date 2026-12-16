@@ -19,6 +19,7 @@ pub const MAX_REMOTE_RESOURCE_METADATA_BYTES: usize = 16 * 1024;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_VOICE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES: u64 = crate::attachments_http::ATTACHMENT_THUMBNAIL_MAX_BYTES as u64;
 
 fn encode_uri_component(value: &str) -> String {
     // JavaScript encodeURIComponent semantics: unreserved characters plus
@@ -78,7 +79,14 @@ pub fn resource_route(resource: &Value) -> Result<ResourceRoute, String> {
             if id.is_empty() {
                 return Err("attachment id missing".to_string());
             }
-            format!("/attachments/{}", url_encode_param(id))
+            let path = format!("/attachments/{}", url_encode_param(id));
+            match resource.get("variant") {
+                None | Some(Value::Null) => path,
+                Some(Value::String(variant)) if variant == "thumbnail" => {
+                    format!("{path}?variant=thumbnail")
+                }
+                Some(_) => return Err("invalid attachment variant".to_string()),
+            }
         }
         "attachment-upload" => {
             let attachment_type = str_of("type");
@@ -98,6 +106,14 @@ pub fn resource_route(resource: &Value) -> Result<ResourceRoute, String> {
         "attachment-cancel" => {
             max_body_bytes = 4096;
             "/api/attachments/cancel".to_string()
+        }
+        "attachment-thumbnail-upload" => {
+            max_body_bytes = MAX_THUMBNAIL_BYTES;
+            format!(
+                "/api/attachments/thumbnail?threadId={}&attachmentId={}",
+                url_encode_param(str_of("threadId")),
+                url_encode_param(str_of("attachmentId")),
+            )
         }
         "workspace-preview" => {
             let mut query = format!("path={}", url_encode_param(str_of("path")));
@@ -548,6 +564,55 @@ mod tests {
         assert!(route.path.starts_with("/api/voice/transcribe?"));
 
         assert!(resource_route(&serde_json::json!({"kind": "bogus"})).is_err());
+    }
+
+    #[test]
+    fn route_manifest_supports_attachment_thumbnails() {
+        let attachment_id = "att_v2_0123456789abcdef0123456789abcdef";
+        let variant = serde_json::json!({
+            "kind": "attachment",
+            "attachmentId": attachment_id,
+            "variant": "thumbnail",
+        });
+        let route = resource_route(&variant).expect("thumbnail variant");
+        assert_eq!(
+            route.path,
+            format!("/attachments/{attachment_id}?variant=thumbnail")
+        );
+        assert_eq!(route.method, "GET");
+        assert_eq!(route.max_body_bytes, 0);
+
+        let plain = serde_json::json!({"kind": "attachment", "attachmentId": attachment_id});
+        assert_eq!(
+            resource_route(&plain).expect("plain attachment").path,
+            format!("/attachments/{attachment_id}")
+        );
+        assert!(
+            resource_route(&serde_json::json!({
+                "kind": "attachment",
+                "attachmentId": attachment_id,
+                "variant": "x",
+            }))
+            .is_err()
+        );
+
+        let thread_id = "ios:78B2F93C-528C-4AC3-A6E3-FD448E82695C:thread";
+        let upload = serde_json::json!({
+            "kind": "attachment-thumbnail-upload",
+            "threadId": thread_id,
+            "attachmentId": attachment_id,
+        });
+        let route = resource_route(&upload).expect("thumbnail upload");
+        assert_eq!(route.method, "POST");
+        assert_eq!(route.max_body_bytes, 256 * 1024);
+        assert_eq!(
+            route.path,
+            format!(
+                "/api/attachments/thumbnail?threadId={}&attachmentId={}",
+                url_encode_param(thread_id),
+                attachment_id,
+            )
+        );
     }
 
     #[test]

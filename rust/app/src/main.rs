@@ -406,6 +406,10 @@ async fn main() {
             axum::routing::post(attachments_http::cancel),
         )
         .route(
+            "/api/attachments/thumbnail",
+            axum::routing::post(attachments_http::thumbnail),
+        )
+        .route(
             "/attachments/{id}",
             axum::routing::get(attachments_http::serve),
         )

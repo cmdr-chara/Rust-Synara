@@ -432,6 +432,7 @@ CREATE TABLE managed_attachment_blobs (
       deleted_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      thumbnail_bytes INTEGER NOT NULL DEFAULT 0 CHECK (thumbnail_bytes >= 0),
       CHECK (
         (state = 'uploading' AND size_bytes IS NULL AND sha256 IS NULL AND
           claim_command_id IS NULL AND claim_message_id IS NULL AND claimed_at IS NULL AND
