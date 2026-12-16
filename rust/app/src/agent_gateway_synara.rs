@@ -3,6 +3,7 @@
 //! from upstream `agentGateway/{todoTools,automationTools,threadTools}.ts`.
 //! These are the tools agents use to coordinate work inside threads.
 
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 use crate::inline_visual::{
@@ -347,10 +348,11 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_cancel_automation",
-            "Disable an automation so it stops scheduling runs. Existing runs finish.",
+            "Disable or delete an automation so it stops scheduling runs. Existing runs finish.",
             schema(
                 json!({
                     "automationId": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["disable", "delete"], "description": "Stop mode."},
                 }),
                 &["automationId"],
             ),
@@ -705,6 +707,7 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
                 json!({
                     "memory": {"type": "string", "maxLength": 32768},
                     "automationId": {"type": "string"},
+                    "content": {"type": "string", "maxLength": 32768},
                 }),
                 &["memory"],
             ),
@@ -1604,18 +1607,16 @@ fn read_kanban_board(args: &Value) -> Result<Value, String> {
     Ok(json!({"projectId": project_id, "columns": Value::Object(columns), "cardCount": rows.len()}))
 }
 
-fn view_automation(args: &Value) -> Result<Value, String> {
-    let automation_id =
-        arg_str(args, "automationId").ok_or("Missing required argument: automationId")?;
-    let conn = state_conn()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| e.to_string())?;
+fn load_automation_view_row(
+    conn: &rusqlite::Connection,
+    automation_id: &str,
+) -> Result<Value, String> {
     conn.query_row(
         "SELECT automation_id, project_id, name, prompt, schedule_json, enabled, next_run_at, \
          model_selection_json, runtime_mode, interaction_mode, mode, target_thread_id, max_iterations, \
          stop_on_error, minimum_interval_seconds, created_at, updated_at \
          FROM automation_definitions WHERE automation_id = ?1",
-        [&automation_id],
+        [automation_id],
         |r| {
             let parse = |raw: Option<String>| raw.and_then(|p| serde_json::from_str::<Value>(&p).ok()).unwrap_or(Value::Null);
             Ok(json!({
@@ -1639,8 +1640,40 @@ fn view_automation(args: &Value) -> Result<Value, String> {
             }))
         },
     )
-    .map(|v| json!({"automation": v}))
     .map_err(|_| format!("Automation \"{automation_id}\" was not found."))
+}
+
+fn view_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let automation_id =
+        arg_str(args, "automationId").ok_or("Missing required argument: automationId")?;
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| e.to_string())?;
+    require_thread_shell_exists(&conn, caller_thread)?;
+    let definition = load_automation_authority_definition(&conn, &automation_id)?;
+    // Automations that run in their own threads are project resources, so any caller in
+    // the project may read one. Heartbeat automations write into somebody's thread and
+    // stay restricted to callers authorized for that thread.
+    let project_scoped_read = definition.mode != "heartbeat"
+        && match caller_thread {
+            Some(caller) => {
+                caller_project_id(&conn, caller).as_deref()
+                    == Some(definition.project_id.as_str())
+            }
+            None => false,
+        };
+    if !project_scoped_read {
+        let caller_turn_id =
+            caller_thread.and_then(|thread| active_caller_turn_with_conn(&conn, thread));
+        assert_caller_may_manage_automation(
+            &conn,
+            caller_thread,
+            caller_turn_id.as_deref(),
+            &definition,
+        )?;
+    }
+    let row = load_automation_view_row(&conn, &automation_id)?;
+    Ok(json!({"automation": row}))
 }
 
 fn caller_project_id(conn: &rusqlite::Connection, thread_id: &str) -> Option<String> {
@@ -1653,16 +1686,35 @@ fn caller_project_id(conn: &rusqlite::Connection, thread_id: &str) -> Option<Str
 }
 
 fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| e.to_string())?;
+    let caller_shell = match caller_thread {
+        Some(caller) => Some(load_thread_authority_shell(&conn, caller)?),
+        None => None,
+    };
     let name = arg_str(args, "name").ok_or("Missing required argument: name")?;
     let prompt = arg_str(args, "prompt").ok_or("Missing required argument: prompt")?;
     let mode = arg_str(args, "mode").unwrap_or_else(|| "heartbeat".into());
-    if mode == "heartbeat" && args.get("target").is_some() {
-        return Err(
-            "Heartbeat automations continue their target thread's session and reject target."
-                .into(),
-        );
+    if !matches!(mode.as_str(), "heartbeat" | "standalone" | "dedicated") {
+        return Err("Argument \"mode\" must be \"heartbeat\", \"standalone\", or \"dedicated\".".into());
     }
-    let conn = state_conn()?;
+    if mode == "heartbeat" {
+        if args.get("target").is_some() {
+            return Err(
+                "Argument \"target\" cannot be combined with mode \"heartbeat\": a heartbeat continues its target thread and keeps that thread's provider and model."
+                    .into(),
+            );
+        }
+        if args.get("projectId").is_some() || args.get("worktreeMode").is_some() {
+            return Err(
+                "Arguments \"projectId\" and \"worktreeMode\" cannot be combined with mode \"heartbeat\"."
+                    .into(),
+            );
+        }
+    } else if args.get("targetThreadId").is_some() {
+        return Err("Argument \"targetThreadId\" is heartbeat-only.".into());
+    }
     let every_minutes = args
         .get("everyMinutes")
         .and_then(Value::as_f64)
@@ -1670,25 +1722,61 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
         .max(1.0);
     let schedule =
         json!({"type": "interval", "everySeconds": (every_minutes * 60.0).round() as i64});
-    let target_thread_id = arg_str(args, "targetThreadId").or_else(|| {
-        if mode == "heartbeat" {
-            caller_thread.map(str::to_string)
-        } else {
-            None
-        }
-    });
+    let target_thread_id = if mode == "heartbeat" {
+        arg_str(args, "targetThreadId").or_else(|| caller_thread.map(str::to_string))
+    } else {
+        None
+    };
     if mode == "heartbeat" {
-        if let Some(caller) = caller_thread {
-            if target_thread_id.as_deref() != Some(caller) {
-                if let Some(target) = target_thread_id.as_deref() {
-                    assert_caller_may_drive_thread(&conn, Some(caller), target)?;
-                }
+        if let Some(target) = target_thread_id.as_deref() {
+            if caller_thread != Some(target) {
+                assert_caller_may_drive_thread(&conn, caller_thread, target)?;
             }
         }
     }
-    let project_id = arg_str(args, "projectId")
-        .or_else(|| caller_thread.and_then(|t| caller_project_id(&conn, t)))
-        .ok_or("Could not resolve a project: pass projectId explicitly.")?;
+    let project_id = if mode == "heartbeat" {
+        target_thread_id
+            .as_deref()
+            .and_then(|target| thread_project(&conn, target))
+            .ok_or("Could not resolve a project: pass projectId explicitly.")?
+    } else {
+        match arg_str(args, "projectId") {
+            Some(requested_project_id) => {
+                if let Some(caller) = caller_thread {
+                    let caller_project = caller_project_id(&conn, caller)
+                        .ok_or_else(|| format!("Thread \"{caller}\" was not found."))?;
+                    if requested_project_id != caller_project {
+                        return Err(format!(
+                            "Automations with mode \"{mode}\" must belong to the caller's project."
+                        ));
+                    }
+                }
+                requested_project_id
+            }
+            None => caller_thread
+                .and_then(|thread| caller_project_id(&conn, thread))
+                .ok_or("Could not resolve a project: pass projectId explicitly.")?,
+        }
+    };
+    if mode != "heartbeat" {
+        if let Some(requested_worktree_mode) = arg_str(args, "worktreeMode") {
+            if !matches!(requested_worktree_mode.as_str(), "auto" | "local" | "worktree") {
+                return Err(
+                    "Argument \"worktreeMode\" must be \"auto\", \"local\", or \"worktree\".".into(),
+                );
+            }
+            if requested_worktree_mode == "local"
+                && caller_shell
+                    .as_ref()
+                    .is_some_and(|(_, env_mode)| env_mode.as_deref() == Some("worktree"))
+            {
+                return Err(
+                    "A worktree-isolated caller cannot create an automation on the shared local checkout."
+                        .into(),
+                );
+            }
+        }
+    }
     let mut payload = serde_json::Map::new();
     payload.insert("projectId".into(), json!(project_id));
     payload.insert("name".into(), json!(name));
@@ -1714,13 +1802,31 @@ fn create_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value,
     crate::automation::handle("automation.create", &Value::Object(payload)).map_err(|e| e.0)
 }
 
-fn update_automation(args: &Value) -> Result<Value, String> {
+fn update_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let automation_id =
         arg_str(args, "automationId").ok_or("Missing required argument: automationId")?;
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| e.to_string())?;
+    require_thread_shell_exists(&conn, caller_thread)?;
+    let definition = load_automation_authority_definition(&conn, &automation_id)?;
+    let caller_turn_id =
+        caller_thread.and_then(|thread| active_caller_turn_with_conn(&conn, thread));
+    assert_caller_may_manage_automation(
+        &conn,
+        caller_thread,
+        caller_turn_id.as_deref(),
+        &definition,
+    )?;
+    if definition.proposal_state.as_deref() == Some("pending") {
+        return Err(
+            "Pending proposals must be accepted or dismissed by the user before they can be updated."
+                .into(),
+        );
+    }
     // Upstream requires a full replacement payload; read the stored definition
     // and overlay the sent fields so partial input cannot blank the rest.
-    let current = view_automation(args)?;
-    let current = current.get("automation").cloned().unwrap_or(Value::Null);
+    let current = load_automation_view_row(&conn, &automation_id)?;
     let mut payload = serde_json::Map::new();
     payload.insert("automationId".into(), json!(automation_id));
     payload.insert(
@@ -1757,13 +1863,40 @@ fn update_automation(args: &Value) -> Result<Value, String> {
     crate::automation::handle("automation.update", &Value::Object(payload)).map_err(|e| e.0)
 }
 
-fn cancel_automation(args: &Value) -> Result<Value, String> {
+fn cancel_automation(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
     let automation_id =
         arg_str(args, "automationId").ok_or("Missing required argument: automationId")?;
-    let mut payload = serde_json::Map::new();
-    payload.insert("automationId".into(), json!(automation_id));
-    payload.insert("enabled".into(), json!(false));
-    crate::automation::handle("automation.update", &Value::Object(payload)).map_err(|e| e.0)
+    let mode = arg_str(args, "mode").unwrap_or_else(|| "disable".into());
+    if mode != "disable" && mode != "delete" {
+        return Err("Argument \"mode\" must be \"disable\" or \"delete\".".into());
+    }
+    let conn = state_conn()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| e.to_string())?;
+    require_thread_shell_exists(&conn, caller_thread)?;
+    let definition = load_automation_authority_definition(&conn, &automation_id)?;
+    let caller_turn_id =
+        caller_thread.and_then(|thread| active_caller_turn_with_conn(&conn, thread));
+    assert_caller_may_manage_automation(
+        &conn,
+        caller_thread,
+        caller_turn_id.as_deref(),
+        &definition,
+    )?;
+    if mode == "delete" {
+        crate::automation::handle(
+            "automation.delete",
+            &json!({"automationId": automation_id, "id": automation_id}),
+        )
+        .map_err(|e| e.0)?;
+    } else {
+        let mut payload = serde_json::Map::new();
+        payload.insert("automationId".into(), json!(automation_id));
+        payload.insert("enabled".into(), json!(false));
+        crate::automation::handle("automation.update", &Value::Object(payload))
+            .map_err(|e| e.0)?;
+    }
+    Ok(json!({"automationId": automation_id, "stopped": true, "mode": mode}))
 }
 
 fn create_kanban_card(args: &Value, start_turn: bool, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -2456,6 +2589,188 @@ fn assert_caller_may_drive_thread(
         target_thread_id,
     )
     .map_err(|error| error.0)
+}
+
+fn require_thread_shell_exists(
+    conn: &rusqlite::Connection,
+    caller_thread: Option<&str>,
+) -> Result<(), String> {
+    match caller_thread {
+        Some(thread_id) => load_thread_authority_shell(conn, thread_id).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+struct AutomationAuthorityDefinition {
+    automation_id: String,
+    project_id: String,
+    source_thread_id: Option<String>,
+    target_thread_id: Option<String>,
+    mode: String,
+    proposal_state: Option<String>,
+}
+
+fn load_automation_authority_definition(
+    conn: &rusqlite::Connection,
+    automation_id: &str,
+) -> Result<AutomationAuthorityDefinition, String> {
+    conn.query_row(
+        "SELECT automation_id, project_id, source_thread_id, target_thread_id, mode, proposal_state \
+         FROM automation_definitions WHERE automation_id = ?1",
+        [automation_id],
+        |row| {
+            Ok(AutomationAuthorityDefinition {
+                automation_id: row.get(0)?,
+                project_id: row.get(1)?,
+                source_thread_id: row.get(2)?,
+                target_thread_id: row.get(3)?,
+                mode: row.get(4)?,
+                proposal_state: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| format!("Automation \"{automation_id}\" was not found."))
+}
+
+#[derive(Clone, Debug)]
+struct CallerAutomationRun {
+    run_id: String,
+    automation_id: String,
+}
+
+#[derive(Clone, Debug)]
+enum CallerAutomationRunResolution {
+    Run(CallerAutomationRun),
+    NoActiveTurn,
+    NotAutomationDispatched,
+    TurnNotPartOfRun,
+}
+
+impl CallerAutomationRunResolution {
+    fn into_run(self) -> Option<CallerAutomationRun> {
+        match self {
+            Self::Run(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    fn failure_message(&self) -> &'static str {
+        match self {
+            Self::NoActiveTurn => "This operation is only available inside an active automation turn.",
+            Self::NotAutomationDispatched => "The active turn was not dispatched by an automation.",
+            Self::TurnNotPartOfRun => "The active turn was not dispatched by this automation run.",
+            Self::Run(_) => "",
+        }
+    }
+}
+
+fn active_caller_turn_with_conn(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<String> {
+    conn.query_row(
+        "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1 AND active_turn_id IS NOT NULL",
+        [thread_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .or_else(|| {
+        conn.query_row(
+            "SELECT turn_id FROM projection_turns WHERE thread_id=?1 AND state IN ('pending','running') \
+             AND turn_id IS NOT NULL ORDER BY row_id DESC LIMIT 1",
+            [thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    })
+}
+
+fn resolve_caller_automation_run(
+    conn: &rusqlite::Connection,
+    caller_thread: Option<&str>,
+    caller_turn_id: Option<&str>,
+) -> Result<CallerAutomationRunResolution, String> {
+    let Some(caller_thread) = caller_thread else {
+        return Ok(CallerAutomationRunResolution::NoActiveTurn);
+    };
+    let Some(caller_turn_id) = caller_turn_id else {
+        return Ok(CallerAutomationRunResolution::NoActiveTurn);
+    };
+    let row: Option<(String, String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT run_id, automation_id, turn_id, message_id FROM automation_runs \
+             WHERE thread_id = ?1 \
+               AND status IN ('pending', 'claimed', 'running', 'waiting-for-approval') \
+             ORDER BY created_at DESC, run_id DESC LIMIT 1",
+            [caller_thread],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((run_id, automation_id, turn_id, message_id)) = row else {
+        return Ok(CallerAutomationRunResolution::NotAutomationDispatched);
+    };
+    let run = CallerAutomationRun {
+        run_id,
+        automation_id,
+    };
+    if turn_id.as_deref() == Some(caller_turn_id) {
+        return Ok(CallerAutomationRunResolution::Run(run));
+    }
+    let pending_message_id: Option<Option<String>> = conn
+        .query_row(
+            "SELECT pending_message_id FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+            rusqlite::params![caller_thread, caller_turn_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    match (pending_message_id, message_id) {
+        (Some(Some(pending_message_id)), Some(message_id))
+            if pending_message_id == message_id =>
+        {
+            Ok(CallerAutomationRunResolution::Run(run))
+        }
+        _ => Ok(CallerAutomationRunResolution::TurnNotPartOfRun),
+    }
+}
+
+fn assert_caller_may_manage_automation(
+    conn: &rusqlite::Connection,
+    caller_thread: Option<&str>,
+    caller_turn_id: Option<&str>,
+    definition: &AutomationAuthorityDefinition,
+) -> Result<(), String> {
+    if let Some(caller_thread) = caller_thread {
+        if definition.source_thread_id.as_deref() == Some(caller_thread) {
+            return Ok(());
+        }
+    }
+    let resolution = resolve_caller_automation_run(conn, caller_thread, caller_turn_id)?;
+    if let Some(run) = resolution.into_run() {
+        if run.automation_id == definition.automation_id {
+            return Ok(());
+        }
+    }
+    if let Some(target_thread_id) = definition.target_thread_id.as_deref() {
+        assert_caller_may_drive_thread(conn, caller_thread, target_thread_id)?;
+        return Ok(());
+    }
+    Err(format!(
+        "Automation \"{}\" was not created by your thread, is not the automation that dispatched your current turn, and has no target thread you can authorize against.",
+        definition.automation_id
+    ))
 }
 
 fn deterministic_thread_id(request_id: &str) -> String {
@@ -3360,36 +3675,60 @@ fn project_report_result(args: &Value, caller_thread: Option<&str>) -> Result<Va
 }
 
 fn update_automation_memory(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
-    let memory = arg_str(args, "memory").ok_or("Missing required argument: memory")?;
+    let memory = match args.get("memory").or_else(|| args.get("content")) {
+        Some(Value::String(value)) => value.clone(),
+        _ => return Err("Argument \"memory\" must be a string.".into()),
+    };
     if memory.len() > 32 * 1024 {
-        return Err("Automation memory is limited to 32 KiB.".into());
+        return Err("Automation memory must not exceed 32 KiB.".into());
     }
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
+    let caller_turn_id =
+        caller_thread.and_then(|thread| active_caller_turn_with_conn(&conn, thread));
     let automation_id = match arg_str(args, "automationId") {
-        Some(id) => id,
+        Some(automation_id) => {
+            let definition = load_automation_authority_definition(&conn, &automation_id)?;
+            let caller_owns_definition = caller_thread.is_some_and(|caller| {
+                definition.source_thread_id.as_deref() == Some(caller)
+                    || definition.target_thread_id.as_deref() == Some(caller)
+            });
+            if !caller_owns_definition {
+                let resolution = resolve_caller_automation_run(
+                    &conn,
+                    caller_thread,
+                    caller_turn_id.as_deref(),
+                )?;
+                let run = match resolution {
+                    CallerAutomationRunResolution::Run(run) => run,
+                    other => return Err(other.failure_message().to_string()),
+                };
+                if run.automation_id != definition.automation_id {
+                    return Err("The active turn does not belong to this automation.".into());
+                }
+            }
+            automation_id
+        }
         None => {
-            // Resolve from the caller thread's latest automation run.
-            let caller = caller_thread
-                .ok_or("automationId is required outside an automation run envelope.")?;
-            conn.query_row(
-                "SELECT automation_id FROM automation_runs WHERE thread_id = ?1 \
-                 ORDER BY created_at DESC LIMIT 1",
-                [caller],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|_| {
-                "automationId is required: no automation run found for this thread.".to_string()
-            })?
+            let resolution = resolve_caller_automation_run(
+                &conn,
+                caller_thread,
+                caller_turn_id.as_deref(),
+            )?;
+            let run = match resolution {
+                CallerAutomationRunResolution::Run(run) => run,
+                other => {
+                    return Err(format!(
+                        "{} Pass \"automationId\" explicitly outside automation-dispatched turns.",
+                        other.failure_message()
+                    ));
+                }
+            };
+            load_automation_authority_definition(&conn, &run.automation_id)?;
+            run.automation_id
         }
     };
-    conn.query_row(
-        "SELECT 1 FROM automation_definitions WHERE automation_id = ?1",
-        [&automation_id],
-        |_| Ok(()),
-    )
-    .map_err(|_| format!("Automation \"{automation_id}\" was not found."))?;
     conn.execute(
         "INSERT INTO automation_memory (automation_id, content, updated_at) VALUES (?1,?2,?3) \
          ON CONFLICT(automation_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
@@ -3404,40 +3743,62 @@ fn report_automation_result(args: &Value, caller_thread: Option<&str>) -> Result
     if decision != "notify" && decision != "silent" {
         return Err("Argument \"decision\" must be \"notify\" or \"silent\".".into());
     }
-    let caller = caller_thread.ok_or("This tool must be called from the automation run thread.")?;
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
-    let (run_id, automation_id, status): (String, String, String) = conn
+    let caller_turn_id =
+        caller_thread.and_then(|thread| active_caller_turn_with_conn(&conn, thread));
+    let resolution =
+        resolve_caller_automation_run(&conn, caller_thread, caller_turn_id.as_deref())?;
+    let run = match resolution {
+        CallerAutomationRunResolution::Run(run) => run,
+        other => return Err(other.failure_message().to_string()),
+    };
+    let existing_result: Option<String> = conn
         .query_row(
-            "SELECT run_id, automation_id, status FROM automation_runs WHERE thread_id = ?1 \
-             ORDER BY created_at DESC LIMIT 1",
-            [caller],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            "SELECT result_json FROM automation_runs WHERE run_id = ?1",
+            [&run.run_id],
+            |row| row.get::<_, Option<String>>(0),
         )
-        .map_err(|_| "No automation run found for this thread.".to_string())?;
-    let mut result = json!({"decision": decision});
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    let mut result: serde_json::Map<String, Value> = existing_result
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_else(|| {
+            json!({
+                "outcome": "unknown",
+                "summary": null,
+                "unread": false,
+                "archivedAt": null
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+        });
+    result.insert("decision".into(), json!(decision));
     if let Some(title) = arg_str(args, "title") {
-        result
-            .as_object_mut()
-            .unwrap()
-            .insert("title".into(), json!(title));
+        if !title.is_empty() {
+            result.insert("title".into(), json!(title));
+        }
     }
     if let Some(summary) = arg_str(args, "summary") {
-        result
-            .as_object_mut()
-            .unwrap()
-            .insert("summary".into(), json!(summary));
+        result.insert("summary".into(), json!(summary));
     }
+    result.insert("unread".into(), json!(false));
     conn.execute(
         "UPDATE automation_runs SET result_json = ?1, updated_at = ?2 WHERE run_id = ?3",
-        rusqlite::params![result.to_string(), crate::todo::iso_now_ms(), run_id],
+        rusqlite::params![
+            Value::Object(result).to_string(),
+            crate::todo::iso_now_ms(),
+            run.run_id
+        ],
     )
     .map_err(|e| e.to_string())?;
-    let _ = status;
     Ok(json!({
-        "automationId": automation_id,
-        "runId": run_id,
+        "automationId": run.automation_id,
+        "runId": run.run_id,
         "decision": decision,
     }))
 }
@@ -4219,15 +4580,6 @@ fn thread_project(conn: &rusqlite::Connection, thread_id: &str) -> Option<String
     .ok()
 }
 
-fn automation_project(conn: &rusqlite::Connection, automation_id: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT project_id FROM automation_definitions WHERE automation_id = ?1",
-        [automation_id],
-        |row| row.get(0),
-    )
-    .ok()
-}
-
 fn work_item_project(conn: &rusqlite::Connection, work_item_id: &str) -> Option<String> {
     conn.query_row(
         "SELECT project_id FROM project_agent_work_items WHERE work_item_id = ?1",
@@ -4284,7 +4636,11 @@ fn validate_project_inputs(value: &Value, conn: &rusqlite::Connection) -> Result
 /// coordinate work only inside the caller thread's project. Project ids are
 /// always validated before use because several project tools also use them as
 /// filesystem path components.
-fn enforce_thread_scope(args: &Value, caller_thread: Option<&str>) -> Result<(), String> {
+fn enforce_thread_scope(
+    args: &Value,
+    caller_thread: Option<&str>,
+    tool_name: &str,
+) -> Result<(), String> {
     let conn = state_conn()?;
     validate_project_inputs(args, &conn)?;
     let Some(caller_thread) = caller_thread else {
@@ -4301,6 +4657,11 @@ fn enforce_thread_scope(args: &Value, caller_thread: Option<&str>) -> Result<(),
     };
     for key in ["projectId", "linkedProjectId"] {
         if let Some(project_id) = args.get(key).and_then(Value::as_str) {
+            // Automations validate their own project membership with the
+            // upstream mode-specific error after the caller shell is resolved.
+            if tool_name == "synara_create_automation" && key == "projectId" {
+                continue;
+            }
             check_project(project_id, key)?;
         }
     }
@@ -4345,13 +4706,6 @@ fn enforce_thread_scope(args: &Value, caller_thread: Option<&str>) -> Result<(),
     if let Some(thread_ids) = args.get("threadIds").and_then(Value::as_array) {
         for thread_id in thread_ids.iter().filter_map(Value::as_str) {
             check_thread(thread_id, "threadIds[]")?;
-        }
-    }
-    if let Some(automation_id) = args.get("automationId").and_then(Value::as_str) {
-        let project = automation_project(&conn, automation_id)
-            .ok_or_else(|| format!("Automation \"{automation_id}\" was not found."))?;
-        if project != caller_project {
-            return Err("automationId is outside the calling thread's project.".into());
         }
     }
     if let Some(work_item_id) = args.get("workItemId").and_then(Value::as_str) {
@@ -4634,15 +4988,7 @@ fn show_visual_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, 
 
 fn active_caller_turn(thread_id: &str) -> Option<String> {
     let conn = crate::orchestration_engine::open_state_rw().ok()?;
-    conn.query_row(
-        "SELECT active_turn_id FROM projection_thread_sessions WHERE thread_id=?1 AND active_turn_id IS NOT NULL",
-        [thread_id], |r| r.get::<_,Option<String>>(0),
-    ).ok().flatten().or_else(|| {
-        conn.query_row(
-            "SELECT turn_id FROM projection_turns WHERE thread_id=?1 AND state IN ('pending','running') AND turn_id IS NOT NULL ORDER BY row_id DESC LIMIT 1",
-            [thread_id], |r| r.get::<_,String>(0),
-        ).ok()
-    })
+    active_caller_turn_with_conn(&conn, thread_id)
 }
 
 fn harness_status_tool(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
@@ -4816,7 +5162,7 @@ pub(crate) fn call_synara_tool(
         let conn = state_conn()?;
         validate_project_inputs(args, &conn)?;
     } else {
-        enforce_thread_scope(args, caller_thread)?;
+        enforce_thread_scope(args, caller_thread, name)?;
     }
     match name {
         name if name.starts_with("synara_canvas_") => {
@@ -4878,10 +5224,10 @@ pub(crate) fn call_synara_tool(
         "synara_import_mcp_servers" => import_mcp_servers(caller_thread),
         "synara_context" => synara_context_tool(caller_thread),
         "synara_e2e_review" => Ok(json!({"guidance": E2E_REVIEW_GUIDANCE})),
-        "synara_view_automation" => view_automation(args),
+        "synara_view_automation" => view_automation(args, caller_thread),
         "synara_create_automation" => create_automation(args, caller_thread),
-        "synara_update_automation" => update_automation(args),
-        "synara_cancel_automation" => cancel_automation(args),
+        "synara_update_automation" => update_automation(args, caller_thread),
+        "synara_cancel_automation" => cancel_automation(args, caller_thread),
         "synara_create_kanban_task" => create_kanban_card(args, true, caller_thread),
         "synara_create_kanban_draft" => create_kanban_card(args, false, caller_thread),
         "synara_read_kanban_card" => read_kanban_card(args),
@@ -6163,5 +6509,806 @@ mod gateway_command_parity_tests {
         )
         .expect("outer thread scope allows owned linked worker");
         assert_eq!(sent_outer["dispatched"], json!("queue"));
+    }
+
+    fn insert_automation_definition(
+        conn: &rusqlite::Connection,
+        automation_id: &str,
+        project_id: &str,
+        source_thread_id: Option<&str>,
+        target_thread_id: Option<&str>,
+        mode: &str,
+        proposal_state: Option<&str>,
+    ) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO automation_definitions \
+             (automation_id, project_id, source_thread_id, name, prompt, schedule_json, enabled, \
+              model_selection_json, runtime_mode, interaction_mode, worktree_mode, mode, target_thread_id, \
+              stop_on_error, minimum_interval_seconds, retry_policy_json, misfire_policy, \
+              acknowledged_risks_json, iteration_count, proposal_state, created_at, updated_at) \
+             VALUES (?1,?2,?3,?4,'fixture prompt', \
+              '{\"type\":\"interval\",\"everySeconds\":300}',1, \
+              '{\"provider\":\"codex\",\"model\":\"fixture-model\"}', \
+              'approval-required','default','local',?5,?6,1,60,'{\"type\":\"none\"}','coalesce','[]',0,?7,?8,?8)",
+            params![
+                automation_id,
+                project_id,
+                source_thread_id,
+                format!("Automation {automation_id}"),
+                mode,
+                target_thread_id,
+                proposal_state,
+                now,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_automation_run(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        automation_id: &str,
+        project_id: &str,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        message_id: Option<&str>,
+        status: &str,
+        created_at: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO automation_runs \
+             (run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, \
+              scheduled_for, message_id, permission_snapshot_json, created_at, updated_at) \
+             VALUES (?1,?2,?3,?4,?5,'manual',?6,?7,?8,'{}',?7,?7)",
+            params![
+                run_id,
+                automation_id,
+                project_id,
+                thread_id,
+                turn_id,
+                status,
+                created_at,
+                message_id,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_projection_turn(
+        conn: &rusqlite::Connection,
+        thread_id: &str,
+        turn_id: &str,
+        pending_message_id: Option<&str>,
+        state: &str,
+    ) {
+        let now = crate::todo::iso_now_ms();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, state, requested_at, checkpoint_files_json) \
+             VALUES (?1,?2,?3,?4,?5,'[]')",
+            params![thread_id, turn_id, pending_message_id, state, now],
+        )
+        .unwrap();
+    }
+
+    fn automation_manage_denied(automation_id: &str) -> String {
+        format!(
+            "Automation \"{automation_id}\" was not created by your thread, is not the automation that dispatched your current turn, and has no target thread you can authorize against."
+        )
+    }
+
+    #[test]
+    fn automation_view_authority_matches_project_scope_and_manage_checks() {
+        let state = TestState::new("automation-view-authority");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_project(&conn, "q", "C:\\q");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_thread(&conn, "other", "p", "approval-required", "default");
+        insert_thread(&conn, "elevated", "p", "full-access", "default");
+        insert_thread(&conn, "run-caller", "p", "approval-required", "default");
+        insert_thread(&conn, "cross-other", "q", "approval-required", "default");
+        insert_automation_definition(
+            &conn,
+            "standalone-project",
+            "p",
+            Some("other"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "dedicated-project",
+            "p",
+            Some("other"),
+            None,
+            "dedicated",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "heartbeat-elevated",
+            "p",
+            Some("other"),
+            Some("elevated"),
+            "heartbeat",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "standalone-cross",
+            "q",
+            Some("cross-other"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "cross-source",
+            "q",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "run-authorized",
+            "q",
+            Some("cross-other"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_projection_turn(&conn, "run-caller", "turn-view-run", None, "running");
+        insert_automation_run(
+            &conn,
+            "run-view",
+            "run-authorized",
+            "q",
+            "run-caller",
+            Some("turn-view-run"),
+            Some("msg-view"),
+            "running",
+            "2026-12-16T00:00:00.000Z",
+        );
+        drop(conn);
+
+        for automation_id in ["standalone-project", "dedicated-project"] {
+            let viewed = view_automation(
+                &json!({"automationId": automation_id}),
+                Some("caller"),
+            )
+            .expect("project scoped read");
+            assert_eq!(viewed["automation"]["automationId"], json!(automation_id));
+        }
+        assert_eq!(
+            view_automation(&json!({"automationId": "heartbeat-elevated"}), Some("caller"))
+                .unwrap_err(),
+            privilege_escalation_error("elevated", "full-access", "approval-required")
+        );
+        assert_eq!(
+            view_automation(&json!({"automationId": "standalone-cross"}), Some("caller"))
+                .unwrap_err(),
+            automation_manage_denied("standalone-cross")
+        );
+        view_automation(&json!({"automationId": "cross-source"}), Some("caller"))
+            .expect("source thread manages its automation across projects");
+        view_automation(&json!({"automationId": "run-authorized"}), Some("run-caller"))
+            .expect("dispatching automation run may view its automation");
+        assert_eq!(
+            view_automation(&json!({"automationId": "missing"}), Some("caller")).unwrap_err(),
+            "Automation \"missing\" was not found."
+        );
+        assert_eq!(
+            view_automation(&json!({"automationId": "standalone-project"}), Some("ghost"))
+                .unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+    }
+
+    #[test]
+    fn automation_update_and_cancel_enforce_manage_before_mutator_guards() {
+        let state = TestState::new("automation-manage-mutations");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_thread(&conn, "other", "p", "approval-required", "default");
+        insert_thread(&conn, "elevated", "p", "full-access", "default");
+        insert_automation_definition(
+            &conn,
+            "pending-source",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            Some("pending"),
+        );
+        insert_automation_definition(
+            &conn,
+            "denied",
+            "p",
+            Some("other"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "elevated",
+            "p",
+            Some("other"),
+            Some("elevated"),
+            "heartbeat",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "ghost-target",
+            "p",
+            Some("other"),
+            Some("ghost"),
+            "heartbeat",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "mutable-source",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "cancel-source",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "cancel-delete",
+            "p",
+            Some("caller"),
+            None,
+            "standalone",
+            None,
+        );
+        drop(conn);
+
+        assert_eq!(
+            update_automation(
+                &json!({"automationId": "pending-source", "name": "Changed"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Pending proposals must be accepted or dismissed by the user before they can be updated."
+        );
+        assert_eq!(
+            update_automation(
+                &json!({"automationId": "pending-source", "name": "Changed"}),
+                Some("other")
+            )
+            .unwrap_err(),
+            automation_manage_denied("pending-source")
+        );
+        assert_eq!(
+            update_automation(
+                &json!({"automationId": "denied", "name": "Changed"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            automation_manage_denied("denied")
+        );
+        assert_eq!(
+            cancel_automation(&json!({"automationId": "denied"}), Some("caller")).unwrap_err(),
+            automation_manage_denied("denied")
+        );
+        assert_eq!(
+            update_automation(
+                &json!({"automationId": "elevated", "name": "Changed"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            privilege_escalation_error("elevated", "full-access", "approval-required")
+        );
+        assert_eq!(
+            cancel_automation(&json!({"automationId": "elevated"}), Some("caller")).unwrap_err(),
+            privilege_escalation_error("elevated", "full-access", "approval-required")
+        );
+        assert_eq!(
+            cancel_automation(&json!({"automationId": "ghost-target"}), Some("caller"))
+                .unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+        assert_eq!(
+            cancel_automation(
+                &json!({"automationId": "missing", "mode": "bogus"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Argument \"mode\" must be \"disable\" or \"delete\"."
+        );
+        assert_eq!(
+            cancel_automation(&json!({"automationId": "missing"}), Some("caller")).unwrap_err(),
+            "Automation \"missing\" was not found."
+        );
+        assert_eq!(
+            cancel_automation(&json!({"automationId": "cancel-source"}), Some("ghost"))
+                .unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+
+        let updated = update_automation(
+            &json!({
+                "automationId": "mutable-source",
+                "name": "Changed",
+                "prompt": "Updated",
+                "enabled": false
+            }),
+            Some("caller"),
+        )
+        .expect("authorized update");
+        assert_eq!(updated["name"], json!("Changed"));
+        let stopped = cancel_automation(
+            &json!({"automationId": "cancel-source"}),
+            Some("caller"),
+        )
+        .expect("authorized disable");
+        assert_eq!(
+            stopped,
+            json!({"automationId": "cancel-source", "stopped": true, "mode": "disable"})
+        );
+        let deleted = cancel_automation(
+            &json!({"automationId": "cancel-delete", "mode": "delete"}),
+            Some("caller"),
+        )
+        .expect("authorized delete");
+        assert_eq!(
+            deleted,
+            json!({"automationId": "cancel-delete", "stopped": true, "mode": "delete"})
+        );
+
+        let conn = state.conn();
+        let pending: (i64, String) = conn
+            .query_row(
+                "SELECT enabled, name FROM automation_definitions WHERE automation_id='pending-source'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pending, (1, "Automation pending-source".to_string()));
+        let denied: (i64, String) = conn
+            .query_row(
+                "SELECT enabled, name FROM automation_definitions WHERE automation_id='denied'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(denied, (1, "Automation denied".to_string()));
+        let elevated_enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM automation_definitions WHERE automation_id='elevated'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(elevated_enabled, 1);
+        let cancelled_enabled: i64 = conn
+            .query_row(
+                "SELECT enabled FROM automation_definitions WHERE automation_id='cancel-source'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled_enabled, 0);
+        let deleted_row: (Option<String>, i64) = conn
+            .query_row(
+                "SELECT archived_at, enabled FROM automation_definitions WHERE automation_id='cancel-delete'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(deleted_row.0.is_some());
+        assert_eq!(deleted_row.1, 0);
+    }
+
+    #[test]
+    fn automation_memory_and_result_require_caller_run_scope() {
+        let state = TestState::new("automation-caller-run");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        for thread_id in [
+            "other",
+            "owner_source",
+            "owner_target",
+            "run-mismatch",
+            "run-match",
+            "run-message-match",
+            "non-auto",
+            "other-run",
+        ] {
+            insert_thread(&conn, thread_id, "p", "approval-required", "default");
+        }
+        insert_automation_definition(
+            &conn,
+            "auto-target",
+            "p",
+            Some("owner_source"),
+            Some("owner_target"),
+            "heartbeat",
+            None,
+        );
+        insert_automation_definition(
+            &conn,
+            "auto-unrelated",
+            "p",
+            Some("owner_source"),
+            None,
+            "standalone",
+            None,
+        );
+        insert_projection_turn(&conn, "run-mismatch", "turn-manual", Some("manual-msg"), "running");
+        insert_automation_run(
+            &conn,
+            "run-mismatch-1",
+            "auto-unrelated",
+            "p",
+            "run-mismatch",
+            Some("run-turn"),
+            Some("run-msg"),
+            "running",
+            "2026-12-16T00:00:00.000Z",
+        );
+        insert_projection_turn(&conn, "run-match", "turn-match", None, "running");
+        insert_automation_run(
+            &conn,
+            "run-match-1",
+            "auto-unrelated",
+            "p",
+            "run-match",
+            Some("turn-match"),
+            Some("msg-match"),
+            "running",
+            "2026-12-16T00:00:01.000Z",
+        );
+        insert_projection_turn(
+            &conn,
+            "run-message-match",
+            "turn-continuation",
+            Some("run-msg-2"),
+            "running",
+        );
+        insert_automation_run(
+            &conn,
+            "run-message-match-1",
+            "auto-unrelated",
+            "p",
+            "run-message-match",
+            Some("turn-old"),
+            Some("run-msg-2"),
+            "running",
+            "2026-12-16T00:00:02.000Z",
+        );
+        insert_projection_turn(&conn, "non-auto", "turn-plain", None, "running");
+        insert_projection_turn(&conn, "other-run", "turn-other", None, "running");
+        insert_automation_run(
+            &conn,
+            "run-other-1",
+            "auto-target",
+            "p",
+            "other-run",
+            Some("turn-other"),
+            Some("msg-other"),
+            "running",
+            "2026-12-16T00:00:03.000Z",
+        );
+        drop(conn);
+
+        assert_eq!(
+            update_automation_memory(
+                &json!({
+                    "automationId": "auto-unrelated",
+                    "content": "x".repeat(32 * 1024 + 1)
+                }),
+                Some("other")
+            )
+            .unwrap_err(),
+            "Automation memory must not exceed 32 KiB."
+        );
+        assert_eq!(
+            update_automation_memory(
+                &json!({"automationId": "auto-target"}),
+                Some("owner_target")
+            )
+            .unwrap_err(),
+            "Argument \"memory\" must be a string."
+        );
+        let written = update_automation_memory(
+            &json!({"automationId": "auto-target", "content": "Legacy payload."}),
+            Some("owner_target"),
+        )
+        .expect("target thread owns the automation");
+        assert_eq!(written["memory"], json!("Legacy payload."));
+        update_automation_memory(
+            &json!({"automationId": "auto-target", "memory": "Source owned."}),
+            Some("owner_source"),
+        )
+        .expect("source thread owns the automation");
+        assert_eq!(
+            update_automation_memory(
+                &json!({"memory": "Iteration 1 complete."}),
+                Some("other")
+            )
+            .unwrap_err(),
+            "This operation is only available inside an active automation turn. Pass \"automationId\" explicitly outside automation-dispatched turns."
+        );
+        assert_eq!(
+            update_automation_memory(
+                &json!({"automationId": "auto-unrelated", "memory": "nope"}),
+                Some("other")
+            )
+            .unwrap_err(),
+            "This operation is only available inside an active automation turn."
+        );
+        assert_eq!(
+            update_automation_memory(&json!({"memory": "nope"}), Some("non-auto")).unwrap_err(),
+            "The active turn was not dispatched by an automation. Pass \"automationId\" explicitly outside automation-dispatched turns."
+        );
+        assert_eq!(
+            update_automation_memory(
+                &json!({"automationId": "auto-unrelated", "memory": "nope"}),
+                Some("non-auto")
+            )
+            .unwrap_err(),
+            "The active turn was not dispatched by an automation."
+        );
+        assert_eq!(
+            update_automation_memory(
+                &json!({"memory": "must not inherit automation scope"}),
+                Some("run-mismatch")
+            )
+            .unwrap_err(),
+            "The active turn was not dispatched by this automation run. Pass \"automationId\" explicitly outside automation-dispatched turns."
+        );
+        assert_eq!(
+            update_automation_memory(
+                &json!({"automationId": "auto-unrelated", "memory": "nope"}),
+                Some("run-mismatch")
+            )
+            .unwrap_err(),
+            "The active turn was not dispatched by this automation run."
+        );
+        assert_eq!(
+            report_automation_result(&json!({"decision": "silent"}), Some("run-mismatch"))
+                .unwrap_err(),
+            "The active turn was not dispatched by this automation run."
+        );
+        assert_eq!(
+            report_automation_result(&json!({"decision": "silent"}), Some("other")).unwrap_err(),
+            "This operation is only available inside an active automation turn."
+        );
+        assert_eq!(
+            report_automation_result(&json!({"decision": "silent"}), Some("non-auto"))
+                .unwrap_err(),
+            "The active turn was not dispatched by an automation."
+        );
+        assert_eq!(
+            report_automation_result(&json!({"decision": "bogus"}), Some("run-match")).unwrap_err(),
+            "Argument \"decision\" must be \"notify\" or \"silent\"."
+        );
+        assert_eq!(
+            update_automation_memory(
+                &json!({"automationId": "auto-unrelated", "memory": "nope"}),
+                Some("other-run")
+            )
+            .unwrap_err(),
+            "The active turn does not belong to this automation."
+        );
+
+        update_automation_memory(&json!({"memory": "Iteration 1 complete."}), Some("run-match"))
+            .expect("active automation run resolves implicitly");
+        let reported = report_automation_result(
+            &json!({"decision": "silent", "title": "Done", "summary": "All good"}),
+            Some("run-match"),
+        )
+        .expect("active automation run may report a result");
+        assert_eq!(reported["automationId"], json!("auto-unrelated"));
+        assert_eq!(reported["runId"], json!("run-match-1"));
+        assert_eq!(reported["decision"], json!("silent"));
+        update_automation_memory(
+            &json!({"memory": "Continuation complete."}),
+            Some("run-message-match"),
+        )
+        .expect("turn started from the run message resolves to its run");
+
+        let conn = state.conn();
+        let memory: String = conn
+            .query_row(
+                "SELECT content FROM automation_memory WHERE automation_id='auto-unrelated'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(memory, "Continuation complete.");
+        let result_raw: String = conn
+            .query_row(
+                "SELECT result_json FROM automation_runs WHERE run_id='run-match-1'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap();
+        let result: Value = serde_json::from_str(&result_raw).unwrap();
+        assert_eq!(result["decision"], json!("silent"));
+        assert_eq!(result["title"], json!("Done"));
+        assert_eq!(result["summary"], json!("All good"));
+        assert_eq!(result["unread"], json!(false));
+    }
+
+    #[test]
+    fn automation_create_authority_and_target_guards_match_upstream() {
+        let state = TestState::new("automation-create-authority");
+        let conn = state.conn();
+        insert_project(&conn, "p", "C:\\p");
+        insert_project(&conn, "q", "C:\\q");
+        insert_thread(&conn, "caller", "p", "approval-required", "default");
+        insert_thread(&conn, "other", "p", "approval-required", "default");
+        insert_thread(&conn, "target_auto", "p", "auto", "default");
+        insert_thread_with_env(
+            &conn,
+            "wt-caller",
+            "p",
+            "approval-required",
+            "default",
+            "worktree",
+        );
+        drop(conn);
+
+        assert_eq!(
+            create_automation(&json!({"name": "x", "prompt": "y", "mode": "bogus"}), Some("caller"))
+                .unwrap_err(),
+            "Argument \"mode\" must be \"heartbeat\", \"standalone\", or \"dedicated\"."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "x",
+                    "prompt": "y",
+                    "target": {"provider": "claudeAgent", "model": "x"}
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Argument \"target\" cannot be combined with mode \"heartbeat\": a heartbeat continues its target thread and keeps that thread's provider and model."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({"name": "x", "prompt": "y", "projectId": "p"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Arguments \"projectId\" and \"worktreeMode\" cannot be combined with mode \"heartbeat\"."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({"name": "x", "prompt": "y", "worktreeMode": "local"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Arguments \"projectId\" and \"worktreeMode\" cannot be combined with mode \"heartbeat\"."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "x",
+                    "prompt": "y",
+                    "mode": "standalone",
+                    "targetThreadId": "caller"
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Argument \"targetThreadId\" is heartbeat-only."
+        );
+        assert_eq!(
+            call_synara_tool(
+                "synara_create_automation",
+                &json!({
+                    "name": "x",
+                    "prompt": "y",
+                    "mode": "standalone",
+                    "projectId": "q"
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Automations with mode \"standalone\" must belong to the caller's project."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "x",
+                    "prompt": "y",
+                    "mode": "standalone",
+                    "worktreeMode": "local"
+                }),
+                Some("wt-caller")
+            )
+            .unwrap_err(),
+            "A worktree-isolated caller cannot create an automation on the shared local checkout."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({
+                    "name": "x",
+                    "prompt": "y",
+                    "mode": "standalone",
+                    "worktreeMode": "bogus"
+                }),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Argument \"worktreeMode\" must be \"auto\", \"local\", or \"worktree\"."
+        );
+        assert_eq!(
+            create_automation(
+                &json!({"name": "x", "prompt": "y", "targetThreadId": "target_auto"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            privilege_escalation_error("target_auto", "auto", "approval-required")
+        );
+        assert_eq!(
+            create_automation(
+                &json!({"name": "x", "prompt": "y", "targetThreadId": "ghost"}),
+                Some("caller")
+            )
+            .unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+        assert_eq!(
+            create_automation(&json!({}), Some("ghost")).unwrap_err(),
+            "Thread \"ghost\" was not found."
+        );
+
+        let created = create_automation(
+            &json!({"name": "monitor", "prompt": "check", "everyMinutes": 5}),
+            Some("caller"),
+        )
+        .expect("default heartbeat automation");
+        let automation_id = created["id"].as_str().expect("automation id");
+        let conn = state.conn();
+        let row: (String, Option<String>, Option<String>, String, String) = conn
+            .query_row(
+                "SELECT project_id, source_thread_id, target_thread_id, mode, schedule_json \
+                 FROM automation_definitions WHERE automation_id = ?1",
+                [automation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "p");
+        assert_eq!(row.1.as_deref(), Some("caller"));
+        assert_eq!(row.2.as_deref(), Some("caller"));
+        assert_eq!(row.3, "heartbeat");
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.4).unwrap(),
+            json!({"type": "interval", "everySeconds": 300})
+        );
     }
 }
