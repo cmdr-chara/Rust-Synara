@@ -222,17 +222,28 @@ struct ArchiveCleanupTick {
 #[derive(Default)]
 struct ArchiveCleanupState {
     sequences_by_thread_id: std::collections::HashMap<String, i64>,
+    delete_worktree_by_thread_id: std::collections::HashMap<String, bool>,
     undo_pending_thread_ids: std::collections::HashSet<String>,
     timers_by_thread_id: std::collections::HashMap<String, ArchiveCleanupTimer>,
 }
 
 impl ArchiveCleanupState {
-    fn register_sequence(&mut self, thread_id: &str, sequence: i64) {
-        self.register_timed_sequence(thread_id, sequence, ArchiveCleanupTimerMode::UndoToast);
+    fn register_sequence(&mut self, thread_id: &str, sequence: i64, delete_worktree: bool) {
+        self.register_timed_sequence(
+            thread_id,
+            sequence,
+            ArchiveCleanupTimerMode::UndoToast,
+            delete_worktree,
+        );
     }
 
     fn register_headless_sequence(&mut self, thread_id: &str, sequence: i64) {
-        self.register_timed_sequence(thread_id, sequence, ArchiveCleanupTimerMode::Headless);
+        self.register_timed_sequence(
+            thread_id,
+            sequence,
+            ArchiveCleanupTimerMode::Headless,
+            true,
+        );
     }
 
     fn register_timed_sequence(
@@ -240,9 +251,12 @@ impl ArchiveCleanupState {
         thread_id: &str,
         sequence: i64,
         mode: ArchiveCleanupTimerMode,
+        delete_worktree: bool,
     ) {
         self.sequences_by_thread_id
             .insert(thread_id.to_string(), sequence);
+        self.delete_worktree_by_thread_id
+            .insert(thread_id.to_string(), delete_worktree);
         self.timers_by_thread_id
             .insert(thread_id.to_string(), ArchiveCleanupTimer::new(sequence, mode));
     }
@@ -257,6 +271,7 @@ impl ArchiveCleanupState {
 
     fn clear_thread(&mut self, thread_id: &str) {
         self.sequences_by_thread_id.remove(thread_id);
+        self.delete_worktree_by_thread_id.remove(thread_id);
         self.undo_pending_thread_ids.remove(thread_id);
         self.timers_by_thread_id.remove(thread_id);
     }
@@ -268,16 +283,16 @@ impl ArchiveCleanupState {
         }
     }
 
-    fn claim_sequence(&mut self, thread_id: &str, sequence: i64) -> bool {
+    fn claim_sequence(&mut self, thread_id: &str, sequence: i64) -> Option<bool> {
         if self.undo_pending_thread_ids.contains(thread_id) {
-            return false;
+            return None;
         }
         if self.sequences_by_thread_id.get(thread_id).copied() != Some(sequence) {
-            return false;
+            return None;
         }
         self.sequences_by_thread_id.remove(thread_id);
         self.timers_by_thread_id.remove(thread_id);
-        true
+        self.delete_worktree_by_thread_id.remove(thread_id)
     }
 
     fn sync(
@@ -335,11 +350,11 @@ fn archive_cleanup_state() -> &'static Mutex<ArchiveCleanupState> {
     ARCHIVE_CLEANUP_STATE.get_or_init(|| Mutex::new(ArchiveCleanupState::default()))
 }
 
-fn register_archive_cleanup_sequence(thread_id: &str, sequence: i64) {
+fn register_archive_cleanup_sequence(thread_id: &str, sequence: i64, delete_worktree: bool) {
     archive_cleanup_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .register_sequence(thread_id, sequence);
+        .register_sequence(thread_id, sequence, delete_worktree);
 }
 
 fn register_archive_headless_sequence(thread_id: &str, sequence: i64) {
@@ -378,7 +393,7 @@ fn finish_archive_undo(thread_id: &str) {
         .finish_undo(thread_id);
 }
 
-fn claim_archive_cleanup_sequence(thread_id: &str, sequence: i64) -> bool {
+fn claim_archive_cleanup_sequence(thread_id: &str, sequence: i64) -> Option<bool> {
     archive_cleanup_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3526,6 +3541,7 @@ fn archive_thread_plural(count: usize) -> &'static str {
 
 fn run_archive_thread_batch<F>(
     targets: &[String],
+    delete_worktree_on_archive: bool,
     mut dispatch: F,
 ) -> Vec<ArchiveThreadBatchItem>
 where
@@ -3542,7 +3558,9 @@ where
                 Ok(Some(receipt)) => {
                     let sequence = receipt.get("sequence").and_then(Value::as_i64);
                     if let Some(sequence) = sequence {
-                        register_archive_headless_sequence(thread_id, sequence);
+                        if delete_worktree_on_archive {
+                            register_archive_headless_sequence(thread_id, sequence);
+                        }
                     }
                     ArchiveThreadBatchItem::Archived {
                         thread_id: thread_id.clone(),
@@ -3654,15 +3672,27 @@ fn push_bulk_archive_toast(s: &mut ShellState, toast: BulkArchiveToast) {
     });
 }
 
+fn archive_delete_worktree_enabled(s: &ShellState) -> bool {
+    s.settings_toggles
+        .get("wt-delete-on-archive")
+        .copied()
+        .unwrap_or(false)
+}
+
 fn archive_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String) {
     let Some(_guard) = begin_archive_dispatch(&tid) else {
         return;
     };
+    let (settings_tx, settings_rx) = channel();
+    handle.update(move |s, _tx| {
+        let _ = settings_tx.send(archive_delete_worktree_enabled(s));
+    });
+    let delete_worktree_on_archive = settings_rx.recv().unwrap_or(false);
     match dispatch_thread_command(client, "thread.archive", &tid) {
         Ok(Some(receipt)) => {
             let sequence = receipt.get("sequence").and_then(Value::as_i64);
             if let Some(sequence) = sequence {
-                register_archive_cleanup_sequence(&tid, sequence);
+                register_archive_cleanup_sequence(&tid, sequence, delete_worktree_on_archive);
             }
             refresh_shell_snapshot(client, handle);
             let toast_tid = tid.clone();
@@ -3697,9 +3727,10 @@ fn archive_threads(client: &Arc<Client>, handle: &AppHandle<ShellState>, tids: V
     handle.update(move |s, _tx| {
         let targets = bulk_archive_target_ids(&s.threads, &tids);
         let project_name = bulk_archive_project_name(s, &tids);
-        let _ = tx.send((targets, project_name));
+        let delete_worktree_on_archive = archive_delete_worktree_enabled(s);
+        let _ = tx.send((targets, project_name, delete_worktree_on_archive));
     });
-    let (targets, project_name) = rx.recv().unwrap_or_default();
+    let (targets, project_name, delete_worktree_on_archive) = rx.recv().unwrap_or_default();
     if targets.is_empty() {
         let toast = bulk_archive_empty_toast(&project_name);
         handle.update(move |s, tx| {
@@ -3708,7 +3739,7 @@ fn archive_threads(client: &Arc<Client>, handle: &AppHandle<ShellState>, tids: V
         });
         return;
     }
-    let items = run_archive_thread_batch(&targets, |thread_id| {
+    let items = run_archive_thread_batch(&targets, delete_worktree_on_archive, |thread_id| {
         dispatch_thread_command(client, "thread.archive", thread_id)
     });
     let outcome = archive_thread_batch_outcome(&items);
@@ -3807,14 +3838,6 @@ fn archive_cleanup_target_from_state(
     s: &ShellState,
     thread_id: &str,
 ) -> Option<ArchiveCleanupTarget> {
-    if !s
-        .settings_toggles
-        .get("wt-delete-on-archive")
-        .copied()
-        .unwrap_or(false)
-    {
-        return None;
-    }
     let thread = s.threads.iter().find(|thread| thread.id == thread_id)?;
     let project_root = s
         .projects
@@ -3939,7 +3962,11 @@ fn release_archived_worktree(
     thread_id: &str,
     sequence: i64,
 ) {
-    if !claim_archive_cleanup_sequence(thread_id, sequence) {
+    let Some(delete_worktree_on_archive) = claim_archive_cleanup_sequence(thread_id, sequence)
+    else {
+        return;
+    };
+    if !delete_worktree_on_archive {
         return;
     }
     let (tx, rx) = channel();
@@ -6582,11 +6609,8 @@ mod archive_cleanup_tests {
     }
 
     #[test]
-    fn target_resolution_reads_the_archived_thread_and_local_setting() {
+    fn target_resolution_reads_the_archived_thread_and_project() {
         let mut state = crate::state::ShellState::default();
-        state
-            .settings_toggles
-            .insert("wt-delete-on-archive".into(), true);
         state.projects.push(crate::state::ProjectRow {
             id: "project-1".into(),
             root: "C:/repo".into(),
@@ -6601,7 +6625,7 @@ mod archive_cleanup_tests {
         });
 
         let target = archive_cleanup_target_from_state(&state, "thread-1")
-            .expect("archived worktree should resolve when opted in");
+            .expect("archived worktree should resolve");
         assert_eq!(target.cwd, "C:/repo");
         assert_eq!(target.path, "C:/worktrees/feature-a");
 
@@ -6613,39 +6637,34 @@ mod archive_cleanup_tests {
 
         state.threads[0].archived_at.clear();
         assert!(archive_cleanup_target_from_state(&state, "thread-1").is_none());
-        state.threads[0].archived_at = "2026-09-01T00:00:00.000Z".into();
-        state
-            .settings_toggles
-            .insert("wt-delete-on-archive".into(), false);
-        assert!(archive_cleanup_target_from_state(&state, "thread-1").is_none());
     }
 
     #[test]
     fn cleanup_claim_matches_the_latest_archive_sequence_once() {
         let thread_id = "test-thread-sequence";
         clear_archive_cleanup_state(thread_id);
-        register_archive_cleanup_sequence(thread_id, 7);
+        register_archive_cleanup_sequence(thread_id, 7, true);
 
-        assert!(!claim_archive_cleanup_sequence(thread_id, 6));
-        assert!(claim_archive_cleanup_sequence(thread_id, 7));
-        assert!(!claim_archive_cleanup_sequence(thread_id, 7));
+        assert_eq!(claim_archive_cleanup_sequence(thread_id, 6), None);
+        assert_eq!(claim_archive_cleanup_sequence(thread_id, 7), Some(true));
+        assert_eq!(claim_archive_cleanup_sequence(thread_id, 7), None);
     }
 
     #[test]
     fn undo_pending_blocks_cleanup_until_the_undo_resolves() {
         let thread_id = "test-thread-undo-pending";
         clear_archive_cleanup_state(thread_id);
-        register_archive_cleanup_sequence(thread_id, 9);
+        register_archive_cleanup_sequence(thread_id, 9, true);
 
         begin_archive_undo(thread_id, 0.0);
-        assert!(!claim_archive_cleanup_sequence(thread_id, 9));
+        assert!(!claim_archive_cleanup_sequence(thread_id, 9).is_some());
         finish_archive_undo(thread_id);
-        assert!(claim_archive_cleanup_sequence(thread_id, 9));
+        assert!(claim_archive_cleanup_sequence(thread_id, 9).is_some());
 
-        register_archive_cleanup_sequence(thread_id, 10);
+        register_archive_cleanup_sequence(thread_id, 10, true);
         begin_archive_undo(thread_id, 0.0);
         clear_archive_cleanup_state(thread_id);
-        assert!(!claim_archive_cleanup_sequence(thread_id, 10));
+        assert!(!claim_archive_cleanup_sequence(thread_id, 10).is_some());
     }
 
     fn toast_view(present: bool, focused: bool) -> ArchiveToastView {
@@ -6663,7 +6682,7 @@ mod archive_cleanup_tests {
     #[test]
     fn timer_pauses_while_hidden_or_unfocused_and_resumes_remaining_time() {
         let mut state = ArchiveCleanupState::default();
-        state.register_sequence("thread-visibility", 11);
+        state.register_sequence("thread-visibility", 11, true);
         let visible = |_: &str, _: i64| toast_view(true, false);
 
         let tick = state.sync(10.0, true, true, visible);
@@ -6698,7 +6717,7 @@ mod archive_cleanup_tests {
     #[test]
     fn timer_pauses_while_the_toast_is_focused_or_missing() {
         let mut state = ArchiveCleanupState::default();
-        state.register_sequence("thread-toast-focus", 12);
+        state.register_sequence("thread-toast-focus", 12, true);
 
         let tick = state.sync(0.0, true, true, |_, _| toast_view(true, true));
         assert!(tick.due.is_empty());
@@ -6721,7 +6740,7 @@ mod archive_cleanup_tests {
     #[test]
     fn failed_undo_resumes_the_paused_remaining_lifetime() {
         let mut state = ArchiveCleanupState::default();
-        state.register_sequence("thread-undo-retry", 21);
+        state.register_sequence("thread-undo-retry", 21, true);
         let running = |_: &str, _: i64| toast_view(true, false);
 
         let tick = state.sync(0.0, true, true, running);
@@ -6746,7 +6765,7 @@ mod archive_cleanup_tests {
     #[test]
     fn undo_pending_defers_an_expired_timer_until_the_undo_fails() {
         let mut state = ArchiveCleanupState::default();
-        state.register_sequence("thread-undo-expired", 22);
+        state.register_sequence("thread-undo-expired", 22, true);
         let running = |_: &str, _: i64| toast_view(true, false);
 
         let tick = state.sync(0.0, true, true, running);
@@ -6766,7 +6785,7 @@ mod archive_cleanup_tests {
     #[test]
     fn a_due_timer_rearms_after_undo_blocks_its_claim() {
         let mut state = ArchiveCleanupState::default();
-        state.register_sequence("thread-undo-due-race", 23);
+        state.register_sequence("thread-undo-due-race", 23, true);
         let running = |_: &str, _: i64| toast_view(true, false);
 
         let tick = state.sync(0.0, true, true, running);
@@ -6775,21 +6794,21 @@ mod archive_cleanup_tests {
         assert_eq!(tick.due, vec![("thread-undo-due-race".to_string(), 23)]);
 
         state.begin_undo("thread-undo-due-race", 8.5);
-        assert!(!state.claim_sequence("thread-undo-due-race", 23));
+        assert_eq!(state.claim_sequence("thread-undo-due-race", 23), None);
         let tick = state.sync(9.0, true, true, running);
         assert!(tick.due.is_empty());
 
         state.finish_undo("thread-undo-due-race");
         let tick = state.sync(9.5, true, true, running);
         assert_eq!(tick.due, vec![("thread-undo-due-race".to_string(), 23)]);
-        assert!(state.claim_sequence("thread-undo-due-race", 23));
+        assert_eq!(state.claim_sequence("thread-undo-due-race", 23), Some(true));
         assert!(state.sync(10.0, true, true, running).due.is_empty());
     }
 
     #[test]
     fn successful_undo_clears_the_timer_and_sequence() {
         let mut state = ArchiveCleanupState::default();
-        state.register_sequence("thread-undo-success", 24);
+        state.register_sequence("thread-undo-success", 24, true);
         let running = |_: &str, _: i64| toast_view(true, false);
         let tick = state.sync(0.0, true, true, running);
         assert_seconds(tick.wake_after, 8.0);
@@ -6799,14 +6818,14 @@ mod archive_cleanup_tests {
         let tick = state.sync(20.0, true, true, running);
         assert!(tick.due.is_empty());
         assert!(tick.wake_after.is_none());
-        assert!(!state.claim_sequence("thread-undo-success", 24));
+        assert_eq!(state.claim_sequence("thread-undo-success", 24), None);
     }
 
     #[test]
     fn sync_removes_an_expired_undo_toast_once() {
         let thread_id = "test-sync-archive-expiry";
         clear_archive_cleanup_state(thread_id);
-        register_archive_cleanup_sequence(thread_id, 33);
+        register_archive_cleanup_sequence(thread_id, 33, true);
         let mut state = crate::state::ShellState::default();
         state.window_focused = true;
         state.toasts.push(crate::state::ToastRow {
@@ -6821,7 +6840,7 @@ mod archive_cleanup_tests {
         assert_eq!(state.toasts.len(), 1);
         assert!(sync_archive_cleanup_timers(&mut state, 18.0, &mut tx));
         assert!(state.toasts.is_empty());
-        assert!(claim_archive_cleanup_sequence(thread_id, 33));
+        assert_eq!(claim_archive_cleanup_sequence(thread_id, 33), Some(true));
         clear_archive_cleanup_state(thread_id);
     }
 
@@ -6902,7 +6921,7 @@ mod archive_cleanup_tests {
         let targets: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
         let mut dispatched = Vec::new();
 
-        let items = run_archive_thread_batch(&targets, |thread_id| {
+        let items = run_archive_thread_batch(&targets, true, |thread_id| {
             dispatched.push(thread_id.to_string());
             match thread_id {
                 "test-bulk-run-a" => Ok(Some(json!({"sequence": 101}))),
@@ -6956,10 +6975,10 @@ mod archive_cleanup_tests {
             );
             assert!(!cleanup.timers_by_thread_id.contains_key("test-bulk-run-b"));
         }
-        assert!(claim_archive_cleanup_sequence("test-bulk-run-a", 101));
-        assert!(!claim_archive_cleanup_sequence("test-bulk-run-b", 101));
-        assert!(claim_archive_cleanup_sequence("test-bulk-run-d", 104));
-        assert!(!claim_archive_cleanup_sequence("test-bulk-run-d", 104));
+        assert_eq!(claim_archive_cleanup_sequence("test-bulk-run-a", 101), Some(true));
+        assert_eq!(claim_archive_cleanup_sequence("test-bulk-run-b", 101), None);
+        assert_eq!(claim_archive_cleanup_sequence("test-bulk-run-d", 104), Some(true));
+        assert_eq!(claim_archive_cleanup_sequence("test-bulk-run-d", 104), None);
         for thread_id in ids {
             clear_archive_cleanup_state(thread_id);
         }
@@ -6972,6 +6991,7 @@ mod archive_cleanup_tests {
         let guard = begin_archive_dispatch(thread_id).expect("first dispatch should be allowed");
         let items = run_archive_thread_batch(
             &[thread_id.to_string()],
+            true,
             |_| -> Result<Option<Value>, String> {
                 panic!("a pending thread must not dispatch a second archive")
             },
@@ -6992,7 +7012,7 @@ mod archive_cleanup_tests {
         );
 
         drop(guard);
-        let items = run_archive_thread_batch(&[thread_id.to_string()], |_| {
+        let items = run_archive_thread_batch(&[thread_id.to_string()], true, |_| {
             Ok(Some(json!({"sequence": 207})))
         });
         assert_eq!(
@@ -7002,7 +7022,7 @@ mod archive_cleanup_tests {
                 sequence: Some(207),
             }],
         );
-        assert!(claim_archive_cleanup_sequence(thread_id, 207));
+        assert_eq!(claim_archive_cleanup_sequence(thread_id, 207), Some(true));
         clear_archive_cleanup_state(thread_id);
     }
 
@@ -7028,9 +7048,9 @@ mod archive_cleanup_tests {
                 ("test-bulk-timer-b".to_string(), 302),
             ],
         );
-        assert!(state.claim_sequence("test-bulk-timer-a", 301));
-        assert!(state.claim_sequence("test-bulk-timer-b", 302));
-        assert!(!state.claim_sequence("test-bulk-timer-a", 301));
+        assert_eq!(state.claim_sequence("test-bulk-timer-a", 301), Some(true));
+        assert_eq!(state.claim_sequence("test-bulk-timer-b", 302), Some(true));
+        assert_eq!(state.claim_sequence("test-bulk-timer-a", 301), None);
     }
 
     #[test]
@@ -7162,9 +7182,9 @@ mod archive_cleanup_tests {
         cleanup.register_headless_sequence("thread-a", 17);
         cleanup.register_headless_sequence("thread-b", 18);
         cleanup.register_headless_sequence("thread-a", 19);
-        assert!(!cleanup.claim_sequence("thread-a", 17));
-        assert!(cleanup.claim_sequence("thread-b", 18));
-        assert!(cleanup.claim_sequence("thread-a", 19));
+        assert_eq!(cleanup.claim_sequence("thread-a", 17), None);
+        assert_eq!(cleanup.claim_sequence("thread-b", 18), Some(true));
+        assert_eq!(cleanup.claim_sequence("thread-a", 19), Some(true));
 
         let target = ArchiveCleanupTarget {
             cwd: "C:/repo".into(),
@@ -7183,5 +7203,109 @@ mod archive_cleanup_tests {
                 },
             }),
         );
+    }
+
+    #[test]
+    fn single_archive_cleanup_enablement_is_captured_at_archive_dispatch() {
+        let enabled_id = "test-timing-single-enabled";
+        let disabled_id = "test-timing-single-disabled";
+        clear_archive_cleanup_state(enabled_id);
+        clear_archive_cleanup_state(disabled_id);
+
+        let mut state = crate::state::ShellState::default();
+        state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), true);
+        register_archive_cleanup_sequence(enabled_id, 401, archive_delete_worktree_enabled(&state));
+        state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), false);
+        assert_eq!(claim_archive_cleanup_sequence(enabled_id, 401), Some(true));
+
+        let mut disabled_state = crate::state::ShellState::default();
+        disabled_state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), false);
+        register_archive_cleanup_sequence(
+            disabled_id,
+            402,
+            archive_delete_worktree_enabled(&disabled_state),
+        );
+        disabled_state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), true);
+        assert_eq!(claim_archive_cleanup_sequence(disabled_id, 402), Some(false));
+
+        clear_archive_cleanup_state(enabled_id);
+        clear_archive_cleanup_state(disabled_id);
+    }
+
+    #[test]
+    fn bulk_archive_headless_cleanup_is_scheduled_only_when_enabled_at_dispatch() {
+        let enabled_id = "test-timing-bulk-enabled";
+        let disabled_id = "test-timing-bulk-disabled";
+        clear_archive_cleanup_state(enabled_id);
+        clear_archive_cleanup_state(disabled_id);
+
+        let mut state = crate::state::ShellState::default();
+        state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), true);
+        let enabled = archive_delete_worktree_enabled(&state);
+        let targets = vec![enabled_id.to_string()];
+        let items = run_archive_thread_batch(&targets, enabled, |_| {
+            Ok(Some(json!({"sequence": 501})))
+        });
+        assert!(matches!(
+            items.as_slice(),
+            [ArchiveThreadBatchItem::Archived {
+                sequence: Some(501),
+                ..
+            }]
+        ));
+        state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), false);
+        {
+            let cleanup = archive_cleanup_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                cleanup.timers_by_thread_id[enabled_id].mode,
+                ArchiveCleanupTimerMode::Headless,
+            );
+        }
+        assert_eq!(claim_archive_cleanup_sequence(enabled_id, 501), Some(true));
+
+        let mut disabled_state = crate::state::ShellState::default();
+        disabled_state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), false);
+        let disabled = archive_delete_worktree_enabled(&disabled_state);
+        let targets = vec![disabled_id.to_string()];
+        let items = run_archive_thread_batch(&targets, disabled, |_| {
+            Ok(Some(json!({"sequence": 502})))
+        });
+        assert!(matches!(
+            items.as_slice(),
+            [ArchiveThreadBatchItem::Archived {
+                sequence: Some(502),
+                ..
+            }]
+        ));
+        disabled_state
+            .settings_toggles
+            .insert("wt-delete-on-archive".into(), true);
+        {
+            let cleanup = archive_cleanup_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!cleanup.timers_by_thread_id.contains_key(disabled_id));
+            assert!(!cleanup.sequences_by_thread_id.contains_key(disabled_id));
+        }
+        assert_eq!(claim_archive_cleanup_sequence(disabled_id, 502), None);
+
+        clear_archive_cleanup_state(enabled_id);
+        clear_archive_cleanup_state(disabled_id);
     }
 }
