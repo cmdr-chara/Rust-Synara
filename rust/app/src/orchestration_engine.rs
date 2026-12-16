@@ -591,6 +591,16 @@ fn command_receipt_verdict(command: &Map<String, Value>) -> Result<Option<Value>
         return Ok(None);
     };
     let conn = open_state_rw()?;
+    command_receipt_verdict_on(&conn, command)
+}
+
+fn command_receipt_verdict_on(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<Option<Value>, WsErr> {
+    let Some(command_id) = s(command, "commandId") else {
+        return Ok(None);
+    };
     let receipt: Option<(String, i64, Option<String>, Option<i64>, Option<String>)> = conn
         .query_row(
             "SELECT status, result_sequence, error, fingerprint_version, command_fingerprint \
@@ -616,7 +626,7 @@ fn command_receipt_verdict(command: &Map<String, Value>) -> Result<Option<Value>
         return Err(err(detail));
     }
     if status == "accepted" {
-        validate_accepted_attachment_retry(&conn, command)?;
+        validate_accepted_attachment_retry(conn, command)?;
         return Ok(Some(json!({ "sequence": result_sequence })));
     }
     Err(err(error.unwrap_or_else(|| "Previously rejected.".into())))
@@ -6852,7 +6862,19 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
 /// `thread.activity.append`: append a caller-supplied activity exactly once,
 /// carrying requestId metadata when the payload names the interaction it belongs to.
 fn thread_activity_append(command: &Map<String, Value>) -> Result<Value, WsErr> {
-    let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    thread_activity_append_on(&conn, command)
+}
+
+fn thread_activity_append_on(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<Value, WsErr> {
+    if let Some(replay) = command_receipt_verdict_on(conn, command)? {
+        return Ok(replay);
+    }
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
     let activity = command
@@ -6873,10 +6895,7 @@ fn thread_activity_append(command: &Map<String, Value>) -> Result<Value, WsErr> 
     ) {
         return Err(err("thread.activity.append activity has an invalid tone"));
     }
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| err(e.to_string()))?;
-    let thread = require_thread(&conn, &thread_id)?;
+    let thread = require_thread(conn, &thread_id)?;
     if thread.deleted_at.is_some() {
         return Err(err(format!("thread {thread_id} not found")));
     }
@@ -6908,9 +6927,9 @@ fn thread_activity_append(command: &Map<String, Value>) -> Result<Value, WsErr> 
         ev.metadata = Some(json!({ "requestId": request_id }));
     }
     let events = vec![ev];
-    let seq = commit_events(&conn, &events, command)?;
-    append_activity_projection(&conn, &thread_id, &activity, seq)?;
-    update_projection(&conn, &thread_id, &[("updated_at", json!(created_at))])?;
+    let seq = commit_events(conn, &events, command)?;
+    append_activity_projection(conn, &thread_id, &activity, seq)?;
+    update_projection(conn, &thread_id, &[("updated_at", json!(created_at))])?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -9191,6 +9210,39 @@ fn session_set(command: &Map<String, Value>) -> Result<Value, WsErr> {
     Ok(json!({ "sequence": seq }))
 }
 
+/// Recovery-side `thread.session.set` command: commits the upstream-shaped
+/// event and receipt through the connection, then applies the session
+/// projection (including terminal open-turn settlement).
+fn session_set_recovery_on(
+    conn: &Connection,
+    command: &Map<String, Value>,
+) -> Result<Value, WsErr> {
+    if let Some(replay) = command_receipt_verdict_on(conn, command)? {
+        return Ok(replay);
+    }
+    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
+    let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
+    let session = command.get("session").cloned().unwrap_or(Value::Null);
+    require_thread(conn, &thread_id)?;
+    let mut payload = Map::new();
+    payload.insert("threadId".into(), json!(thread_id));
+    payload.insert("session".into(), session.clone());
+    if session.get("status").and_then(Value::as_str) == Some("starting")
+        && let Some(v) = command.get("pendingResumeMessageId")
+    {
+        payload.insert("pendingResumeMessageId".into(), v.clone());
+    }
+    let events = vec![out_event(
+        "thread.session-set",
+        &thread_id,
+        &created_at,
+        Value::Object(payload),
+    )];
+    let seq = commit_events(conn, &events, command)?;
+    replay_session_projection(conn, &thread_id, &session, &created_at)?;
+    Ok(json!({ "sequence": seq }))
+}
+
 fn goal_continue(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
@@ -9779,6 +9831,120 @@ fn append_activity_projection(
         ],
     )
     .map_err(|e| err(format!("activity projection: {e}")))?;
+    settle_pending_interaction_from_activity(conn, thread_id, activity)?;
+    Ok(())
+}
+
+fn is_stale_pending_request_detail(detail: &str) -> bool {
+    let normalized = detail.to_lowercase();
+    [
+        "stale pending approval request",
+        "stale pending user-input request",
+        "unknown pending approval request",
+        "unknown pending permission request",
+        "unknown pending user-input request",
+        "stale pending user input request",
+        "unknown pending user input request",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+fn refresh_pending_interaction_shell_counts(
+    conn: &Connection,
+    thread_id: &str,
+    updated_at: &str,
+) -> Result<(), WsErr> {
+    let count_for = |kind: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM projection_pending_interactions \
+             WHERE thread_id = ?1 AND interaction_kind = ?2 \
+               AND status IN ('pending', 'retryable')",
+            params![thread_id, kind],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+    let approvals = count_for("approval");
+    let user_inputs = count_for("userInput");
+    conn.execute(
+        "UPDATE projection_threads \
+         SET pending_approval_count = ?2, pending_user_input_count = ?3, updated_at = ?4 \
+         WHERE thread_id = ?1",
+        params![thread_id, approvals, user_inputs, updated_at],
+    )
+    .map_err(|e| err(format!("pending interaction shell counts: {e}")))?;
+    Ok(())
+}
+
+fn settle_pending_interaction_from_activity(
+    conn: &Connection,
+    thread_id: &str,
+    activity: &Value,
+) -> Result<(), WsErr> {
+    let Some(kind) = activity.get("kind").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let interaction_kind = match kind {
+        "provider.approval.respond.failed" => "approval",
+        "provider.user-input.respond.failed" => "userInput",
+        _ => return Ok(()),
+    };
+    let Some(payload) = activity.get("payload").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(request_id) = payload
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let detail = payload.get("detail").and_then(Value::as_str).unwrap_or("");
+    if !is_stale_pending_request_detail(detail) {
+        return Ok(());
+    }
+    let stale_at = activity
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lifecycle_generation = payload
+        .get("lifecycleGeneration")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let existing: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, lifecycle_generation, created_at \
+             FROM projection_pending_interactions \
+             WHERE thread_id = ?1 AND interaction_kind = ?2 AND request_id = ?3",
+            params![thread_id, interaction_kind, request_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("pending interaction read: {e}")))?;
+    let Some((status, row_generation, created_at)) = existing else {
+        return Ok(());
+    };
+    if status == "confirmed" {
+        return Ok(());
+    }
+    let matches = match lifecycle_generation {
+        Some(generation) => row_generation.as_deref() == Some(generation),
+        None => created_at
+            .as_deref()
+            .is_none_or(|created| created <= stale_at),
+    };
+    if !matches {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE projection_pending_interactions \
+         SET status = 'confirmed', resolved_at = ?4 \
+         WHERE thread_id = ?1 AND interaction_kind = ?2 AND request_id = ?3",
+        params![thread_id, interaction_kind, request_id, stale_at],
+    )
+    .map_err(|e| err(format!("settle pending interaction: {e}")))?;
+    refresh_pending_interaction_shell_counts(conn, thread_id, stale_at)?;
     Ok(())
 }
 
@@ -14407,11 +14573,14 @@ fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
 //
 // At boot no provider process can be alive, so any turn still projected as
 // `running` (or any session still projected as active) belongs to a server
-// that died mid-turn. Upstream captures the same orphans through its crash
-// resume record; here we settle them as interrupted so threads do not stay
-// stuck in a running state forever. Auto-resume of the interrupted work is
-// the upstream `thread.turn.resume` continuation flow and is intentionally
-// not part of this sweep.
+// that died mid-turn. Upstream `startupTurnReconciliation` plans the same
+// cleanup from the post-bootstrap read model: stale pending-request failure
+// activities, streaming-message completion, then a terminal
+// `thread.session.set` that closes the open turn as interrupted. Rune replays
+// those same upstream-shaped commands/events through its own projection
+// writers. Auto-resume of the interrupted work is the upstream
+// `thread.turn.resume` continuation flow and is intentionally not part of this
+// sweep.
 pub fn recover_orphaned_turns() -> Vec<String> {
     let Ok(conn) = open_state_rw() else {
         return Vec::new();
@@ -14423,32 +14592,201 @@ pub fn recover_orphaned_turns() -> Vec<String> {
     recover_orphaned_turns_at(&conn, &now)
 }
 
-fn recover_orphaned_turns_at(conn: &Connection, now: &str) -> Vec<String> {
-    let orphans: Vec<(String, String)> = conn
-        .prepare("SELECT thread_id, turn_id FROM projection_turns WHERE state = 'running'")
-        .and_then(|mut stmt| {
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(|row| row.ok())
-                .collect::<Vec<_>>();
-            Ok(rows)
-        })
-        .unwrap_or_default();
+struct RecoverySessionRow {
+    status: String,
+    provider_name: Option<String>,
+    runtime_mode: Option<String>,
+    active_turn_id: Option<String>,
+    last_error: Option<String>,
+}
 
-    // Any session that still looks active is orphaned for the same reason,
-    // even when its turn row is missing or already settled (crash between
-    // finalize steps).
-    let stuck_sessions: Vec<(String, Option<String>, Option<String>)> = conn
+fn load_recovery_session(conn: &Connection, thread_id: &str) -> Option<RecoverySessionRow> {
+    conn.query_row(
+        "SELECT status, provider_name, runtime_mode, active_turn_id, last_error \
+         FROM projection_thread_sessions WHERE thread_id = ?1",
+        params![thread_id],
+        |r| {
+            Ok(RecoverySessionRow {
+                status: r.get(0)?,
+                provider_name: r.get(1)?,
+                runtime_mode: r.get(2)?,
+                active_turn_id: r.get(3)?,
+                last_error: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn load_recovery_default_runtime_mode(conn: &Connection, thread_id: &str) -> String {
+    conn.query_row(
+        "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
+        params![thread_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|mode| !mode.is_empty())
+    .unwrap_or_else(|| "full-access".to_string())
+}
+
+fn recovery_session_active_turn(session: Option<&RecoverySessionRow>) -> Option<&str> {
+    session
+        .and_then(|row| row.active_turn_id.as_deref())
+        .filter(|value| !value.is_empty())
+}
+
+/// Upstream `threadHasInFlightTurn` over projection rows: session
+/// starting/running, a non-error active turn, or a latest bound turn whose
+/// state collapses to `running`.
+fn recovery_thread_has_in_flight(
+    session: Option<&RecoverySessionRow>,
+    latest_turn_state: Option<&str>,
+) -> bool {
+    let active_turn = recovery_session_active_turn(session);
+    if let Some(row) = session {
+        if (row.status != "error" && active_turn.is_some())
+            || row.status == "starting"
+            || row.status == "running"
+        {
+            return true;
+        }
+    }
+    latest_turn_state.is_some_and(|state| {
+        !matches!(state, "completed" | "interrupted" | "error")
+    })
+}
+
+fn recovery_has_dangling_active_turn(
+    session: Option<&RecoverySessionRow>,
+    has_in_flight_turn: bool,
+) -> bool {
+    !has_in_flight_turn && recovery_session_active_turn(session).is_some()
+}
+
+fn plan_stale_pending_request_activity_command(
+    thread_id: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    lifecycle_generation: Option<&str>,
+    now: &str,
+) -> Map<String, Value> {
+    let request_kind = if interaction_kind == "approval" {
+        "approval"
+    } else {
+        "user-input"
+    };
+    let command_key = format!("restart-reconcile:{thread_id}:{request_kind}:{request_id}:{now}");
+    let detail = format!(
+        "Stale pending {request_kind} request: {request_id}. \
+         Provider callback state does not survive app restarts or recovered sessions. \
+         Restart the turn to continue."
+    );
+    let (kind, summary) = if request_kind == "approval" {
+        ("provider.approval.respond.failed", "Provider approval response failed")
+    } else {
+        ("provider.user-input.respond.failed", "Provider user input response failed")
+    };
+    let mut payload = Map::new();
+    payload.insert("detail".into(), json!(detail));
+    payload.insert("requestId".into(), json!(request_id));
+    if let Some(generation) = lifecycle_generation.filter(|value| !value.is_empty()) {
+        payload.insert("lifecycleGeneration".into(), json!(generation));
+    }
+    let mut activity = Map::new();
+    activity.insert("id".into(), json!(command_key));
+    activity.insert("tone".into(), json!("error"));
+    activity.insert("kind".into(), json!(kind));
+    activity.insert("summary".into(), json!(summary));
+    activity.insert("payload".into(), Value::Object(payload));
+    activity.insert("turnId".into(), Value::Null);
+    activity.insert("createdAt".into(), json!(now));
+    let mut command = Map::new();
+    command.insert("type".into(), json!("thread.activity.append"));
+    command.insert("commandId".into(), json!(command_key));
+    command.insert("threadId".into(), json!(thread_id));
+    command.insert("activity".into(), Value::Object(activity));
+    command.insert("createdAt".into(), json!(now));
+    command
+}
+
+fn plan_recovery_session_set_command(
+    plan: &RecoveryTurnPlan,
+    now: &str,
+) -> Map<String, Value> {
+    let session = plan.session.as_ref();
+    let (command_id, status, last_error) = if plan.in_flight {
+        (
+            format!("restart-reconcile:{}:{now}", plan.thread_id),
+            "interrupted".to_string(),
+            Value::Null,
+        )
+    } else {
+        let status = session
+            .map(|row| row.status.as_str())
+            .filter(|status| !status.is_empty())
+            .unwrap_or("interrupted")
+            .to_string();
+        let last_error = session
+            .and_then(|row| row.last_error.clone())
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        (
+            format!("restart-reconcile-active-turn:{}:{now}", plan.thread_id),
+            status,
+            last_error,
+        )
+    };
+    let provider_name = session
+        .and_then(|row| row.provider_name.clone())
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let runtime_mode = session
+        .and_then(|row| row.runtime_mode.clone())
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or_else(|| plan.default_runtime_mode.clone());
+    let session_payload = json!({
+        "threadId": plan.thread_id,
+        "status": status,
+        "providerName": provider_name,
+        "runtimeMode": runtime_mode,
+        "activeTurnId": null,
+        "lastError": last_error,
+        "updatedAt": now,
+    });
+    let mut command = Map::new();
+    command.insert("type".into(), json!("thread.session.set"));
+    command.insert("commandId".into(), json!(command_id));
+    command.insert("threadId".into(), json!(plan.thread_id));
+    command.insert("session".into(), session_payload);
+    command.insert("createdAt".into(), json!(now));
+    command
+}
+
+struct RecoveryTurnPlan {
+    thread_id: String,
+    default_runtime_mode: String,
+    session: Option<RecoverySessionRow>,
+    in_flight: bool,
+}
+
+fn recover_orphaned_turns_at(conn: &Connection, now: &str) -> Vec<String> {
+    let unsettled_interactions: Vec<(String, String, String, Option<String>)> = conn
         .prepare(
-            "SELECT thread_id, runtime_mode, provider_name FROM projection_thread_sessions              WHERE status IN ('starting', 'running')                 OR (status != 'error' AND active_turn_id IS NOT NULL)",
+            "SELECT thread_id, interaction_kind, request_id, lifecycle_generation \
+             FROM projection_pending_interactions WHERE status <> 'confirmed' \
+             ORDER BY thread_id ASC, created_at ASC, interaction_kind ASC, request_id ASC",
         )
         .and_then(|mut stmt| {
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })?
                 .filter_map(|row| row.ok())
@@ -14457,94 +14795,100 @@ fn recover_orphaned_turns_at(conn: &Connection, now: &str) -> Vec<String> {
         })
         .unwrap_or_default();
 
-    let mut affected_threads: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (thread_id, _) in &orphans {
-        affected_threads.insert(thread_id.clone());
+    let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let session_threads: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT thread_id FROM projection_thread_sessions \
+             WHERE status IN ('starting', 'running') \
+                OR (active_turn_id IS NOT NULL AND active_turn_id <> '')",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    for thread_id in session_threads {
+        candidates.insert(thread_id);
     }
-    for (thread_id, _, _) in &stuck_sessions {
-        affected_threads.insert(thread_id.clone());
+    let turn_threads: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT thread_id FROM projection_turns \
+             WHERE state = 'running' \
+                OR (turn_id IS NOT NULL AND turn_id <> '' \
+                    AND state NOT IN ('completed', 'interrupted', 'error'))",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    for thread_id in turn_threads {
+        candidates.insert(thread_id);
+    }
+    for (thread_id, ..) in &unsettled_interactions {
+        candidates.insert(thread_id.clone());
     }
 
-    // Finalize orphaned streaming assistant messages before the session and
-    // interruption events, mirroring upstream planRestartTurnReconciliation:
-    // each completion dispatches through the normal assistant.complete command
-    // and thread.message-sent event path.
-    let mut completion_threads: Vec<String> = affected_threads.iter().cloned().collect();
-    completion_threads.sort();
-    for thread_id in &completion_threads {
-        let _ = settle_orphaned_streaming_messages(conn, thread_id, now);
+    let mut plans: Vec<RecoveryTurnPlan> = Vec::new();
+    for thread_id in candidates {
+        let session = load_recovery_session(conn, &thread_id);
+        let latest_turn_state = latest_turn(conn, &thread_id).map(|(_, state, _)| state);
+        let in_flight =
+            recovery_thread_has_in_flight(session.as_ref(), latest_turn_state.as_deref());
+        let dangling = recovery_has_dangling_active_turn(session.as_ref(), in_flight);
+        if !in_flight && !dangling {
+            continue;
+        }
+        plans.push(RecoveryTurnPlan {
+            default_runtime_mode: load_recovery_default_runtime_mode(conn, &thread_id),
+            thread_id,
+            session,
+            in_flight,
+        });
     }
 
-    for (thread_id, turn_id) in &orphans {
-        let _ = conn.execute(
-            "UPDATE projection_turns SET state = 'interrupted', completed_at = ?3              WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running'",
-            params![thread_id, turn_id, now],
-        );
+    // 1. Finalize orphaned streaming assistant messages first, through the
+    // normal assistant.complete command and thread.message-sent event path.
+    for plan in &plans {
+        let _ = settle_orphaned_streaming_messages(conn, &plan.thread_id, now);
     }
 
-    let detail = "Synara restarted while this turn was running.";
-    for (thread_id, runtime_mode, provider_name) in &stuck_sessions {
-        let _ = conn.execute(
-            "UPDATE projection_thread_sessions              SET status = 'interrupted', active_turn_id = NULL, last_error = ?2, updated_at = ?3              WHERE thread_id = ?1",
-            params![thread_id, detail, now],
-        );
-        let _ = crate::acp_runner::append_event(
-            conn,
+    // 2. Settle stale pending approval/user-input interactions through
+    // upstream-shaped thread.activity.append commands. The activity
+    // projection moves each row to terminal confirmed and refreshes counts.
+    for (thread_id, interaction_kind, request_id, lifecycle_generation) in
+        &unsettled_interactions
+    {
+        let command = plan_stale_pending_request_activity_command(
             thread_id,
-            "thread.session-set",
+            interaction_kind,
+            request_id,
+            lifecycle_generation.as_deref(),
             now,
-            json!({
-                "threadId": thread_id,
-                "session": {
-                    "threadId": thread_id,
-                    "status": "interrupted",
-                    "providerName": provider_name,
-                    "activeTurnId": null,
-                    "runtimeMode": runtime_mode,
-                    "lastError": detail,
-                    "updatedAt": now,
-                },
-            }),
         );
+        let _ = thread_activity_append_on(conn, &command);
     }
-    for thread_id in &affected_threads {
-        let _ = crate::acp_runner::append_event(
-            conn,
-            thread_id,
-            "thread.turn-interrupted",
-            now,
-            json!({
-                "threadId": thread_id,
-                "reason": "server-restart",
-                "detail": detail,
-            }),
-        );
-        // Upstream startupTurnReconciliation also settles the durable pending
-        // interactions of the dead runtime: approval and user-input callbacks
-        // are in-memory, so a restarted server can never resolve them and the
-        // composer would stay blocked forever. Settle them as cancelled and
-        // zero the projected pending counts.
-        let _ = conn.execute(
-            "UPDATE projection_pending_approvals              SET status = 'resolved', decision = 'cancel', resolved_at = ?2              WHERE thread_id = ?1 AND status = 'pending'",
-            params![thread_id, now],
-        );
-        let _ = conn.execute(
-            "UPDATE projection_threads              SET pending_approval_count = 0, pending_user_input_count = 0, updated_at = ?2              WHERE thread_id = ?1                AND (COALESCE(pending_approval_count, 0) > 0 OR COALESCE(pending_user_input_count, 0) > 0)",
-            params![thread_id, now],
-        );
-        let _ = crate::acp_runner::append_event(
-            conn,
-            thread_id,
-            "thread.pending-interactions-settled",
-            now,
-            json!({
-                "threadId": thread_id,
-                "reason": "server-restart",
-                "detail": "Pending approvals and inputs were cancelled because Synara restarted.",
-            }),
-        );
+
+    // 3. Emit terminal thread.session.set events after the activity events.
+    // The session projection closes the newest still-open bound turn as
+    // interrupted (or preserves a terminal error session for a dangling
+    // active-turn pointer); unbound queued turns stay pending.
+    for plan in &plans {
+        let command = plan_recovery_session_set_command(plan, now);
+        let _ = session_set_recovery_on(conn, &command);
     }
-    affected_threads.into_iter().collect()
+
+    plans
+        .iter()
+        .filter(|plan| plan.in_flight)
+        .map(|plan| plan.thread_id.clone())
+        .collect()
 }
 
 // ---- orchestration.repairState ----
@@ -14637,6 +14981,7 @@ fn replay_session_projection(
     conn: &Connection,
     thread_id: &str,
     session: &Value,
+    occurred_at: &str,
 ) -> Result<(), WsErr> {
     let g = |k: &str| json_to_sql(&session.get(k).cloned().unwrap_or(Value::Null));
     conn.execute(
@@ -14665,6 +15010,84 @@ fn replay_session_projection(
         ],
     )
     .map_err(|e| err(format!("session projection: {e}")))?;
+    settle_open_turn_from_session(conn, thread_id, session, occurred_at)?;
+    conn.execute(
+        "UPDATE projection_threads SET updated_at = CASE \
+           WHEN updated_at IS NULL OR updated_at < ?2 THEN ?2 ELSE updated_at END \
+         WHERE thread_id = ?1",
+        params![thread_id, occurred_at],
+    )
+    .map_err(|e| err(format!("session thread updated_at projection: {e}")))?;
+    Ok(())
+}
+
+/// Mirrors `settleTurnStateFromSession` + the `thread.session-set` turn
+/// finalization: terminal session updates close the newest still-open bound
+/// turn (preferring the session's active turn id when present). Unbound queued
+/// turn starts stay intact so pending queued work is preserved.
+fn settle_open_turn_from_session(
+    conn: &Connection,
+    thread_id: &str,
+    session: &Value,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    let status = session.get("status").and_then(Value::as_str).unwrap_or("");
+    let active_turn_id = session
+        .get("activeTurnId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    if active_turn_id.is_some() && status != "error" {
+        return Ok(());
+    }
+    if !matches!(status, "error" | "interrupted" | "stopped" | "ready") {
+        return Ok(());
+    }
+    let open_turns: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT turn_id, COALESCE(state, '') FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id <> '' \
+               AND completed_at IS NULL \
+             ORDER BY requested_at DESC, turn_id DESC",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map(params![thread_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(Result::ok)
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    let selected = active_turn_id
+        .and_then(|active| open_turns.iter().find(|(turn_id, _)| turn_id == active))
+        .or_else(|| open_turns.first());
+    let Some((turn_id, existing_state)) = selected else {
+        return Ok(());
+    };
+    let next_state = match status {
+        "error" => "error",
+        "interrupted" | "stopped" => "interrupted",
+        "ready" => match existing_state.as_str() {
+            "error" => "error",
+            "interrupted" => "interrupted",
+            _ => "completed",
+        },
+        _ => return Ok(()),
+    };
+    let completed_at = session
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(occurred_at);
+    conn.execute(
+        "UPDATE projection_turns \
+         SET state = ?3, completed_at = ?4, \
+             started_at = COALESCE(started_at, ?4), \
+             requested_at = CASE WHEN requested_at IS NULL OR requested_at = '' \
+               THEN ?4 ELSE requested_at END \
+         WHERE thread_id = ?1 AND turn_id = ?2",
+        params![thread_id, turn_id, next_state, completed_at],
+    )
+    .map_err(|e| err(format!("session turn settlement: {e}")))?;
     Ok(())
 }
 
@@ -15031,7 +15454,7 @@ fn replay_projection_event(
             replay_pinned_projection(conn, event_type, stream_id, payload, occurred_at)?;
         }
         "thread.session-set" => {
-            replay_session_projection(conn, stream_id, &pg("session"))?;
+            replay_session_projection(conn, stream_id, &pg("session"), occurred_at)?;
         }
         "thread.message-sent" => {
             project_message_sent(conn, stream_id, payload, sequence)?;
@@ -18936,5 +19359,636 @@ mod usage_limit_command_tests {
             usage_limit_detection_source_binding(&conn, "t", "turn-1", 0),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod startup_reconciliation_tests {
+    use super::*;
+
+    const NOW: &str = "2026-06-14T10:00:00.000Z";
+
+    fn recovery_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../gate/schema.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at, runtime_mode) \
+             VALUES ('t', 'p', 'Thread', '2026-01-01T00:00:00.000Z', \
+                     '2026-01-01T00:00:00.000Z', 'approval-required')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn recovery_event_rows(
+        conn: &Connection,
+    ) -> Vec<(String, String, String, String, i64, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_type, command_id, payload_json, metadata_json, sequence, \
+                        occurred_at, stream_id \
+                 FROM orchestration_events ORDER BY sequence",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn replay_event_rows(
+        conn: &Connection,
+        rows: &[(String, String, String, String, i64, String, String)],
+    ) {
+        for (event_type, _command_id, payload_json, metadata_json, sequence, occurred_at, stream_id) in
+            rows
+        {
+            let parsed: Value = serde_json::from_str(payload_json).unwrap();
+            let payload = payload_after_persisted_upcast(event_type, &parsed, metadata_json);
+            replay_projection_event(
+                conn,
+                event_type,
+                stream_id,
+                &payload,
+                *sequence,
+                occurred_at,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn reconciles_pending_interactions_and_turn_state_in_order_and_replays() {
+        let conn = recovery_fixture();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, started_at, checkpoint_files_json) \
+             VALUES ('t', 'turn-1', 'running', '2026-06-13T09:00:00.000Z', \
+                     '2026-06-13T09:00:00.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, last_error, updated_at, runtime_mode) \
+             VALUES ('t', 'running', 'grok', 'turn-1', NULL, \
+                     '2026-06-13T09:00:00.000Z', 'approval-required')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, \
+              updated_at, attachments_json, source, sequence) \
+             VALUES ('m', 't', 'turn-1', 'assistant', 'partial answer', 1, \
+                     '2026-06-13T09:00:01.000Z', '2026-06-13T09:00:01.000Z', '[]', 'native', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions \
+             (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, \
+              status, created_at, resolved_at) \
+             VALUES \
+               ('approval', 'approval-1', 't', 'turn-1', 'gen-a', 'pending', \
+                '2026-06-13T09:00:01.000Z', NULL), \
+               ('userInput', 'input-1', 't', 'turn-1', NULL, 'uncertain', \
+                '2026-06-13T09:00:02.000Z', NULL), \
+               ('approval', 'resolved-1', 't', 'turn-1', NULL, 'confirmed', \
+                '2026-06-13T08:00:00.000Z', '2026-06-13T08:30:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_threads \
+             SET pending_approval_count = 2, pending_user_input_count = 1 WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+
+        let threads = recover_orphaned_turns_at(&conn, NOW);
+        assert_eq!(threads, vec!["t".to_string()]);
+
+        let events = recovery_event_rows(&conn);
+        let kinds: Vec<&str> = events.iter().map(|event| event.0.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "thread.message-sent",
+                "thread.activity-appended",
+                "thread.activity-appended",
+                "thread.session-set",
+            ]
+        );
+        assert_eq!(
+            events[0].1,
+            format!("restart-reconcile-message:t:m:{NOW}")
+        );
+        assert_eq!(
+            events[1].1,
+            format!("restart-reconcile:t:approval:approval-1:{NOW}")
+        );
+        assert_eq!(
+            events[2].1,
+            format!("restart-reconcile:t:user-input:input-1:{NOW}")
+        );
+        assert_eq!(events[3].1, format!("restart-reconcile:t:{NOW}"));
+
+        let approval_event: Value = serde_json::from_str(&events[1].2).unwrap();
+        let activity = &approval_event["activity"];
+        assert_eq!(activity["id"], json!(events[1].1));
+        assert_eq!(activity["tone"], json!("error"));
+        assert_eq!(
+            activity["kind"],
+            json!("provider.approval.respond.failed")
+        );
+        assert_eq!(
+            activity["summary"],
+            json!("Provider approval response failed")
+        );
+        assert_eq!(activity["turnId"], Value::Null);
+        assert_eq!(activity["payload"]["requestId"], json!("approval-1"));
+        assert_eq!(
+            activity["payload"]["lifecycleGeneration"],
+            json!("gen-a")
+        );
+        assert_eq!(
+            activity["payload"]["detail"],
+            json!(
+                "Stale pending approval request: approval-1. Provider callback state does \
+                 not survive app restarts or recovered sessions. Restart the turn to continue."
+            )
+        );
+        let approval_meta: Value = serde_json::from_str(&events[1].3).unwrap();
+        assert_eq!(approval_meta["requestId"], json!("approval-1"));
+
+        let input_event: Value = serde_json::from_str(&events[2].2).unwrap();
+        let input_activity = &input_event["activity"];
+        assert_eq!(
+            input_activity["kind"],
+            json!("provider.user-input.respond.failed")
+        );
+        assert_eq!(
+            input_activity["summary"],
+            json!("Provider user input response failed")
+        );
+        assert!(input_activity["payload"].get("lifecycleGeneration").is_none());
+        assert_eq!(
+            input_activity["payload"]["detail"],
+            json!(
+                "Stale pending user-input request: input-1. Provider callback state does \
+                 not survive app restarts or recovered sessions. Restart the turn to continue."
+            )
+        );
+
+        let session_event: Value = serde_json::from_str(&events[3].2).unwrap();
+        assert_eq!(session_event["threadId"], json!("t"));
+        assert_eq!(session_event["session"]["status"], json!("interrupted"));
+        assert_eq!(session_event["session"]["providerName"], json!("grok"));
+        assert_eq!(
+            session_event["session"]["runtimeMode"],
+            json!("approval-required")
+        );
+        assert_eq!(session_event["session"]["activeTurnId"], Value::Null);
+        assert_eq!(session_event["session"]["lastError"], Value::Null);
+        assert_eq!(session_event["session"]["updatedAt"], json!(NOW));
+
+        for (index, event) in events.iter().enumerate() {
+            let (status, result_sequence): (String, i64) = conn
+                .query_row(
+                    "SELECT status, result_sequence FROM orchestration_command_receipts \
+                     WHERE command_id = ?1",
+                    params![event.1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "accepted");
+            assert_eq!(result_sequence, event.4, "event {index}");
+        }
+
+        let pending_state = |request_id: &str| -> (String, Option<String>) {
+            conn.query_row(
+                "SELECT status, resolved_at FROM projection_pending_interactions \
+                 WHERE thread_id = 't' AND request_id = ?1 \
+                   AND interaction_kind = CASE WHEN ?1 = 'input-1' THEN 'userInput' ELSE 'approval' END",
+                params![request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending_state("approval-1"), ("confirmed".into(), Some(NOW.into())));
+        assert_eq!(pending_state("input-1"), ("confirmed".into(), Some(NOW.into())));
+        assert_eq!(
+            pending_state("resolved-1"),
+            (
+                "confirmed".into(),
+                Some("2026-06-13T08:30:00.000Z".into())
+            )
+        );
+        let (approvals, inputs): (i64, i64) = conn
+            .query_row(
+                "SELECT pending_approval_count, pending_user_input_count \
+                 FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((approvals, inputs), (0, 0));
+
+        let (turn_state, completed_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(turn_state, "interrupted");
+        assert_eq!(completed_at, Some(NOW.to_string()));
+        let (session_status, active_turn, last_error, updated_at): (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT status, active_turn_id, last_error, updated_at \
+                 FROM projection_thread_sessions WHERE thread_id = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(session_status, "interrupted");
+        assert_eq!(active_turn, None);
+        assert_eq!(last_error, None);
+        assert_eq!(updated_at, NOW);
+        let thread_updated_at: String = conn
+            .query_row(
+                "SELECT updated_at FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(thread_updated_at, NOW);
+        let activity_kinds: Vec<String> = conn
+            .prepare(
+                "SELECT kind FROM projection_thread_activities \
+                 WHERE thread_id = 't' ORDER BY sequence",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            activity_kinds,
+            vec![
+                "provider.approval.respond.failed".to_string(),
+                "provider.user-input.respond.failed".to_string(),
+            ]
+        );
+        let (text, streaming): (String, i64) = conn
+            .query_row(
+                "SELECT text, is_streaming FROM projection_thread_messages \
+                 WHERE thread_id = 't' AND message_id = 'm'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "partial answer");
+        assert_eq!(streaming, 0);
+
+        // A second run at the same startup timestamp is a no-op.
+        assert!(recover_orphaned_turns_at(&conn, NOW).is_empty());
+        assert_eq!(recovery_event_rows(&conn).len(), events.len());
+
+        // Replaying the stored journal reproduces the settled projections.
+        conn.execute_batch(
+            "DELETE FROM projection_thread_activities; \
+             DELETE FROM message_text_chunks WHERE thread_id = 't'; \
+             DELETE FROM message_text_segments WHERE thread_id = 't';",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_pending_interactions \
+             SET status = CASE request_id \
+                   WHEN 'approval-1' THEN 'pending' \
+                   WHEN 'input-1' THEN 'uncertain' \
+                   ELSE 'confirmed' END, \
+                 resolved_at = CASE request_id \
+                   WHEN 'resolved-1' THEN '2026-06-13T08:30:00.000Z' \
+                   ELSE NULL END \
+             WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_threads \
+             SET pending_approval_count = 2, pending_user_input_count = 1, \
+                 updated_at = '2026-01-01T00:00:00.000Z' \
+             WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_turns \
+             SET state = 'running', completed_at = NULL \
+             WHERE thread_id = 't' AND turn_id = 'turn-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_thread_sessions \
+             SET status = 'running', active_turn_id = 'turn-1', last_error = NULL, \
+                 updated_at = '2026-06-13T09:00:00.000Z' \
+             WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_thread_messages \
+             SET text = '', is_streaming = 1, text_event_sequence = 0, sequence = NULL \
+             WHERE thread_id = 't' AND message_id = 'm'",
+            [],
+        )
+        .unwrap();
+
+        replay_event_rows(&conn, &events);
+
+        assert_eq!(pending_state("approval-1"), ("confirmed".into(), Some(NOW.into())));
+        assert_eq!(pending_state("input-1"), ("confirmed".into(), Some(NOW.into())));
+        let (approvals, inputs): (i64, i64) = conn
+            .query_row(
+                "SELECT pending_approval_count, pending_user_input_count \
+                 FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((approvals, inputs), (0, 0));
+        let (turn_state, completed_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(turn_state, "interrupted");
+        assert_eq!(completed_at, Some(NOW.to_string()));
+        let (session_status, active_turn, last_error): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT status, active_turn_id, last_error \
+                 FROM projection_thread_sessions WHERE thread_id = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(session_status, "interrupted");
+        assert_eq!(active_turn, None);
+        assert_eq!(last_error, None);
+        let (text, streaming): (String, i64) = conn
+            .query_row(
+                "SELECT text, is_streaming FROM projection_thread_messages \
+                 WHERE thread_id = 't' AND message_id = 'm'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "partial answer");
+        assert_eq!(streaming, 0);
+        let replayed_activity_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_activities WHERE thread_id = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(replayed_activity_count, 2);
+    }
+
+    #[test]
+    fn reconciles_dangling_active_turn_preserving_terminal_error_status() {
+        let conn = recovery_fixture();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, started_at, completed_at, checkpoint_files_json) \
+             VALUES ('t', 'failed-turn', 'error', '2026-06-13T09:00:00.000Z', \
+                     '2026-06-13T09:00:00.000Z', '2026-06-13T09:00:05.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, last_error, updated_at, runtime_mode) \
+             VALUES ('t', 'error', 'grok', 'failed-turn', 'runtime exploded', \
+                     '2026-06-13T09:00:05.000Z', 'approval-required')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions \
+             (interaction_kind, request_id, thread_id, turn_id, lifecycle_generation, \
+              status, created_at) \
+             VALUES ('approval', 'approval-after-error', 't', 'failed-turn', NULL, \
+                     'pending', '2026-06-13T09:00:01.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+
+        let threads = recover_orphaned_turns_at(&conn, NOW);
+        assert!(threads.is_empty());
+
+        let events = recovery_event_rows(&conn);
+        let kinds: Vec<&str> = events.iter().map(|event| event.0.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["thread.activity-appended", "thread.session-set"]
+        );
+        assert_eq!(
+            events[0].1,
+            format!("restart-reconcile:t:approval:approval-after-error:{NOW}")
+        );
+        assert_eq!(
+            events[1].1,
+            format!("restart-reconcile-active-turn:t:{NOW}")
+        );
+        let session_event: Value = serde_json::from_str(&events[1].2).unwrap();
+        assert_eq!(session_event["session"]["status"], json!("error"));
+        assert_eq!(session_event["session"]["providerName"], json!("grok"));
+        assert_eq!(
+            session_event["session"]["runtimeMode"],
+            json!("approval-required")
+        );
+        assert_eq!(session_event["session"]["activeTurnId"], Value::Null);
+        assert_eq!(
+            session_event["session"]["lastError"],
+            json!("runtime exploded")
+        );
+
+        let (status, active_turn, last_error): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, active_turn_id, last_error \
+                 FROM projection_thread_sessions WHERE thread_id = 't'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+        assert_eq!(active_turn, None);
+        assert_eq!(last_error.as_deref(), Some("runtime exploded"));
+        let (turn_state, completed_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'failed-turn'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(turn_state, "error");
+        assert_eq!(completed_at.as_deref(), Some("2026-06-13T09:00:05.000Z"));
+        let pending_status: String = conn
+            .query_row(
+                "SELECT status FROM projection_pending_interactions \
+                 WHERE thread_id = 't' AND request_id = 'approval-after-error'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_status, "confirmed");
+    }
+
+    #[test]
+    fn preserves_queued_pending_turn_while_closing_open_bound_turns() {
+        let conn = recovery_fixture();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, state, requested_at, \
+              completed_at, checkpoint_files_json) \
+             VALUES \
+               ('t', NULL, 'queued-msg', 'pending', '2026-01-01T00:00:00.000Z', \
+                NULL, '[]'), \
+               ('t', 'turn-open', 'bound-msg', 'pending', '2026-01-01T00:00:01.000Z', \
+                NULL, '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES ('t', 'interrupted', 'grok', NULL, \
+                     '2026-06-13T09:00:00.000Z', 'approval-required')",
+            [],
+        )
+        .unwrap();
+
+        let threads = recover_orphaned_turns_at(&conn, NOW);
+        assert_eq!(threads, vec!["t".to_string()]);
+        let events = recovery_event_rows(&conn);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "thread.session-set");
+        assert_eq!(events[0].1, format!("restart-reconcile:t:{NOW}"));
+
+        let (queued_state, queued_message, queued_completed): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT state, pending_message_id, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(queued_state, "pending");
+        assert_eq!(queued_message.as_deref(), Some("queued-msg"));
+        assert_eq!(queued_completed, None);
+        let (bound_state, bound_completed): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn-open'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound_state, "interrupted");
+        assert_eq!(bound_completed, Some(NOW.to_string()));
+    }
+
+    #[test]
+    fn settles_pending_interactions_on_clean_thread_without_session_event() {
+        let conn = recovery_fixture();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES ('t', 'ready', 'grok', NULL, \
+                     '2026-06-13T09:00:00.000Z', 'approval-required')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, requested_at, completed_at, checkpoint_files_json) \
+             VALUES ('t', 'turn-done', 'completed', '2026-06-13T09:00:00.000Z', \
+                     '2026-06-13T09:00:05.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions \
+             (interaction_kind, request_id, thread_id, lifecycle_generation, status, created_at) \
+             VALUES ('userInput', 'req-retryable', 't', NULL, 'retryable', \
+                     '2026-06-13T09:00:01.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projection_threads SET pending_user_input_count = 1 WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+
+        let threads = recover_orphaned_turns_at(&conn, NOW);
+        assert!(threads.is_empty());
+        let events = recovery_event_rows(&conn);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "thread.activity-appended");
+        assert_eq!(
+            events[0].1,
+            format!("restart-reconcile:t:user-input:req-retryable:{NOW}")
+        );
+        let (status, resolved_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, resolved_at FROM projection_pending_interactions \
+                 WHERE thread_id = 't' AND request_id = 'req-retryable'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "confirmed");
+        assert_eq!(resolved_at, Some(NOW.to_string()));
     }
 }
