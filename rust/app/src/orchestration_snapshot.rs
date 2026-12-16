@@ -1028,40 +1028,132 @@ pub(crate) fn now_iso() -> String {
     format!("{yy:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{frac:03}Z")
 }
 
-fn collect_updated_at(value: &Value, best: &mut Option<String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(updated) = map
-                .get("updatedAt")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-            {
-                if best.as_deref().is_none_or(|current| updated > current) {
-                    *best = Some(updated.to_string());
-                }
-            }
-            for child in map.values() {
-                collect_updated_at(child, best);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                collect_updated_at(child, best);
-            }
-        }
-        _ => {}
+fn iso_at<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+fn merge_iso(best: &mut Option<String>, candidate: Option<&str>) {
+    let Some(candidate) = candidate else { return };
+    if best.as_deref().is_none_or(|current| candidate > current) {
+        *best = Some(candidate.to_string());
     }
 }
 
-/// Upstream derives the read model's `updatedAt` from persisted projection
-/// rows and falls back to the epoch. Using wall-clock time here makes every
-/// poll look dirty and retransmits the full shell forever.
-fn projection_updated_at(spaces: &[Value], projects: &[Value], threads: &[Value]) -> String {
-    let mut best = None;
-    for value in spaces.iter().chain(projects).chain(threads) {
-        collect_updated_at(value, &mut best);
+fn array_at<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn merge_latest_turn_updated_at(turn: &Value, best: &mut Option<String>) {
+    for key in ["requestedAt", "startedAt", "completedAt"] {
+        merge_iso(best, iso_at(turn, key));
     }
-    best.unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+}
+
+fn merge_session_updated_at(thread: &Value, best: &mut Option<String>) {
+    if let Some(session) = thread.get("session") {
+        merge_iso(best, iso_at(session, "updatedAt"));
+    }
+}
+
+/// Base fence shared by every snapshot surface (upstream
+/// `collectBaseUpdatedAt`): the newest `updated_at` across spaces, projects,
+/// threads, and the projection cursor rows.
+fn base_updated_at(
+    spaces: &[Value],
+    projects: &[Value],
+    threads: &[Value],
+    state_updated_at: Option<&str>,
+) -> Option<String> {
+    let mut best = None;
+    for row in spaces.iter().chain(projects).chain(threads) {
+        merge_iso(&mut best, iso_at(row, "updatedAt"));
+    }
+    merge_iso(&mut best, state_updated_at);
+    best
+}
+
+fn snapshot_epoch() -> String {
+    "1970-01-01T00:00:00.000Z".to_string()
+}
+
+/// Full read-model fence: every projected row family contributes — messages
+/// and plans by `updatedAt`, activities by `createdAt`, pending interactions
+/// by their request/resolve timestamps, checkpoints by `completedAt`, latest
+/// turns by their lifecycle timestamps, and sessions by `updatedAt`.
+fn read_model_updated_at(
+    spaces: &[Value],
+    projects: &[Value],
+    threads: &[Value],
+    state_updated_at: Option<&str>,
+) -> String {
+    let mut best = base_updated_at(spaces, projects, threads, state_updated_at);
+    for thread in threads {
+        for message in array_at(thread, "messages") {
+            merge_iso(&mut best, iso_at(message, "updatedAt"));
+        }
+        for plan in array_at(thread, "proposedPlans") {
+            merge_iso(&mut best, iso_at(plan, "updatedAt"));
+        }
+        for activity in array_at(thread, "activities") {
+            merge_iso(&mut best, iso_at(activity, "createdAt"));
+        }
+        for interaction in array_at(thread, "pendingInteractions") {
+            for key in ["createdAt", "responseRequestedAt", "resolvedAt"] {
+                merge_iso(&mut best, iso_at(interaction, key));
+            }
+        }
+        for checkpoint in array_at(thread, "checkpoints") {
+            merge_iso(&mut best, iso_at(checkpoint, "completedAt"));
+        }
+        if let Some(turn) = thread.get("latestTurn") {
+            merge_latest_turn_updated_at(turn, &mut best);
+        }
+        merge_session_updated_at(thread, &mut best);
+    }
+    best.unwrap_or_else(snapshot_epoch)
+}
+
+/// Shell fence: the shell loads no message, activity, plan, interaction, or
+/// checkpoint rows, so only latest turns and sessions extend the base.
+fn shell_updated_at(snap: &Value, state_updated_at: Option<&str>) -> String {
+    let empty = [];
+    let rows = |key: &str| {
+        snap.get(key)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&empty)
+    };
+    let mut best = base_updated_at(
+        rows("spaces"),
+        rows("projects"),
+        rows("threads"),
+        state_updated_at,
+    );
+    for thread in rows("threads") {
+        if let Some(turn) = thread.get("latestTurn") {
+            merge_latest_turn_updated_at(turn, &mut best);
+        }
+        merge_session_updated_at(thread, &mut best);
+    }
+    best.unwrap_or_else(snapshot_epoch)
+}
+
+fn projection_state_updated_at(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT MAX(updated_at) FROM projection_state",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .filter(|value| !value.is_empty())
 }
 
 /// Cheap sequence probe for subscription pumps; avoids rebuilding a full
@@ -1118,12 +1210,18 @@ fn read_model(conn: &Connection) -> Value {
     let projects = load_projects(conn);
     let threads = load_threads(conn);
     let sequence = snapshot_sequence(conn);
+    let state_updated_at = projection_state_updated_at(conn);
     json!({
         "snapshotSequence": sequence,
         "spaces": spaces,
         "projects": projects,
         "threads": threads,
-        "updatedAt": projection_updated_at(&spaces, &projects, &threads),
+        "updatedAt": read_model_updated_at(
+            &spaces,
+            &projects,
+            &threads,
+            state_updated_at.as_deref(),
+        ),
     })
 }
 
@@ -1625,12 +1723,19 @@ fn build_shell_snapshot(conn: &Connection, verify_empty_threads: bool) -> Value 
     let snap = read_model(conn);
     let (requires_empty_project_shell_repair, empty_thread_shell_verified) =
         shell_flags(&snap, conn, verify_empty_threads);
-    shell_snapshot_from_read_model(
+    // The shell projection excludes the heavy row families, so its fence comes
+    // from the base rows plus latest turns and sessions only.
+    let updated_at = shell_updated_at(&snap, projection_state_updated_at(conn).as_deref());
+    let mut shell = shell_snapshot_from_read_model(
         &snap,
         crate::provider_cache::provider_statuses(),
         requires_empty_project_shell_repair,
         empty_thread_shell_verified,
-    )
+    );
+    if let Some(obj) = shell.as_object_mut() {
+        obj.insert("updatedAt".into(), json!(updated_at));
+    }
+    shell
 }
 
 pub fn get_shell_snapshot() -> Result<Value, WsErr> {
@@ -2904,5 +3009,118 @@ mod tests {
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0]["source"], json!("legacy"));
         assert_eq!(fallback[0]["pullRequest"]["number"], json!(1));
+    }
+
+    #[test]
+    fn read_model_updated_at_aggregates_lifecycle_timestamps() {
+        let newest = "2026-07-24T00:00:09.000Z";
+        let base = "2026-07-24T00:00:01.000Z";
+        let cases = [
+            json!({"updatedAt": base, "messages": [{"updatedAt": newest}]}),
+            json!({"updatedAt": base, "proposedPlans": [{"updatedAt": newest}]}),
+            json!({"updatedAt": base, "activities": [{"createdAt": newest}]}),
+            json!({"updatedAt": base, "pendingInteractions": [{"createdAt": base,
+                                                               "responseRequestedAt": newest}]}),
+            json!({"updatedAt": base, "pendingInteractions": [{"createdAt": base,
+                                                               "resolvedAt": newest}]}),
+            json!({"updatedAt": base, "checkpoints": [{"completedAt": newest}]}),
+            json!({"updatedAt": base,
+                   "latestTurn": {"requestedAt": base, "startedAt": base,
+                                  "completedAt": newest}}),
+            json!({"updatedAt": base, "session": {"updatedAt": newest}}),
+        ];
+        for thread in &cases {
+            assert_eq!(
+                read_model_updated_at(&[], &[], std::slice::from_ref(thread), None),
+                newest,
+                "case {thread}"
+            );
+        }
+
+        // The projection cursor rows extend the base fence.
+        assert_eq!(
+            read_model_updated_at(&[], &[], &[], Some(newest)),
+            newest
+        );
+        assert_eq!(read_model_updated_at(&[], &[], &[], None), snapshot_epoch());
+    }
+
+    #[test]
+    fn shell_updated_at_ignores_heavy_rows_but_tracks_turns_and_sessions() {
+        let snap = json!({
+            "spaces": [{"updatedAt": "2026-07-24T00:00:01.000Z"}],
+            "projects": [{"updatedAt": "2026-07-24T00:00:02.000Z"}],
+            "threads": [{
+                "updatedAt": "2026-07-24T00:00:03.000Z",
+                "messages": [{"updatedAt": "2026-07-24T00:00:30.000Z"}],
+                "proposedPlans": [{"updatedAt": "2026-07-24T00:00:30.000Z"}],
+                "activities": [{"createdAt": "2026-07-24T00:00:30.000Z"}],
+                "checkpoints": [{"completedAt": "2026-07-24T00:00:30.000Z"}],
+                "latestTurn": {"completedAt": "2026-07-24T00:00:04.000Z"},
+                "session": {"updatedAt": "2026-07-24T00:00:05.000Z"}
+            }]
+        });
+        assert_eq!(shell_updated_at(&snap, None), "2026-07-24T00:00:05.000Z");
+        assert_eq!(
+            shell_updated_at(&snap, Some("2026-07-24T00:00:06.000Z")),
+            "2026-07-24T00:00:06.000Z"
+        );
+
+        // Without turns, sessions, or heavy rows only the base rows count.
+        let base_only = json!({
+            "spaces": [],
+            "projects": [{"updatedAt": "2026-07-24T00:00:02.000Z"}],
+            "threads": [{"updatedAt": "2026-07-24T00:00:03.000Z"}]
+        });
+        assert_eq!(
+            shell_updated_at(&base_only, None),
+            "2026-07-24T00:00:03.000Z"
+        );
+        assert_eq!(shell_updated_at(&json!({}), None), snapshot_epoch());
+    }
+
+    #[test]
+    fn read_model_fence_uses_activity_rows_and_projection_state_the_shell_ignores() {
+        let conn = state_fixture();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, model_selection_json, created_at, updated_at) \
+             VALUES ('thread-1', 'project-1', 'Thread', \
+               '{\"provider\":\"codex\",\"model\":\"gpt-5\"}', \
+               '2026-07-24T00:00:01.000Z', '2026-07-24T00:00:01.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_activities \
+             (activity_id, thread_id, tone, kind, summary, payload_json, created_at, sequence) \
+             VALUES ('activity-1', 'thread-1', 'info', 'runtime.note', 'note', '{}', \
+               '2026-07-24T00:00:09.000Z', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_state (projector, last_applied_sequence, updated_at) \
+             VALUES ('thread', 7, '2026-07-24T00:00:10.000Z')",
+            [],
+        )
+        .unwrap();
+
+        let model = read_model(&conn);
+        assert_eq!(model["updatedAt"], json!("2026-07-24T00:00:10.000Z"));
+        assert_eq!(
+            shell_updated_at(&model, projection_state_updated_at(&conn).as_deref()),
+            "2026-07-24T00:00:10.000Z"
+        );
+
+        // Without the cursor row the activity alone fences the full model while
+        // the shell (which loads no activities) falls back to the thread row.
+        conn.execute("DELETE FROM projection_state", []).unwrap();
+        let model = read_model(&conn);
+        assert_eq!(model["updatedAt"], json!("2026-07-24T00:00:09.000Z"));
+        assert_eq!(
+            shell_updated_at(&model, projection_state_updated_at(&conn).as_deref()),
+            "2026-07-24T00:00:01.000Z"
+        );
     }
 }
