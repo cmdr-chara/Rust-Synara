@@ -4440,15 +4440,12 @@ fn stash_working_tree(cwd: &str, label: &str) -> Result<StashEntry, WsErr> {
         });
     }
     let before = read_stash_ref(cwd);
-    let out = run(cwd, &["stash", "push", "--include-untracked", "-m", label])?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &["stash", "push", "--include-untracked", "-m", label])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git stash push failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("git failed")
+            out.stderr.trim().lines().next().unwrap_or("git failed")
         )));
     }
     let after = read_stash_ref(cwd);
@@ -4486,7 +4483,7 @@ fn drop_stash_by_sha(cwd: &str, sha: &str) {
         .filter(|l| !l.is_empty())
         .position(|l| l == sha);
     if let Some(i) = index {
-        let _ = run(cwd, &["stash", "drop", &format!("stash@{{{i}}}")]);
+        let _ = git_mutation_output(cwd, &["stash", "drop", &format!("stash@{{{i}}}")]);
     }
 }
 
@@ -4499,9 +4496,10 @@ fn pop_stash(cwd: &str, stash_ref: Option<&str>) -> PopResult {
     };
     // Apply by SHA (accepted for any stash-shaped commit) then drop the matching
     // list entry on success, upstream pop-style semantics.
-    let result = run(cwd, &["stash", "apply", "--index", sha]);
+    let result = git_mutation_output(cwd, &["stash", "apply", "--index", sha])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)));
     match result {
-        Ok(out) if out.status.success() => {
+        Ok(out) if out.succeeded() => {
             drop_stash_by_sha(cwd, sha);
             PopResult {
                 conflicts: false,
@@ -4509,11 +4507,7 @@ fn pop_stash(cwd: &str, stash_ref: Option<&str>) -> PopResult {
             }
         }
         Ok(out) => {
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let combined = format!("{}{}", out.stdout, out.stderr);
             PopResult {
                 conflicts: true,
                 message: Some(
@@ -4537,30 +4531,24 @@ fn pop_stash(cwd: &str, stash_ref: Option<&str>) -> PopResult {
 }
 
 fn checkout_detached(cwd: &str, refspec: &str) -> Result<(), WsErr> {
-    let out = run(cwd, &["checkout", "--detach", refspec])?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &["checkout", "--detach", refspec])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git checkout failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("git failed")
+            out.stderr.trim().lines().next().unwrap_or("git failed")
         )));
     }
     Ok(())
 }
 
 fn checkout_branch(cwd: &str, branch: &str) -> Result<(), WsErr> {
-    let out = run(cwd, &["checkout", branch])?;
-    if !out.status.success() {
+    let out = git_mutation_output(cwd, &["checkout", branch])
+        .map_err(|e| err(format!("failed to spawn git: {}", e.0)))?;
+    if !out.succeeded() {
         return Err(err(format!(
             "git checkout failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("git failed")
+            out.stderr.trim().lines().next().unwrap_or("git failed")
         )));
     }
     Ok(())
@@ -6494,5 +6482,126 @@ mod push_fetch_branch_tests {
 
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+}
+
+#[cfg(test)]
+mod checkout_stash_mutation_tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-csm-pr-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let dir = temp_path(tag);
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Handoff Stash Test"]);
+        git(&dir, &["config", "user.email", "csm-pr@example.test"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    #[test]
+    fn handoff_stash_helpers_use_mutation_capture_and_preserve_semantics() {
+        let repo = init_repo("handoff-stash");
+        let cwd = repo.to_str().unwrap();
+
+        let clean = stash_working_tree(cwd, "no changes").unwrap();
+        assert!(!clean.had_changes);
+        assert!(clean.stash_ref.is_none());
+
+        std::fs::write(repo.join("work.txt"), "work\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        let entry = stash_working_tree(cwd, "synara handoff test").unwrap();
+        assert!(entry.had_changes);
+        let sha = entry.stash_ref.expect("stash ref");
+        let list = stdout(cwd, &["stash", "list"], "git").unwrap();
+        assert!(list.contains("synara handoff test"), "{list}");
+        assert!(!repo.join("work.txt").exists());
+
+        git(&repo, &["branch", "feature"]);
+        checkout_branch(cwd, "feature").unwrap();
+        assert_eq!(
+            stdout(cwd, &["branch", "--show-current"], "git")
+                .unwrap()
+                .trim(),
+            "feature"
+        );
+        let error = checkout_branch(cwd, "missing-branch").unwrap_err();
+        assert!(error.0.starts_with("git checkout failed: "), "{}", error.0);
+
+        let head = read_head_ref(cwd).unwrap();
+        checkout_detached(cwd, &head).unwrap();
+        assert_eq!(
+            stdout(cwd, &["rev-parse", "--abbrev-ref", "HEAD"], "git")
+                .unwrap()
+                .trim(),
+            "HEAD"
+        );
+        let error = checkout_detached(cwd, "not-a-real-ref").unwrap_err();
+        assert!(error.0.starts_with("git checkout failed: "), "{}", error.0);
+
+        checkout_branch(cwd, "main").unwrap();
+        let popped = pop_stash(cwd, Some(&sha));
+        assert!(!popped.conflicts);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("work.txt"))
+                .unwrap()
+                .trim(),
+            "work"
+        );
+        assert!(stdout(cwd, &["stash", "list"], "git")
+            .unwrap()
+            .trim()
+            .is_empty());
+
+        std::fs::write(repo.join("a.txt"), "stash change\n").unwrap();
+        let second = stash_working_tree(cwd, "second").unwrap();
+        let second_sha = second.stash_ref.expect("second stash ref");
+        std::fs::write(repo.join("a.txt"), "working change\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "diverge"]);
+        let conflicted = pop_stash(cwd, Some(&second_sha));
+        assert!(conflicted.conflicts);
+        let message = conflicted.message.unwrap_or_default();
+        assert!(!message.is_empty(), "conflict message is preserved");
+        assert!(
+            !stdout(cwd, &["stash", "list"], "git")
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "conflicted apply keeps the stash"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
