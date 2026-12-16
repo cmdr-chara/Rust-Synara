@@ -925,6 +925,178 @@ fn enqueue_cleanup_rows(
     Ok(())
 }
 
+/// Upstream markCleanupByIds: move every non-deleted row for one thread into
+/// `deleting`, preserving any existing delete metadata, then enqueue cleanup
+/// jobs in the same transaction. Duplicate ids collapse before the update.
+pub(crate) fn mark_cleanup_by_ids(
+    conn: &rusqlite::Connection,
+    attachment_ids: &[String],
+    owner_thread_id: &str,
+    reason: &str,
+    requested_at: &str,
+) -> rusqlite::Result<Vec<String>> {
+    if attachment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unique_ids = Vec::with_capacity(attachment_ids.len());
+    let mut seen = std::collections::HashSet::new();
+    for attachment_id in attachment_ids {
+        if seen.insert(attachment_id.as_str()) {
+            unique_ids.push(attachment_id.clone());
+        }
+    }
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let placeholders = (0..unique_ids.len())
+        .map(|index| format!("?{}", index + 4))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "UPDATE managed_attachment_blobs
+         SET state = 'deleting',
+             delete_reason = COALESCE(delete_reason, ?1),
+             delete_requested_at = COALESCE(delete_requested_at, ?2),
+             updated_at = ?2
+         WHERE attachment_id IN ({placeholders})
+           AND owner_thread_id = ?3
+           AND state <> 'deleted'
+         RETURNING attachment_id"
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        reason.to_string().into(),
+        requested_at.to_string().into(),
+        owner_thread_id.to_string().into(),
+    ];
+    values.extend(unique_ids.into_iter().map(Into::into));
+    let marked = {
+        let mut statement = tx.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !marked.is_empty() {
+        enqueue_cleanup_rows(&tx, &marked, reason, requested_at)?;
+    }
+    tx.commit()?;
+    Ok(marked)
+}
+
+/// Upstream markCleanupByThread: move every non-deleted row owned by a thread
+/// into `deleting` and enqueue cleanup jobs in one transaction.
+pub(crate) fn mark_cleanup_by_thread(
+    conn: &rusqlite::Connection,
+    owner_thread_id: &str,
+    reason: &str,
+    requested_at: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let marked = {
+        let mut statement = tx.prepare(
+            "UPDATE managed_attachment_blobs
+             SET state = 'deleting',
+                 delete_reason = COALESCE(delete_reason, ?1),
+                 delete_requested_at = COALESCE(delete_requested_at, ?2),
+                 updated_at = ?2
+             WHERE owner_thread_id = ?3
+               AND state <> 'deleted'
+             RETURNING attachment_id",
+        )?;
+        let rows = statement.query_map(params![reason, requested_at, owner_thread_id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !marked.is_empty() {
+        enqueue_cleanup_rows(&tx, &marked, reason, requested_at)?;
+    }
+    tx.commit()?;
+    Ok(marked)
+}
+
+/// Upstream markUnreferencedClaimedForCleanup: only claimed rows for the
+/// thread that are absent from the deduplicated retained set transition into
+/// cleanup, with jobs enqueued atomically.
+pub(crate) fn mark_unreferenced_claimed_for_cleanup(
+    conn: &rusqlite::Connection,
+    owner_thread_id: &str,
+    retained_attachment_ids: &[String],
+    reason: &str,
+    requested_at: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut retained = Vec::with_capacity(retained_attachment_ids.len());
+    let mut seen = std::collections::HashSet::new();
+    for attachment_id in retained_attachment_ids {
+        if seen.insert(attachment_id.as_str()) {
+            retained.push(attachment_id.clone());
+        }
+    }
+    let tx = rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let (sql, values) = if retained.is_empty() {
+        (
+            "UPDATE managed_attachment_blobs
+             SET state = 'deleting',
+                 delete_reason = COALESCE(delete_reason, ?1),
+                 delete_requested_at = COALESCE(delete_requested_at, ?2),
+                 updated_at = ?2
+             WHERE owner_thread_id = ?3
+               AND state = 'claimed'
+             RETURNING attachment_id"
+                .to_string(),
+            vec![
+                rusqlite::types::Value::from(reason.to_string()),
+                rusqlite::types::Value::from(requested_at.to_string()),
+                rusqlite::types::Value::from(owner_thread_id.to_string()),
+            ],
+        )
+    } else {
+        let placeholders = (0..retained.len())
+            .map(|index| format!("?{}", index + 4))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            reason.to_string().into(),
+            requested_at.to_string().into(),
+            owner_thread_id.to_string().into(),
+        ];
+        values.extend(retained.into_iter().map(Into::into));
+        (
+            format!(
+                "UPDATE managed_attachment_blobs
+                 SET state = 'deleting',
+                     delete_reason = COALESCE(delete_reason, ?1),
+                     delete_requested_at = COALESCE(delete_requested_at, ?2),
+                     updated_at = ?2
+                 WHERE owner_thread_id = ?3
+                   AND state = 'claimed'
+                   AND attachment_id NOT IN ({placeholders})
+                 RETURNING attachment_id"
+            ),
+            values,
+        )
+    };
+    let marked = {
+        let mut statement = tx.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !marked.is_empty() {
+        enqueue_cleanup_rows(&tx, &marked, reason, requested_at)?;
+    }
+    tx.commit()?;
+    Ok(marked)
+}
+
 /// Upstream markExpiredForCleanup: stage TTL expiry plus a stale uploading
 /// cutoff, ordered oldest-updated first and bounded by the batch size.
 fn mark_expired_for_cleanup(
@@ -3223,6 +3395,283 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    fn insert_mark_blob(
+        conn: &rusqlite::Connection,
+        id: &str,
+        thread: &str,
+        state: &str,
+        delete_reason: Option<&str>,
+        delete_requested_at: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (
+               attachment_id, owner_thread_id, owner_kind, owner_id, kind,
+               original_name, mime_type, reserved_bytes, size_bytes, sha256,
+               relative_path, state, delete_reason, delete_requested_at,
+               deleted_at, created_at, updated_at
+             ) VALUES (?1,?2,'local-loopback','local-loopback','file',
+               'a.txt','text/plain',1,1,'x',?3,?4,?5,?6,
+               CASE WHEN ?4='deleted' THEN 'deleted-at' ELSE NULL END,
+               'created','updated')",
+            params![
+                id,
+                thread,
+                format!("objects/00/{id}.txt"),
+                state,
+                delete_reason,
+                delete_requested_at,
+            ],
+        )
+        .unwrap();
+    }
+
+    fn mark_blob_row(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> (String, Option<String>, Option<String>, String) {
+        conn.query_row(
+            "SELECT state, delete_reason, delete_requested_at, updated_at \
+             FROM managed_attachment_blobs WHERE attachment_id=?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    fn cleanup_job_reason(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Option<(String, String)> {
+        conn.query_row(
+            "SELECT reason, next_attempt_at FROM managed_attachment_cleanup_jobs \
+             WHERE attachment_id=?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn mark_cleanup_by_ids_scopes_thread_dedupes_and_preserves_delete_metadata() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        insert_mark_blob(&conn, "a", "thread-1", "claimed", None, None);
+        insert_mark_blob(
+            &conn,
+            "b",
+            "thread-1",
+            "deleting",
+            Some("earlier"),
+            Some("2026-01-01T00:00:00.000Z"),
+        );
+        insert_mark_blob(&conn, "c", "thread-2", "claimed", None, None);
+        insert_mark_blob(&conn, "d", "thread-1", "deleted", Some("deleted"), Some("2026-01-01T00:00:00.000Z"));
+        insert_mark_blob(&conn, "e", "thread-1", "uploading", None, None);
+
+        let mark = |ids: &[&str], reason: &str, requested_at: &str| {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            mark_cleanup_by_ids(&conn, &ids, "thread-1", reason, requested_at).unwrap()
+        };
+        let mut marked = mark(
+            &["a", "a", "b", "c", "d", "missing"],
+            "message-removed",
+            "2026-02-01T00:00:00.000Z",
+        );
+        marked.sort();
+        assert_eq!(marked, vec!["a", "b"]);
+
+        assert_eq!(
+            mark_blob_row(&conn, "a"),
+            (
+                "deleting".into(),
+                Some("message-removed".into()),
+                Some("2026-02-01T00:00:00.000Z".into()),
+                "2026-02-01T00:00:00.000Z".into(),
+            )
+        );
+        assert_eq!(
+            mark_blob_row(&conn, "b"),
+            (
+                "deleting".into(),
+                Some("earlier".into()),
+                Some("2026-01-01T00:00:00.000Z".into()),
+                "2026-02-01T00:00:00.000Z".into(),
+            )
+        );
+        assert_eq!(mark_blob_row(&conn, "c").0, "claimed");
+        assert_eq!(mark_blob_row(&conn, "d").0, "deleted");
+        assert_eq!(mark_blob_row(&conn, "e").0, "uploading");
+        assert_eq!(
+            cleanup_job_reason(&conn, "a"),
+            Some((
+                "message-removed".into(),
+                "2026-02-01T00:00:00.000Z".into()
+            ))
+        );
+        assert_eq!(
+            cleanup_job_reason(&conn, "b"),
+            Some((
+                "message-removed".into(),
+                "2026-02-01T00:00:00.000Z".into()
+            ))
+        );
+        assert_eq!(cleanup_job_reason(&conn, "c"), None);
+        assert_eq!(cleanup_job_reason(&conn, "d"), None);
+
+        // An existing job is never overwritten by a later transition.
+        conn.execute(
+            "UPDATE managed_attachment_cleanup_jobs \
+             SET reason='original-job', next_attempt_at='2030-01-01T00:00:00.000Z' \
+             WHERE attachment_id='a'",
+            [],
+        )
+        .unwrap();
+        let mut repeated = mark(&["a", "b"], "second-reason", "2026-03-01T00:00:00.000Z");
+        repeated.sort();
+        assert_eq!(repeated, vec!["a", "b"]);
+        assert_eq!(
+            mark_blob_row(&conn, "a"),
+            (
+                "deleting".into(),
+                Some("message-removed".into()),
+                Some("2026-02-01T00:00:00.000Z".into()),
+                "2026-03-01T00:00:00.000Z".into(),
+            )
+        );
+        assert_eq!(
+            cleanup_job_reason(&conn, "a"),
+            Some((
+                "original-job".into(),
+                "2030-01-01T00:00:00.000Z".into()
+            ))
+        );
+        assert_eq!(mark(&[], "empty", "2026-04-01T00:00:00.000Z"), Vec::<String>::new());
+        assert_eq!(mark_blob_row(&conn, "e").0, "uploading");
+    }
+
+    #[test]
+    fn mark_cleanup_by_thread_marks_all_non_deleted_rows_for_that_thread() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        insert_mark_blob(&conn, "u", "thread-1", "uploading", None, None);
+        insert_mark_blob(&conn, "s", "thread-1", "staged", None, None);
+        insert_mark_blob(&conn, "c", "thread-1", "claimed", None, None);
+        insert_mark_blob(
+            &conn,
+            "d",
+            "thread-1",
+            "deleting",
+            Some("earlier"),
+            Some("2026-01-01T00:00:00.000Z"),
+        );
+        insert_mark_blob(&conn, "x", "thread-1", "deleted", Some("gone"), Some("2026-01-01T00:00:00.000Z"));
+        insert_mark_blob(&conn, "o", "thread-2", "claimed", None, None);
+
+        let mut marked = mark_cleanup_by_thread(
+            &conn,
+            "thread-1",
+            "thread-deleted",
+            "2026-02-01T00:00:00.000Z",
+        )
+        .unwrap();
+        marked.sort();
+        assert_eq!(marked, vec!["c", "d", "s", "u"]);
+        for id in ["c", "d", "s", "u"] {
+            let (state, reason, requested_at, updated_at) = mark_blob_row(&conn, id);
+            assert_eq!(state, "deleting");
+            assert_eq!(updated_at, "2026-02-01T00:00:00.000Z");
+            if id == "d" {
+                assert_eq!(reason.as_deref(), Some("earlier"));
+                assert_eq!(requested_at.as_deref(), Some("2026-01-01T00:00:00.000Z"));
+            } else {
+                assert_eq!(reason.as_deref(), Some("thread-deleted"));
+                assert_eq!(requested_at.as_deref(), Some("2026-02-01T00:00:00.000Z"));
+            }
+            assert_eq!(
+                cleanup_job_reason(&conn, id),
+                Some((
+                    "thread-deleted".into(),
+                    "2026-02-01T00:00:00.000Z".into()
+                ))
+            );
+        }
+        assert_eq!(mark_blob_row(&conn, "x").0, "deleted");
+        assert_eq!(cleanup_job_reason(&conn, "x"), None);
+        assert_eq!(mark_blob_row(&conn, "o").0, "claimed");
+        assert_eq!(cleanup_job_reason(&conn, "o"), None);
+    }
+
+    #[test]
+    fn mark_unreferenced_claimed_prunes_only_claimed_absent_from_retained_set() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        insert_mark_blob(&conn, "retained", "thread-1", "claimed", None, None);
+        insert_mark_blob(&conn, "removed", "thread-1", "claimed", None, None);
+        insert_mark_blob(&conn, "staged", "thread-1", "staged", None, None);
+        insert_mark_blob(&conn, "deleting", "thread-1", "deleting", Some("earlier"), Some("2026-01-01T00:00:00.000Z"));
+        insert_mark_blob(&conn, "deleted", "thread-1", "deleted", Some("gone"), Some("2026-01-01T00:00:00.000Z"));
+        insert_mark_blob(&conn, "other-thread", "thread-2", "claimed", None, None);
+
+        let retained: Vec<String> = ["retained", "retained", "not-present"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let marked = mark_unreferenced_claimed_for_cleanup(
+            &conn,
+            "thread-1",
+            &retained,
+            "projection-pruned",
+            "2026-02-01T00:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(marked, vec!["removed"]);
+        assert_eq!(mark_blob_row(&conn, "retained").0, "claimed");
+        assert_eq!(cleanup_job_reason(&conn, "retained"), None);
+        assert_eq!(mark_blob_row(&conn, "staged").0, "staged");
+        assert_eq!(mark_blob_row(&conn, "deleting").1.as_deref(), Some("earlier"));
+        assert_eq!(mark_blob_row(&conn, "deleted").0, "deleted");
+        assert_eq!(mark_blob_row(&conn, "other-thread").0, "claimed");
+        assert_eq!(
+            mark_blob_row(&conn, "removed"),
+            (
+                "deleting".into(),
+                Some("projection-pruned".into()),
+                Some("2026-02-01T00:00:00.000Z".into()),
+                "2026-02-01T00:00:00.000Z".into(),
+            )
+        );
+        assert_eq!(
+            cleanup_job_reason(&conn, "removed"),
+            Some((
+                "projection-pruned".into(),
+                "2026-02-01T00:00:00.000Z".into()
+            ))
+        );
+
+        // Empty retained set prunes every claimed row for the thread.
+        insert_mark_blob(&conn, "retained-2", "thread-1", "claimed", None, None);
+        let mut marked = mark_unreferenced_claimed_for_cleanup(
+            &conn,
+            "thread-1",
+            &[],
+            "unreferenced",
+            "2026-03-01T00:00:00.000Z",
+        )
+        .unwrap();
+        marked.sort();
+        assert_eq!(marked, vec!["retained", "retained-2"]);
+        assert_eq!(mark_blob_row(&conn, "staged").0, "staged");
+        assert_eq!(mark_blob_row(&conn, "other-thread").0, "claimed");
+        assert_eq!(
+            cleanup_job_reason(&conn, "retained"),
+            Some((
+                "unreferenced".into(),
+                "2026-03-01T00:00:00.000Z".into()
+            ))
+        );
     }
 
     #[test]

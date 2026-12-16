@@ -3224,6 +3224,14 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         sets.push(("claude_cache_review_json", Value::Null));
     }
     update_projection(&conn, &thread_id, &sets)?;
+    crate::attachments_http::ensure_managed_schema(&conn);
+    crate::attachments_http::mark_cleanup_by_thread(
+        &conn,
+        &thread_id,
+        "thread-deleted",
+        &occurred_at,
+    )
+    .map_err(|e| err(format!("mark managed attachment cleanup: {e}")))?;
     if let Some((worktree_path, repo_root)) = worktree_info {
         prune_managed_worktree_if_clean(&repo_root, &worktree_path);
     }
@@ -11013,6 +11021,45 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     Ok(json!({ "sequence": seq }))
 }
 
+/// Collect the managed attachment ids still referenced by a thread's kept
+/// messages, mirroring upstream collectThreadAttachmentRelativePaths followed
+/// by the `att_v2_` filter used before markUnreferencedClaimedForCleanup.
+fn collect_retained_managed_attachment_ids(conn: &Connection, thread_id: &str) -> Vec<String> {
+    let mut retained = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Ok(mut statement) = conn.prepare(
+        "SELECT attachments_json FROM projection_thread_messages WHERE thread_id=?1",
+    ) else {
+        return retained;
+    };
+    let Ok(rows) = statement.query_map(params![thread_id], |row| {
+        row.get::<_, Option<String>>(0)
+    }) else {
+        return retained;
+    };
+    for row in rows.flatten().flatten() {
+        let Ok(Value::Array(attachments)) = serde_json::from_str::<Value>(&row) else {
+            continue;
+        };
+        for attachment in attachments {
+            let Some(object) = attachment.as_object() else {
+                continue;
+            };
+            let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "image" && kind != "file" {
+                continue;
+            }
+            let Some(id) = object.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.starts_with("att_v2_") && seen.insert(id.to_string()) {
+                retained.push(id.to_string());
+            }
+        }
+    }
+    retained
+}
+
 fn apply_conversation_rollback_projection(
     conn: &Connection,
     thread_id: &str,
@@ -11020,6 +11067,7 @@ fn apply_conversation_rollback_projection(
     removed_turn_ids: &[String],
     event_sequence: i64,
     occurred_at: &str,
+    prune_attachments: bool,
 ) -> Result<(), WsErr> {
     let target: Option<(String, String)> = conn
         .query_row(
@@ -11029,6 +11077,7 @@ fn apply_conversation_rollback_projection(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok();
+    let messages_changed = target.is_some();
     if let Some((target_created, target_id)) = target {
         conn.execute(
             "DELETE FROM projection_thread_messages \
@@ -11076,6 +11125,18 @@ fn apply_conversation_rollback_projection(
         params![thread_id, event_sequence],
     )
     .ok();
+    if messages_changed && prune_attachments {
+        crate::attachments_http::ensure_managed_schema(conn);
+        let retained = collect_retained_managed_attachment_ids(conn, thread_id);
+        crate::attachments_http::mark_unreferenced_claimed_for_cleanup(
+            conn,
+            thread_id,
+            &retained,
+            "projection-pruned",
+            occurred_at,
+        )
+        .map_err(|e| err(format!("mark managed attachment cleanup: {e}")))?;
+    }
     let latest_user: Option<String> = conn
         .query_row(
             "SELECT MAX(created_at) FROM projection_thread_messages WHERE thread_id=?1 AND role='user'",
@@ -11133,7 +11194,7 @@ fn conversation_rollback_complete(command: &Map<String, Value>) -> Result<Value,
     require_thread(&conn, &thread_id)?;
     let mut payload = Map::new();
     payload.insert("threadId".into(), json!(thread_id));
-    for k in ["messageId", "numTurns", "removedTurnIds"] {
+    for k in ["messageId", "numTurns", "removedTurnIds", "skipAttachmentPrune"] {
         if let Some(v) = command.get(k) {
             payload.insert(k.to_string(), v.clone());
         }
@@ -11157,6 +11218,11 @@ fn conversation_rollback_complete(command: &Map<String, Value>) -> Result<Value,
                 .collect()
         })
         .unwrap_or_default();
+    let prune_attachments = rollback_payload.get("numTurns").and_then(Value::as_i64) != Some(0)
+        && rollback_payload
+            .get("skipAttachmentPrune")
+            .and_then(Value::as_bool)
+            != Some(true);
     if let Some(message_id) = rollback_payload.get("messageId").and_then(Value::as_str) {
         apply_conversation_rollback_projection(
             &conn,
@@ -11165,6 +11231,7 @@ fn conversation_rollback_complete(command: &Map<String, Value>) -> Result<Value,
             &removed_turn_ids,
             seq,
             &created_at,
+            prune_attachments,
         )?;
     }
     Ok(json!({ "sequence": seq }))
@@ -13445,6 +13512,14 @@ fn replay_projection_event(
         }
         "thread.deleted" => {
             update_projection(conn, stream_id, &[("deleted_at", pg("deletedAt"))])?;
+            crate::attachments_http::ensure_managed_schema(conn);
+            crate::attachments_http::mark_cleanup_by_thread(
+                conn,
+                stream_id,
+                "thread-deleted",
+                occurred_at,
+            )
+            .map_err(|e| err(format!("mark managed attachment cleanup: {e}")))?;
         }
         "thread.archived" => {
             update_projection(
@@ -13568,6 +13643,12 @@ fn replay_projection_event(
                 })
                 .unwrap_or_default();
             if !ps("messageId").is_empty() {
+                let prune_attachments =
+                    payload.get("numTurns").and_then(Value::as_i64) != Some(0)
+                        && payload
+                            .get("skipAttachmentPrune")
+                            .and_then(Value::as_bool)
+                            != Some(true);
                 apply_conversation_rollback_projection(
                     conn,
                     stream_id,
@@ -13575,6 +13656,7 @@ fn replay_projection_event(
                     &removed_turn_ids,
                     sequence,
                     occurred_at,
+                    prune_attachments,
                 )?;
             }
         }
@@ -14806,5 +14888,331 @@ mod turn_interrupt_tests {
             Some("turn-live"),
         );
         assert!(pause_for(&conn, "stop-other", Some("turn-other")));
+    }
+
+    fn rollout_cleanup_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_messages (
+               thread_id TEXT NOT NULL,
+               message_id TEXT NOT NULL,
+               role TEXT NOT NULL,
+               created_at TEXT,
+               attachments_json TEXT,
+               text_event_sequence INTEGER,
+               PRIMARY KEY (thread_id, message_id)
+             );
+             CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
+             CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
+             CREATE TABLE projection_turns (thread_id TEXT, turn_id TEXT, requested_at TEXT);
+             CREATE TABLE projection_thread_activities (thread_id TEXT, turn_id TEXT);
+             CREATE TABLE projection_thread_proposed_plans (
+               thread_id TEXT, turn_id TEXT, implemented_at TEXT
+             );
+             CREATE TABLE projection_pending_interactions (
+               thread_id TEXT, turn_id TEXT, status TEXT, interaction_kind TEXT
+             );
+             CREATE TABLE projection_threads (
+               thread_id TEXT PRIMARY KEY,
+               deleted_at TEXT,
+               latest_turn_id TEXT,
+               latest_user_message_at TEXT,
+               latest_human_message_at TEXT,
+               has_actionable_proposed_plan INTEGER,
+               pending_approval_count INTEGER,
+               pending_user_input_count INTEGER,
+               updated_at TEXT
+             );",
+        )
+        .unwrap();
+        crate::attachments_http::ensure_managed_schema(&conn);
+        conn
+    }
+
+    fn insert_cleanup_test_blob(
+        conn: &Connection,
+        id: &str,
+        thread: &str,
+        state: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (
+               attachment_id, owner_thread_id, owner_kind, owner_id, kind,
+               original_name, mime_type, reserved_bytes, relative_path, state,
+               created_at, updated_at
+             ) VALUES (?1,?2,'local-loopback','local-loopback','file',
+               'a.txt','text/plain',1,?3,?4,'created','updated')",
+            params![id, thread, format!("objects/00/{id}.txt"), state],
+        )
+        .unwrap();
+    }
+
+    fn cleanup_test_state(conn: &Connection, id: &str) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT state, (SELECT reason FROM managed_attachment_cleanup_jobs \
+             WHERE attachment_id = managed_attachment_blobs.attachment_id) \
+             FROM managed_attachment_blobs WHERE attachment_id=?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn conversation_rollback_prunes_only_unreferenced_claimed_attachments() {
+        let conn = rollout_cleanup_conn();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('t')",
+            [],
+        )
+        .unwrap();
+        let insert_message = |message_id: &str, role: &str, created_at: &str, attachments: Value| {
+            conn.execute(
+                "INSERT INTO projection_thread_messages \
+                 (thread_id, message_id, role, created_at, attachments_json) \
+                 VALUES ('t', ?1, ?2, ?3, ?4)",
+                params![message_id, role, created_at, attachments.to_string()],
+            )
+            .unwrap();
+        };
+        insert_message(
+            "m1",
+            "user",
+            "2026-01-01T00:00:01.000Z",
+            json!([
+                {"type":"file","id":"att_v2_keep"},
+                {"type":"image","id":"legacy-keep"},
+                {"type":"assistant-selection","id":"att_v2_selection"}
+            ]),
+        );
+        insert_message(
+            "m2",
+            "user",
+            "2026-01-01T00:00:02.000Z",
+            json!([{"type":"file","id":"att_v2_prune"}]),
+        );
+        insert_message(
+            "m3",
+            "assistant",
+            "2026-01-01T00:00:03.000Z",
+            json!([{"type":"image","id":"att_v2_prune2"}]),
+        );
+        for (id, thread, state) in [
+            ("att_v2_keep", "t", "claimed"),
+            ("att_v2_selection", "t", "claimed"),
+            ("att_v2_prune", "t", "claimed"),
+            ("att_v2_prune2", "t", "claimed"),
+            ("att_v2_staged", "t", "staged"),
+            ("att_v2_other", "other", "claimed"),
+        ] {
+            insert_cleanup_test_blob(&conn, id, thread, state);
+        }
+        apply_conversation_rollback_projection(
+            &conn,
+            "t",
+            "m2",
+            &[],
+            7,
+            "2026-01-01T02:00:00.000Z",
+            true,
+        )
+        .unwrap();
+
+        let remaining: Vec<String> = {
+            let mut statement = conn
+                .prepare("SELECT message_id FROM projection_thread_messages WHERE thread_id='t'")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(remaining, vec!["m1"]);
+        assert_eq!(
+            collect_retained_managed_attachment_ids(&conn, "t"),
+            vec!["att_v2_keep".to_string()]
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_keep"),
+            ("claimed".into(), None)
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_prune"),
+            ("deleting".into(), Some("projection-pruned".into()))
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_prune2"),
+            ("deleting".into(), Some("projection-pruned".into()))
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_selection"),
+            ("deleting".into(), Some("projection-pruned".into()))
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_staged"),
+            ("staged".into(), None)
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_other"),
+            ("claimed".into(), None)
+        );
+        let requested_at: String = conn
+            .query_row(
+                "SELECT delete_requested_at FROM managed_attachment_blobs \
+                 WHERE attachment_id='att_v2_prune'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(requested_at, "2026-01-01T02:00:00.000Z");
+    }
+
+    #[test]
+    fn rollback_and_replay_respect_skip_attachment_prune() {
+        let conn = rollout_cleanup_conn();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (thread_id, message_id, role, created_at, attachments_json) \
+             VALUES ('t','m1','user','2026-01-01T00:00:01.000Z','[]'), \
+                    ('t','m2','user','2026-01-01T00:00:02.000Z',?1)",
+            params![json!([{"type":"file","id":"att_v2_prune"}]).to_string()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projection_threads (thread_id) VALUES ('t')", [])
+            .unwrap();
+        insert_cleanup_test_blob(&conn, "att_v2_prune", "t", "claimed");
+        apply_conversation_rollback_projection(
+            &conn,
+            "t",
+            "m2",
+            &[],
+            2,
+            "2026-01-01T02:00:00.000Z",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_prune"),
+            ("claimed".into(), None)
+        );
+
+        let replay_conn = rollout_cleanup_conn();
+        replay_conn
+            .execute(
+                "INSERT INTO projection_thread_messages \
+                 (thread_id, message_id, role, created_at, attachments_json) \
+                 VALUES ('t','m1','user','2026-01-01T00:00:01.000Z','[]'), \
+                        ('t','m2','user','2026-01-01T00:00:02.000Z',?1)",
+                params![json!([{"type":"file","id":"att_v2_prune"}]).to_string()],
+            )
+            .unwrap();
+        replay_conn
+            .execute("INSERT INTO projection_threads (thread_id) VALUES ('t')", [])
+            .unwrap();
+        insert_cleanup_test_blob(&replay_conn, "att_v2_prune", "t", "claimed");
+        replay_projection_event(
+            &replay_conn,
+            "thread.conversation-rolled-back",
+            "t",
+            &json!({
+                "threadId": "t",
+                "messageId": "m2",
+                "numTurns": 1,
+                "removedTurnIds": [],
+                "skipAttachmentPrune": true
+            }),
+            3,
+            "2026-01-01T02:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            cleanup_test_state(&replay_conn, "att_v2_prune"),
+            ("claimed".into(), None)
+        );
+
+        let prune_conn = rollout_cleanup_conn();
+        prune_conn
+            .execute(
+                "INSERT INTO projection_thread_messages \
+                 (thread_id, message_id, role, created_at, attachments_json) \
+                 VALUES ('t','m1','user','2026-01-01T00:00:01.000Z','[]'), \
+                        ('t','m2','user','2026-01-01T00:00:02.000Z',?1)",
+                params![json!([{"type":"file","id":"att_v2_prune"}]).to_string()],
+            )
+            .unwrap();
+        prune_conn
+            .execute("INSERT INTO projection_threads (thread_id) VALUES ('t')", [])
+            .unwrap();
+        insert_cleanup_test_blob(&prune_conn, "att_v2_prune", "t", "claimed");
+        replay_projection_event(
+            &prune_conn,
+            "thread.conversation-rolled-back",
+            "t",
+            &json!({
+                "threadId": "t",
+                "messageId": "m2",
+                "numTurns": 1,
+                "removedTurnIds": []
+            }),
+            4,
+            "2026-01-01T02:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            cleanup_test_state(&prune_conn, "att_v2_prune"),
+            ("deleting".into(), Some("projection-pruned".into()))
+        );
+    }
+
+    #[test]
+    fn replay_thread_deleted_marks_thread_attachments_for_cleanup() {
+        let conn = rollout_cleanup_conn();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('t1')",
+            [],
+        )
+        .unwrap();
+        insert_cleanup_test_blob(&conn, "att_v2_claimed", "t1", "claimed");
+        insert_cleanup_test_blob(&conn, "att_v2_deleted", "t1", "deleted");
+        insert_cleanup_test_blob(&conn, "att_v2_other", "t2", "claimed");
+        replay_projection_event(
+            &conn,
+            "thread.deleted",
+            "t1",
+            &json!({"threadId": "t1", "deletedAt": "2026-01-01T01:00:00.000Z"}),
+            5,
+            "2026-01-01T02:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_claimed"),
+            ("deleting".into(), Some("thread-deleted".into()))
+        );
+        let requested_at: String = conn
+            .query_row(
+                "SELECT delete_requested_at FROM managed_attachment_blobs \
+                 WHERE attachment_id='att_v2_claimed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(requested_at, "2026-01-01T02:00:00.000Z");
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_deleted"),
+            ("deleted".into(), None)
+        );
+        assert_eq!(
+            cleanup_test_state(&conn, "att_v2_other"),
+            ("claimed".into(), None)
+        );
+        let deleted_at: String = conn
+            .query_row(
+                "SELECT deleted_at FROM projection_threads WHERE thread_id='t1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_at, "2026-01-01T01:00:00.000Z");
     }
 }
