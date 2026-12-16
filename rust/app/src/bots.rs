@@ -161,7 +161,11 @@ fn bot_from_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<
         "name": conn.query_row("SELECT title FROM projection_projects WHERE project_id=?1", [strv(row, 0)], |r| r.get::<_, String>(0)).unwrap_or_else(|_| strv(row, 0)),
         "role": strv(row, 2),
         "mascot": {"shape": strv(row, 3), "color": strv(row, 4)},
-        "instructions": conn.query_row("SELECT COALESCE(goal,'') FROM project_agent_configs WHERE project_id=?1", [strv(row, 0)], |r| r.get::<_, String>(0)).unwrap_or_default(),
+        "instructions": conn.query_row(
+            "SELECT content FROM project_agent_documents WHERE project_id=?1 AND logical_path='instructions.md' ORDER BY revision DESC LIMIT 1",
+            [strv(row, 0)],
+            |r| r.get::<_, String>(0),
+        ).map(|content| instructions_from_document(&content)).unwrap_or_default(),
         "scope": jsonv(row, 5),
         "modelSelection": model,
         "taskModelSelection": jsonv(row, 12),
@@ -177,6 +181,17 @@ fn bot_from_row(conn: &Connection, row: &rusqlite::Row<'_>) -> rusqlite::Result<
 }
 
 const BOT_COLUMNS: &str = "project_id,kind,role,mascot_shape,mascot_color,scope_json,autonomy,pinned_skills_json,pinned,revision,created_at,updated_at,task_model_selection_json";
+
+fn instructions_document_content(text: &str) -> String {
+    format!("# Instructions\n\n{}\n", text.trim())
+}
+
+fn instructions_from_document(content: &str) -> String {
+    match content.strip_prefix("# Instructions") {
+        Some(rest) => rest.trim_start().to_string(),
+        None => content.to_string(),
+    }
+}
 
 fn load_bot(conn: &Connection, id_or_thread: &str) -> Result<Value, WsErr> {
     let by_id = conn.query_row(
@@ -518,22 +533,21 @@ fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
     crate::orchestration_engine::project_create(
         create_project.as_object().expect("bot project command is an object"),
     )?;
-    let goal = if instructions.is_empty() { role.to_string() } else { instructions.clone() };
-    crate::project_agent::handle(
-        "projectAgent.configure",
-        &json!({
-            "projectId": project_id,
-            "requestId": format!("bot-configure-{project_id}"),
-            "coordinatorName": name,
-            "coordinatorModelSelection": model,
-            "goal": goal,
-            "icon": mascot.get("shape").cloned().unwrap_or(json!("circle")),
-            "coordinatorIcon": mascot.get("shape").cloned().unwrap_or(json!("circle")),
-            "coordinatorColor": mascot.get("color").cloned().unwrap_or(json!("#ff6b0d")),
-            "captureEnabled": true,
-            "autoMemoryEnabled": true,
-        }),
-    )?;
+    let mut configure = json!({
+        "projectId": project_id,
+        "requestId": format!("bot-configure-{project_id}"),
+        "coordinatorName": name,
+        "coordinatorModelSelection": model,
+        "icon": mascot.get("shape").cloned().unwrap_or(json!("circle")),
+        "coordinatorIcon": mascot.get("shape").cloned().unwrap_or(json!("circle")),
+        "coordinatorColor": mascot.get("color").cloned().unwrap_or(json!("#ff6b0d")),
+        "captureEnabled": true,
+        "autoMemoryEnabled": true,
+    });
+    if !instructions.is_empty() {
+        configure["importedInstructions"] = json!(instructions_document_content(&instructions));
+    }
+    crate::project_agent::handle("projectAgent.configure", &configure)?;
     let conn = conn()?;
     conn.execute(
         "INSERT INTO bot_profiles (project_id,kind,role,mascot_shape,mascot_color,scope_json,autonomy,pinned_skills_json,pinned,revision,created_at,updated_at,task_model_selection_json) \
@@ -611,13 +625,31 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
         "coordinatorModelSelection": payload.get("modelSelection").cloned().unwrap_or_else(|| existing.get("modelSelection").cloned().unwrap_or_else(default_model_selection)),
         "expectedRevision": Value::Null,
     });
-    if let Some(text) = instructions {
-        configure["goal"] = json!(text);
-    }
     // Do not let revision validation block profile-only edits: projectAgent's
     // revision is separate, so omit expectedRevision entirely.
     configure.as_object_mut().map(|o| o.remove("expectedRevision"));
     let _ = crate::project_agent::handle("projectAgent.configure", &configure);
+    if let Some(text) = instructions {
+        let head_revision: Option<i64> = conn
+            .query_row(
+                "SELECT revision FROM project_agent_document_heads WHERE project_id=?1 AND logical_path='instructions.md'",
+                [id],
+                |r| r.get(0),
+            )
+            .ok();
+        let mut document = json!({
+            "projectId": id,
+            "requestId": format!("bot-instructions-{}:{}", id, uuid_v4()),
+            "logicalPath": "instructions.md",
+            "content": instructions_document_content(&text),
+            "sources": [],
+            "importExternal": false,
+        });
+        if let Some(revision) = head_revision {
+            document["expectedRevision"] = json!(revision);
+        }
+        crate::project_agent::handle("projectAgent.writeDocument", &document)?;
+    }
     sync_scope_links(&conn, id, &scope)?;
     bump_shell_sequence(&conn);
     load_bot(&conn, id)
@@ -2823,6 +2855,18 @@ mod tests {
         assert_eq!(methodology_prefix(&conn, "t1", "m1", &review), "");
         let already = format!("{METHODOLOGY_BLOCK}hello");
         assert_eq!(methodology_prefix(&conn, "t1", "m1", &already), "");
+    }
+
+    #[test]
+    fn instructions_document_round_trip_strips_heading() {
+        let seeded = instructions_document_content(" Review the release ");
+        assert_eq!(seeded, "# Instructions\n\nReview the release\n");
+        assert_eq!(
+            instructions_from_document(&seeded),
+            "Review the release\n"
+        );
+        assert_eq!(instructions_from_document("# Instructions\n\n"), "");
+        assert_eq!(instructions_from_document("plain text"), "plain text");
     }
 
     #[test]
