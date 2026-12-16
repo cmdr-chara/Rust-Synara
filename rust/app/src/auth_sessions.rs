@@ -140,6 +140,23 @@ pub fn issue_session_token(
     role: &str,
     method: &str,
 ) -> Option<String> {
+    issue_session_token_with_expiry(
+        session_id,
+        subject,
+        role,
+        method,
+        now_millis().saturating_add(SESSION_TTL_MS),
+    )
+}
+
+/// Issues a session token with a caller-provided millisecond expiry.
+pub fn issue_session_token_with_expiry(
+    session_id: &str,
+    subject: &str,
+    role: &str,
+    method: &str,
+    expires_at_ms: u64,
+) -> Option<String> {
     let secret = signing_key()?;
     let now = now_millis();
     let claims = json!({
@@ -150,7 +167,7 @@ pub fn issue_session_token(
         "role": role,
         "method": method,
         "iat": now,
-        "exp": now + SESSION_TTL_MS,
+        "exp": expires_at_ms,
     });
     let payload = base64url_encode(claims.to_string().as_bytes());
     let signature = sign_payload(&payload, &secret);

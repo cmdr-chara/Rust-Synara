@@ -449,6 +449,34 @@ pub fn authorize_device(
     Ok(found.is_ok())
 }
 
+pub fn authorize_trusted_device(
+    conn: &Connection,
+    scope: &TrustScope,
+    user_id: &str,
+    device_jkt: &str,
+    generation: Option<u64>,
+) -> Result<u64, String> {
+    if user_id != scope.user_id {
+        return Err("Only the locally linked owner is authorized".to_string());
+    }
+    let expected_generation = generation.map(|value| value as i64);
+    conn.query_row(
+        "SELECT t.generation FROM remote_device_trust t JOIN remote_access_state s ON s.environment_id = t.environment_id AND s.root_fingerprint = t.root_fingerprint WHERE s.enabled = 1 AND s.allow_connections = 1 AND t.environment_id = ?1 AND t.root_fingerprint = ?2 AND t.device_jkt = ?3 AND t.account_authority = ?4 AND t.owner_user_id = ?5 AND t.organization_id = ?6 AND (?7 IS NULL OR t.generation = ?7) AND t.revoked_at IS NULL LIMIT 1",
+        params![
+            scope.environment_id,
+            scope.root_fingerprint,
+            device_jkt,
+            scope.account_authority,
+            scope.user_id,
+            scope.organization_id,
+            expected_generation
+        ],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|generation| generation.max(0) as u64)
+    .map_err(|_| "Device approval is missing or revoked on this host".to_string())
+}
+
 /// The owner's allow_connections switch lives alongside the enabled marker.
 pub fn allows_connections(conn: &Connection, scope: &TrustScope) -> Result<bool, String> {
     let value: Option<i64> = conn.query_row(
@@ -551,6 +579,7 @@ mod tests {
             CREATE TABLE remote_access_state (
                 environment_id TEXT NOT NULL, root_fingerprint TEXT NOT NULL,
                 enabled INTEGER NOT NULL,
+                allow_connections INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (environment_id, root_fingerprint)
             );",
         )
@@ -646,6 +675,30 @@ mod tests {
         assert!(verify_invitation(&conn, &other, &invite.invite_id, &invite.secret).is_err());
         assert_eq!(list_invites(&conn, &other).unwrap().len(), 0);
         assert_eq!(list_invites(&conn, &scope).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn trusted_device_authorization_requires_current_scope_and_generation() {
+        let (conn, dir) = test_db();
+        let scope = scope();
+        let invite = create_invite(&conn, &scope).unwrap();
+        assert!(enroll(&conn, &scope, &invite.invite_id, &device()).unwrap());
+        assert_eq!(
+            authorize_trusted_device(&conn, &scope, "user-1", "jkt-1", Some(1)).unwrap(),
+            1
+        );
+        assert!(authorize_trusted_device(&conn, &scope, "user-2", "jkt-1", Some(1)).is_err());
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", "jkt-1", Some(2)).is_err());
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", "jkt-1", None).is_ok());
+        let mut other_root = scope.clone();
+        other_root.root_fingerprint = "b".repeat(64);
+        assert!(authorize_trusted_device(&conn, &other_root, "user-1", "jkt-1", Some(1)).is_err());
+        set_allow_connections(&conn, &scope, false).unwrap();
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", "jkt-1", Some(1)).is_err());
+        set_allow_connections(&conn, &scope, true).unwrap();
+        revoke_device(&conn, &scope, "jkt-1").unwrap();
+        assert!(authorize_trusted_device(&conn, &scope, "user-1", "jkt-1", Some(1)).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

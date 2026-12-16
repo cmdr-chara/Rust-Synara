@@ -2583,7 +2583,7 @@ async fn relay(
     let attachment_principal = authenticated_session
         .as_ref()
         .map(|session| {
-            crate::attachments_http::ManagedAttachmentPrincipal::session(session.session_id.clone())
+            crate::remote_attachment_session::attachment_principal_for_session(&session.session_id)
         })
         .unwrap_or_else(crate::attachments_http::ManagedAttachmentPrincipal::local_loopback);
     let desktop_update_authority = authenticated_session.and_then(|session| {

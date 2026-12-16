@@ -65,10 +65,6 @@ impl ManagedAttachmentPrincipal {
         }
     }
 
-    pub(crate) fn remote_device(device_jkt: &str) -> Self {
-        Self::session(format!("remote-device:{device_jkt}"))
-    }
-
     pub(crate) fn owner_kind(&self) -> &str {
         &self.owner_kind
     }
@@ -1751,15 +1747,10 @@ pub fn start_cleanup_worker() {
 pub(crate) fn principal_from_headers(
     headers: &axum::http::HeaderMap,
 ) -> ManagedAttachmentPrincipal {
-    if let Some(device_jkt) = headers
-        .get("x-synara-remote-device-jkt")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= 256)
-    {
-        return ManagedAttachmentPrincipal::remote_device(device_jkt);
-    }
     crate::auth_http::authenticate(headers)
-        .map(|session| ManagedAttachmentPrincipal::session(session.session_id))
+        .map(|session| {
+            crate::remote_attachment_session::attachment_principal_for_session(&session.session_id)
+        })
         .unwrap_or_else(ManagedAttachmentPrincipal::local_loopback)
 }
 
@@ -2429,7 +2420,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_device_principal_isolated_from_local_loopback() {
+    fn client_supplied_remote_device_header_is_not_trusted() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             "x-synara-remote-device-jkt",
@@ -2437,7 +2428,7 @@ mod tests {
         );
         assert_eq!(
             attachment_principal(&headers),
-            ("session".into(), "remote-device:device-jkt".into())
+            ("local-loopback".into(), "local-loopback".into())
         );
         assert_eq!(
             attachment_principal(&axum::http::HeaderMap::new()),

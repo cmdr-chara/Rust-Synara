@@ -119,6 +119,7 @@ mod provider_usage;
 mod devcontainer;
 mod gitlab_mrs;
 mod pull_requests;
+mod remote_attachment_session;
 mod remote_client;
 mod remote_connections;
 mod remote_host_trust;

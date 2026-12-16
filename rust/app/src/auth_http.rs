@@ -154,6 +154,55 @@ fn create_session_row(
     Some((session_id, token))
 }
 
+pub(crate) struct IssuedRemoteLease {
+    pub(crate) session_id: String,
+    pub(crate) token: String,
+}
+
+/// Issues a short-lived local bearer lease for a verified remote surface, the
+/// Rust equivalent of upstream SessionCredentialService.issue({ accessOrigin:
+/// "remote" }). Lease lifetime is capped by the caller's credential expiry.
+pub(crate) fn issue_remote_lease(
+    subject: &str,
+    ttl_ms: u64,
+    label: &str,
+) -> Option<IssuedRemoteLease> {
+    let session_id = uuid_v4();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let token = auth_sessions::issue_session_token_with_expiry(
+        &session_id,
+        subject,
+        "client",
+        "bearer-session-token",
+        now_ms.saturating_add(ttl_ms),
+    )?;
+    let conn = open_state_rw().ok()?;
+    let now = now_iso();
+    let expires = iso_plus_ms(ttl_ms);
+    conn.execute(
+        "INSERT INTO auth_sessions (session_id, subject, role, method, client_label, issued_at, expires_at) VALUES (?1,?2,'client','bearer-session-token',?3,?4,?5)",
+        params![session_id, subject, label, now, expires],
+    )
+    .ok()?;
+    Some(IssuedRemoteLease { session_id, token })
+}
+
+/// Revokes a server-issued lease and interrupts any live socket holding it.
+pub(crate) fn revoke_remote_lease(session_id: &str) {
+    if let Ok(conn) = open_state_rw() {
+        let _ = conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?2 WHERE session_id = ?1 AND revoked_at IS NULL",
+            params![session_id, now_iso()],
+        );
+    }
+    let ids = vec![session_id.to_string()];
+    auth_sessions::clear_websocket_tickets(&ids);
+    crate::auth_connections::interrupt_sessions(&ids);
+}
+
 /// Seeds the one-time bootstrap pairing credential for the local shell into
 /// the secrets dir — exact upstream alphabet/length. Rotated on every boot so
 /// the file always matches the one active bootstrap row.

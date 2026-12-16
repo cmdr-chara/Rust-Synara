@@ -318,6 +318,7 @@ pub async fn serve_inner(
         None;
     let mut attachment_principal =
         crate::attachments_http::ManagedAttachmentPrincipal::local_loopback();
+    let mut remote_lease: Option<crate::remote_attachment_session::BoundRemoteLease> = None;
     // In-band session handshake, port of upstream remoteSessions/gateway.ts:
     // the upgrade stays open and the first frames authenticate — a mint
     // request (proof of possession of a trusted device key) earns a fresh
@@ -474,21 +475,22 @@ pub async fn serve_inner(
                     )
                 })();
             let Ok(verified) = verified else { return };
-            let trusted = (|| -> Result<bool, String> {
+            let trusted = (|| -> Result<crate::remote_pairing::TrustScope, String> {
                 let conn = crate::remote_pairing::open()?;
                 let scope = crate::remote_pairing::local_scope(&secrets_dir, &environment_id)
                     .ok_or_else(|| "scope unavailable".to_string())?;
-                crate::remote_pairing::authorize_device(&conn, &scope, &verified.device_jkt)
+                crate::remote_pairing::authorize_trusted_device(
+                    &conn,
+                    &scope,
+                    &verified.user_id,
+                    &verified.device_jkt,
+                    Some(verified.trust_generation),
+                )?;
+                Ok(scope)
             })();
-            if trusted != Ok(true) {
-                return;
-            }
+            let Ok(trust_scope) = trusted else { return };
             let (session_id, close_rx) =
                 crate::remote_sessions::add(&verified.device_jkt, &verified.user_id, "direct");
-            attachment_principal =
-                crate::attachments_http::ManagedAttachmentPrincipal::remote_device(
-                    &verified.device_jkt,
-                );
             session_registration = Some((session_id, close_rx));
             let client = parsed
                 .get("client")
@@ -530,8 +532,35 @@ pub async fn serve_inner(
                         frame.to_string().into(),
                     ))
                     .await;
+                if let Some((registration_id, _)) = session_registration.take() {
+                    crate::remote_sessions::remove(&registration_id);
+                }
                 return;
             };
+            let ttl_ms = crate::remote_attachment_session::remaining_credential_ttl_ms(
+                verified.expires_at_seconds,
+                1000,
+            );
+            let lease = crate::remote_attachment_session::issue_bound_remote_lease(
+                &verified.user_id,
+                ttl_ms,
+                "Synara remote device",
+                crate::remote_attachment_session::RemoteAttachmentScope {
+                    environment_id: environment_id.clone(),
+                    root_fingerprint: trust_scope.root_fingerprint.clone(),
+                    user_id: verified.user_id.clone(),
+                    device_jkt: verified.device_jkt.clone(),
+                    trust_generation: verified.trust_generation,
+                },
+            );
+            let Some(lease) = lease else {
+                if let Some((registration_id, _)) = session_registration.take() {
+                    crate::remote_sessions::remove(&registration_id);
+                }
+                return;
+            };
+            attachment_principal = lease.principal();
+            remote_lease = Some(lease);
             let ready = serde_json::json!({
                 "v": 2,
                 "type": "session_ready",
@@ -545,6 +574,9 @@ pub async fn serve_inner(
                 .await
                 .is_err()
             {
+                if let Some((registration_id, _)) = session_registration.take() {
+                    crate::remote_sessions::remove(&registration_id);
+                }
                 return;
             }
             authed = true;

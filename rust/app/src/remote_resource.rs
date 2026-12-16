@@ -368,59 +368,80 @@ async fn serve_resource_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let validated = (|| -> Result<(ResourceRoute, String), String> {
-        let (encoded, reference) = extract_reference(&head.path)?;
-        let state_dir = crate::todo::state_dir();
-        let secrets_dir = format!("{state_dir}/secrets");
-        let environment_id = crate::server_env::environment_id(&state_dir).unwrap_or_default();
-        let claimed_env = reference
-            .get("environmentId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if claimed_env != environment_id {
-            return Err("wrong resource environment".to_string());
+    let validated = (
+        || -> Result<
+            (
+                ResourceRoute,
+                crate::remote_attachment_session::RemoteAttachmentScope,
+                u64,
+            ),
+            String,
+        > {
+            let (encoded, reference) = extract_reference(&head.path)?;
+            let state_dir = crate::todo::state_dir();
+            let secrets_dir = format!("{state_dir}/secrets");
+            let environment_id = crate::server_env::environment_id(&state_dir).unwrap_or_default();
+            let claimed_env = reference
+                .get("environmentId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if claimed_env != environment_id {
+                return Err("wrong resource environment".to_string());
+            }
+            let resource = reference
+                .get("resource")
+                .cloned()
+                .ok_or_else(|| "resource missing".to_string())?;
+            let route = resource_route(&resource)?;
+            if head.method != route.method {
+                return Err("wrong resource method".to_string());
+            }
+            let authorization = head
+                .header("authorization")
+                .ok_or_else(|| "missing resource authorization".to_string())?;
+            let credential = authorization
+                .strip_prefix("DPoP ")
+                .ok_or_else(|| "missing resource authorization".to_string())?;
+            let dpop = head
+                .header("dpop")
+                .ok_or_else(|| "missing resource authorization".to_string())?;
+            let identity_path = crate::host_identity::host_identity_path(&secrets_dir);
+            let identity = crate::host_identity::read_host_identity(&identity_path)?
+                .ok_or_else(|| "host identity missing".to_string())?;
+            let htu = presentation_url(&environment_id, &encoded);
+            let verified = crate::host_auth_verify::verify_session_credential(
+                credential,
+                dpop,
+                &identity,
+                &environment_id,
+                1,
+                &htu,
+                route.method,
+                None,
+            )?;
+            let conn = crate::remote_pairing::open()?;
+            let trust_scope = crate::remote_pairing::local_scope(&secrets_dir, &environment_id)
+                .ok_or_else(|| "scope unavailable".to_string())?;
+            crate::remote_pairing::authorize_trusted_device(
+                &conn,
+                &trust_scope,
+                &verified.user_id,
+                &verified.device_jkt,
+                Some(verified.trust_generation),
+            )?;
+            let attachment_scope =
+                crate::remote_attachment_session::RemoteAttachmentScope {
+                    environment_id: environment_id.clone(),
+                    root_fingerprint: trust_scope.root_fingerprint.clone(),
+                    user_id: verified.user_id.clone(),
+                    device_jkt: verified.device_jkt.clone(),
+                    trust_generation: verified.trust_generation,
+                };
+            Ok((route, attachment_scope, verified.expires_at_seconds))
         }
-        let resource = reference
-            .get("resource")
-            .cloned()
-            .ok_or_else(|| "resource missing".to_string())?;
-        let route = resource_route(&resource)?;
-        if head.method != route.method {
-            return Err("wrong resource method".to_string());
-        }
-        let authorization = head
-            .header("authorization")
-            .ok_or_else(|| "missing resource authorization".to_string())?;
-        let credential = authorization
-            .strip_prefix("DPoP ")
-            .ok_or_else(|| "missing resource authorization".to_string())?;
-        let dpop = head
-            .header("dpop")
-            .ok_or_else(|| "missing resource authorization".to_string())?;
-        let identity_path = crate::host_identity::host_identity_path(&secrets_dir);
-        let identity = crate::host_identity::read_host_identity(&identity_path)?
-            .ok_or_else(|| "host identity missing".to_string())?;
-        let htu = presentation_url(&environment_id, &encoded);
-        let verified = crate::host_auth_verify::verify_session_credential(
-            credential,
-            dpop,
-            &identity,
-            &environment_id,
-            1,
-            &htu,
-            route.method,
-            None,
-        )?;
-        let conn = crate::remote_pairing::open()?;
-        let scope = crate::remote_pairing::local_scope(&secrets_dir, &environment_id)
-            .ok_or_else(|| "scope unavailable".to_string())?;
-        if !crate::remote_pairing::authorize_device(&conn, &scope, &verified.device_jkt)? {
-            return Err("device trust is not current".to_string());
-        }
-        Ok((route, verified.device_jkt))
-    })();
+    )();
 
-    let (route, device_jkt) = match validated {
+    let (route, attachment_scope, expires_at_seconds) = match validated {
         Ok(value) => value,
         Err(_) => {
             write_refusal(stream).await;
@@ -435,13 +456,30 @@ where
             return Ok(());
         }
     };
-    // The credential has already been verified and the caller's own
-    // authorization/cookie headers are stripped. This internal principal is
-    // what keeps one remote device from cancelling another device's staging.
-    headers.push(("x-synara-remote-device-jkt".to_string(), device_jkt));
+    let ttl_ms = crate::remote_attachment_session::remaining_credential_ttl_ms(
+        expires_at_seconds,
+        1000,
+    );
+    let lease_subject = attachment_scope.user_id.clone();
+    let remote_lease = match crate::remote_attachment_session::issue_bound_remote_lease(
+        &lease_subject,
+        ttl_ms,
+        "Synara remote resource",
+        attachment_scope,
+    ) {
+        Some(lease) => lease,
+        None => {
+            write_refusal(stream).await;
+            return Ok(());
+        }
+    };
     headers.push((
-        "x-synara-remote-resource-token".to_string(),
-        crate::http_security::remote_resource_token().to_string(),
+        "authorization".to_string(),
+        format!("Bearer {}", remote_lease.token()),
+    ));
+    headers.push((
+        "origin".to_string(),
+        format!("http://127.0.0.1:{listening_port}"),
     ));
 
     let mut loopback = match tokio::net::TcpStream::connect(("127.0.0.1", listening_port)).await {
@@ -453,8 +491,8 @@ where
     };
 
     let mut forwarded = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n",
-        head.method, route.path
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        head.method, route.path, listening_port
     );
     for (name, value) in &headers {
         forwarded.push_str(&format!("{name}: {value}\r\n"));
@@ -623,6 +661,10 @@ mod tests {
             headers: vec![
                 ("authorization".to_string(), "DPoP secret".to_string()),
                 ("cookie".to_string(), "session=abc".to_string()),
+                (
+                    "x-synara-remote-device-jkt".to_string(),
+                    "forged-device".to_string(),
+                ),
                 ("range".to_string(), "bytes=0-100".to_string()),
             ],
         };
@@ -632,7 +674,11 @@ mod tests {
         assert!(
             rebuilt
                 .iter()
-                .all(|(n, _)| n != "cookie" && n != "authorization")
+                .all(|(name, _)| {
+                    name != "cookie"
+                        && name != "authorization"
+                        && name != "x-synara-remote-device-jkt"
+                })
         );
     }
 
