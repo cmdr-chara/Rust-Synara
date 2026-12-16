@@ -18,16 +18,30 @@ fn hub_no_longer_empty_error() -> WsErr {
     err("This hub is no longer empty — finish setup or delete it from the hub's settings.")
 }
 
+const PROJECT_BOT_PLAYBOOK: &str = include_str!("project_bot_playbook.md");
+const PROJECT_BOT_HEARTBEAT_PROMPT: &str = concat!(
+    "Watch this hub's threads. When a thread finishes, dies, errors, hits a quota limit, or is interrupted, reply in this chat with a short status. Review the outcome and update decisions.md. ",
+    "Synara's health monitor owns bounded retries. Report terminal failures and blockers; do not create replacement threads without a new explicit user request.",
+    " Do not expand scope. Do not ask the user to start a goal. If everything is on track and nothing needs the user's attention, reply with exactly \"SILENT\" — no other text."
+);
+const MEMORY_SEED_CONTENT: &str =
+    "# Memory\n\nCurated memory. Threads write their own notes under memory/threads/.\n";
+const SEED_DOCUMENTS: &[(&str, &str)] = &[
+    ("overview.md", "# Overview\n\nCoordinator is not configured.\n"),
+    ("instructions.md", "# Instructions\n\n"),
+    ("notes.md", "# Notes\n\n"),
+    ("decisions.md", "# Decisions\n\n"),
+    ("archived.md", "# Archived\n\n"),
+    ("artifacts/index.md", "# Artifacts\n\n"),
+    ("docs/project-bot.md", PROJECT_BOT_PLAYBOOK),
+    ("internal/manifest.json", "{}\n"),
+    ("memory/MEMORY.md", MEMORY_SEED_CONTENT),
+];
+
 fn seed_document_content(logical_path: &str) -> Option<&'static str> {
-    match logical_path {
-        "overview.md" => Some("# Overview\n\nCoordinator is not configured.\n"),
-        "instructions.md" => Some("# Instructions\n\n"),
-        "notes.md" => Some("# Notes\n\n"),
-        "decisions.md" => Some("# Decisions\n\n"),
-        "archived.md" => Some("# Archived\n\n"),
-        "artifacts/index.md" => Some("# Artifacts\n\n"),
-        _ => None,
-    }
+    SEED_DOCUMENTS
+        .iter()
+        .find_map(|(path, content)| (*path == logical_path).then_some(*content))
 }
 
 fn is_pristine_seed_document(logical_path: &str, content_hash: &str) -> bool {
@@ -468,6 +482,86 @@ fn doc_context_path(project_id: &str, logical_path: &str) -> PathBuf {
         .join("project-context")
         .join(project_id)
         .join(logical_path)
+}
+
+fn write_system_document_at_revision(
+    conn: &Connection,
+    project_id: &str,
+    logical_path: &str,
+    revision: i64,
+    content: &str,
+    now: &str,
+) -> Result<(), WsErr> {
+    let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+    conn.execute(
+        "INSERT INTO project_agent_documents \
+         (revision_id, project_id, logical_path, revision, content, content_hash, \
+          author_kind, author_thread_id, sources_json, created_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,'system',NULL,'[]',?7)",
+        rusqlite::params![
+            crate::orchestration_engine::uuid_v4(),
+            project_id,
+            logical_path,
+            revision,
+            content,
+            hash,
+            now,
+        ],
+    )
+    .map_err(|e| err(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO project_agent_document_heads \
+         (project_id, logical_path, revision, content_hash, disk_hash, conflict_pending, updated_at) \
+         VALUES (?1,?2,?3,?4,?4,0,?5) \
+         ON CONFLICT(project_id, logical_path) DO UPDATE SET \
+          revision=excluded.revision, content_hash=excluded.content_hash, \
+          disk_hash=excluded.disk_hash, conflict_pending=0, updated_at=excluded.updated_at",
+        rusqlite::params![project_id, logical_path, revision, hash, now],
+    )
+    .map_err(|e| err(e.to_string()))?;
+    let mirror = doc_context_path(project_id, logical_path);
+    if let Some(parent) = mirror.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| err("Failed to materialize project document."))?;
+    }
+    std::fs::write(&mirror, content)
+        .map_err(|_| err("Failed to materialize project document."))?;
+    Ok(())
+}
+
+fn ensure_project_bot_playbook(conn: &Connection, project_id: &str) -> Result<(), WsErr> {
+    let existing: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT revision, content, author_kind FROM project_agent_documents \
+             WHERE project_id = ?1 AND logical_path = 'docs/project-bot.md' \
+             ORDER BY revision DESC LIMIT 1",
+            [project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(e.to_string()))?;
+    let now = crate::todo::iso_now_ms();
+    let Some((revision, content, author_kind)) = existing else {
+        return write_system_document_at_revision(
+            conn,
+            project_id,
+            "docs/project-bot.md",
+            1,
+            PROJECT_BOT_PLAYBOOK,
+            &now,
+        );
+    };
+    if content == PROJECT_BOT_PLAYBOOK || author_kind != "system" {
+        return Ok(());
+    }
+    write_system_document_at_revision(
+        conn,
+        project_id,
+        "docs/project-bot.md",
+        revision + 1,
+        PROJECT_BOT_PLAYBOOK,
+        &now,
+    )
 }
 
 fn read_document(payload: &Value) -> Result<Value, WsErr> {
@@ -3136,17 +3230,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
         )
         .unwrap_or(0);
     if head_count == 0 {
-        for (path, content) in [
-            (
-                "overview.md",
-                "# Overview\n\nCoordinator is not configured.\n",
-            ),
-            ("instructions.md", "# Instructions\n\n"),
-            ("notes.md", "# Notes\n\n"),
-            ("decisions.md", "# Decisions\n\n"),
-            ("archived.md", "# Archived\n\n"),
-            ("artifacts/index.md", "# Artifacts\n\n"),
-        ] {
+        for (path, content) in SEED_DOCUMENTS.iter().copied() {
             let content = if path == "instructions.md" {
                 payload["importedInstructions"]
                     .as_str()
@@ -3155,34 +3239,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
             } else {
                 content
             };
-            let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
-            conn.execute(
-                "INSERT INTO project_agent_documents \
-                 (revision_id, project_id, logical_path, revision, content, content_hash, \
-                  author_kind, author_thread_id, sources_json, created_at) \
-                 VALUES (?1,?2,?3,1,?4,?5,'system',NULL,'[]',?6)",
-                rusqlite::params![
-                    crate::orchestration_engine::uuid_v4(),
-                    project_id,
-                    path,
-                    content,
-                    hash,
-                    now,
-                ],
-            )
-            .map_err(|e| err(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO project_agent_document_heads \
-                 (project_id, logical_path, revision, content_hash, disk_hash, conflict_pending, updated_at) \
-                 VALUES (?1,?2,1,?3,?3,0,?4)",
-                rusqlite::params![project_id, path, hash, now],
-            )
-            .map_err(|e| err(e.to_string()))?;
-            let mirror = doc_context_path(&project_id, path);
-            if let Some(p) = mirror.parent() {
-                let _ = std::fs::create_dir_all(p);
-            }
-            let _ = std::fs::write(&mirror, content);
+            write_system_document_at_revision(&conn, &project_id, path, 1, content, &now)?;
         }
         if payload["importedInstructions"]
             .as_str()
@@ -3311,7 +3368,7 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
                 rusqlite::params![
                     aid, project_id, ct,
                     format!("{coordinator_name} events"),
-                    "Watch this hub's threads. When a thread finishes, dies, errors, hits a quota limit, or is interrupted, reply in this chat with a short status. Review the outcome and update decisions.md.  Do not expand scope. Do not ask the user to start a goal. If everything is on track and nothing needs the user's attention, reply with exactly \"SILENT\" — no other text.",
+                    PROJECT_BOT_HEARTBEAT_PROMPT,
                     json!({"type":"project-event","projectId":project_id}).to_string(),
                     payload["coordinatorModelSelection"].to_string(),
                     ct,
@@ -3332,6 +3389,15 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
             );
         }
     }
+    if let Some(aid) = automation_id.as_deref() {
+        conn.execute(
+            "UPDATE automation_definitions SET prompt = ?2, updated_at = ?3 \
+             WHERE automation_id = ?1 AND prompt <> ?2",
+            rusqlite::params![aid, PROJECT_BOT_HEARTBEAT_PROMPT, now],
+        )
+        .map_err(|e| err(e.to_string()))?;
+    }
+    ensure_project_bot_playbook(&conn, &project_id)?;
     // model changed → rebind live thread
     let old_model = existing.as_ref().and_then(|e| cfg_get(e, 2));
     if old_model.is_some()
@@ -4904,5 +4970,49 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "projectAgent.backfillSummaries" => backfill_summaries(payload),
         "projectAgent.resolveWorker" => resolve_worker(payload),
         _ => Err(err("Unknown projectAgent method")),
+    }
+}
+
+#[cfg(test)]
+mod seed_document_tests {
+    use super::*;
+
+    #[test]
+    fn seed_documents_match_upstream_set() {
+        assert_eq!(SEED_DOCUMENTS.len(), 9);
+        let mut paths: Vec<&str> = SEED_DOCUMENTS.iter().map(|(path, _)| *path).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![
+                "archived.md",
+                "artifacts/index.md",
+                "decisions.md",
+                "docs/project-bot.md",
+                "instructions.md",
+                "internal/manifest.json",
+                "memory/MEMORY.md",
+                "notes.md",
+                "overview.md",
+            ]
+        );
+        assert_eq!(
+            seed_document_content("internal/manifest.json"),
+            Some("{}\n")
+        );
+        assert_eq!(
+            seed_document_content("memory/MEMORY.md"),
+            Some(MEMORY_SEED_CONTENT)
+        );
+        assert!(PROJECT_BOT_PLAYBOOK.starts_with("# Hub coordinator playbook\n"));
+        assert!(PROJECT_BOT_PLAYBOOK.ends_with("thread result you reviewed.\n"));
+    }
+
+    #[test]
+    fn heartbeat_prompt_contains_worker_recovery_rules() {
+        assert!(PROJECT_BOT_HEARTBEAT_PROMPT.contains(
+            "Synara's health monitor owns bounded retries."
+        ));
+        assert!(PROJECT_BOT_HEARTBEAT_PROMPT.contains("reply with exactly \"SILENT\""));
     }
 }
