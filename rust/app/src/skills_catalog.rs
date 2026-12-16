@@ -2772,8 +2772,57 @@ fn pi_git_install_path(
     ))
 }
 
+fn pi_cloud_sync_marker_commands(path: &Path) -> Vec<(String, Vec<String>)> {
+    let path = path.to_string_lossy().to_string();
+    let mut commands = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        for marker in ["com.dropbox.ignored", "com.apple.fileprovider.ignore#P"] {
+            commands.push((
+                "xattr".to_string(),
+                vec![
+                    "-w".to_string(),
+                    marker.to_string(),
+                    "1".to_string(),
+                    path.clone(),
+                ],
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for marker in ["user.com.dropbox.ignored"] {
+            commands.push((
+                "setfattr".to_string(),
+                vec![
+                    "-n".to_string(),
+                    marker.to_string(),
+                    "-v".to_string(),
+                    "1".to_string(),
+                    path.clone(),
+                ],
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = path;
+    commands
+}
+
+fn pi_mark_path_ignored_by_cloud_sync(path: &Path) {
+    for (program, args) in pi_cloud_sync_marker_commands(path) {
+        let _ = std::process::Command::new(&program)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 fn pi_ensure_npm_project(install_root: &Path) {
     let _ = fs::create_dir_all(install_root);
+    pi_mark_path_ignored_by_cloud_sync(install_root);
     let ignore_path = install_root.join(".gitignore");
     if !ignore_path.exists() {
         let _ = fs::write(&ignore_path, "*\n!.gitignore\n");
@@ -2849,13 +2898,13 @@ fn pi_git_dependency_install_args(package_manager: &str) -> Vec<String> {
     }
 }
 
-fn pi_run_package_command(
+fn pi_capture_package_command(
     binary: &str,
     args: &[String],
     cwd: Option<&Path>,
     environment: &[(String, String)],
     timeout: std::time::Duration,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut command =
         crate::acp_runner::provider_process_command_in_environment(binary, environment, cwd);
     if let Some(cwd) = cwd {
@@ -2892,7 +2941,17 @@ fn pi_run_package_command(
             result.code
         ));
     }
-    Ok(())
+    Ok(result.stdout.trim().to_string())
+}
+
+fn pi_run_package_command(
+    binary: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    environment: &[(String, String)],
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    pi_capture_package_command(binary, args, cwd, environment, timeout).map(|_| ())
 }
 
 fn pi_run_npm_command(
@@ -2910,6 +2969,140 @@ fn pi_run_npm_command(
         environment,
         PI_PACKAGE_COMMAND_TIMEOUT,
     )
+}
+
+#[derive(Default)]
+struct PiGlobalNpmRootCache {
+    command_key: Option<String>,
+    resolved: bool,
+    root: Option<PathBuf>,
+}
+
+impl PiGlobalNpmRootCache {
+    fn resolve(
+        &mut self,
+        npm_command: &PiNpmCommand,
+        environment: &[(String, String)],
+    ) -> Option<PathBuf> {
+        let mut key = npm_command.command.clone();
+        for arg in &npm_command.args {
+            key.push('\0');
+            key.push_str(arg);
+        }
+        if self.resolved && self.command_key.as_deref() == Some(key.as_str()) {
+            return self.root.clone();
+        }
+        let root = pi_npm_global_root(npm_command, environment);
+        self.command_key = Some(key);
+        self.resolved = true;
+        self.root = root.clone();
+        root
+    }
+}
+
+fn pi_npm_global_root(
+    npm_command: &PiNpmCommand,
+    environment: &[(String, String)],
+) -> Option<PathBuf> {
+    let package_manager = pi_package_manager_name(npm_command).ok()?;
+    let mut args = npm_command.args.clone();
+    if package_manager == "bun" {
+        args.push("pm".to_string());
+        args.push("bin".to_string());
+        args.push("-g".to_string());
+        let stdout = pi_capture_package_command(
+            &npm_command.command,
+            &args,
+            None,
+            environment,
+            PI_PACKAGE_COMMAND_TIMEOUT,
+        )
+        .ok()?;
+        if stdout.is_empty() {
+            return None;
+        }
+        let bin_dir = PathBuf::from(stdout);
+        let base = bin_dir.parent()?.to_path_buf();
+        return Some(base.join("install").join("global").join("node_modules"));
+    }
+    args.push("root".to_string());
+    args.push("-g".to_string());
+    let stdout = pi_capture_package_command(
+        &npm_command.command,
+        &args,
+        None,
+        environment,
+        PI_PACKAGE_COMMAND_TIMEOUT,
+    )
+    .ok()?;
+    if stdout.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(stdout))
+}
+
+fn pi_pnpm_global_package_path(
+    npm_command: &PiNpmCommand,
+    environment: &[(String, String)],
+    package_name: &str,
+) -> Option<PathBuf> {
+    if pi_package_manager_name(npm_command).ok()? != "pnpm" {
+        return None;
+    }
+    let mut args = npm_command.args.clone();
+    for arg in ["list", "-g", "--depth", "0", "--json"] {
+        args.push(arg.to_string());
+    }
+    let stdout = pi_capture_package_command(
+        &npm_command.command,
+        &args,
+        None,
+        environment,
+        PI_PACKAGE_COMMAND_TIMEOUT,
+    )
+    .ok()?;
+    let value: Value = serde_json::from_str(&stdout).ok()?;
+    for entry in value.as_array()? {
+        if let Some(path) = entry
+            .get("dependencies")
+            .and_then(|dependencies| dependencies.get(package_name))
+            .and_then(|dependency| dependency.get("path"))
+            .and_then(Value::as_str)
+        {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+fn pi_legacy_global_npm_install_path(
+    source: &PiNpmSource,
+    npm_command: &PiNpmCommand,
+    environment: &[(String, String)],
+    global_root: &mut PiGlobalNpmRootCache,
+) -> Option<PathBuf> {
+    if let Some(path) = pi_pnpm_global_package_path(npm_command, environment, &source.name) {
+        return Some(path);
+    }
+    let root = global_root.resolve(npm_command, environment)?;
+    pi_join_relative_inside(&root, &source.name)
+}
+
+fn pi_npm_resolve_install_path(
+    source: &PiNpmSource,
+    scope: &str,
+    managed_path: PathBuf,
+    npm_command: &PiNpmCommand,
+    environment: &[(String, String)],
+    global_root: &mut PiGlobalNpmRootCache,
+) -> PathBuf {
+    if scope != "user" || managed_path.exists() {
+        return managed_path;
+    }
+    match pi_legacy_global_npm_install_path(source, npm_command, environment, global_root) {
+        Some(legacy) if legacy.exists() => legacy,
+        _ => managed_path,
+    }
 }
 
 fn pi_git_command_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
@@ -3358,6 +3551,7 @@ fn pi_package_skill_resources(
     }
     let npm_command = pi_resolve_npm_command(global_settings, project_settings)?;
     let offline = pi_package_offline_enabled(environment);
+    let mut global_npm_root = PiGlobalNpmRootCache::default();
     for entry in &packages {
         let mut resolved_source = entry.source.clone();
         let mut resolved_scope = entry.scope;
@@ -3400,9 +3594,17 @@ fn pi_package_skill_resources(
                     agent_dir,
                     project_trusted,
                 )?;
-                let Some(install_path) = pi_npm_package_path(&install_root, &source.name) else {
+                let Some(managed_path) = pi_npm_package_path(&install_root, &source.name) else {
                     continue;
                 };
+                let mut install_path = pi_npm_resolve_install_path(
+                    &source,
+                    resolved_scope,
+                    managed_path.clone(),
+                    &npm_command,
+                    environment,
+                    &mut global_npm_root,
+                );
                 let needs_install = !install_path.exists()
                     || !pi_installed_npm_matches_configured(&source, &install_path);
                 if needs_install {
@@ -3417,6 +3619,14 @@ fn pi_package_skill_resources(
                         &install_root,
                     );
                     pi_run_npm_command(&npm_command, &args, None, environment)?;
+                    install_path = pi_npm_resolve_install_path(
+                        &source,
+                        resolved_scope,
+                        managed_path,
+                        &npm_command,
+                        environment,
+                        &mut global_npm_root,
+                    );
                     if !install_path.exists() {
                         continue;
                     }
@@ -5608,6 +5818,71 @@ mod tests {
         }
     }
 
+    fn write_fake_npm_with_global_root(dir: &Path, global_root: &Path) -> PathBuf {
+        fs::create_dir_all(dir).expect("create fake bin");
+        fs::write(
+            dir.join("global-root.txt"),
+            global_root.to_string_lossy().to_string(),
+        )
+        .expect("write global root");
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-npm-global.cmd");
+            let script = [
+                "@echo off",
+                "if \"%~1\"==\"root\" goto root_query",
+                "goto install",
+                ":root_query",
+                "if not \"%~2\"==\"-g\" exit /b 1",
+                ">> \"%~dp0npm-calls.txt\" echo %*",
+                "type \"%~dp0global-root.txt\"",
+                "exit /b 0",
+                ":install",
+                "set \"PREFIX=%~4\"",
+                "if not exist \"%PREFIX%\\node_modules\\legacy-pkg\\skills\\legacy-skill\" mkdir \"%PREFIX%\\node_modules\\legacy-pkg\\skills\\legacy-skill\"",
+                "> \"%PREFIX%\\node_modules\\legacy-pkg\\package.json\" echo {\"name\":\"legacy-pkg\",\"version\":\"1.0.0\",\"pi\":{\"skills\":[\"skills/legacy-skill\"]}}",
+                "> \"%PREFIX%\\node_modules\\legacy-pkg\\skills\\legacy-skill\\SKILL.md\" echo ---",
+                ">> \"%PREFIX%\\node_modules\\legacy-pkg\\skills\\legacy-skill\\SKILL.md\" echo name: legacy-skill",
+                ">> \"%PREFIX%\\node_modules\\legacy-pkg\\skills\\legacy-skill\\SKILL.md\" echo description: Legacy global package skill",
+                ">> \"%PREFIX%\\node_modules\\legacy-pkg\\skills\\legacy-skill\\SKILL.md\" echo ---",
+                ">> \"%~dp0npm-calls.txt\" echo %*",
+                "exit /b 0",
+            ]
+            .join("\r\n");
+            fs::write(&path, script).expect("write fake global npm");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-npm-global");
+            let script = r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "root" ] && [ "$2" = "-g" ]; then
+  printf '%s\n' "$*" >> "$dir/npm-calls.txt"
+  cat "$dir/global-root.txt"
+  exit 0
+fi
+prefix=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--prefix" ]; then prefix="$arg"; fi
+  prev="$arg"
+done
+if [ -z "$prefix" ]; then exit 2; fi
+mkdir -p "$prefix/node_modules/legacy-pkg/skills/legacy-skill"
+printf '%s\n' '{"name":"legacy-pkg","version":"1.0.0","pi":{"skills":["skills/legacy-skill"]}}' > "$prefix/node_modules/legacy-pkg/package.json"
+printf '%s\n' '---' 'name: legacy-skill' 'description: Legacy global package skill' '---' > "$prefix/node_modules/legacy-pkg/skills/legacy-skill/SKILL.md"
+printf '%s\n' "$*" >> "$dir/npm-calls.txt"
+exit 0
+"#;
+            fs::write(&path, script).expect("write fake global npm");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake global npm");
+            path
+        }
+    }
+
     fn write_failing_npm(dir: &Path) -> PathBuf {
         fs::create_dir_all(dir).expect("create fake bin");
         #[cfg(windows)]
@@ -5992,6 +6267,254 @@ mod tests {
         .expect("offline installed package is read");
         assert_eq!(pi_skill_names(&installed), vec!["offline-skill"]);
         assert!(!agent_dir.join("npm/npm-calls.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_cloud_sync_markers_match_upstream_platforms() {
+        let commands = pi_cloud_sync_marker_commands(Path::new("/tmp/pi-npm"));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(commands.len(), 2);
+            assert!(commands.iter().any(|(program, args)| {
+                program == "xattr"
+                    && args.contains(&"com.dropbox.ignored".to_string())
+                    && args.contains(&"1".to_string())
+            }));
+            assert!(commands.iter().any(|(program, args)| {
+                program == "xattr"
+                    && args.contains(&"com.apple.fileprovider.ignore#P".to_string())
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(commands.len(), 1);
+            assert_eq!(
+                commands[0].0, "setfattr",
+                "linux cloud-sync marker uses setfattr"
+            );
+            assert!(commands[0]
+                .1
+                .contains(&"user.com.dropbox.ignored".to_string()));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            assert!(commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn pi_npm_user_package_reads_legacy_global_install_without_mutation() {
+        let root = test_root("pi-npm-legacy-global");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+
+        let global_root = root.join("global-node-modules");
+        let legacy_package = global_root.join("legacy-pkg");
+        write_package_manifest(
+            &legacy_package,
+            json!({
+                "name": "legacy-pkg",
+                "version": "1.0.0",
+                "pi": {"skills": ["skills/legacy-skill"]}
+            }),
+        );
+        write_test_skill(
+            &legacy_package.join("skills/legacy-skill"),
+            "SKILL.md",
+            "name: legacy-skill\ndescription: Legacy global package skill",
+        );
+        let fake_npm = write_fake_npm_with_global_root(&fake_bin, &global_root);
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": ["npm:legacy-pkg@^1.0.0"],
+                "npmCommand": [fake_npm.to_string_lossy()],
+            })
+            .to_string(),
+        )
+        .expect("write agent settings");
+        let environment = pi_test_environment(&fake_bin);
+
+        let legacy = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("read legacy global package");
+        assert_eq!(pi_skill_names(&legacy), vec!["legacy-skill"]);
+        assert_eq!(
+            pi_skill_by_name(&legacy, "legacy-skill")["path"],
+            json!(
+                legacy_package
+                    .join("skills")
+                    .join("legacy-skill")
+                    .join("SKILL.md")
+                    .to_string_lossy()
+            )
+        );
+        assert!(!agent_dir.join("npm").exists());
+        let calls = fs::read_to_string(fake_bin.join("npm-calls.txt")).unwrap_or_default();
+        assert!(calls.contains("root -g"), "{calls}");
+        assert!(!calls.contains("install"), "{calls}");
+
+        let managed_package = agent_dir.join("npm/node_modules/legacy-pkg");
+        write_package_manifest(
+            &managed_package,
+            json!({
+                "name": "legacy-pkg",
+                "version": "1.0.0",
+                "pi": {"skills": ["skills/managed-skill"]}
+            }),
+        );
+        write_test_skill(
+            &managed_package.join("skills/managed-skill"),
+            "SKILL.md",
+            "name: managed-skill\ndescription: Managed package skill",
+        );
+        let managed = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("managed install shadows legacy global package");
+        assert_eq!(pi_skill_names(&managed), vec!["managed-skill"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_npm_offline_reads_legacy_global_install_read_only() {
+        let root = test_root("pi-npm-legacy-offline");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+
+        let global_root = root.join("global-node-modules");
+        let legacy_package = global_root.join("legacy-pkg");
+        write_package_manifest(
+            &legacy_package,
+            json!({
+                "name": "legacy-pkg",
+                "version": "1.0.0",
+                "pi": {"skills": ["skills/legacy-skill"]}
+            }),
+        );
+        write_test_skill(
+            &legacy_package.join("skills/legacy-skill"),
+            "SKILL.md",
+            "name: legacy-skill\ndescription: Legacy global package skill",
+        );
+        let fake_npm = write_fake_npm_with_global_root(&fake_bin, &global_root);
+        fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "packages": ["npm:legacy-pkg@^1.0.0"],
+                "npmCommand": [fake_npm.to_string_lossy()],
+            })
+            .to_string(),
+        )
+        .expect("write agent settings");
+        let environment =
+            pi_environment_with_offline(&pi_test_environment(&fake_bin), true);
+
+        let installed = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("offline legacy global package is read");
+        assert_eq!(pi_skill_names(&installed), vec!["legacy-skill"]);
+        assert!(!agent_dir.join("npm").exists());
+        let calls = fs::read_to_string(fake_bin.join("npm-calls.txt")).unwrap_or_default();
+        assert!(calls.contains("root -g"), "{calls}");
+        assert!(!calls.contains("install"), "{calls}");
+
+        fs::write(
+            legacy_package.join("package.json"),
+            json!({
+                "name": "legacy-pkg",
+                "version": "0.9.0",
+                "pi": {"skills": ["skills/legacy-skill"]}
+            })
+            .to_string(),
+        )
+        .expect("downgrade legacy package version");
+        let skipped = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("offline version mismatch is skipped without installing");
+        assert!(pi_skill_names(&skipped).is_empty());
+        assert!(!agent_dir.join("npm").exists());
+        let calls = fs::read_to_string(fake_bin.join("npm-calls.txt")).unwrap_or_default();
+        assert!(!calls.contains("install"), "{calls}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_project_packages_do_not_use_legacy_global_npm_root() {
+        let root = test_root("pi-npm-legacy-project-scope");
+        let home = root.join("home");
+        let agent_dir = root.join("agent");
+        let cwd = root.join("repo");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&agent_dir).expect("create agent");
+        fs::create_dir_all(&cwd).expect("create cwd");
+
+        let global_root = root.join("global-node-modules");
+        let legacy_package = global_root.join("legacy-pkg");
+        write_package_manifest(
+            &legacy_package,
+            json!({
+                "name": "legacy-pkg",
+                "version": "1.0.0",
+                "pi": {"skills": ["skills/legacy-skill"]}
+            }),
+        );
+        write_test_skill(
+            &legacy_package.join("skills/legacy-skill"),
+            "SKILL.md",
+            "name: legacy-skill\ndescription: Legacy global package skill",
+        );
+        let fake_npm = write_fake_npm_with_global_root(&fake_bin, &global_root);
+        fs::create_dir_all(cwd.join(".pi")).expect("create project pi dir");
+        fs::write(
+            cwd.join(".pi").join("settings.json"),
+            json!({
+                "packages": ["npm:legacy-pkg@^1.0.0"],
+                "npmCommand": [fake_npm.to_string_lossy()],
+            })
+            .to_string(),
+        )
+        .expect("write project settings");
+        write_pi_trust(&agent_dir, &[(&cwd, true)]);
+        let environment =
+            pi_environment_with_offline(&pi_test_environment(&fake_bin), true);
+
+        let project = native_pi_skills_with_environment(
+            &cwd.to_string_lossy(),
+            &home,
+            &agent_dir,
+            &environment,
+        )
+        .expect("project scope does not consult the legacy global root");
+        assert!(pi_skill_names(&project).is_empty());
+        assert!(!cwd.join(".pi/npm").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
