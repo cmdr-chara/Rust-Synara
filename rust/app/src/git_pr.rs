@@ -2018,35 +2018,76 @@ fn parse_git_tree_entries(output: &[u8]) -> Vec<GitTreeEntry> {
         .collect()
 }
 
+struct BoundedGitOutput {
+    code: i32,
+    stdout: String,
+    timed_out: bool,
+}
+
+impl BoundedGitOutput {
+    fn succeeded(&self) -> bool {
+        !self.timed_out && self.code == 0
+    }
+}
+
+/// Run git through the shared process boundary with bounded stdout/stderr
+/// capture, mirroring upstream `executeGit` with `maxOutputBytes` in the
+/// default `"error"` output mode: the child is terminated once either stream
+/// exceeds the cap instead of buffering unbounded output first.
+fn git_bounded_output(
+    cwd: &str,
+    args: &[&str],
+    max_output_bytes: usize,
+) -> Result<BoundedGitOutput, WsErr> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = crate::process_command::run_command_capture_with_timeout(
+        command,
+        std::time::Duration::from_secs(30),
+        None,
+        crate::process_command::CliCommandOptions {
+            max_buffer_bytes: max_output_bytes,
+            output_mode: crate::process_command::CliOutputMode::Error,
+        },
+    )
+    .map_err(|error| err(error.message().to_string()))?;
+    Ok(BoundedGitOutput {
+        code: output.code,
+        stdout: output.stdout,
+        timed_out: output.timed_out,
+    })
+}
+
 fn resolve_pr_template_tree_id(cwd: &str, treeish: &str) -> Option<String> {
     const RESOLVE_TREE_MAX_BYTES: usize = 256;
     let tree_object = format!("{treeish}^{{tree}}");
-    let output = run(
+    let output = git_bounded_output(
         cwd,
         &["rev-parse", "--verify", "--end-of-options", &tree_object],
+        RESOLVE_TREE_MAX_BYTES,
     )
     .ok()?;
-    if !output.status.success()
-        || output.stdout.len() > RESOLVE_TREE_MAX_BYTES
-        || output.stderr.len() > RESOLVE_TREE_MAX_BYTES
-    {
+    if !output.succeeded() {
         return None;
     }
-    let object_id = String::from_utf8(output.stdout).ok()?;
+    let object_id = output.stdout;
     let object_id = object_id.trim();
     is_lowercase_hex_object_id(object_id).then(|| object_id.to_string())
 }
 
 fn list_git_tree_entries(cwd: &str, object_id: &str) -> Option<Vec<GitTreeEntry>> {
     const TREE_LIST_MAX_BYTES: usize = 100_000;
-    let output = run(cwd, &["ls-tree", "-z", object_id]).ok()?;
-    if !output.status.success()
-        || output.stdout.len() > TREE_LIST_MAX_BYTES
-        || output.stderr.len() > TREE_LIST_MAX_BYTES
-    {
+    let output = git_bounded_output(cwd, &["ls-tree", "-z", object_id], TREE_LIST_MAX_BYTES).ok()?;
+    if !output.succeeded() {
         return None;
     }
-    Some(parse_git_tree_entries(&output.stdout))
+    Some(parse_git_tree_entries(output.stdout.as_bytes()))
 }
 
 fn list_child_tree_entries(
@@ -2090,14 +2131,16 @@ fn bound_pr_template_contents(output: &[u8]) -> Option<String> {
 
 fn read_pr_template_blob(cwd: &str, entry: &GitTreeEntry) -> Option<String> {
     const BLOB_READ_MAX_BYTES: usize = 100_000;
-    let output = run(cwd, &["cat-file", "blob", &entry.object_id]).ok()?;
-    if !output.status.success()
-        || output.stdout.len() > BLOB_READ_MAX_BYTES
-        || output.stderr.len() > BLOB_READ_MAX_BYTES
-    {
+    let output = git_bounded_output(
+        cwd,
+        &["cat-file", "blob", &entry.object_id],
+        BLOB_READ_MAX_BYTES,
+    )
+    .ok()?;
+    if !output.succeeded() {
         return None;
     }
-    bound_pr_template_contents(&output.stdout)
+    bound_pr_template_contents(output.stdout.as_bytes())
 }
 
 enum PrTemplateSelection {
@@ -2172,10 +2215,15 @@ fn detect_pr_template(cwd: &str, treeish: &str) -> Option<String> {
 }
 
 fn git_ref_exists(cwd: &str, reference: &str) -> bool {
+    const GIT_REF_EXISTS_MAX_BYTES: usize = 256;
     let commitish = format!("{reference}^{{commit}}");
-    run(cwd, &["rev-parse", "--verify", "--quiet", "--end-of-options", &commitish])
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    git_bounded_output(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", "--end-of-options", &commitish],
+        GIT_REF_EXISTS_MAX_BYTES,
+    )
+    .map(|output| output.succeeded())
+    .unwrap_or(false)
 }
 
 fn extract_branch_from_ref(reference: &str) -> String {
