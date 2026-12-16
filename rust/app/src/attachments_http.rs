@@ -25,9 +25,18 @@ use crate::todo::state_dir;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_UPLOAD_BYTES: usize = MAX_FILE_BYTES;
 
+// Exact upstream attachmentStore.ts ATTACHMENT_FILENAME_EXTENSIONS order:
+// SAFE_IMAGE_FILE_EXTENSIONS followed by ".bin".
 const SERVE_EXTENSIONS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".txt", ".md", ".json", ".bin",
+    ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg",
+    ".tiff", ".webp", ".bin",
+];
+
+const SAFE_IMAGE_FILE_EXTENSIONS: &[&str] = &[
+    ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg",
+    ".tiff", ".webp",
 ];
 
 fn percent_decode(input: &str) -> String {
@@ -66,53 +75,108 @@ fn attachments_root() -> PathBuf {
     PathBuf::from(state_dir()).join("attachments")
 }
 
-/// Upstream toSafeThreadAttachmentSegment: lowercase, non [a-z0-9_-] runs to
-/// dashes, collapse, trim, cap length.
-fn safe_thread_segment(thread_id: &str) -> Option<String> {
-    let mut out = String::with_capacity(thread_id.len());
-    let mut last_dash = false;
-    for ch in thread_id.trim().to_lowercase().chars() {
-        let ok = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-';
-        if ok {
-            out.push(ch);
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches(|c| c == '-' || c == '_');
-    let capped: String = trimmed.chars().take(64).collect();
-    let capped = capped
-        .trim_end_matches(|c| c == '-' || c == '_')
-        .to_string();
-    if capped.is_empty() {
-        None
-    } else {
-        Some(capped)
+/// Upstream `^att_v2_[0-9a-f]{32}$`.
+pub(crate) fn is_managed_attachment_id(id: &str) -> bool {
+    id.len() == 39
+        && id.starts_with("att_v2_")
+        && id.as_bytes()[7..]
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn mime_extension(mime_type: &str) -> Option<&'static str> {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/avif" => Some(".avif"),
+        "image/bmp" => Some(".bmp"),
+        "image/gif" => Some(".gif"),
+        "image/heic" => Some(".heic"),
+        "image/heif" => Some(".heif"),
+        "image/jpeg" | "image/jpg" => Some(".jpg"),
+        "image/png" => Some(".png"),
+        "image/svg+xml" => Some(".svg"),
+        "image/tiff" => Some(".tiff"),
+        "image/webp" => Some(".webp"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(".ico"),
+        "application/pdf" => Some(".pdf"),
+        "text/plain" => Some(".txt"),
+        "text/markdown" => Some(".md"),
+        "application/json" => Some(".json"),
+        "text/html" => Some(".html"),
+        "text/csv" => Some(".csv"),
+        "application/zip" => Some(".zip"),
+        "audio/mpeg" => Some(".mp3"),
+        "audio/wav" | "audio/x-wav" => Some(".wav"),
+        "video/mp4" => Some(".mp4"),
+        "video/webm" => Some(".webm"),
+        "video/quicktime" => Some(".mov"),
+        _ => None,
     }
 }
 
-fn extension_for(mime_type: &str, name: &str) -> String {
-    if let Some(ext) = std::path::Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.len() <= 16)
+fn trailing_filename_extension(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let dot = trimmed.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    let ext = &trimmed[dot + 1..];
+    if ext.is_empty()
+        || ext.len() > 8
+        || !ext.bytes().all(|byte| byte.is_ascii_alphanumeric())
     {
-        return format!(".{}", ext.to_ascii_lowercase());
+        return None;
     }
-    match mime_type.to_ascii_lowercase().as_str() {
-        "image/png" => ".png".into(),
-        "image/jpeg" | "image/jpg" => ".jpg".into(),
-        "image/gif" => ".gif".into(),
-        "image/webp" => ".webp".into(),
-        "image/svg+xml" => ".svg".into(),
-        "application/pdf" => ".pdf".into(),
-        "text/plain" => ".txt".into(),
-        "text/markdown" => ".md".into(),
-        "application/json" => ".json".into(),
-        _ => ".bin".into(),
+    Some(format!(".{}", ext.to_ascii_lowercase()))
+}
+
+/// Upstream `inferImageExtension` / `inferAttachmentExtension`.
+pub(crate) fn inferred_attachment_extension(kind: &str, mime_type: &str, name: &str) -> String {
+    match kind {
+        "image" => {
+            if let Some(ext) = mime_extension(mime_type)
+                .filter(|ext| SAFE_IMAGE_FILE_EXTENSIONS.contains(ext))
+            {
+                return ext.to_string();
+            }
+            if let Some(ext) = trailing_filename_extension(name)
+                .filter(|ext| SAFE_IMAGE_FILE_EXTENSIONS.contains(&ext.as_str()))
+            {
+                return ext;
+            }
+            ".bin".to_string()
+        }
+        "file" => {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !trimmed.contains(['/', '\\']) {
+                if let Some(ext) = trailing_filename_extension(trimmed) {
+                    return ext;
+                }
+            }
+            mime_extension(mime_type)
+                .map(str::to_string)
+                .unwrap_or_else(|| ".bin".to_string())
+        }
+        _ => ".bin".to_string(),
     }
+}
+
+fn validate_metadata(
+    kind: &str,
+    name: &str,
+    mime_type: &str,
+) -> Result<(String, String), &'static str> {
+    let mime_type = mime_type.trim().to_lowercase();
+    if mime_type.is_empty() || mime_type.chars().count() > 100 {
+        return Err("Attachment MIME type is invalid.");
+    }
+    if kind == "image" && !mime_type.starts_with("image/") {
+        return Err("Image attachments require an image MIME type.");
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 255 || name.contains(['\u{0}', '\r', '\n']) {
+        return Err("Attachment name is invalid.");
+    }
+    Ok((name.to_string(), mime_type))
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -217,13 +281,13 @@ pub(crate) fn claim_attachments_for_message(
     }
 }
 
-fn lookup_relative_path(id: &str) -> Option<String> {
+fn lookup_claimed_blob(id: &str) -> Option<(String, Option<i64>)> {
     let conn = crate::orchestration_engine::open_state_rw().ok()?;
     ensure_managed_schema(&conn);
     conn.query_row(
-        "SELECT relative_path FROM managed_attachment_blobs WHERE attachment_id=?1 AND state IN ('staged','claimed')",
+        "SELECT relative_path, size_bytes FROM managed_attachment_blobs WHERE attachment_id=?1 AND state='claimed'",
         params![id],
-        |r| r.get::<_, String>(0),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
     )
     .ok()
 }
@@ -357,13 +421,33 @@ fn valid_attachment_cancel_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+fn cancel_reserved(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    owner_kind: &str,
+    owner_id: &str,
+    reason: &str,
+) {
+    let now = now_iso();
+    let _ = conn.execute(
+        "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=?4, delete_requested_at=?5, updated_at=?5 WHERE attachment_id=?1 AND owner_kind=?2 AND owner_id=?3 AND state IN ('uploading','staged')",
+        params![attachment_id, owner_kind, owner_id, reason, now],
+    );
+}
+
 pub async fn cancel(headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    if let Err(response) = crate::http_security::authorize_http_request(&headers) {
+        return response;
+    }
     let payload: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    let attachment_id = payload
-        .get("attachmentId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let attachment_id = match payload.get("attachmentId") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(value)) => value.trim().to_string(),
+        Some(Value::Number(value)) => value.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        Some(_) => String::new(),
+    };
+    let attachment_id = attachment_id.as_str();
     if !valid_attachment_cancel_id(attachment_id) {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -397,95 +481,175 @@ pub async fn upload(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    let query = query.unwrap_or_default();
-    let thread_id = query_param(&query, "threadId").unwrap_or_default();
-    let kind = query_param(&query, "type").unwrap_or_default();
-    let name = query_param(&query, "name").unwrap_or_else(|| "attachment".into());
-    let mime = query_param(&query, "mimeType").unwrap_or_else(|| "application/octet-stream".into());
-
-    if kind != "image" && kind != "file" {
-        return json_error(StatusCode::BAD_REQUEST, "type must be image or file");
+    if let Err(response) = crate::http_security::authorize_http_request(&headers) {
+        return response;
     }
-    let Some(_segment) = safe_thread_segment(&thread_id) else {
-        return json_error(StatusCode::BAD_REQUEST, "threadId is invalid");
-    };
-    if kind == "image" && !mime.to_ascii_lowercase().starts_with("image/") {
+    let query = query.unwrap_or_default();
+    let thread_id = query_param(&query, "threadId")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let kind = query_param(&query, "type").unwrap_or_default();
+    let name = query_param(&query, "name").unwrap_or_default();
+    let mime_type = query_param(&query, "mimeType").unwrap_or_default();
+
+    if (kind != "image" && kind != "file")
+        || thread_id.is_empty()
+        || name.is_empty()
+        || mime_type.is_empty()
+    {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "image uploads require an image MIME type",
+            "Attachment upload metadata is invalid.",
         );
     }
+    let (name, mime) = match validate_metadata(&kind, &name, &mime_type) {
+        Ok(value) => value,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let limit = if kind == "image" {
         MAX_IMAGE_BYTES
     } else {
         MAX_FILE_BYTES
     };
-    if body.len() > limit {
-        return json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "attachment exceeds the size limit",
-        );
+    let declared_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().parse::<f64>().unwrap_or(f64::NAN))
+        .unwrap_or(0.0);
+    if declared_length.is_finite() && declared_length > limit as f64 {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.");
     }
-    if body.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "attachment body is empty");
-    }
+    let reserved_bytes: i64 = if declared_length.is_finite()
+        && declared_length > 0.0
+        && declared_length <= limit as f64
+        && declared_length.fract() == 0.0
+        && declared_length <= 9_007_199_254_740_991.0
+    {
+        declared_length as i64
+    } else {
+        limit as i64
+    };
 
     let hex: String = crate::orchestration_engine::uuid_v4().replace('-', "");
     let id = format!("att_v2_{hex}");
-    let ext = extension_for(&mime, &name);
+    let ext = inferred_attachment_extension(&kind, &mime, &name);
     let root = attachments_root();
     // Upstream object layout: objects/{first two hex chars}/{id}{ext}, so one
     // directory never accumulates every blob.
     let prefix = &hex[..2.min(hex.len())];
     let relative = format!("objects/{prefix}/{id}{ext}");
-    let path = root.join(&relative);
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to prepare attachment storage: {e}"),
-            );
-        }
-    }
-    if let Err(e) = std::fs::write(&path, &body) {
+    let (owner_kind, owner_id) = attachment_principal(&headers);
+
+    let Ok(conn) = crate::orchestration_engine::open_state_rw() else {
         return json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("failed to store attachment: {e}"),
+            "attachment store unavailable",
         );
-    }
-    let size = body.len() as i64;
-    let name_trimmed: String = name.trim().chars().take(255).collect();
-    // Lifecycle row: staged with a one-hour TTL. The blob is reclaimed by the
-    // sweep unless a turn message claims it — exact upstream semantics.
-    if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
-        ensure_managed_schema(&conn);
-        let now = now_iso();
-        let (owner_kind, owner_id) = attachment_principal(&headers);
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, staging_expires_at, created_at, updated_at) VALUES (?1,?2,?11,?12,?3,?4,?5,?6,?6,?7,?8,'staged',?9,?10,?10)",
+    };
+    ensure_managed_schema(&conn);
+    let created_at = now_iso();
+    let reserved = conn
+        .execute(
+            "INSERT OR IGNORE INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, relative_path, state, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'uploading',?10,?10)",
             params![
                 id,
                 thread_id,
-                kind,
-                name_trimmed,
-                mime,
-                size,
-                sha256_hex(&body),
-                relative,
-                iso_in(3600),
-                now,
                 owner_kind,
                 owner_id,
+                kind,
+                name,
+                mime,
+                reserved_bytes,
+                relative,
+                created_at,
             ],
+        )
+        .unwrap_or(0);
+    if reserved != 1 {
+        return json_error(
+            StatusCode::CONFLICT,
+            "Could not reserve attachment storage.",
+        );
+    }
+    if body.len() > limit {
+        cancel_reserved(&conn, &id, &owner_kind, &owner_id, "upload-body-failed");
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large.");
+    }
+    if body.is_empty() || body.len() as i64 > reserved_bytes {
+        cancel_reserved(&conn, &id, &owner_kind, &owner_id, "upload-size-mismatch");
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Attachment is empty or larger than its reservation.",
+        );
+    }
+
+    let final_path = root.join(&relative);
+    let final_parent = final_path.parent().map(std::path::Path::to_path_buf);
+    let staging_dir = root.join(".staging");
+    let temporary_path = staging_dir.join(format!("{id}.part"));
+    let write_result = (|| -> std::io::Result<()> {
+        let Some(final_parent) = final_parent.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "attachment path has no parent",
+            ));
+        };
+        std::fs::create_dir_all(&staging_dir)?;
+        std::fs::create_dir_all(final_parent)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)?;
+        std::io::Write::write_all(&mut file, &body)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary_path, &final_path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+        let _ = std::fs::remove_file(&final_path);
+        cancel_reserved(&conn, &id, &owner_kind, &owner_id, "upload-write-failed");
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to persist attachment bytes.",
+        );
+    }
+
+    let size = body.len() as i64;
+    let sha256 = sha256_hex(&body);
+    let now = now_iso();
+    let staging_expires_at = iso_in(3600);
+    let finalized = conn
+        .execute(
+            "UPDATE managed_attachment_blobs SET state='staged', size_bytes=?5, sha256=?6, staging_expires_at=?7, updated_at=?8 WHERE attachment_id=?1 AND owner_thread_id=?2 AND owner_kind=?3 AND owner_id=?4 AND state='uploading' AND ?5 >= 0 AND ?5 <= reserved_bytes",
+            params![
+                id,
+                thread_id,
+                owner_kind,
+                owner_id,
+                size,
+                sha256,
+                staging_expires_at,
+                now,
+            ],
+        )
+        .unwrap_or(0);
+    if finalized != 1 {
+        cancel_reserved(&conn, &id, &owner_kind, &owner_id, "upload-finalize-failed");
+        let _ = std::fs::remove_file(&final_path);
+        return json_error(
+            StatusCode::CONFLICT,
+            "Attachment reservation expired before finalization.",
         );
     }
     let payload = json!({
         "type": kind,
         "id": id,
-        "name": if name_trimmed.is_empty() { "attachment".to_string() } else { name_trimmed },
+        "name": name,
         "mimeType": mime,
         "sizeBytes": size,
-        "relativePath": relative,
     });
     (StatusCode::CREATED, axum::Json(payload)).into_response()
 }
@@ -493,6 +657,9 @@ pub async fn upload(
 /// Ids never carry an extension or path segments; the extension is resolved
 /// by scanning the known set exactly like upstream resolveAttachmentPathById.
 pub async fn serve(Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {
+    if let Err(response) = crate::http_security::authorize_http_request(&headers) {
+        return response;
+    }
     if id.is_empty()
         || id.contains('/')
         || id.contains('\\')
@@ -500,29 +667,39 @@ pub async fn serve(Path(id): Path<String>, headers: axum::http::HeaderMap) -> Re
         || id.contains('\0')
         || id == ".."
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     let root = attachments_root();
-    // Managed blobs resolve through their lifecycle row, so a deleted or
-    // tombstoned attachment stops serving even while the file remains.
+    // Managed blobs resolve only through a claimed lifecycle row, matching
+    // upstream findClaimedById: staged, deleting, and deleted rows never serve,
+    // and the stored size must still match the object on disk.
     if id.starts_with("att_v2_") {
-        if let Some(rel) = lookup_relative_path(&id) {
-            let candidate = root.join(&rel);
-            if let Ok(real) = candidate.canonicalize() {
-                let real_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-                if real.starts_with(&real_root) && real.is_file() {
-                    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-                    let mime = crate::local_image::local_image_mime_for(&real.to_string_lossy());
-                    return crate::local_image::file_response_with_range(
-                        &real,
-                        range,
-                        mime,
-                        "private, no-store",
-                    );
+        if is_managed_attachment_id(&id) {
+            if let Some((rel, size_bytes)) = lookup_claimed_blob(&id) {
+                let candidate = root.join(&rel);
+                if let Ok(real) = candidate.canonicalize() {
+                    let real_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                    let size_matches = match size_bytes {
+                        Some(expected) => std::fs::metadata(&real)
+                            .map(|meta| meta.len() as i64 == expected)
+                            .unwrap_or(false),
+                        None => true,
+                    };
+                    if real.starts_with(&real_root) && real.is_file() && size_matches {
+                        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+                        let mime =
+                            crate::local_image::local_image_mime_for(&real.to_string_lossy());
+                        return crate::local_image::file_response_with_range(
+                            &real,
+                            range,
+                            mime,
+                            "private, no-store",
+                        );
+                    }
                 }
             }
         }
-        return StatusCode::NOT_FOUND.into_response();
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     for ext in SERVE_EXTENSIONS {
         let candidate = root.join(format!("{id}{ext}"));
@@ -540,7 +717,7 @@ pub async fn serve(Path(id): Path<String>, headers: axum::http::HeaderMap) -> Re
             }
         }
     }
-    StatusCode::NOT_FOUND.into_response()
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
 #[cfg(test)]
@@ -548,19 +725,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thread_segment_matches_upstream_rules() {
-        assert_eq!(safe_thread_segment("abc-def").as_deref(), Some("abc-def"));
+    fn upload_metadata_validation_matches_upstream() {
         assert_eq!(
-            safe_thread_segment("Hello World_123").as_deref(),
-            Some("hello-world_123")
+            validate_metadata("image", "  photo.PNG ", " IMAGE/PNG "),
+            Ok(("photo.PNG".to_string(), "image/png".to_string()))
         );
-        assert_eq!(safe_thread_segment("---").as_deref(), None);
-        assert_eq!(safe_thread_segment("").as_deref(), None);
+        assert_eq!(
+            validate_metadata("image", "photo.png", "application/pdf"),
+            Err("Image attachments require an image MIME type.")
+        );
+        assert_eq!(
+            validate_metadata("file", "notes.txt", "   "),
+            Err("Attachment MIME type is invalid.")
+        );
+        assert_eq!(
+            validate_metadata("file", "notes.txt", &"a".repeat(101)),
+            Err("Attachment MIME type is invalid.")
+        );
+        assert_eq!(
+            validate_metadata("file", "   ", "text/plain"),
+            Err("Attachment name is invalid.")
+        );
+        assert_eq!(
+            validate_metadata("file", "bad\nname.txt", "text/plain"),
+            Err("Attachment name is invalid.")
+        );
+    }
+
+    #[test]
+    fn managed_attachment_ids_match_upstream_pattern() {
+        assert!(is_managed_attachment_id(
+            "att_v2_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_managed_attachment_id(
+            "att_v2_0123456789ABCDEF0123456789abcdef"
+        ));
+        assert!(!is_managed_attachment_id(
+            "att_v2_0123456789abcdef0123456789abcde"
+        ));
+        assert!(!is_managed_attachment_id("att_v2_one"));
+    }
+
+    #[test]
+    fn extension_inference_matches_upstream_order_and_safety() {
+        assert_eq!(
+            inferred_attachment_extension("image", "image/png", "photo.txt"),
+            ".png"
+        );
+        assert_eq!(
+            inferred_attachment_extension("image", "image/unknown", "photo.PNG"),
+            ".png"
+        );
+        assert_eq!(
+            inferred_attachment_extension("image", "image/png", "photo"),
+            ".png"
+        );
+        assert_eq!(
+            inferred_attachment_extension("image", "application/pdf", "photo.txt"),
+            ".bin"
+        );
+        assert_eq!(
+            inferred_attachment_extension("file", "text/plain", "notes.TXT"),
+            ".txt"
+        );
+        assert_eq!(
+            inferred_attachment_extension("file", "text/plain", "dir/notes.txt"),
+            ".txt"
+        );
+        assert_eq!(
+            inferred_attachment_extension("file", "text/plain", "noext"),
+            ".txt"
+        );
+        assert_eq!(
+            inferred_attachment_extension("file", "application/x-unknown", "noext"),
+            ".bin"
+        );
     }
 
     #[test]
     fn serve_rejects_path_segments() {
         assert!("/etc/passwd".contains('/'));
+        assert!(!is_managed_attachment_id("../att_v2_0123456789abcdef0123456789abcdef"));
     }
 
     #[test]
