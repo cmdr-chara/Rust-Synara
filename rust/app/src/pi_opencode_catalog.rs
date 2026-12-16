@@ -222,59 +222,130 @@ pub(crate) fn fetch_json(url: &str) -> Result<Value, WsErr> {
     })
 }
 
-/// Pi 1.4.0 `getFileRevision`: process-local stat identity for `auth.json`.
+/// Pi 1.4.0 `getFileRevision`: process-local `statSync(..., { bigint: true })`
+/// identity `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}` for `auth.json`.
 /// `AuthStorage` skips a reload while this value is unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AuthFileRevision {
-    len: u64,
-    modified_ns: Option<u128>,
-    created_ns: Option<u128>,
-    #[cfg(unix)]
     dev: u64,
-    #[cfg(unix)]
     ino: u64,
-    #[cfg(unix)]
-    mtime_sec: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime_sec: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
 }
 
-fn time_nanos(value: Result<std::time::SystemTime, std::io::Error>) -> Option<u128> {
-    value
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
+#[cfg(windows)]
+#[repr(C)]
+struct WinFileTime {
+    low: u32,
+    high: u32,
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct WinByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: WinFileTime,
+    last_access_time: WinFileTime,
+    last_write_time: WinFileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinFileBasicInfo {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(
+        handle: *mut core::ffi::c_void,
+        info: *mut WinByHandleFileInformation,
+    ) -> i32;
+    fn GetFileInformationByHandleEx(
+        handle: *mut core::ffi::c_void,
+        info_class: i32,
+        info: *mut core::ffi::c_void,
+        size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn win_filetime_ns(ticks: i64) -> i128 {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: i128 = 116_444_736_000_000_000;
+    (ticks as i128 - WINDOWS_TO_UNIX_EPOCH_100NS) * 100
+}
+
+#[cfg(windows)]
+fn win_path_auth_revision(path: &std::path::Path) -> Option<AuthFileRevision> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .access_mode(0)
+        .share_mode(7)
+        .custom_flags(0x0200_0000);
+    let file = options.open(path).ok()?;
+    let handle = file.as_raw_handle() as *mut core::ffi::c_void;
+    let mut handle_info: WinByHandleFileInformation = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut handle_info) } == 0 {
+        return None;
+    }
+    let mut basic_info: WinFileBasicInfo = unsafe { std::mem::zeroed() };
+    let basic_ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            // FileBasicInfo
+            0,
+            &mut basic_info as *mut WinFileBasicInfo as *mut core::ffi::c_void,
+            std::mem::size_of::<WinFileBasicInfo>() as u32,
+        )
+    };
+    if basic_ok == 0 {
+        return None;
+    }
+    Some(AuthFileRevision {
+        dev: handle_info.volume_serial_number as u64,
+        ino: ((handle_info.file_index_high as u64) << 32) | handle_info.file_index_low as u64,
+        size: ((handle_info.file_size_high as u64) << 32) | handle_info.file_size_low as u64,
+        mtime_ns: win_filetime_ns(basic_info.last_write_time),
+        ctime_ns: win_filetime_ns(basic_info.change_time),
+    })
+}
+
+#[cfg(unix)]
 fn auth_file_revision(path: &std::path::Path) -> Option<AuthFileRevision> {
+    use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(AuthFileRevision {
-            len: metadata.len(),
-            modified_ns: time_nanos(metadata.modified()),
-            created_ns: time_nanos(metadata.created()),
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            mtime_sec: metadata.mtime(),
-            mtime_nsec: metadata.mtime_nsec(),
-            ctime_sec: metadata.ctime(),
-            ctime_nsec: metadata.ctime_nsec(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(AuthFileRevision {
-            len: metadata.len(),
-            modified_ns: time_nanos(metadata.modified()),
-            created_ns: time_nanos(metadata.created()),
-        })
-    }
+    Some(AuthFileRevision {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.len(),
+        mtime_ns: metadata.mtime() as i128 * 1_000_000_000 + metadata.mtime_nsec() as i128,
+        ctime_ns: metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128,
+    })
+}
+
+#[cfg(windows)]
+fn auth_file_revision(path: &std::path::Path) -> Option<AuthFileRevision> {
+    win_path_auth_revision(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn auth_file_revision(path: &std::path::Path) -> Option<AuthFileRevision> {
+    let _ = path;
+    None
 }
 
 #[derive(Clone)]
@@ -4553,6 +4624,125 @@ mod tests {
         );
         assert!(!lock_path.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_file_revision_matches_upstream_identity_fields() {
+        let dir = temp_auth_dir("pi-catalog-auth-revision-fields");
+        let auth_path = dir.join("auth.json");
+        assert!(auth_file_revision(&auth_path).is_none());
+
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"first1"}}"#,
+        )
+        .unwrap();
+        let metadata = std::fs::metadata(&auth_path).unwrap();
+        let first = auth_file_revision(&auth_path).expect("revision");
+        assert_eq!(first.size, metadata.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(first.dev, metadata.dev());
+            assert_eq!(first.ino, metadata.ino());
+            assert_eq!(
+                first.mtime_ns,
+                metadata.mtime() as i128 * 1_000_000_000 + metadata.mtime_nsec() as i128
+            );
+            assert_eq!(
+                first.ctime_ns,
+                metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128
+            );
+        }
+        #[cfg(windows)]
+        {
+            let modified_ns = match metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+            {
+                Ok(duration) => duration.as_nanos() as i128,
+                Err(error) => -(error.duration().as_nanos() as i128),
+            };
+            assert_eq!(first.mtime_ns, modified_ns);
+            assert_ne!(first.ino, 0);
+        }
+        assert_eq!(first, auth_file_revision(&auth_path).unwrap());
+
+        std::fs::write(
+            &auth_path,
+            r#"{"opencode":{"type":"api_key","key":"second"}}"#,
+        )
+        .unwrap();
+        assert_ne!(auth_file_revision(&auth_path).unwrap(), first);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auth_snapshot_tracks_windows_file_identity_and_change_time() {
+        let dir = temp_auth_dir("pi-catalog-auth-windows-revision");
+        let auth_path = dir.join("auth.json");
+        let replacement_path = dir.join("auth.replacement.json");
+        let first_content = r#"{"opencode":{"type":"api_key","key":"first1"}}"#;
+        let second_content = r#"{"opencode":{"type":"api_key","key":"second"}}"#;
+        assert_eq!(first_content.len(), second_content.len());
+
+        std::fs::write(&auth_path, first_content).unwrap();
+        let first = auth_file_revision(&auth_path).expect("revision");
+        let first_modified = std::fs::metadata(&auth_path).unwrap().modified().unwrap();
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "first1"
+        );
+
+        // A replacement with the same size and mtime must still change the
+        // Windows file index, like Node's statSync dev:ino identity.
+        std::fs::write(&replacement_path, second_content).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement_path)
+            .unwrap()
+            .set_modified(first_modified)
+            .unwrap();
+        std::fs::rename(&replacement_path, &auth_path).unwrap();
+        let replaced = auth_file_revision(&auth_path).expect("replacement revision");
+        assert_eq!(replaced.size, first.size);
+        assert_eq!(replaced.mtime_ns, first.mtime_ns);
+        assert_eq!(replaced.dev, first.dev);
+        assert_ne!(replaced.ino, first.ino);
+        assert_ne!(replaced, first);
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "second"
+        );
+
+        // Node's ctimeNs is NTFS ChangeTime, not creation time. Changing only
+        // file attributes must invalidate the cached auth revision.
+        let mut permissions = std::fs::metadata(&auth_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&auth_path, permissions).unwrap();
+        let metadata_changed = auth_file_revision(&auth_path).expect("metadata revision");
+        assert_eq!(metadata_changed.size, replaced.size);
+        assert_eq!(metadata_changed.mtime_ns, replaced.mtime_ns);
+        assert_eq!(metadata_changed.ino, replaced.ino);
+        assert_ne!(metadata_changed.ctime_ns, replaced.ctime_ns);
+        assert_ne!(metadata_changed, replaced);
+        assert_eq!(
+            stored_auth_credential(&dir, "opencode").unwrap()["key"],
+            "second"
+        );
+        {
+            let snapshots = AUTH_FILE_SNAPSHOTS.lock().unwrap();
+            let snapshot = snapshots.get(&auth_path).expect("cached snapshot");
+            assert_eq!(snapshot.revision, Some(metadata_changed));
+        }
+
+        let mut permissions = std::fs::metadata(&auth_path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&auth_path, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
