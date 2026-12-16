@@ -450,6 +450,211 @@ fn bump_shell_sequence(conn: &Connection) {
     );
 }
 
+const ROLE_VERBS: &[&str] = &[
+    "analyze", "analyse", "answer", "approve", "archive", "automate", "check", "clean",
+    "coordinate", "create", "curate", "debug", "deploy", "edit", "explain", "find", "fix",
+    "generate", "guard", "handle", "improve", "investigate", "keep", "lint", "maintain",
+    "manage", "merge", "migrate", "monitor", "optimize", "organize", "own", "prepare",
+    "proofread", "publish", "refactor", "reply", "respond", "review", "run", "ship", "sort",
+    "summarize", "sync", "translate", "validate", "verify", "watch", "write",
+];
+
+const ROLE_VERBS_ALSO_NOUNS: &[&str] = &[
+    "audit", "build", "design", "document", "draft", "format", "help", "label", "measure",
+    "plan", "profile", "release", "report", "research", "route", "scan", "schedule", "support",
+    "test", "track", "triage", "update",
+];
+
+const OBJECT_OPENERS: &[&str] = &[
+    "the", "a", "an", "all", "any", "each", "every", "some", "its", "their", "your", "our", "my",
+    "his", "her", "this", "that", "these", "those", "it", "them", "new", "no",
+];
+
+const NOUN_FOLLOWERS: &[&str] = &[
+    "for", "to", "in", "on", "at", "of", "with", "from", "by", "about", "into", "onto", "across",
+    "over", "under", "and", "or", "but", "nor", "as", "than", "via", "per", "before", "after",
+    "without", "within", "between", "during", "through", "like", "so", "then", "while", "when",
+    "if", "until", "unless",
+];
+
+fn first_person_of(word: &str) -> Option<String> {
+    let lower = word.to_lowercase();
+    let irregular = match lower.as_str() {
+        "is" => Some("am"),
+        "has" => Some("have"),
+        "does" => Some("do"),
+        "goes" => Some("go"),
+        _ => None,
+    };
+    if let Some(value) = irregular {
+        return Some(value.to_string());
+    }
+    let chars: Vec<char> = lower.chars().collect();
+    let len = chars.len();
+    if len < 3 || !lower.ends_with('s') || lower.ends_with("ss") || lower.ends_with("us") {
+        return None;
+    }
+    if lower.ends_with("sses")
+        || lower.ends_with("shes")
+        || lower.ends_with("ches")
+        || lower.ends_with("xes")
+        || lower.ends_with("zzes")
+        || lower.ends_with("oes")
+    {
+        return Some(chars[..len - 2].iter().collect());
+    }
+    if len > 4 && lower.ends_with("ies") {
+        let before = chars[len - 4];
+        if !matches!(before, 'a' | 'e' | 'i' | 'o' | 'u') {
+            return Some(format!("{}y", chars[..len - 3].iter().collect::<String>()));
+        }
+    }
+    Some(chars[..len - 1].iter().collect())
+}
+
+fn lower_lead(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(_) = chars.next() else {
+        return String::new();
+    };
+    let rest: String = chars.collect();
+    if rest == rest.to_lowercase() {
+        word.to_lowercase()
+    } else {
+        word.to_string()
+    }
+}
+
+fn role_sentence(role: &str) -> String {
+    let text = role
+        .trim()
+        .trim_end_matches(|ch: char| matches!(ch, '.' | '!' | '?' | '…') || ch.is_whitespace())
+        .to_string();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.starts_with("I'm") || text.starts_with("I’m") || text.starts_with("I ") {
+        return format!("{text}.");
+    }
+    let word_re = regex::Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}'’\-]*")
+        .expect("role word pattern is valid");
+    let words: Vec<(usize, usize)> = word_re
+        .find_iter(&text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    let Some(&(start, end)) = words.first() else {
+        return format!("I work on {text}.");
+    };
+    if start != 0 {
+        return format!("I work on {text}.");
+    }
+    let lead = &text[..end];
+    let lead_lower = lead.to_lowercase();
+    let next = words.get(1).map(|&(s, e)| text[s..e].to_lowercase());
+    let opens_object = next.as_deref().is_some_and(|word| OBJECT_OPENERS.contains(&word));
+    let third_person = first_person_of(lead);
+    let irregular_lead = matches!(lead_lower.as_str(), "is" | "has" | "does" | "goes");
+    let is_third_person_verb = third_person.as_deref().is_some_and(|verb| {
+        irregular_lead
+            || ROLE_VERBS.contains(&verb)
+            || ROLE_VERBS_ALSO_NOUNS.contains(&verb)
+            || opens_object
+    });
+    let tail = &text[end..];
+    if !is_third_person_verb {
+        let is_verb = ROLE_VERBS.contains(&lead_lower.as_str()) || opens_object;
+        let lowered = lower_lead(lead);
+        return if is_verb {
+            format!("I {lowered}{tail}.")
+        } else {
+            format!("I work on {lowered}{tail}.")
+        };
+    }
+    let mut out = third_person.unwrap_or_default();
+    let mut cursor = end;
+    for index in 1..words.len() {
+        let (word_start, word_end) = words[index];
+        let word = &text[word_start..word_end];
+        let gap = &text[cursor..word_start];
+        out.push_str(gap);
+        cursor = word_end;
+        let previous = text[words[index - 1].0..words[index - 1].1].to_lowercase();
+        let coordinated = gap.chars().any(|ch| matches!(ch, ',' | ';' | '&'))
+            || matches!(previous.as_str(), "and" | "or" | "then");
+        let word_lower = word.to_lowercase();
+        let verb = if coordinated {
+            first_person_of(word)
+        } else {
+            None
+        };
+        let Some(verb) = verb else {
+            out.push_str(word);
+            continue;
+        };
+        if word != word_lower {
+            out.push_str(word);
+            continue;
+        }
+        let after = words
+            .get(index + 1)
+            .map(|&(s, e)| text[s..e].to_lowercase());
+        let is_verb = matches!(word_lower.as_str(), "is" | "has" | "does" | "goes")
+            || after
+                .as_deref()
+                .is_some_and(|after| !NOUN_FOLLOWERS.contains(&after));
+        if is_verb {
+            out.push_str(&verb);
+        } else {
+            out.push_str(word);
+        }
+    }
+    format!("I {out}{}.", &text[cursor..])
+}
+
+fn render_bot_greeting(kind: &str, name: &str, role: &str) -> String {
+    if kind == "main" {
+        format!(
+            "I'm {name}. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree."
+        )
+    } else {
+        let sentence = role_sentence(role);
+        let role_part = if sentence.is_empty() {
+            String::new()
+        } else {
+            format!(" {sentence}")
+        };
+        format!(
+            "I'm {name}.{role_part} Ask me for anything in my area: I answer directly or start tasks in their own worktree, and report back when they finish."
+        )
+    }
+}
+
+fn default_bot_limits() -> Value {
+    json!({
+        "maxConcurrentWorkers": 1,
+        "maxNewWorkersPerTurn": 8,
+        "maxWorkerCreationsPerGoal": 40,
+        "maxAutomaticContinuationsPerGoal": 20,
+        "maxRepairRoundsPerTask": 2,
+    })
+}
+
+fn worker_routing_for(existing: &Value, task_model: Option<&Value>) -> Value {
+    let mut routing = existing.as_object().cloned().unwrap_or_default();
+    routing.remove("modelSelection");
+    if let Some(model) = task_model.filter(|value| value.is_object()) {
+        routing.insert("modelSelection".to_string(), model.clone());
+    }
+    let runtime = routing
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("full-access")
+        .to_string();
+    routing.insert("runtimeMode".to_string(), json!(runtime));
+    Value::Object(routing)
+}
+
 fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
     let name = payload
         .get("name")
@@ -538,11 +743,14 @@ fn create_bot_record(payload: &Value, kind: &str) -> Result<Value, WsErr> {
         "requestId": format!("bot-configure-{project_id}"),
         "coordinatorName": name,
         "coordinatorModelSelection": model,
+        "workerRouting": worker_routing_for(&json!({}), task_model.as_ref()),
+        "limits": default_bot_limits(),
         "icon": mascot.get("shape").cloned().unwrap_or(json!("circle")),
         "coordinatorIcon": mascot.get("shape").cloned().unwrap_or(json!("circle")),
         "coordinatorColor": mascot.get("color").cloned().unwrap_or(json!("#ff6b0d")),
         "captureEnabled": true,
         "autoMemoryEnabled": true,
+        "greeting": render_bot_greeting(kind, name, role),
     });
     if !instructions.is_empty() {
         configure["importedInstructions"] = json!(instructions_document_content(&instructions));
@@ -618,17 +826,64 @@ fn update_bot(payload: &Value) -> Result<Value, WsErr> {
         "UPDATE bot_profiles SET role=?2,mascot_shape=?3,mascot_color=?4,scope_json=?5,autonomy=?6,pinned_skills_json=?7,pinned=?8,task_model_selection_json=?10,revision=revision+1,updated_at=?9 WHERE project_id=?1",
         params![id,role,mascot.get("shape").and_then(Value::as_str).unwrap_or("circle"),mascot.get("color").and_then(Value::as_str).unwrap_or("#ff6b0d"),scope.to_string(),autonomy,skills.to_string(),if pinned{1}else{0},now(),task_model.as_ref().map(Value::to_string)],
     ).map_err(|e| err(format!("update bot profile: {e}")))?;
-    let mut configure = json!({
-        "projectId": id,
-        "requestId": format!("bot-update-{}", uuid_v4()),
-        "coordinatorName": name,
-        "coordinatorModelSelection": payload.get("modelSelection").cloned().unwrap_or_else(|| existing.get("modelSelection").cloned().unwrap_or_else(default_model_selection)),
-        "expectedRevision": Value::Null,
-    });
-    // Do not let revision validation block profile-only edits: projectAgent's
-    // revision is separate, so omit expectedRevision entirely.
-    configure.as_object_mut().map(|o| o.remove("expectedRevision"));
-    let _ = crate::project_agent::handle("projectAgent.configure", &configure);
+    let engine_changed = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some()
+        || payload.get("modelSelection").is_some_and(Value::is_object)
+        || payload.get("taskModelSelection").is_some()
+        || payload.get("mascot").is_some_and(Value::is_object);
+    if engine_changed {
+        let existing_config = conn
+            .query_row(
+                "SELECT worker_routing_json, limits_json, capture_enabled, revision \
+                 FROM project_agent_configs WHERE project_id=?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            )
+            .ok();
+        let routing = existing_config
+            .as_ref()
+            .and_then(|(routing, _, _, _)| routing.as_deref())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| json!({}));
+        let limits = existing_config
+            .as_ref()
+            .and_then(|(_, limits, _, _)| limits.as_deref())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object);
+        let capture_enabled = existing_config
+            .as_ref()
+            .and_then(|(_, _, capture, _)| *capture)
+            .map(|value| value != 0)
+            .unwrap_or(true);
+        let config_revision = existing_config
+            .as_ref()
+            .and_then(|(_, _, _, revision)| *revision);
+        let mut configure = json!({
+            "projectId": id,
+            "requestId": format!("bot-update-{}:{}", id, config_revision.unwrap_or(0)),
+            "coordinatorName": name,
+            "coordinatorModelSelection": payload.get("modelSelection").cloned().unwrap_or_else(|| existing.get("modelSelection").cloned().unwrap_or_else(default_model_selection)),
+            "workerRouting": worker_routing_for(&routing, task_model.as_ref()),
+            "captureEnabled": capture_enabled,
+            "coordinatorColor": mascot.get("color").cloned().unwrap_or(json!("#ff6b0d")),
+        });
+        if let Some(limits) = limits {
+            configure["limits"] = limits;
+        }
+        if let Some(revision) = config_revision {
+            configure["expectedRevision"] = json!(revision);
+        }
+        let _ = crate::project_agent::handle("projectAgent.configure", &configure);
+    }
     if let Some(text) = instructions {
         let head_revision: Option<i64> = conn
             .query_row(
@@ -2964,6 +3219,68 @@ mod tests {
         let events = diff_events(&before, &after);
         let kinds: Vec<&str> = events.iter().filter_map(|event| event.get("type").and_then(Value::as_str)).collect();
         assert_eq!(kinds, vec!["bot-upserted","settings-updated","delegation-upserted","task-upserted"]);
+    }
+
+    #[test]
+    fn role_sentence_turns_roles_into_first_person_greetings() {
+        assert_eq!(role_sentence("Review the source"), "I review the source.");
+        assert_eq!(role_sentence("Runs the tests and reviews changes"), "I run the tests and review changes.");
+        assert_eq!(role_sentence("Web UI in every project"), "I work on web UI in every project.");
+        assert_eq!(role_sentence("Summarizes notes and docs"), "I summarize notes and docs.");
+        assert_eq!(role_sentence("QA the notes"), "I QA the notes.");
+        assert_eq!(role_sentence("Fixes bugs, opens PRs"), "I fix bugs, open PRs.");
+        assert_eq!(role_sentence("Test coverage for mobile"), "I work on test coverage for mobile.");
+        assert_eq!(role_sentence("Test the app"), "I test the app.");
+        assert_eq!(role_sentence("Is on call"), "I am on call.");
+        assert_eq!(role_sentence("I'm the reviewer"), "I'm the reviewer.");
+        assert_eq!(role_sentence("  "), "");
+    }
+
+    #[test]
+    fn bot_greeting_uses_kind_and_role() {
+        assert_eq!(
+            render_bot_greeting("main", "SynBot", "Routes work"),
+            "I'm SynBot. Ask me for anything: I answer quick questions myself, hand work to the bot that fits, and give you one short recap when it's done. Tasks run in their own worktree."
+        );
+        assert_eq!(
+            render_bot_greeting("bot", "Frontend", "Review the source"),
+            "I'm Frontend. I review the source. Ask me for anything in my area: I answer directly or start tasks in their own worktree, and report back when they finish."
+        );
+        assert_eq!(
+            render_bot_greeting("bot", "Frontend", ""),
+            "I'm Frontend. Ask me for anything in my area: I answer directly or start tasks in their own worktree, and report back when they finish."
+        );
+    }
+
+    #[test]
+    fn worker_routing_defaults_and_preserves_existing_fields() {
+        let created = worker_routing_for(
+            &json!({}),
+            Some(&json!({"provider":"codex","model":"gpt-6"})),
+        );
+        assert_eq!(created["runtimeMode"], "full-access");
+        assert_eq!(created["modelSelection"]["provider"], "codex");
+
+        let existing = json!({
+            "runtimeMode": "approval-required",
+            "maxRetries": 2,
+            "modelSelection": {"provider":"codex","model":"old"}
+        });
+        let updated = worker_routing_for(&existing, None);
+        assert_eq!(updated["runtimeMode"], "approval-required");
+        assert_eq!(updated["maxRetries"], 2);
+        assert!(updated.get("modelSelection").is_none());
+
+        let cleared = worker_routing_for(&json!({}), None);
+        assert_eq!(cleared, json!({"runtimeMode":"full-access"}));
+    }
+
+    #[test]
+    fn bot_limits_cap_concurrent_workers_at_one() {
+        let limits = default_bot_limits();
+        assert_eq!(limits["maxConcurrentWorkers"], 1);
+        assert_eq!(limits["maxNewWorkersPerTurn"], 8);
+        assert_eq!(limits["maxRepairRoundsPerTask"], 2);
     }
 
 }

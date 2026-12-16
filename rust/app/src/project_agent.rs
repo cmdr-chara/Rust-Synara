@@ -4369,9 +4369,15 @@ fn configure(payload: &Value) -> Result<Value, WsErr> {
                         .unwrap_or("there")
                         .to_string()
                 });
-            let text = format!(
+            let default_text = format!(
                 "Hi {name}, welcome to your new hub. I coordinate the work here: ask for whatever you need, and I'll either answer you directly or start threads to work on things in parallel.\n\nThreads do the work on their own. The Hub panel on the right shows which ones are working, which are done, and which need you. I'll keep an eye on what's running and post updates when something finishes or needs you. You can also ask me to change my instructions, add repositories, or send you scheduled updates."
             );
+            let text = payload
+                .get("greeting")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or(default_text);
             let _ = crate::orchestration_engine::handle(
                 "orchestration.dispatchCommand",
                 &json!({
