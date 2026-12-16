@@ -519,6 +519,8 @@ pub(crate) struct ServerOwnedAttachment {
     pub size_bytes: Option<i64>,
     pub relative_path: String,
     pub thumbnail_bytes: i64,
+    pub state: String,
+    pub claim_message_id: Option<String>,
 }
 
 pub(crate) fn find_server_owned(
@@ -530,7 +532,7 @@ pub(crate) fn find_server_owned(
     now: &str,
 ) -> Option<ServerOwnedAttachment> {
     conn.query_row(
-        "SELECT kind, original_name, mime_type, size_bytes, relative_path, thumbnail_bytes FROM managed_attachment_blobs WHERE attachment_id=?1 AND owner_thread_id=?2 AND owner_kind=?3 AND owner_id=?4 AND (state='claimed' OR (state='staged' AND staging_expires_at IS NOT NULL AND staging_expires_at > ?5))",
+        "SELECT kind, original_name, mime_type, size_bytes, relative_path, thumbnail_bytes, state, claim_message_id FROM managed_attachment_blobs WHERE attachment_id=?1 AND owner_thread_id=?2 AND owner_kind=?3 AND owner_id=?4 AND (state='claimed' OR (state='staged' AND staging_expires_at IS NOT NULL AND staging_expires_at > ?5))",
         params![attachment_id, thread_id, owner_kind, owner_id, now],
         |row| {
             Ok(ServerOwnedAttachment {
@@ -540,6 +542,8 @@ pub(crate) fn find_server_owned(
                 size_bytes: row.get(3)?,
                 relative_path: row.get(4)?,
                 thumbnail_bytes: row.get(5)?,
+                state: row.get(6)?,
+                claim_message_id: row.get(7)?,
             })
         },
     )
@@ -1326,7 +1330,7 @@ fn attachment_principal(headers: &axum::http::HeaderMap) -> (String, String) {
         .unwrap_or_else(|| ("local-loopback".to_string(), "local-loopback".to_string()))
 }
 
-fn cancel_staged(
+pub(crate) fn cancel_staged(
     conn: &rusqlite::Connection,
     attachment_id: &str,
     owner_kind: &str,
@@ -1454,14 +1458,14 @@ pub async fn cancel(headers: axum::http::HeaderMap, body: Bytes) -> Response {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ReserveOutcome {
+pub(crate) enum ReserveOutcome {
     Reserved,
     Conflict,
     QuotaExceeded,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reserve_managed_upload(
+pub(crate) fn reserve_managed_upload(
     conn: &rusqlite::Connection,
     attachment_id: &str,
     owner_thread_id: &str,

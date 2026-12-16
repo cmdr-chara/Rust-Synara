@@ -760,6 +760,25 @@ pub(crate) fn read_authorized_file_bytes(
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
     let real_cwd = realpath(cwd)?;
+    let mut roots = Vec::with_capacity(additional_roots.len() + 1);
+    roots.push(real_cwd);
+    for root in additional_roots {
+        if let Some(real_root) = realpath(root) {
+            if !roots.contains(&real_root) {
+                roots.push(real_root);
+            }
+        }
+    }
+    read_authorized_file_bytes_against_roots(source_path, cwd, &roots, max_bytes)
+}
+
+fn read_authorized_file_bytes_against_roots(
+    source_path: &str,
+    cwd: &Path,
+    roots: &[PathBuf],
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let real_cwd = realpath(cwd)?;
     let absolute_cwd = absolute_lexical_cwd(cwd)?;
     let requested = resolve_path_against_cwd(&absolute_cwd, source_path)?;
     let canonical_cwd_alias = {
@@ -773,15 +792,6 @@ pub(crate) fn read_authorized_file_bytes(
         }
     };
     let real_source = realpath(&requested)?;
-    let mut roots = Vec::with_capacity(additional_roots.len() + 1);
-    roots.push(real_cwd);
-    for root in additional_roots {
-        if let Some(real_root) = realpath(root) {
-            if !roots.contains(&real_root) {
-                roots.push(real_root);
-            }
-        }
-    }
     let authorized = roots.iter().any(|root| {
         (is_contained_path(root, &requested) || is_contained_path(root, &canonical_cwd_alias))
             && is_contained_path(root, &real_source)
@@ -1326,6 +1336,508 @@ pub(crate) fn assistant_image_references(text: &str) -> Vec<String> {
         }
     }
     references
+}
+
+#[allow(dead_code)]
+const MANAGED_ATTACHMENT_STAGING_TTL_MS: i64 = 60 * 60 * 1_000;
+#[allow(dead_code)]
+const ASSISTANT_IMAGE_CANCEL_REASON: &str = "assistant-image-completion-not-committed";
+#[allow(dead_code)]
+const LOCAL_LOOPBACK_OWNER_KIND: &str = "local-loopback";
+#[allow(dead_code)]
+const LOCAL_LOOPBACK_OWNER_ID: &str = "local-loopback";
+
+#[allow(dead_code)]
+pub(crate) struct StageAssistantImageAttachmentsInput<'a> {
+    pub text: &'a str,
+    pub thread_id: &'a str,
+    pub message_id: &'a str,
+    pub command_id: &'a str,
+    pub cwd: &'a Path,
+    pub source_roots: &'a [PathBuf],
+    pub additional_source_roots: Option<&'a [PathBuf]>,
+    pub attachments_dir: &'a Path,
+    pub existing_attachments: &'a [Value],
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StagedAssistantImageAttachments {
+    pub attachments: Vec<Value>,
+    pub attachment_ids: Vec<String>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn assistant_image_attachment_id(
+    thread_id: &str,
+    message_id: &str,
+    source_path: &str,
+    command_id: &str,
+) -> String {
+    let input =
+        serde_json::to_string(&json!([thread_id, message_id, source_path, command_id]))
+            .unwrap_or_default();
+    let digest = crate::attachments_http::sha256_hex(input.as_bytes());
+    format!("att_v2_{}", digest.chars().take(32).collect::<String>())
+}
+
+#[allow(dead_code)]
+fn assistant_image_mime_for_path(source_path: &str) -> Option<&'static str> {
+    let mime = crate::local_image::local_image_mime_for(source_path);
+    mime.starts_with("image/").then_some(mime)
+}
+
+#[allow(dead_code)]
+fn cancel_assistant_image_attachments_at(
+    conn: &rusqlite::Connection,
+    attachment_ids: &[String],
+    requested_at: &str,
+) {
+    for attachment_id in attachment_ids {
+        let _ = crate::attachments_http::cancel_staged(
+            conn,
+            attachment_id,
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
+            ASSISTANT_IMAGE_CANCEL_REASON,
+            requested_at,
+        );
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn cancel_assistant_image_attachments(
+    conn: &rusqlite::Connection,
+    attachment_ids: &[String],
+) {
+    let now = crate::todo::iso_now_ms();
+    cancel_assistant_image_attachments_at(conn, attachment_ids, &now);
+}
+
+#[allow(dead_code)]
+struct ReservedAssistantImage {
+    attachment_id: String,
+    thread_id: String,
+    original_name: String,
+    mime_type: String,
+    reserved_bytes: i64,
+    relative_path: String,
+}
+
+#[allow(dead_code)]
+struct StoredAssistantImage {
+    id: String,
+    name: String,
+    mime_type: String,
+    size_bytes: i64,
+}
+
+#[allow(dead_code)]
+fn resolve_attachment_storage_path(root: &Path, relative_path: &str) -> Option<PathBuf> {
+    let normalized = normalize_relative_path(relative_path)?;
+    let root_absolute = absolute_lexical_cwd(root)?;
+    let file_path = lexical_normalize(&root_absolute.join(&normalized));
+    (file_path != root_absolute && is_contained_path(&root_absolute, &file_path))
+        .then_some(file_path)
+}
+
+#[allow(dead_code)]
+fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn persist_reserved_assistant_image(
+    conn: &rusqlite::Connection,
+    reservation: &ReservedAssistantImage,
+    bytes: &[u8],
+    attachments_dir: &Path,
+    now_ms: i64,
+    now: &str,
+) -> Result<StoredAssistantImage, WsErr> {
+    let size_bytes = bytes.len() as i64;
+    if bytes.is_empty() || size_bytes > reservation.reserved_bytes {
+        let _ = crate::attachments_http::cancel_staged(
+            conn,
+            &reservation.attachment_id,
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
+            "upload-size-mismatch",
+            now,
+        );
+        return Err(err("Attachment is empty or larger than its reservation."));
+    }
+    let Some(final_path) =
+        resolve_attachment_storage_path(attachments_dir, &reservation.relative_path)
+    else {
+        return Err(err("Attachment storage path is invalid."));
+    };
+    let staging_dir = attachments_dir.join(".staging");
+    let temporary_path = staging_dir.join(format!("{}.part", reservation.attachment_id));
+    let sha256 = crate::attachments_http::sha256_hex(bytes);
+
+    let write_result = (|| -> std::io::Result<()> {
+        ensure_private_directory(attachments_dir)?;
+        ensure_private_directory(&staging_dir)?;
+        if let Some(parent) = final_path.parent() {
+            ensure_private_directory(parent)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary_path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                &temporary_path,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+        std::fs::rename(&temporary_path, &final_path)?;
+        #[cfg(unix)]
+        {
+            let attachments_root = absolute_lexical_cwd(attachments_dir).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "attachments root unavailable",
+                )
+            })?;
+            let mut directory_to_sync = final_path.parent().map(Path::to_path_buf);
+            while let Some(directory) = directory_to_sync {
+                if let Ok(handle) = std::fs::File::open(&directory) {
+                    let _ = handle.sync_all();
+                }
+                if directory == attachments_root {
+                    break;
+                }
+                let Some(parent) = directory.parent() else {
+                    break;
+                };
+                if parent == directory {
+                    break;
+                }
+                if parent != attachments_root
+                    && !is_contained_path(&attachments_root, parent)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "Managed attachment directory escaped its storage root.",
+                    ));
+                }
+                directory_to_sync = Some(parent.to_path_buf());
+            }
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = crate::attachments_http::cancel_staged(
+            conn,
+            &reservation.attachment_id,
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
+            "upload-write-failed",
+            now,
+        );
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(err("Failed to persist attachment bytes."));
+    }
+
+    let staging_expires_at =
+        crate::todo::iso_from_ms(now_ms + MANAGED_ATTACHMENT_STAGING_TTL_MS);
+    let finalized = conn
+        .execute(
+            "UPDATE managed_attachment_blobs \
+             SET state='staged', size_bytes=?3, sha256=?4, staging_expires_at=?5, updated_at=?6 \
+             WHERE attachment_id=?1 AND owner_thread_id=?2 \
+               AND owner_kind=?7 AND owner_id=?8 \
+               AND state='uploading' AND ?3 >= 0 AND ?3 <= reserved_bytes",
+            params![
+                reservation.attachment_id,
+                reservation.thread_id,
+                size_bytes,
+                sha256,
+                staging_expires_at,
+                now,
+                LOCAL_LOOPBACK_OWNER_KIND,
+                LOCAL_LOOPBACK_OWNER_ID,
+            ],
+        )
+        .unwrap_or(0);
+    if finalized != 1 {
+        let _ = crate::attachments_http::cancel_staged(
+            conn,
+            &reservation.attachment_id,
+            LOCAL_LOOPBACK_OWNER_KIND,
+            LOCAL_LOOPBACK_OWNER_ID,
+            "upload-finalize-failed",
+            now,
+        );
+        return Err(err(
+            "Attachment reservation expired before finalization.",
+        ));
+    }
+    Ok(StoredAssistantImage {
+        id: reservation.attachment_id.clone(),
+        name: reservation.original_name.clone(),
+        mime_type: reservation.mime_type.clone(),
+        size_bytes,
+    })
+}
+
+#[allow(dead_code)]
+fn image_attachment_from_blob(
+    attachment_id: &str,
+    source_path: &str,
+    name: &str,
+    mime_type: &str,
+    size_bytes: i64,
+) -> Value {
+    json!({
+        "type": "image",
+        "id": attachment_id,
+        "sourcePath": source_path,
+        "name": name,
+        "mimeType": mime_type,
+        "sizeBytes": size_bytes,
+    })
+}
+
+/// Port of upstream `stageAssistantImageAttachments`: snapshot authorized
+/// inline assistant image references into the managed attachment store,
+/// reserving each upload before persisting bytes and keeping per-image failures
+/// isolated from the rest of the completion.
+#[allow(dead_code)]
+pub(crate) fn stage_assistant_image_attachments(
+    conn: &rusqlite::Connection,
+    input: &StageAssistantImageAttachmentsInput<'_>,
+) -> Result<StagedAssistantImageAttachments, WsErr> {
+    let references = assistant_image_references(input.text);
+    if references.is_empty() {
+        return Ok(StagedAssistantImageAttachments {
+            attachments: Vec::new(),
+            attachment_ids: Vec::new(),
+        });
+    }
+    crate::attachments_http::ensure_managed_schema(conn);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    let now = crate::todo::iso_from_ms(now_ms);
+    let mut real_roots: Vec<PathBuf> = input
+        .source_roots
+        .iter()
+        .filter_map(|root| realpath(root))
+        .collect();
+    let mut discovered_additional_roots = false;
+    let mut attempted_ids: Vec<String> = Vec::new();
+    let staged = (|| -> Result<Vec<Value>, WsErr> {
+        let mut attachments = Vec::new();
+        for source_path in &references {
+            let existing = input.existing_attachments.iter().find(|attachment| {
+                attachment.get("type").and_then(Value::as_str) == Some("image")
+                    && attachment.get("sourcePath").and_then(Value::as_str)
+                        == Some(source_path.as_str())
+            });
+            let attachment_id = existing
+                .and_then(|attachment| attachment.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    assistant_image_attachment_id(
+                        input.thread_id,
+                        input.message_id,
+                        source_path,
+                        input.command_id,
+                    )
+                });
+            let mut created_ids: Vec<String> = Vec::new();
+            let outcome: Result<Option<Value>, WsErr> = (|| {
+                if let Some(blob) = crate::attachments_http::find_server_owned(
+                    conn,
+                    &attachment_id,
+                    input.thread_id,
+                    LOCAL_LOOPBACK_OWNER_KIND,
+                    LOCAL_LOOPBACK_OWNER_ID,
+                    &now,
+                ) {
+                    let eligible = blob.kind == "image"
+                        && blob.size_bytes.is_some()
+                        && (blob.state != "claimed"
+                            || blob.claim_message_id.as_deref() == Some(input.message_id));
+                    if !eligible {
+                        return Ok(None);
+                    }
+                    return Ok(Some(image_attachment_from_blob(
+                        &attachment_id,
+                        source_path,
+                        &blob.original_name,
+                        &blob.mime_type,
+                        blob.size_bytes.unwrap_or(0),
+                    )));
+                }
+                let Some(absolute_cwd) = absolute_lexical_cwd(input.cwd) else {
+                    return Ok(None);
+                };
+                let Some(requested) = resolve_path_against_cwd(&absolute_cwd, source_path)
+                else {
+                    return Ok(None);
+                };
+                if let Some(additional_roots) = input.additional_source_roots {
+                    if !discovered_additional_roots
+                        && !is_contained_path(&absolute_cwd, &requested)
+                    {
+                        if let Some(real_candidate) = realpath(&requested) {
+                            if !real_roots
+                                .iter()
+                                .any(|root| is_contained_path(root, &real_candidate))
+                            {
+                                discovered_additional_roots = true;
+                                for root in additional_roots {
+                                    if let Some(real_root) = realpath(root) {
+                                        if !real_roots.contains(&real_root) {
+                                            real_roots.push(real_root);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(bytes) = read_authorized_file_bytes_against_roots(
+                    source_path,
+                    input.cwd,
+                    &real_roots,
+                    PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(mime_type) = assistant_image_mime_for_path(source_path) else {
+                    return Ok(None);
+                };
+                let name = Path::new(source_path)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (name, mime_type) = crate::attachments_http::validate_metadata(
+                    "image",
+                    &name,
+                    mime_type,
+                )
+                .map_err(err)?;
+                if !crate::attachments_http::is_managed_attachment_id(&attachment_id) {
+                    return Err(err("Managed attachment identity is invalid."));
+                }
+                let extension = crate::attachments_http::inferred_attachment_extension(
+                    "image",
+                    &mime_type,
+                    &name,
+                );
+                let hash_hex = attachment_id
+                    .strip_prefix("att_v2_")
+                    .unwrap_or_default();
+                let prefix = &hash_hex[..hash_hex.len().min(2)];
+                let relative_path = format!("objects/{prefix}/{attachment_id}{extension}");
+                let reserved_bytes = bytes.len() as i64;
+                let outcome = crate::attachments_http::reserve_managed_upload(
+                    conn,
+                    &attachment_id,
+                    input.thread_id,
+                    LOCAL_LOOPBACK_OWNER_KIND,
+                    LOCAL_LOOPBACK_OWNER_ID,
+                    "image",
+                    &name,
+                    &mime_type,
+                    reserved_bytes,
+                    &relative_path,
+                    &now,
+                )
+                .map_err(|database_error| {
+                    err(format!(
+                        "Could not reserve assistant image attachment: {database_error}"
+                    ))
+                })?;
+                match outcome {
+                    crate::attachments_http::ReserveOutcome::Reserved => {}
+                    crate::attachments_http::ReserveOutcome::Conflict => {
+                        return Err(err("Could not reserve attachment storage."));
+                    }
+                    crate::attachments_http::ReserveOutcome::QuotaExceeded => {
+                        return Err(err("Managed attachment storage quota exceeded."));
+                    }
+                }
+                created_ids.push(attachment_id.clone());
+                let reservation = ReservedAssistantImage {
+                    attachment_id: attachment_id.clone(),
+                    thread_id: input.thread_id.to_string(),
+                    original_name: name,
+                    mime_type,
+                    reserved_bytes,
+                    relative_path,
+                };
+                let stored = persist_reserved_assistant_image(
+                    conn,
+                    &reservation,
+                    &bytes,
+                    input.attachments_dir,
+                    now_ms,
+                    &now,
+                )?;
+                Ok(Some(image_attachment_from_blob(
+                    &stored.id,
+                    source_path,
+                    &stored.name,
+                    &stored.mime_type,
+                    stored.size_bytes,
+                )))
+            })();
+            attempted_ids.extend(created_ids.iter().cloned());
+            match outcome {
+                Ok(Some(attachment)) => attachments.push(attachment),
+                Ok(None) => {}
+                Err(_) => {
+                    cancel_assistant_image_attachments_at(conn, &created_ids, &now);
+                }
+            }
+        }
+        Ok(attachments)
+    })();
+    match staged {
+        Ok(attachments) => {
+            let attachment_ids = attachments
+                .iter()
+                .filter_map(|attachment| {
+                    attachment
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect();
+            Ok(StagedAssistantImageAttachments {
+                attachments,
+                attachment_ids,
+            })
+        }
+        Err(error) => {
+            cancel_assistant_image_attachments_at(conn, &attempted_ids, &now);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1947,6 +2459,635 @@ mod tests {
         drop(handle);
         assert!(read_authorized_file_bytes("boundary.png", &root, &[], limit).is_none());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sample_image_bytes() -> Vec<u8> {
+        b"\x89PNG\r\n\x1a\nstage-fixture-image-bytes".to_vec()
+    }
+
+    fn managed_row(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    ) {
+        conn.query_row(
+            "SELECT owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, delete_reason FROM managed_attachment_blobs WHERE attachment_id=?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stage_assistant_image_attachments_scopes_roots_and_snapshots_staged_bytes() {
+        let root = test_root("stage-scope");
+        let cwd = root.join("project");
+        let sibling = root.join("sibling");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let bytes = sample_image_bytes();
+        std::fs::write(sibling.join("first.png"), &bytes).unwrap();
+        std::fs::write(sibling.join("private.png"), &bytes).unwrap();
+        std::fs::write(cwd.join("inside space.png"), &bytes).unwrap();
+        std::fs::write(cwd.join("literal%20.png"), &bytes).unwrap();
+        std::fs::write(cwd.join("code-only.png"), &bytes).unwrap();
+        let escape = cwd.join("escape.png");
+        let _escape_symlink_created =
+            try_symlink_file(&sibling.join("private.png"), &escape);
+
+        let drive_path = if cfg!(windows) {
+            cwd.join("drive shot.png")
+                .to_string_lossy()
+                .replace('\\', "/")
+        } else {
+            "C:/preview/drive shot.png".to_string()
+        };
+        let drive_file = if cfg!(windows) {
+            PathBuf::from(&drive_path)
+        } else {
+            cwd.join(&drive_path)
+        };
+        std::fs::create_dir_all(drive_file.parent().unwrap()).unwrap();
+        std::fs::write(&drive_file, &bytes).unwrap();
+        let inside_uri = reqwest::Url::from_file_path(cwd.join("inside space.png"))
+            .expect("file url")
+            .to_string();
+        let drive_uri = format!("file:///{}", drive_path.replace(' ', "%20"));
+
+        let text = [
+            "![legitimate](../sibling/first.png)",
+            "![escaped](./escape.png)",
+            &format!("![URI]({inside_uri})"),
+            &format!("![drive URI]({drive_uri})"),
+            "![literal][named]",
+            "[named]: ./literal%2520.png",
+            "`![code](./code-only.png)`",
+            "```md\n![fenced](./code-only.png)\n```",
+            "[ordinary](./code-only.png)",
+            "![network](https://example.invalid/image.png)",
+        ]
+        .join("\n\n");
+        let attachments_dir = root.join("attachments");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let source_roots = vec![cwd.clone()];
+        let additional_roots = vec![sibling.clone()];
+        let staged = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text: &text,
+                thread_id: "scope-thread",
+                message_id: "scope-message",
+                command_id: "scope-complete",
+                cwd: &cwd,
+                source_roots: &source_roots,
+                additional_source_roots: Some(&additional_roots),
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("staged");
+        let inside_expected = cwd
+            .join("inside space.png")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_eq!(
+            staged
+                .attachments
+                .iter()
+                .map(|attachment| attachment["sourcePath"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                "../sibling/first.png",
+                inside_expected.as_str(),
+                drive_path.as_str(),
+                "./literal%20.png",
+            ]
+        );
+        assert_eq!(staged.attachments.len(), 4);
+        let ids: Vec<String> = staged
+            .attachments
+            .iter()
+            .map(|attachment| attachment["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(staged.attachment_ids, ids);
+        for id in &ids {
+            assert!(crate::attachments_http::is_managed_attachment_id(id));
+        }
+        let before_expiry = crate::todo::iso_now_ms();
+        let expected_sha256 = crate::attachments_http::sha256_hex(&bytes);
+        for (index, attachment) in staged.attachments.iter().enumerate() {
+            let id = attachment["id"].as_str().unwrap();
+            assert_eq!(attachment["type"], "image");
+            assert_eq!(attachment["mimeType"], "image/png");
+            assert_eq!(attachment["sizeBytes"], bytes.len() as i64);
+            assert_eq!(attachment["name"], ["first.png", "inside space.png", "drive shot.png", "literal%20.png"][index]);
+            let row = managed_row(&conn, id);
+            assert_eq!(row.0, "scope-thread");
+            assert_eq!(row.1, "local-loopback");
+            assert_eq!(row.2, "local-loopback");
+            assert_eq!(row.3, "image");
+            assert_eq!(row.6, bytes.len() as i64);
+            assert_eq!(row.7, Some(bytes.len() as i64));
+            assert_eq!(row.8.as_deref(), Some(expected_sha256.as_str()));
+            assert_eq!(row.10, "staged");
+            assert_eq!(row.11, None);
+            assert!(row.9.starts_with(&format!("objects/{}/", &id[7..9])));
+            assert!(row.9.ends_with(&format!("{id}.png")));
+            let stored_path = attachments_dir.join(&row.9);
+            assert_eq!(std::fs::read(&stored_path).unwrap(), bytes);
+            let expires: String = conn
+                .query_row(
+                    "SELECT staging_expires_at FROM managed_attachment_blobs WHERE attachment_id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(expires > before_expiry);
+        }
+        let staged_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_blobs WHERE owner_thread_id='scope-thread'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged_count, 4);
+        assert_eq!(
+            std::fs::read_dir(attachments_dir.join(".staging"))
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_assistant_image_attachments_requires_authorized_additional_root() {
+        let root = test_root("stage-roots");
+        let cwd = root.join("project");
+        let sibling = root.join("sibling");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let bytes = sample_image_bytes();
+        std::fs::write(sibling.join("photo.png"), &bytes).unwrap();
+        std::fs::write(cwd.join("inside.png"), &bytes).unwrap();
+        let text = "![a](../sibling/photo.png)\n\n![b](./inside.png)";
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let source_roots = vec![cwd.clone()];
+        let attachments_dir = root.join("attachments");
+        let without_additional = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "roots-thread",
+                message_id: "roots-message",
+                command_id: "roots-without",
+                cwd: &cwd,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("staged without additional roots");
+        assert_eq!(without_additional.attachments.len(), 1);
+        assert_eq!(without_additional.attachments[0]["sourcePath"], "./inside.png");
+
+        let additional_roots = vec![sibling.clone()];
+        let with_additional = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "roots-thread",
+                message_id: "roots-message",
+                command_id: "roots-with",
+                cwd: &cwd,
+                source_roots: &source_roots,
+                additional_source_roots: Some(&additional_roots),
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("staged with additional roots");
+        assert_eq!(
+            with_additional
+                .attachments
+                .iter()
+                .map(|attachment| attachment["sourcePath"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["../sibling/photo.png", "./inside.png"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assistant_image_attachment_id_is_deterministic_from_declared_inputs() {
+        let expected_input = r#"["scope-thread","scope-message","../sibling/first.png","scope-complete"]"#;
+        let expected_digest = crate::attachments_http::sha256_hex(expected_input.as_bytes());
+        let expected = format!("att_v2_{}", &expected_digest[..32]);
+        assert_eq!(
+            assistant_image_attachment_id(
+                "scope-thread",
+                "scope-message",
+                "../sibling/first.png",
+                "scope-complete",
+            ),
+            expected
+        );
+        assert_ne!(
+            assistant_image_attachment_id(
+                "scope-thread",
+                "scope-message",
+                "../sibling/first.png",
+                "other-completion",
+            ),
+            expected
+        );
+        assert_ne!(
+            assistant_image_attachment_id(
+                "other-thread",
+                "scope-message",
+                "../sibling/first.png",
+                "scope-complete",
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn stage_reuses_existing_server_blobs_and_isolates_retries_and_foreign_aliases() {
+        let root = test_root("stage-existing");
+        let source = root.join("image.png");
+        let bytes = sample_image_bytes();
+        std::fs::write(&source, &bytes).unwrap();
+        let attachments_dir = root.join("attachments");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let source_roots = vec![root.clone()];
+        let text = "![image](./image.png)";
+        let foreign = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "other-thread",
+                message_id: "other-message",
+                command_id: "other-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("foreign stage");
+        assert_eq!(foreign.attachments.len(), 1);
+        let foreign_id = foreign.attachments[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let foreign_reference = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "retry-thread",
+                message_id: "retry-message",
+                command_id: "foreign-alias-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &foreign.attachments,
+            },
+        )
+        .expect("foreign alias isolated");
+        assert!(foreign_reference.attachments.is_empty());
+        assert!(foreign_reference.attachment_ids.is_empty());
+        assert_eq!(managed_row(&conn, &foreign_id).10, "staged");
+
+        let first = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "retry-thread",
+                message_id: "retry-message",
+                command_id: "rejected-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("first stage");
+        assert_eq!(first.attachments.len(), 1);
+        let first_id = first.attachments[0]["id"].as_str().unwrap().to_string();
+        assert_ne!(first_id, foreign_id);
+        cancel_assistant_image_attachments(&conn, &first.attachment_ids);
+        let cancelled = managed_row(&conn, &first_id);
+        assert_eq!(cancelled.10, "deleting");
+        assert_eq!(cancelled.11.as_deref(), Some(ASSISTANT_IMAGE_CANCEL_REASON));
+        let cancel_requested_at: Option<String> = conn
+            .query_row(
+                "SELECT delete_requested_at FROM managed_attachment_blobs WHERE attachment_id=?1",
+                params![first_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(cancel_requested_at.is_some_and(|value| !value.is_empty()));
+
+        let second = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "retry-thread",
+                message_id: "retry-message",
+                command_id: "accepted-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("second stage");
+        assert_eq!(second.attachments.len(), 1);
+        let second_id = second.attachments[0]["id"].as_str().unwrap().to_string();
+        assert_ne!(second_id, first_id);
+        let staged_replay = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "retry-thread",
+                message_id: "retry-message",
+                command_id: "staged-replay-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &second.attachments,
+            },
+        )
+        .expect("staged replay");
+        assert_eq!(staged_replay.attachments, second.attachments);
+        assert_eq!(managed_row(&conn, &second_id).10, "staged");
+        conn.execute(
+            "UPDATE managed_attachment_blobs SET state='claimed', claim_command_id='accepted-completion', claim_message_id='retry-message', claimed_at=?2, staging_expires_at=NULL WHERE attachment_id=?1",
+            params![second_id, crate::todo::iso_now_ms()],
+        )
+        .unwrap();
+        std::fs::remove_file(&source).unwrap();
+        cancel_assistant_image_attachments(&conn, &second.attachment_ids);
+        assert_eq!(managed_row(&conn, &second_id).10, "claimed");
+        let replay = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "retry-thread",
+                message_id: "retry-message",
+                command_id: "next-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &second.attachments,
+            },
+        )
+        .expect("replay stage");
+        assert_eq!(replay.attachments, second.attachments);
+
+        let mismatched = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "retry-thread",
+                message_id: "different-message",
+                command_id: "wrong-message-completion",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &second.attachments,
+            },
+        )
+        .expect("mismatched replay");
+        assert!(mismatched.attachments.is_empty());
+        assert_eq!(managed_row(&conn, &second_id).10, "claimed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_isolates_per_image_failures_and_cleans_up_failed_persist() {
+        let root = test_root("stage-isolation");
+        let bytes = sample_image_bytes();
+        for name in ["valid1.png", "bad.png", "conflict.png", "valid2.png"] {
+            std::fs::write(root.join(name), &bytes).unwrap();
+        }
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let conflict_path = "./conflict.png";
+        let conflict_id = assistant_image_attachment_id(
+            "isolation-thread",
+            "isolation-message",
+            conflict_path,
+            "isolation-complete",
+        );
+        insert_blob(
+            &conn,
+            &conflict_id,
+            "other-thread",
+            "other-message",
+            "image",
+            &format!("objects/{}/source.png", &conflict_id[7..9]),
+            0,
+            "staged",
+        );
+        let existing = vec![json!({
+            "type": "image",
+            "id": "not-a-managed-id",
+            "sourcePath": "./bad.png",
+        })];
+        let text = "![a](./valid1.png)\n\n![b](./bad.png)\n\n![c](./missing.png)\n\n![d](./conflict.png)\n\n![e](./valid2.png)";
+        let source_roots = vec![root.clone()];
+        let attachments_dir = root.join("attachments");
+        let staged = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text,
+                thread_id: "isolation-thread",
+                message_id: "isolation-message",
+                command_id: "isolation-complete",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &existing,
+            },
+        )
+        .expect("isolated stage");
+        assert_eq!(
+            staged
+                .attachments
+                .iter()
+                .map(|attachment| attachment["sourcePath"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["./valid1.png", "./valid2.png"]
+        );
+        assert_eq!(managed_row(&conn, &conflict_id).10, "staged");
+        assert_eq!(managed_row(&conn, &conflict_id).0, "other-thread");
+
+        let blocker = root.join("attachments-blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let failed_persist = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text: "![persist](./valid1.png)",
+                thread_id: "persist-thread",
+                message_id: "persist-message",
+                command_id: "persist-complete",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &blocker,
+                existing_attachments: &[],
+            },
+        )
+        .expect("persist failure isolated");
+        assert!(failed_persist.attachments.is_empty());
+        let persisted_id = assistant_image_attachment_id(
+            "persist-thread",
+            "persist-message",
+            "./valid1.png",
+            "persist-complete",
+        );
+        let failed_row = managed_row(&conn, &persisted_id);
+        assert_eq!(failed_row.10, "deleting");
+        assert_eq!(failed_row.11.as_deref(), Some("upload-write-failed"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_enforces_reference_count_input_size_and_image_byte_caps() {
+        let root = test_root("stage-caps");
+        let bytes = sample_image_bytes();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        let source_roots = vec![root.clone()];
+        let attachments_dir = root.join("attachments");
+
+        let mut text = String::new();
+        for index in 0..21 {
+            let name = format!("image-{index}.png");
+            std::fs::write(root.join(&name), &bytes).unwrap();
+            text.push_str(&format!("![image {index}](./{name})\n\n"));
+        }
+        let capped = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text: &text,
+                thread_id: "caps-thread",
+                message_id: "caps-message",
+                command_id: "caps-complete",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("capped stage");
+        assert_eq!(capped.attachments.len(), PROVIDER_SEND_TURN_MAX_ATTACHMENTS);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_blobs WHERE owner_thread_id='caps-thread'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 20);
+
+        let oversized_text = format!(
+            "{}![too long](./image-0.png)",
+            "a".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
+        );
+        let skipped_long = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text: &oversized_text,
+                thread_id: "long-thread",
+                message_id: "long-message",
+                command_id: "long-complete",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("long text skipped");
+        assert!(skipped_long.attachments.is_empty());
+
+        let huge = root.join("huge.png");
+        let handle = std::fs::File::create(&huge).unwrap();
+        handle
+            .set_len(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        drop(handle);
+        let oversized_image = stage_assistant_image_attachments(
+            &conn,
+            &StageAssistantImageAttachmentsInput {
+                text: "![huge](./huge.png)",
+                thread_id: "huge-thread",
+                message_id: "huge-message",
+                command_id: "huge-complete",
+                cwd: &root,
+                source_roots: &source_roots,
+                additional_source_roots: None,
+                attachments_dir: &attachments_dir,
+                existing_attachments: &[],
+            },
+        )
+        .expect("oversized image skipped");
+        assert!(oversized_image.attachments.is_empty());
+        let huge_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM managed_attachment_blobs WHERE owner_thread_id='huge-thread'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(huge_count, 0);
+        assert!(assistant_image_mime_for_path("./photo.png").is_some());
+        assert!(assistant_image_mime_for_path("./notes.txt").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
