@@ -881,6 +881,35 @@ fn viewer_review_requested(
     distinct && (matched_search || logins.iter().any(|l| l.trim().to_lowercase() == v))
 }
 
+fn localeish_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    // Close ASCII/Unicode-default approximation of JavaScript's default
+    // `localeCompare`: case-insensitive first, lowercase before uppercase on ties.
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| right.cmp(left))
+}
+
+fn ordered_projects<'a>(projects: &[&'a Project]) -> Vec<&'a Project> {
+    let mut ordered = projects.to_vec();
+    ordered.sort_by(|left, right| {
+        localeish_compare(&left.title, &right.title).then_with(|| left.id.cmp(&right.id))
+    });
+    ordered
+}
+
+fn preferred_project<'a>(ordered: &[&'a Project], head_branch: &str) -> &'a Project {
+    let branch = head_branch.trim().to_lowercase();
+    if !branch.is_empty() {
+        if let Some(project) = ordered
+            .iter()
+            .find(|project| project.title.trim().to_lowercase() == branch)
+        {
+            return *project;
+        }
+    }
+    ordered[0]
+}
+
 fn contexts(
     projects: &[&Project],
     repo: &str,
@@ -910,8 +939,9 @@ fn pr_entry(
 ) -> Value {
     let pr = inbox_pr(node);
     let number = non_negative(get(&pr, "number"));
-    let ctxs = contexts(projects, repo, number, pins);
-    let first = projects[0];
+    let ordered = ordered_projects(projects);
+    let ctxs = contexts(&ordered, repo, number, pins);
+    let first = preferred_project(&ordered, str_at(&pr, "headBranch"));
     let assignees: Vec<Value> = get(&pr, "assignees")
         .as_array()
         .cloned()
@@ -961,8 +991,9 @@ fn issue_entry(
 ) -> Value {
     let issue = inbox_issue(node);
     let number = non_negative(get(&issue, "number"));
-    let ctxs = contexts(projects, repo, number, pins);
-    let first = projects[0];
+    let ordered = ordered_projects(projects);
+    let ctxs = contexts(&ordered, repo, number, pins);
+    let first = preferred_project(&ordered, "");
     let assignees: Vec<Value> = get(&issue, "assignees")
         .as_array()
         .cloned()
@@ -1012,8 +1043,9 @@ fn gitlab_issue_entry(issue: &Value, repo: &str, projects: &[&Project]) -> Value
     let number = non_negative(get(issue, "number"));
     // Upstream pins are GitHub-only; GitLab rows never carry them.
     let no_pins = HashSet::new();
-    let ctxs = contexts(projects, repo, number, &no_pins);
-    let first = projects[0];
+    let ordered = ordered_projects(projects);
+    let ctxs = contexts(&ordered, repo, number, &no_pins);
+    let first = preferred_project(&ordered, "");
     let mut entry = Map::new();
     entry.insert("kind".into(), json!("issue"));
     entry.insert("projectId".into(), json!(first.id));
@@ -2966,7 +2998,7 @@ ETag: W/\"def\"
             title: "Two".into(),
             workspace_root: "/two".into(),
         };
-        let projects = [&first, &second];
+        let projects = [&second, &first];
         let issue = json!({
             "number": 7,
             "title": "Issue",
@@ -2983,12 +3015,63 @@ ETag: W/\"def\"
         let row = gitlab_issue_entry(&issue, "gitlab.example.com/group/app", &projects);
         assert_eq!(row["isPinned"], false);
         assert_eq!(row["viewerInvolvement"]["involved"], false);
+        assert_eq!(row["projectId"], "p1");
         assert_eq!(row["projectContexts"].as_array().unwrap().len(), 2);
+        assert_eq!(row["projectContexts"][0]["projectId"], "p1");
+        assert_eq!(row["projectContexts"][1]["projectId"], "p2");
         assert!(row["projectContexts"]
             .as_array()
             .unwrap()
             .iter()
             .all(|context| context["isPinned"] == false));
+    }
+
+    #[test]
+    fn inbox_rows_use_upstream_project_context_order_and_branch_preference() {
+        let alpha = Project {
+            id: "p-alpha".into(),
+            title: "alpha".into(),
+            workspace_root: "/alpha".into(),
+        };
+        let branch = Project {
+            id: "p-branch".into(),
+            title: "z-feature".into(),
+            workspace_root: "/branch".into(),
+        };
+        let projects = [&branch, &alpha];
+        let no_pins: HashSet<(String, String, i64)> = HashSet::new();
+        let no_numbers: HashSet<i64> = HashSet::new();
+
+        let issue = json!({"number": 7, "title": "Issue", "state": "OPEN"});
+        let issue_row = issue_entry(
+            &issue,
+            "owner/repo",
+            &projects,
+            "",
+            &no_numbers,
+            &no_pins,
+        );
+        assert_eq!(issue_row["projectId"], "p-alpha");
+        assert_eq!(issue_row["projectContexts"][0]["projectId"], "p-alpha");
+        assert_eq!(issue_row["projectContexts"][1]["projectId"], "p-branch");
+
+        let pr = json!({"number": 8, "title": "PR", "headRefName": "z-feature"});
+        let pr_row = pr_entry(
+            &pr,
+            "owner/repo",
+            &projects,
+            "",
+            &no_numbers,
+            &no_numbers,
+            &no_pins,
+        );
+        assert_eq!(pr_row["projectId"], "p-branch");
+        assert_eq!(pr_row["projectTitle"], "z-feature");
+        assert_eq!(pr_row["projectContexts"][0]["projectId"], "p-alpha");
+        assert_eq!(pr_row["projectContexts"][1]["projectId"], "p-branch");
+
+        assert_eq!(localeish_compare("feature-1", "Project One"), std::cmp::Ordering::Less);
+        assert_eq!(localeish_compare("a", "A"), std::cmp::Ordering::Less);
     }
 
     #[test]
