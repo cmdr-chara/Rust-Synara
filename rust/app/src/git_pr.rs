@@ -964,6 +964,20 @@ fn parse_transfer_ls_output(out: String) -> Vec<String> {
         .collect()
 }
 
+fn bounded_transfer_read_error(command: &str, output: &BoundedGitOutput) -> WsErr {
+    let detail = if output.timed_out {
+        "timed out".to_string()
+    } else {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            format!("exited with code {}", output.code)
+        } else {
+            stderr.lines().next().unwrap_or("").to_string()
+        }
+    };
+    err(format!("{command} failed: {detail}"))
+}
+
 /// Ignored paths matched by a repository-root pattern file such as
 /// `.worktreeinclude`. With `collapse_directories`, a directory matched as a
 /// whole is listed once (git `--directory`) so it can be linked as one entry.
@@ -971,6 +985,20 @@ fn ignored_paths_matching(
     cwd: &str,
     pattern_file: &str,
     collapse_directories: bool,
+) -> Result<Vec<String>, WsErr> {
+    ignored_paths_matching_with_timeout(
+        cwd,
+        pattern_file,
+        collapse_directories,
+        Some(DEFAULT_GIT_TIMEOUT),
+    )
+}
+
+fn ignored_paths_matching_with_timeout(
+    cwd: &str,
+    pattern_file: &str,
+    collapse_directories: bool,
+    timeout: Option<std::time::Duration>,
 ) -> Result<Vec<String>, WsErr> {
     if !Path::new(cwd).join(pattern_file).is_file() {
         return Ok(Vec::new());
@@ -981,8 +1009,16 @@ fn ignored_paths_matching(
         args.push("--directory");
     }
     args.push("-z");
-    let out = run(cwd, &args)?;
-    Ok(parse_transfer_ls_output(String::from_utf8_lossy(&out.stdout).to_string())
+    let out = git_bounded_output_with_optional_timeout(
+        cwd,
+        &args,
+        WORKTREE_TRANSFER_MAX_OUTPUT_BYTES,
+        timeout,
+    )?;
+    if !out.succeeded() {
+        return Err(bounded_transfer_read_error("git ls-files", &out));
+    }
+    Ok(parse_transfer_ls_output(out.stdout)
         .into_iter()
         .map(|entry| entry.trim_end_matches('/').to_string())
         .collect())
@@ -991,19 +1027,30 @@ fn ignored_paths_matching(
 /// `WorktreeTransferPlan`: which local files a new worktree receives from its
 /// source checkout, and how. `.worktreelink` paths not also claimed by copy
 /// are linked, never copied; a path both files name is copied.
-fn worktree_transfer_plan(source: &str) -> Result<(Vec<String>, Vec<String>), WsErr> {
-    let untracked = run(
+fn worktree_transfer_plan(
+    source: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(Vec<String>, Vec<String>), WsErr> {
+    let untracked = git_bounded_output_with_optional_timeout(
         source,
         &["ls-files", "--others", "--exclude-standard", "-z"],
+        WORKTREE_TRANSFER_MAX_OUTPUT_BYTES,
+        timeout,
     )?;
-    let mut copy_paths = parse_transfer_ls_output(
-        String::from_utf8_lossy(&untracked.stdout).to_string(),
-    );
-    copy_paths.extend(ignored_paths_matching(source, ".worktreeinclude", false)?);
+    if !untracked.succeeded() {
+        return Err(bounded_transfer_read_error("git ls-files", &untracked));
+    }
+    let mut copy_paths = parse_transfer_ls_output(untracked.stdout);
+    copy_paths.extend(ignored_paths_matching_with_timeout(
+        source,
+        ".worktreeinclude",
+        false,
+        timeout,
+    )?);
     copy_paths.sort();
     copy_paths.dedup();
 
-    let linked = ignored_paths_matching(source, ".worktreelink", true)?;
+    let linked = ignored_paths_matching_with_timeout(source, ".worktreelink", true, timeout)?;
     let is_copied = |entry: &str| {
         copy_paths
             .iter()
@@ -1193,7 +1240,7 @@ fn read_managed_worktree_links(worktree: &str) -> Vec<(String, String)> {
 
 fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
 
-    let patch = run(
+    let patch = git_bounded_output_with_optional_timeout(
         source,
         &[
             "diff",
@@ -1207,19 +1254,14 @@ fn copy_checkout_changes(source: &str, worktree: &str) -> Result<(), WsErr> {
             "HEAD",
             "--",
         ],
+        WORKTREE_TRANSFER_MAX_OUTPUT_BYTES,
+        None,
     )?;
-    if !patch.status.success() {
-        return Err(err(format!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&patch.stderr)
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("")
-        )));
+    if !patch.succeeded() {
+        return Err(bounded_transfer_read_error("git diff", &patch));
     }
-    let patch_bytes = &patch.stdout;
-    let (transfer_paths, link_paths) = worktree_transfer_plan(source)?;
+    let patch_bytes = patch.stdout.as_bytes();
+    let (transfer_paths, link_paths) = worktree_transfer_plan(source, None)?;
 
     if !patch_bytes.is_empty() {
         let tmp = std::env::temp_dir().join(format!("synara-wtp-{}", std::process::id()));
@@ -2034,6 +2076,7 @@ impl BoundedGitOutput {
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_000_000;
 const DEFAULT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const WORKTREE_TRANSFER_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Run git through the shared process boundary with bounded stdout/stderr
 /// capture, mirroring upstream `executeGit` with `maxOutputBytes` in the
@@ -2045,6 +2088,15 @@ fn git_bounded_output_with_timeout(
     max_output_bytes: usize,
     timeout: std::time::Duration,
 ) -> Result<BoundedGitOutput, WsErr> {
+    git_bounded_output_with_optional_timeout(cwd, args, max_output_bytes, Some(timeout))
+}
+
+fn git_bounded_output_with_optional_timeout(
+    cwd: &str,
+    args: &[&str],
+    max_output_bytes: usize,
+    timeout: Option<std::time::Duration>,
+) -> Result<BoundedGitOutput, WsErr> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -2053,15 +2105,16 @@ fn git_bounded_output_with_timeout(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let output = crate::process_command::run_command_capture_with_timeout(
-        command,
-        timeout,
-        None,
-        crate::process_command::CliCommandOptions {
-            max_buffer_bytes: max_output_bytes,
-            output_mode: crate::process_command::CliOutputMode::Error,
-        },
-    )
+    let options = crate::process_command::CliCommandOptions {
+        max_buffer_bytes: max_output_bytes,
+        output_mode: crate::process_command::CliOutputMode::Error,
+    };
+    let output = match timeout {
+        Some(timeout) => crate::process_command::run_command_capture_with_timeout(
+            command, timeout, None, options,
+        ),
+        None => crate::process_command::run_command_capture_without_timeout(command, None, options),
+    }
     .map_err(|error| err(error.message().to_string()))?;
     Ok(BoundedGitOutput {
         code: output.code,
@@ -5697,7 +5750,8 @@ mod worktree_link_tests {
         std::fs::write(dir.join(".worktreeinclude"), ".env\n").unwrap();
         std::fs::write(dir.join(".worktreelink"), "vendor\n").unwrap();
 
-        let (copy, link) = worktree_transfer_plan(dir.to_str().unwrap()).unwrap();
+        let (copy, link) =
+            worktree_transfer_plan(dir.to_str().unwrap(), Some(DEFAULT_GIT_TIMEOUT)).unwrap();
         assert!(copy.iter().any(|p| p == "untracked.txt"));
         assert!(copy.iter().any(|p| p == ".env"));
         assert_eq!(link, vec!["vendor".to_string()]);
@@ -5705,16 +5759,34 @@ mod worktree_link_tests {
         // overlap: once any copied path lives inside a link candidate, the
         // whole entry is copied instead — upstream copy-wins semantics
         std::fs::write(dir.join(".worktreeinclude"), ".env\nvendor/sdk/lib.a\n").unwrap();
-        let (_c, link3) = worktree_transfer_plan(dir.to_str().unwrap()).unwrap();
+        let (_c, link3) =
+            worktree_transfer_plan(dir.to_str().unwrap(), Some(DEFAULT_GIT_TIMEOUT)).unwrap();
         assert!(link3.is_empty(), "copy inside the tree wins: {link3:?}");
         // when the whole directory is included, the link entry disappears entirely
         std::fs::write(dir.join(".worktreeinclude"), "vendor\n").unwrap();
         // .gitignore ignores vendor/, so git ls-files --exclude-from=.worktreeinclude
         // with exact "vendor" pattern matches it as a whole directory worth copying
-        let (copy4, link4) = worktree_transfer_plan(dir.to_str().unwrap()).unwrap();
+        let (copy4, link4) =
+            worktree_transfer_plan(dir.to_str().unwrap(), Some(DEFAULT_GIT_TIMEOUT)).unwrap();
         assert!(copy4.iter().any(|p| p.starts_with("vendor")));
         assert!(link4.is_empty(), "copy claims the whole tree: {link4:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_reads_capture_without_timeout_and_surface_ls_files_failures() {
+        let dir = temp_repo("transfer-none");
+        std::fs::write(dir.join("untracked.txt"), "u").unwrap();
+        let (copy, link) = worktree_transfer_plan(dir.to_str().unwrap(), None).unwrap();
+        assert!(copy.iter().any(|p| p == "untracked.txt"));
+        assert!(link.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let missing =
+            std::env::temp_dir().join(format!("synara-wtp-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let error = worktree_transfer_plan(missing.to_str().unwrap(), None).unwrap_err();
+        assert!(error.0.contains("git ls-files failed"), "{}", error.0);
     }
 
     #[cfg(unix)]

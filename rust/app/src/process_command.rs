@@ -510,8 +510,36 @@ pub(crate) fn run_command_capture_with_timeout_and_output_callback(
 }
 
 pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
-    mut command: std::process::Command,
+    command: std::process::Command,
     timeout: std::time::Duration,
+    stdin: Option<String>,
+    options: CliCommandOptions,
+    output_callback: Option<CliOutputCallback>,
+    cancellation: Option<CliCancellationToken>,
+) -> Result<CliCommandCapture, CliCommandError> {
+    run_command_capture(
+        command,
+        Some(timeout),
+        stdin,
+        options,
+        output_callback,
+        cancellation,
+    )
+}
+
+/// Capture a command without a timeout, mirroring upstream `timeoutMs: null`.
+/// Output bounds still apply.
+pub(crate) fn run_command_capture_without_timeout(
+    command: std::process::Command,
+    stdin: Option<String>,
+    options: CliCommandOptions,
+) -> Result<CliCommandCapture, CliCommandError> {
+    run_command_capture(command, None, stdin, options, None, None)
+}
+
+fn run_command_capture(
+    mut command: std::process::Command,
+    timeout: Option<std::time::Duration>,
     stdin: Option<String>,
     options: CliCommandOptions,
     output_callback: Option<CliOutputCallback>,
@@ -637,31 +665,33 @@ pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
         }
     });
 
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
     let mut pid = None;
     loop {
         let now = std::time::Instant::now();
-        if now >= deadline {
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(pid) = pid {
-                terminate_process_id(pid);
-                if let Ok(CommandProbeEvent::Finished(mut result)) =
-                    rx.recv_timeout(std::time::Duration::from_secs(2))
-                {
-                    if let Ok(output) = &mut result {
-                        output.timed_out = true;
+        if let Some(deadline) = deadline {
+            if now >= deadline {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(pid) = pid {
+                    terminate_process_id(pid);
+                    if let Ok(CommandProbeEvent::Finished(mut result)) =
+                        rx.recv_timeout(std::time::Duration::from_secs(2))
+                    {
+                        if let Ok(output) = &mut result {
+                            output.timed_out = true;
+                        }
+                        return result;
                     }
-                    return result;
                 }
+                return Ok(CliCommandCapture {
+                    code: -1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
             }
-            return Ok(CliCommandCapture {
-                code: -1,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: true,
-                stdout_truncated: false,
-                stderr_truncated: false,
-            });
         }
         if cancellation
             .as_ref()
@@ -693,13 +723,24 @@ pub(crate) fn run_command_capture_with_timeout_output_and_cancellation(
                 "Command cancelled before completion: {waiter_label}"
             )));
         }
-        let remaining = deadline - now;
-        let wait_slice = if cancellation.is_some() {
-            remaining.min(std::time::Duration::from_millis(100))
-        } else {
-            remaining
+        let event = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let wait_slice = if cancellation.is_some() {
+                    remaining.min(std::time::Duration::from_millis(100))
+                } else {
+                    remaining
+                };
+                rx.recv_timeout(wait_slice)
+            }
+            None if cancellation.is_some() => {
+                rx.recv_timeout(std::time::Duration::from_millis(100))
+            }
+            None => rx
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
         };
-        match rx.recv_timeout(wait_slice) {
+        match event {
             Ok(CommandProbeEvent::SpawnError(error)) => {
                 return Err(CliCommandError::Spawn(error));
             }
