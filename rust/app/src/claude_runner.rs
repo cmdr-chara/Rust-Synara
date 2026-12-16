@@ -1464,22 +1464,174 @@ fn claude_window_tokens(value: &str) -> Option<i64> {
     normalized.parse::<i64>().ok().filter(|value| *value > 0)
 }
 
-fn selected_claude_settings(model_selection: &Value) -> Value {
-    let mut settings = serde_json::Map::new();
-    if let Some(thinking) = model_selection
-        .pointer("/options/thinking")
-        .and_then(Value::as_bool)
-    {
-        settings.insert("alwaysThinkingEnabled".to_string(), json!(thinking));
+const CLAUDE_EMPTY_EFFORTS: &[&str] = &[];
+const CLAUDE_BASIC_EFFORTS: &[&str] = &["low", "medium", "high"];
+const CLAUDE_XHIGH_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultracode"];
+const CLAUDE_EXTENDED_THINKING_EFFORTS: &[&str] =
+    &["low", "medium", "high", "max", "ultrathink"];
+const CLAUDE_FLAGSHIP_EFFORTS: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultrathink",
+    "ultracode",
+];
+
+/// Per-model Claude Code capabilities, upstream `MODEL_CAPABILITIES_INDEX`
+/// entries for the static `claudeAgent` catalog. Options the CLI would ignore
+/// must not reach `--settings`/`applyFlagSettings`: a fast-mode toggle on a
+/// Sonnet, or the thinking toggle on a model with adaptive thinking, is a
+/// silent no-op upstream and must stay one here.
+#[derive(Clone, Copy)]
+struct ClaudeModelCapabilities {
+    efforts: &'static [&'static str],
+    supports_fast_mode: bool,
+    supports_thinking_toggle: bool,
+    supports_auto_compact_window: bool,
+}
+
+const CLAUDE_EMPTY_CAPABILITIES: ClaudeModelCapabilities = ClaudeModelCapabilities {
+    efforts: CLAUDE_EMPTY_EFFORTS,
+    supports_fast_mode: false,
+    supports_thinking_toggle: false,
+    supports_auto_compact_window: false,
+};
+
+const fn claude_model_capabilities_row(
+    efforts: &'static [&'static str],
+    supports_fast_mode: bool,
+    supports_thinking_toggle: bool,
+    supports_auto_compact_window: bool,
+) -> ClaudeModelCapabilities {
+    ClaudeModelCapabilities {
+        efforts,
+        supports_fast_mode,
+        supports_thinking_toggle,
+        supports_auto_compact_window,
     }
-    if model_selection
-        .pointer("/options/fastMode")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        settings.insert("fastMode".to_string(), json!(true));
+}
+
+fn catalog_claude_model_capabilities(slug: &str) -> Option<ClaudeModelCapabilities> {
+    let capabilities = match slug {
+        "claude-fable-5-2" => {
+            claude_model_capabilities_row(CLAUDE_XHIGH_EFFORTS, true, false, true)
+        }
+        "claude-fable-5-1" | "claude-fable-5" => {
+            claude_model_capabilities_row(CLAUDE_XHIGH_EFFORTS, false, false, true)
+        }
+        // Claude 5's adaptive-thinking models expose xhigh and the Opus fast lane.
+        "claude-opus-5-5" | "claude-opus-5" => {
+            claude_model_capabilities_row(CLAUDE_XHIGH_EFFORTS, true, false, true)
+        }
+        "claude-opus-4-8" | "claude-opus-4-7" => {
+            claude_model_capabilities_row(CLAUDE_FLAGSHIP_EFFORTS, true, false, true)
+        }
+        "claude-opus-4-6" => {
+            claude_model_capabilities_row(CLAUDE_EXTENDED_THINKING_EFFORTS, true, false, true)
+        }
+        "claude-opus-4-5" => {
+            claude_model_capabilities_row(CLAUDE_BASIC_EFFORTS, false, false, false)
+        }
+        "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-haiku-5-5" => {
+            claude_model_capabilities_row(CLAUDE_XHIGH_EFFORTS, false, false, true)
+        }
+        "claude-sonnet-4-6" => {
+            claude_model_capabilities_row(CLAUDE_EXTENDED_THINKING_EFFORTS, false, false, true)
+        }
+        // Haiku 4.5 is the one pre-adaptive model with a thinking toggle.
+        "claude-haiku-4-5" => {
+            claude_model_capabilities_row(CLAUDE_EMPTY_EFFORTS, false, true, false)
+        }
+        _ => return None,
+    };
+    Some(capabilities)
+}
+
+fn newest_claude_catalog_model(family: &str) -> Option<&'static str> {
+    match family {
+        "fable" => Some("claude-fable-5-2"),
+        "opus" => Some("claude-opus-5-5"),
+        "sonnet" => Some("claude-sonnet-5-5"),
+        "haiku" => Some("claude-haiku-5-5"),
+        _ => None,
     }
-    let effort = model_selection
+}
+
+fn parse_claude_family_version(slug: &str) -> Option<(&str, u32, u32)> {
+    let rest = slug.strip_prefix("claude-")?;
+    let mut parts = rest.split('-');
+    let family = parts.next()?;
+    if !matches!(family, "fable" | "opus" | "sonnet" | "haiku") {
+        return None;
+    }
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((family, major, minor))
+}
+
+/// Upstream `getModelCapabilities` normalization: strip a `[1m]` context
+/// suffix, expand dotted versions and strip a release date, then accept the
+/// common family aliases. Catalog entries always win; only an id newer than
+/// every catalog model of its family borrows that family's capabilities.
+fn normalize_claude_capability_slug(model: Option<&str>) -> Option<String> {
+    let mut slug = model?.trim().to_ascii_lowercase();
+    if slug.ends_with(']') {
+        if let Some(start) = slug.rfind('[') {
+            if start > 0 {
+                slug.truncate(start);
+            }
+        }
+    }
+    if let Some(index) = slug.rfind('-') {
+        let tail = &slug[index + 1..];
+        if tail.len() == 8 && tail.chars().all(|ch| ch.is_ascii_digit()) {
+            slug.truncate(index);
+        }
+    }
+    if slug.starts_with("claude-") {
+        slug = slug.replace('.', "-");
+    } else if matches!(slug.as_str(), "fable" | "opus" | "sonnet" | "haiku") {
+        return newest_claude_catalog_model(&slug).map(str::to_string);
+    } else if slug.starts_with("fable-")
+        || slug.starts_with("opus-")
+        || slug.starts_with("sonnet-")
+        || slug.starts_with("haiku-")
+    {
+        slug = format!("claude-{}", slug.replace('.', "-"));
+    }
+    Some(slug)
+}
+
+fn claude_model_capabilities(model: Option<&str>) -> ClaudeModelCapabilities {
+    let Some(slug) = normalize_claude_capability_slug(model) else {
+        return CLAUDE_EMPTY_CAPABILITIES;
+    };
+    if let Some(capabilities) = catalog_claude_model_capabilities(&slug) {
+        return capabilities;
+    }
+    let Some((family, major, minor)) = parse_claude_family_version(&slug) else {
+        return CLAUDE_EMPTY_CAPABILITIES;
+    };
+    let Some(newest) = newest_claude_catalog_model(family) else {
+        return CLAUDE_EMPTY_CAPABILITIES;
+    };
+    let Some((_, newest_major, newest_minor)) = parse_claude_family_version(newest) else {
+        return CLAUDE_EMPTY_CAPABILITIES;
+    };
+    if (major, minor) > (newest_major, newest_minor) {
+        catalog_claude_model_capabilities(newest).unwrap_or(CLAUDE_EMPTY_CAPABILITIES)
+    } else {
+        CLAUDE_EMPTY_CAPABILITIES
+    }
+}
+
+fn selected_claude_raw_effort(model_selection: &Value) -> Option<&str> {
+    model_selection
         .pointer("/options/effort")
         .and_then(Value::as_str)
         .or_else(|| {
@@ -1487,8 +1639,48 @@ fn selected_claude_settings(model_selection: &Value) -> Value {
                 .pointer("/options/reasoningEffort")
                 .and_then(Value::as_str)
         })
-        .unwrap_or("");
-    if effort == "ultracode" {
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+}
+
+fn selected_claude_thinking(model_selection: &Value) -> Option<bool> {
+    let capabilities =
+        claude_model_capabilities(selected_claude_model(model_selection).as_deref());
+    if !capabilities.supports_thinking_toggle {
+        return None;
+    }
+    model_selection
+        .pointer("/options/thinking")
+        .and_then(Value::as_bool)
+}
+
+fn selected_claude_fast_mode(model_selection: &Value) -> bool {
+    let capabilities =
+        claude_model_capabilities(selected_claude_model(model_selection).as_deref());
+    capabilities.supports_fast_mode
+        && model_selection
+            .pointer("/options/fastMode")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn selected_claude_ultracode(model_selection: &Value) -> bool {
+    let capabilities =
+        claude_model_capabilities(selected_claude_model(model_selection).as_deref());
+    selected_claude_raw_effort(model_selection) == Some("ultracode")
+        && capabilities.efforts.contains(&"ultracode")
+        && capabilities.efforts.contains(&"xhigh")
+}
+
+fn selected_claude_settings(model_selection: &Value) -> Value {
+    let mut settings = serde_json::Map::new();
+    if let Some(thinking) = selected_claude_thinking(model_selection) {
+        settings.insert("alwaysThinkingEnabled".to_string(), json!(thinking));
+    }
+    if selected_claude_fast_mode(model_selection) {
+        settings.insert("fastMode".to_string(), json!(true));
+    }
+    if selected_claude_ultracode(model_selection) {
         settings.insert("ultracode".to_string(), json!(true));
     }
     if let Some(effective_effort) = selected_claude_effort(model_selection) {
@@ -1496,6 +1688,8 @@ fn selected_claude_settings(model_selection: &Value) -> Value {
             settings.insert("effortLevel".to_string(), json!(effective_effort));
         }
     }
+    let capabilities =
+        claude_model_capabilities(selected_claude_model(model_selection).as_deref());
     let window = model_selection
         .pointer("/options/autoCompactWindow")
         .and_then(Value::as_str)
@@ -1504,7 +1698,10 @@ fn selected_claude_settings(model_selection: &Value) -> Value {
                 .pointer("/options/contextWindow")
                 .and_then(Value::as_str)
         });
-    if let Some(tokens) = window.and_then(claude_window_tokens) {
+    if let Some(tokens) = window
+        .filter(|_| capabilities.supports_auto_compact_window)
+        .and_then(claude_window_tokens)
+    {
         settings.insert("autoCompactWindow".to_string(), json!(tokens));
     }
     Value::Object(settings)
@@ -1531,7 +1728,11 @@ fn selected_claude_model(model_selection: &Value) -> Option<String> {
         .unwrap_or("");
     let has_suffix =
         model.ends_with(']') && model.rfind('[').is_some_and(|pos| pos < model.len() - 1);
-    if matches!(context_window, "400k" | "1m") && !has_suffix {
+    let capabilities = claude_model_capabilities(Some(model.as_str()));
+    if matches!(context_window, "400k" | "1m")
+        && capabilities.supports_auto_compact_window
+        && !has_suffix
+    {
         return Some(format!("{model}[1m]"));
     }
     Some(model)
@@ -1896,42 +2097,27 @@ fn append_context_window_usage_activity(
 }
 
 fn selected_claude_effort(model_selection: &Value) -> Option<String> {
-    let effort = model_selection
-        .pointer("/options/effort")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            model_selection
-                .pointer("/options/reasoningEffort")
-                .and_then(Value::as_str)
-        })?
-        .trim();
+    let capabilities =
+        claude_model_capabilities(selected_claude_model(model_selection).as_deref());
+    let effort = selected_claude_raw_effort(model_selection)?;
+    // `max` is spawn-fixed and the CLI validates it; upstream keeps it even when
+    // the static catalog omits it because no live capabilities were discovered.
+    if effort != "max" && !capabilities.efforts.contains(&effort) {
+        return None;
+    }
     match effort {
-        "low" | "medium" | "high" | "xhigh" | "max" => Some(effort.to_string()),
         "ultracode" => Some("xhigh".to_string()),
-        _ => None,
+        "ultrathink" => None,
+        other => Some(other.to_string()),
     }
 }
 
 fn selected_claude_flag_state(model_selection: &Value) -> ClaudeFlagState {
-    let raw_effort = model_selection
-        .pointer("/options/effort")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            model_selection
-                .pointer("/options/reasoningEffort")
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("");
     ClaudeFlagState {
-        always_thinking_enabled: model_selection
-            .pointer("/options/thinking")
-            .and_then(Value::as_bool),
+        always_thinking_enabled: selected_claude_thinking(model_selection),
         effort: selected_claude_effort(model_selection),
-        ultracode: raw_effort == "ultracode",
-        fast_mode: model_selection
-            .pointer("/options/fastMode")
-            .and_then(Value::as_bool)
-            == Some(true),
+        ultracode: selected_claude_ultracode(model_selection),
+        fast_mode: selected_claude_fast_mode(model_selection),
     }
 }
 
@@ -5480,6 +5666,113 @@ for line in sys.stdin:
         }));
         assert_eq!(ultracode["effortLevel"], serde_json::json!("xhigh"));
         assert_eq!(ultracode["ultracode"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn claude_model_options_match_static_capability_catalog() {
+        let settings = |selection: serde_json::Value| {
+            super::selected_claude_settings(&selection)
+        };
+
+        let sonnet_five_ultracode =
+            settings(serde_json::json!({"model":"claude-sonnet-5","options":{"effort":"ultracode"}}));
+        assert_eq!(
+            sonnet_five_ultracode,
+            serde_json::json!({"effortLevel":"xhigh","ultracode":true})
+        );
+
+        // Haiku 4.5 advertises no effort ladder, so adaptive effort is ignored.
+        let haiku_effort =
+            settings(serde_json::json!({"model":"claude-haiku-4-5","options":{"effort":"high"}}));
+        assert!(haiku_effort.get("effortLevel").is_none());
+
+        // ...but it is the one pre-adaptive model with a thinking toggle.
+        let haiku_thinking =
+            settings(serde_json::json!({"model":"claude-haiku-4-5","options":{"thinking":false}}));
+        assert_eq!(
+            haiku_thinking,
+            serde_json::json!({"alwaysThinkingEnabled":false})
+        );
+
+        let sonnet_thinking = settings(
+            serde_json::json!({"model":"claude-sonnet-4-6","options":{"thinking":false}}),
+        );
+        assert!(sonnet_thinking.get("alwaysThinkingEnabled").is_none());
+
+        let opus_fast =
+            settings(serde_json::json!({"model":"claude-opus-4-6","options":{"fastMode":true}}));
+        assert_eq!(opus_fast, serde_json::json!({"fastMode":true}));
+
+        let sonnet_fast =
+            settings(serde_json::json!({"model":"claude-sonnet-4-6","options":{"fastMode":true}}));
+        assert!(sonnet_fast.get("fastMode").is_none());
+    }
+
+    #[test]
+    fn claude_model_capabilities_normalize_release_suffixes_and_gate_windows() {
+        let dated_thinking = super::selected_claude_settings(&serde_json::json!({
+            "model": "claude-haiku-4-5-20251001",
+            "options": {"thinking": false},
+        }));
+        assert_eq!(
+            dated_thinking,
+            serde_json::json!({"alwaysThinkingEnabled":false})
+        );
+
+        let windowed = serde_json::json!({
+            "model": "claude-opus-4-6",
+            "options": {"autoCompactWindow": "1m"},
+        });
+        assert_eq!(
+            super::selected_claude_settings(&windowed),
+            serde_json::json!({"autoCompactWindow":1_000_000})
+        );
+        assert_eq!(
+            super::selected_claude_model(&windowed).as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+
+        // Opus 4.5 predates the extended-context and adaptive-thinking lanes.
+        let legacy = serde_json::json!({
+            "model": "claude-opus-4-5",
+            "options": {
+                "autoCompactWindow": "1m",
+                "thinking": true,
+                "fastMode": true,
+                "effort": "high",
+            },
+        });
+        assert_eq!(
+            super::selected_claude_settings(&legacy),
+            serde_json::json!({"effortLevel":"high"})
+        );
+        assert_eq!(
+            super::selected_claude_model(&legacy).as_deref(),
+            Some("claude-opus-4-5")
+        );
+    }
+
+    #[test]
+    fn claude_flag_state_uses_gated_model_options() {
+        let state = super::selected_claude_flag_state(&serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "options": {"thinking": false, "fastMode": true, "effort": "high"},
+        }));
+        assert_eq!(state.always_thinking_enabled, None);
+        assert!(!state.fast_mode);
+        assert_eq!(state.effort.as_deref(), Some("high"));
+        assert!(!state.ultracode);
+    }
+
+    #[test]
+    fn claude_model_capabilities_borrow_newest_family_for_unreleased_ids() {
+        let future_opus = super::claude_model_capabilities(Some("claude-opus-6"));
+        assert!(future_opus.supports_fast_mode);
+        assert!(future_opus.efforts.contains(&"xhigh") && future_opus.efforts.contains(&"max"));
+
+        let legacy = super::claude_model_capabilities(Some("claude-opus-4-4"));
+        assert!(legacy.efforts.is_empty());
+        assert!(!legacy.supports_fast_mode);
     }
 
     #[test]
