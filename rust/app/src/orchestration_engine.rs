@@ -2449,13 +2449,16 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "thread.turn.start" => thread_turn_start(command),
         "thread.turn.resume" => thread_turn_resume(command),
         "thread.turn.interrupt" => {
+            let command_id = s(command, "commandId").unwrap_or_default();
+            let requested_turn_id = s(command, "turnId");
+            let exact_mate_stop =
+                is_exact_mate_delegation_turn_stop(&command_id, requested_turn_id.as_deref());
             if let Some(t) = s(command, "threadId") {
-                let requested_turn_id = s(command, "turnId");
                 let should_cancel = match open_state_rw() {
                     Ok(conn) => {
                         should_cancel_active_turn(&conn, &t, requested_turn_id.as_deref())
                     }
-                    Err(_) => requested_turn_id.is_none(),
+                    Err(_) => !exact_mate_stop && requested_turn_id.is_none(),
                 };
                 if should_cancel {
                     cancel_any_provider_turn(&t);
@@ -5711,6 +5714,18 @@ pub fn consume_quit_resume_record() -> usize {
     resumed
 }
 
+/// Upstream `commandInvariants.ts`: Delegation Stop uses the ordinary durable
+/// interrupt event with a turn-bound target.
+pub(crate) const MATE_DELEGATION_STOP_COMMAND_PREFIX: &str = "mates:exact-turn-stop:";
+
+fn is_mate_delegation_stop_command(command_id: &str) -> bool {
+    command_id.starts_with(MATE_DELEGATION_STOP_COMMAND_PREFIX)
+}
+
+fn is_exact_mate_delegation_turn_stop(command_id: &str, turn_id: Option<&str>) -> bool {
+    turn_id.is_some() && is_mate_delegation_stop_command(command_id)
+}
+
 /// Upstream `interruptProviderTurn`: a turn-targeted interrupt only controls the
 /// exact active provider turn. A stale or mismatched `turnId` is a safe no-op,
 /// while a `thread.turn.interrupt` without `turnId` keeps cancelling the
@@ -5731,6 +5746,31 @@ fn should_cancel_active_turn(
             .ok()
             .flatten()
             .is_some_and(|active| !active.is_empty() && active == requested),
+    }
+}
+
+/// Upstream `decider.ts` `thread.turn.interrupt`: a delegation stop suppresses
+/// the ordinary thread goal pause. While a goal is active and unpaused, an
+/// ordinary Stop still pauses it before emitting the interrupt request.
+fn turn_interrupt_goal_pause_at(
+    conn: &Connection,
+    thread_id: &str,
+    command_id: &str,
+) -> Result<Option<String>, WsErr> {
+    if is_mate_delegation_stop_command(command_id) {
+        return Ok(None);
+    }
+    let (goal, paused): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT goal, goal_paused_at FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| err(e.to_string()))?;
+    if goal.as_deref().is_some_and(|g| !g.trim().is_empty()) && paused.is_none() {
+        Ok(Some(iso_now_ms()))
+    } else {
+        Ok(None)
     }
 }
 
@@ -5932,35 +5972,28 @@ fn thread_simple(command: &Map<String, Value>, event_type: &'static str) -> Resu
             ev.metadata = Some(json!({ "requestId": rid }));
         }
     }
-    // thread.turn.interrupt pauses an active goal before the interrupt request.
+    // thread.turn.interrupt pauses an active goal before the interrupt request,
+    // except for a delegation Stop whose exact-turn target keeps goal state.
     let mut events: Vec<OutEvent> = Vec::new();
-    if event_type == "thread.turn-interrupt-requested" {
-        let (goal, paused): (Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT goal, goal_paused_at FROM projection_threads WHERE thread_id = ?1",
-                params![thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| err(e.to_string()))?;
-        if goal.as_deref().map_or(false, |g| !g.trim().is_empty()) && paused.is_none() {
-            let pause_at = iso_now_ms();
-            let pause = out_event(
-                "thread.meta-updated",
-                &thread_id,
-                &pause_at,
-                json!({"threadId": thread_id, "goalPausedAt": pause_at, "updatedAt": pause_at}),
-            );
-            events.push(pause.clone_shallow());
-            ev.causation_event_id = Some(pause.event_id);
-            update_projection(
-                &conn,
-                &thread_id,
-                &[
-                    ("goal_paused_at", json!(pause_at)),
-                    ("updated_at", json!(pause_at)),
-                ],
-            )?;
-        }
+    if event_type == "thread.turn-interrupt-requested"
+        && let Some(pause_at) = turn_interrupt_goal_pause_at(&conn, &thread_id, &command_id)?
+    {
+        let pause = out_event(
+            "thread.meta-updated",
+            &thread_id,
+            &pause_at,
+            json!({"threadId": thread_id, "goalPausedAt": pause_at, "updatedAt": pause_at}),
+        );
+        events.push(pause.clone_shallow());
+        ev.causation_event_id = Some(pause.event_id);
+        update_projection(
+            &conn,
+            &thread_id,
+            &[
+                ("goal_paused_at", json!(pause_at)),
+                ("updated_at", json!(pause_at)),
+            ],
+        )?;
     }
     events.push(ev);
     let seq = commit_events(&conn, &events, command)?;
@@ -14383,5 +14416,63 @@ mod turn_interrupt_tests {
             "missing-thread",
             Some("turn-1")
         ));
+    }
+
+    fn goal_interrupt_conn(goal: Option<&str>, paused_at: Option<&str>) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+               thread_id TEXT PRIMARY KEY,
+               goal TEXT,
+               goal_paused_at TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, goal, goal_paused_at) VALUES ('t', ?1, ?2)",
+            params![goal, paused_at],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn mate_delegation_stop_prefix_is_recognized_with_turn_bound_target() {
+        let exact = "mates:exact-turn-stop:t:turn-1:1";
+        assert!(is_mate_delegation_stop_command(exact));
+        assert!(is_exact_mate_delegation_turn_stop(exact, Some("turn-1")));
+        assert!(!is_exact_mate_delegation_turn_stop(exact, None));
+        assert!(!is_mate_delegation_stop_command("mates:stop-all:t:1"));
+    }
+
+    #[test]
+    fn mate_delegation_stop_suppresses_goal_pause() {
+        let conn = goal_interrupt_conn(Some("Ship it"), None);
+        assert_eq!(
+            turn_interrupt_goal_pause_at(
+                &conn,
+                "t",
+                "mates:exact-turn-stop:t:turn-1:1"
+            )
+            .unwrap(),
+            None
+        );
+        assert!(turn_interrupt_goal_pause_at(&conn, "t", "mates:cancel-delegation:t:1")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn ordinary_interrupt_pauses_only_an_unpaused_active_goal() {
+        let paused = goal_interrupt_conn(Some("Ship it"), Some("2026-01-01T00:00:00.000Z"));
+        assert_eq!(
+            turn_interrupt_goal_pause_at(&paused, "t", "ordinary-command").unwrap(),
+            None
+        );
+        let empty = goal_interrupt_conn(Some("  "), None);
+        assert_eq!(
+            turn_interrupt_goal_pause_at(&empty, "t", "ordinary-command").unwrap(),
+            None
+        );
     }
 }

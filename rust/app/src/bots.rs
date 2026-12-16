@@ -7,7 +7,7 @@ use rusqlite::{Connection, params, params_from_iter};
 use serde_json::{Value, json};
 
 use crate::acp_runner::err;
-use crate::orchestration_engine::{open_state_rw, uuid_v4};
+use crate::orchestration_engine::{MATE_DELEGATION_STOP_COMMAND_PREFIX, open_state_rw, uuid_v4};
 use crate::process_command::{CliCommandResult, run_command_with_timeout};
 use crate::todo::{WsErr, iso_now_ms};
 
@@ -1468,9 +1468,9 @@ fn end_delegation(
             ));
         }
         if active_turn_id.is_some() {
-            interrupt_thread_turn_once(&target_thread, active_turn_id.as_deref(), interrupted);
+            interrupt_thread_turn_once(&target_thread, active_turn_id.as_deref(), "cancel-delegation", interrupted);
         } else if live_turn {
-            interrupt_thread_once(&target_thread, interrupted);
+            interrupt_thread_once(&target_thread, "cancel-delegation", interrupted);
         }
         // Hub work claimed by those turns (including Hub-wake and onward turns):
         // interrupt live workers, cancel the ones still queued, as upstream does
@@ -1486,7 +1486,7 @@ fn end_delegation(
             let Some((item_state, worker)) = item else { continue };
             if matches!(item_state.as_str(), "starting" | "running" | "working" | "waiting") {
                 if let Some(worker) = worker.filter(|v| !v.is_empty()) {
-                    interrupt_thread_once(&worker, interrupted);
+                    interrupt_thread_once(&worker, "cancel-delegation", interrupted);
                 }
             } else if item_state == "queued" {
                 let _ = conn2.execute(
@@ -1576,20 +1576,43 @@ fn cancel_delegation_in(conn: &Connection, id: &str) -> Result<Value, WsErr> {
     load_delegation(conn, id)
 }
 
-fn interrupt_thread_once(thread_id: &str, interrupted: &mut Vec<Value>) {
-    interrupt_thread_turn_once(thread_id, None, interrupted);
+fn mate_interrupt_command_id(thread_id: &str, reason: &str, turn_id: Option<&str>) -> String {
+    let stamp = chrono::Utc::now().timestamp_millis();
+    match turn_id {
+        Some(turn_id) => format!(
+            "{}{}:{}:{}",
+            MATE_DELEGATION_STOP_COMMAND_PREFIX, thread_id, turn_id, stamp
+        ),
+        None => format!("mates:{}:{}:{}", reason, thread_id, stamp),
+    }
+}
+
+fn mate_interrupt_command(thread_id: &str, reason: &str, turn_id: Option<&str>) -> Value {
+    let mut command = json!({
+        "type": "thread.turn.interrupt",
+        "commandId": mate_interrupt_command_id(thread_id, reason, turn_id),
+        "threadId": thread_id,
+        "requestedBy": "user",
+        "createdAt": now(),
+    });
+    if let Some(turn_id) = turn_id {
+        command["turnId"] = json!(turn_id);
+    }
+    command
+}
+
+fn interrupt_thread_once(thread_id: &str, reason: &str, interrupted: &mut Vec<Value>) {
+    interrupt_thread_turn_once(thread_id, None, reason, interrupted);
 }
 
 fn interrupt_thread_turn_once(
     thread_id: &str,
     turn_id: Option<&str>,
+    reason: &str,
     interrupted: &mut Vec<Value>,
 ) {
     if interrupted.iter().any(|value| value.as_str() == Some(thread_id)) { return }
-    let mut command = json!({"type":"thread.turn.interrupt","commandId":uuid_v4(),"threadId":thread_id,"createdAt":now()});
-    if let Some(turn_id) = turn_id {
-        command["turnId"] = json!(turn_id);
-    }
+    let command = mate_interrupt_command(thread_id, reason, turn_id);
     if crate::orchestration_engine::handle("orchestration.dispatchCommand", &command).is_ok() {
         interrupted.push(json!(thread_id));
     }
@@ -1709,7 +1732,7 @@ fn stop_all(payload: &Value) -> Result<Value, WsErr> {
         }
         if matches!(state.as_str(),"starting"|"running"|"working"|"waiting") {
             match worker.filter(|value| !value.is_empty()) {
-                Some(worker) => interrupt_thread_once(&worker,&mut interrupted),
+                Some(worker) => interrupt_thread_once(&worker, "stop-all", &mut interrupted),
                 None => {
                     return Err(WsErr(
                         "This task is still starting. Stop it again once its chat has opened.".into(),
@@ -1745,7 +1768,7 @@ fn stop_all(payload: &Value) -> Result<Value, WsErr> {
                 .ok()
                 .flatten();
             if active_turn.is_some_and(|value| !value.is_empty()) {
-                interrupt_thread_once(thread,&mut interrupted);
+                interrupt_thread_once(thread, "stop-all", &mut interrupted);
             }
         }
         let rows: Vec<(String,String,Option<String>,String,i64)> = conn.prepare(
@@ -1755,7 +1778,7 @@ fn stop_all(payload: &Value) -> Result<Value, WsErr> {
         for (work_id,state,worker,raw,revision) in rows {
             if matches!(state.as_str(),"starting"|"running"|"working"|"waiting") {
                 if let Some(worker) = worker.filter(|value| !value.is_empty()) {
-                    interrupt_thread_once(&worker,&mut interrupted);
+                    interrupt_thread_once(&worker, "stop-all", &mut interrupted);
                 }
             } else if state == "queued" {
                 let mut record = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}));
@@ -5992,6 +6015,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(child_state, "cancelled");
+    }
+
+    #[test]
+    fn mate_delegation_turn_stop_uses_exact_turn_prefix() {
+        let command = mate_interrupt_command("thread-1", "cancel-delegation", Some("turn-1"));
+        let command_id = command.get("commandId").and_then(Value::as_str).unwrap();
+        let expected = format!("{}thread-1:turn-1:", MATE_DELEGATION_STOP_COMMAND_PREFIX);
+        assert!(command_id.starts_with(&expected));
+        assert_eq!(command.get("threadId").and_then(Value::as_str), Some("thread-1"));
+        assert_eq!(command.get("turnId").and_then(Value::as_str), Some("turn-1"));
+        assert_eq!(command.get("requestedBy").and_then(Value::as_str), Some("user"));
+    }
+
+    #[test]
+    fn mate_thread_level_stop_keeps_reason_command_id() {
+        let command = mate_interrupt_command("thread-2", "stop-all", None);
+        let command_id = command.get("commandId").and_then(Value::as_str).unwrap();
+        assert!(command_id.starts_with("mates:stop-all:thread-2:"));
+        assert!(command.get("turnId").is_none());
+        assert_eq!(command.get("requestedBy").and_then(Value::as_str), Some("user"));
     }
 
 }
