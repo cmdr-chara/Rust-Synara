@@ -1919,21 +1919,25 @@ fn push_pin_recovery_error(
     }
 }
 
-fn resolve_project_inventories(projects: &[Project]) -> Vec<Result<Vec<String>, WsErr>> {
-    let mut initial = Vec::with_capacity(projects.len());
-    initial.resize_with(projects.len(), || None);
-    if projects.is_empty() {
+fn run_indexed_jobs<T: Send>(
+    len: usize,
+    concurrency: usize,
+    job: &(dyn Fn(usize) -> T + Sync),
+) -> Vec<T> {
+    let mut initial = Vec::with_capacity(len);
+    initial.resize_with(len, || None);
+    if len == 0 {
         return Vec::new();
     }
     let results = std::sync::Mutex::new(initial);
     let (tx, rx) = std::sync::mpsc::channel::<usize>();
-    for index in 0..projects.len() {
+    for index in 0..len {
         let _ = tx.send(index);
     }
     drop(tx);
     let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
     std::thread::scope(|scope| {
-        let workers = projects.len().min(6);
+        let workers = len.min(concurrency.max(1));
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let rx = rx.clone();
@@ -1949,9 +1953,7 @@ fn resolve_project_inventories(projects: &[Project]) -> Vec<Result<Vec<String>, 
                     let Ok(index) = index else {
                         return;
                     };
-                    let result = crate::pull_requests::resolve_repositories_cached(
-                        &projects[index].workspace_root,
-                    );
+                    let result = job(index);
                     if let Ok(mut results) = results.lock() {
                         results[index] = Some(result);
                     }
@@ -1966,15 +1968,36 @@ fn resolve_project_inventories(projects: &[Project]) -> Vec<Result<Vec<String>, 
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .into_iter()
-        .map(|result| {
-            result.unwrap_or_else(|| {
-                Err(WsErr(
-                    "GitHub repository inventory is unavailable.".to_string(),
-                    None,
-                ))
-            })
-        })
+        .enumerate()
+        .map(|(index, result)| result.unwrap_or_else(|| panic!("indexed job {index} did not complete")))
         .collect()
+}
+
+fn resolve_project_inventories(projects: &[Project]) -> Vec<Result<Vec<String>, WsErr>> {
+    run_indexed_jobs(projects.len(), 6, &|index| {
+        crate::pull_requests::resolve_repositories_cached(&projects[index].workspace_root)
+    })
+}
+
+struct InboxSnapshotJob {
+    repository: String,
+    state: String,
+    sort: String,
+    cwd: String,
+    force_refresh: bool,
+}
+
+fn load_inbox_snapshots(jobs: &[InboxSnapshotJob]) -> Vec<InboxLoad> {
+    run_indexed_jobs(jobs.len(), 6, &|index| {
+        let job = &jobs[index];
+        load_inbox_snapshot(
+            &job.repository,
+            &job.state,
+            &job.sort,
+            &job.cwd,
+            job.force_refresh,
+        )
+    })
 }
 
 fn list(payload: &Value) -> Result<Value, WsErr> {
@@ -2063,6 +2086,23 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
         }
     }
 
+    let snapshot_jobs: Vec<InboxSnapshotJob> = repo_projects
+        .iter()
+        .filter(|(repo, _)| !crate::gitlab_mrs::is_gitlab_repo(repo))
+        .map(|(repo, owners)| InboxSnapshotJob {
+            repository: (*repo).clone(),
+            state: state.to_string(),
+            sort: sort.to_string(),
+            cwd: owners[0].workspace_root.clone(),
+            force_refresh,
+        })
+        .collect();
+    let mut snapshot_loads: HashMap<String, InboxLoad> = snapshot_jobs
+        .iter()
+        .map(|job| job.repository.to_lowercase())
+        .zip(load_inbox_snapshots(&snapshot_jobs))
+        .collect();
+
     let mut items: Vec<Value> = Vec::new();
     let mut batches: Vec<Value> = Vec::new();
     let mut viewer: Option<String> = None;
@@ -2113,7 +2153,9 @@ fn list(payload: &Value) -> Result<Value, WsErr> {
             }
             continue;
         }
-        let load = load_inbox_snapshot(repo, state, sort, cwd, force_refresh);
+        let load = snapshot_loads
+            .remove(&repo.to_lowercase())
+            .unwrap_or_else(|| panic!("missing inbox snapshot load for {repo}"));
         if let Some(error) = &load.error {
             let retry_at = load
                 .retry_at_ms
