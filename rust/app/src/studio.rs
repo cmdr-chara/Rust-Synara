@@ -13,45 +13,17 @@ const MAX_THREAD_OUTPUT_FILES: usize = 500;
 const EXCLUDED_TOP_LEVEL: &[&str] = &["tmp", "logs", "inbox", "context", "skills"];
 const EXCLUDED_ROOT_FILES: &[&str] = &["agents.md", "claude.md"];
 const EXCLUDED_NESTED: &[&str] = &["node_modules"];
-const STUDIO_SUBDIRS: &[&str] = &[
-    "Inbox",
-    "Context",
-    "Logs",
-    "Skills",
-    "tmp",
-    "Outbox/Content",
-    "Outbox/Daily",
-    "Outbox/Images",
-    "Outbox/Notion",
-    "Outbox/TikTok",
-    "Outbox/YouTube",
-];
 
 fn err(message: impl Into<String>) -> WsErr {
     WsErr(message.into(), None)
 }
 
-const STUDIO_INSTRUCTIONS: &str = "# Studio Workspace\n\nThis folder is the shared workspace for Synara Studio chats. Keep it organized so the\napp can attribute and surface what you produce.\n\n## Where files go\n\n- `Outbox/<Category>/` — every final deliverable: documents, PDFs, images, exports,\n  anything the user asked you to produce. Use an existing category (Content, Daily,\n  Images, Notion, TikTok, YouTube) or create a new one that fits.\n- `tmp/` — scratch space: helper scripts, intermediate artifacts, downloads you only\n  need while working. Anything here may be cleaned up at any time.\n- `Inbox/` — files the user drops in for you to process. Read from here; do not write.\n- `Context/` — reference material and background docs. Read-only unless asked.\n- `Logs/` and `Skills/` — managed by Synara; leave them alone.\n\n## Rules\n\n- Never leave a deliverable in `tmp/` or loose in this root: move the finished file\n  into `Outbox/<Category>/` as the last step of your work.\n- Prefer descriptive, dated file names, e.g. `2026-07-08_customer_report.pdf`.\n";
-
-/// Best-effort self-heal of `~/Documents/Synara/Studio`.
+/// Best-effort self-heal of the canonical Studio container root.
 fn scaffold_studio_root() {
-    let Ok(home) = std::env::var("HOME") else {
-        return;
-    };
-    let root = Path::new(&home)
-        .join("Documents")
-        .join("Synara")
-        .join("Studio");
-    let _ = std::fs::create_dir_all(&root);
-    for sub in STUDIO_SUBDIRS {
-        let _ = std::fs::create_dir_all(root.join(sub));
-    }
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let p = root.join(name);
-        if !p.exists() {
-            let _ = std::fs::write(&p, STUDIO_INSTRUCTIONS);
-        }
-    }
+    let (_, _, studio_root, _) = crate::server_lifecycle::canonical_workspace_roots();
+    let _ = crate::workspace_scaffold::prepare_studio_workspace_root(
+        &studio_root.to_string_lossy(),
+    );
 }
 
 fn safe_segment(seg: &str) -> bool {
