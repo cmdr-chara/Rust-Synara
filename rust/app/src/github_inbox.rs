@@ -364,24 +364,91 @@ struct GitHubReadGateState {
     paused_until: Option<std::time::Instant>,
 }
 
-static GITHUB_READ_GATE: std::sync::LazyLock<(
-    std::sync::Mutex<GitHubReadGateState>,
-    std::sync::Condvar,
-)> = std::sync::LazyLock::new(|| {
-    (
-        std::sync::Mutex::new(GitHubReadGateState::default()),
-        std::sync::Condvar::new(),
-    )
-});
+/// One bounded queue and one rate-limit pause shared by every background `gh`
+/// read, ported from upstream `makeGitHubReadGate`. Mutations never enter the
+/// queue. It is a value, not a process global, so tests can drive an isolated
+/// instance instead of sharing the live one.
+struct GitHubReadGate {
+    state: std::sync::Mutex<GitHubReadGateState>,
+    condvar: std::sync::Condvar,
+}
 
-struct GitHubReadSlot;
+impl GitHubReadGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GitHubReadGateState::default()),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
 
-impl Drop for GitHubReadSlot {
+    fn paused(&self, state: &GitHubReadGateState) -> bool {
+        state
+            .paused_until
+            .is_some_and(|paused_until| paused_until > std::time::Instant::now())
+    }
+
+    /// Starts the pause when `error` is a rate-limit failure. Every queued
+    /// reader is woken so the limit fails fast: upstream's semaphore hands a
+    /// permit to each queued read in turn, so a pause with more waiters than
+    /// slots still refuses all of them instead of leaving the tail asleep.
+    fn note_failure(&self, error: &str) {
+        let detail = github_cli_error_detail(error);
+        if detail != GITHUB_RATE_LIMIT_MESSAGE && !is_github_rate_limit_message(detail) {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let until = std::time::Instant::now() + GITHUB_RATE_LIMIT_FALLBACK_PAUSE;
+        state.paused_until = Some(state.paused_until.map_or(until, |current| current.max(until)));
+        self.condvar.notify_all();
+    }
+
+    fn with_read<T>(&self, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "GitHub read gate lock failed".to_string())?;
+        loop {
+            // Checked before and again once a slot frees: a read queued before
+            // the limit hit must not run when a permit becomes available.
+            if self.paused(&state) {
+                return Err(format!(
+                    "GitHub CLI failed in withRead: {GITHUB_RATE_LIMIT_MESSAGE}"
+                ));
+            }
+            if state.in_use < GITHUB_READ_SLOTS {
+                state.in_use += 1;
+                break;
+            }
+            state = self
+                .condvar
+                .wait(state)
+                .map_err(|_| "GitHub read gate lock failed".to_string())?;
+        }
+        drop(state);
+
+        let _slot = GitHubReadSlot { gate: self };
+        let result = operation();
+        if let Err(error) = &result {
+            self.note_failure(error);
+        }
+        result
+    }
+}
+
+static GITHUB_READ_GATE: std::sync::LazyLock<GitHubReadGate> =
+    std::sync::LazyLock::new(GitHubReadGate::new);
+
+struct GitHubReadSlot<'a> {
+    gate: &'a GitHubReadGate,
+}
+
+impl Drop for GitHubReadSlot<'_> {
     fn drop(&mut self) {
-        let (lock, condvar) = &*GITHUB_READ_GATE;
-        if let Ok(mut state) = lock.lock() {
+        if let Ok(mut state) = self.gate.state.lock() {
             state.in_use = state.in_use.saturating_sub(1);
-            condvar.notify_one();
+            self.gate.condvar.notify_one();
         }
     }
 }
@@ -403,61 +470,18 @@ pub(crate) fn github_cli_error_detail(error: &str) -> &str {
         .unwrap_or(error)
 }
 
-fn note_github_read_failure(error: &str) {
-    let detail = github_cli_error_detail(error);
-    if detail != GITHUB_RATE_LIMIT_MESSAGE && !is_github_rate_limit_message(detail) {
-        return;
-    }
-    let (lock, _) = &*GITHUB_READ_GATE;
-    if let Ok(mut state) = lock.lock() {
-        let until = std::time::Instant::now() + GITHUB_RATE_LIMIT_FALLBACK_PAUSE;
-        state.paused_until = Some(state.paused_until.map_or(until, |current| current.max(until)));
-    }
-}
-
 /// Nonzero gh mutations do not go through a read wrapper, but upstream still
 /// reports their rate-limit failures to the shared read gate.
 pub(crate) fn note_github_command_failure(stderr: &str) {
     if is_github_rate_limit_message(stderr) {
-        note_github_read_failure(stderr);
+        GITHUB_READ_GATE.note_failure(stderr);
     }
-}
-
-fn github_read_paused(state: &GitHubReadGateState) -> bool {
-    state
-        .paused_until
-        .is_some_and(|paused_until| paused_until > std::time::Instant::now())
 }
 
 pub(crate) fn with_github_read<T>(
     operation: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let (lock, condvar) = &*GITHUB_READ_GATE;
-    let mut state = lock
-        .lock()
-        .map_err(|_| "GitHub read gate lock failed".to_string())?;
-    loop {
-        if github_read_paused(&state) {
-            return Err(format!(
-                "GitHub CLI failed in withRead: {GITHUB_RATE_LIMIT_MESSAGE}"
-            ));
-        }
-        if state.in_use < GITHUB_READ_SLOTS {
-            state.in_use += 1;
-            break;
-        }
-        state = condvar
-            .wait(state)
-            .map_err(|_| "GitHub read gate lock failed".to_string())?;
-    }
-    drop(state);
-
-    let _slot = GitHubReadSlot;
-    let result = operation();
-    if let Err(error) = &result {
-        note_github_read_failure(error);
-    }
-    result
+    GITHUB_READ_GATE.with_read(operation)
 }
 
 pub(crate) fn graphql_host(
@@ -3164,6 +3188,94 @@ ETag: W/\"def\"
             thread.join().expect("read gate thread");
         }
         assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) <= GITHUB_READ_SLOTS);
+    }
+
+    #[test]
+    fn github_read_gate_fails_every_queued_read_once_paused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+        let gate = Arc::new(GitHubReadGate::new());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+
+        // Occupy every slot so the next reads queue instead of running.
+        let holders: Vec<_> = (0..GITHUB_READ_SLOTS)
+            .map(|_| {
+                let gate = gate.clone();
+                let release = release.clone();
+                let started = started.clone();
+                std::thread::spawn(move || {
+                    gate.with_read(|| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let (lock, condvar) = &*release;
+                        let mut done = lock.lock().unwrap();
+                        while !*done {
+                            done = condvar.wait(done).unwrap();
+                        }
+                        Ok::<(), String>(())
+                    })
+                    .expect("holder read");
+                })
+            })
+            .collect();
+        while started.load(Ordering::SeqCst) < GITHUB_READ_SLOTS {
+            std::thread::yield_now();
+        }
+
+        // Well over the slot count, so a pause must refuse the entire tail.
+        let total_waiters = GITHUB_READ_SLOTS * 3;
+        let (tx, rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..total_waiters)
+            .map(|_| {
+                let gate = gate.clone();
+                let ran = ran.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let outcome = gate.with_read(|| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), String>(())
+                    });
+                    let _ = tx.send(outcome.is_err());
+                })
+            })
+            .collect();
+        drop(tx);
+
+        // Let the waiters settle into the queue, then trip the limit and free
+        // the slots. Each queued read must resolve as rate-limited.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        gate.note_failure(&format!(
+            "GitHub CLI failed in withRead: {GITHUB_RATE_LIMIT_MESSAGE}"
+        ));
+        {
+            let (lock, condvar) = &*release;
+            *lock.lock().unwrap() = true;
+            condvar.notify_all();
+        }
+
+        let mut refused = 0;
+        for index in 0..total_waiters {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(true) => refused += 1,
+                Ok(false) => panic!("queued read {index} ran while the gate was paused"),
+                Err(_) => panic!("queued read {index} never resolved: the pause stranded waiters"),
+            }
+        }
+        assert_eq!(refused, total_waiters);
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "no queued read should run while paused"
+        );
+
+        for holder in holders {
+            holder.join().expect("holder thread");
+        }
+        for waiter in waiters {
+            waiter.join().expect("waiter thread");
+        }
     }
 
 }
