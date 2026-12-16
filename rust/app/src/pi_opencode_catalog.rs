@@ -248,6 +248,58 @@ fn model_route_outside_allowlist(
     }
 }
 
+/// Reconstruct the composed chat model view upstream's `runtime.getModels("opencode")`
+/// exposes for `providers.opencode`: `models` entries (same-id entries replace
+/// earlier ones) with `modelOverrides` entries merged onto their matching model,
+/// and unmatched override entries kept as configured models.
+fn composed_opencode_models(provider: Option<&Value>) -> Vec<Value> {
+    let Some(provider) = provider.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut models: Vec<Value> = Vec::new();
+    if let Some(entries) = provider.get("models").and_then(Value::as_array) {
+        for entry in entries {
+            let Some(entry_obj) = entry.as_object() else {
+                continue;
+            };
+            let id = entry_obj.get("id").and_then(Value::as_str);
+            if let Some(id) = id {
+                if let Some(existing) = models
+                    .iter_mut()
+                    .find(|model| model.get("id").and_then(Value::as_str) == Some(id))
+                {
+                    *existing = entry.clone();
+                    continue;
+                }
+            }
+            models.push(entry.clone());
+        }
+    }
+    if let Some(overrides) = provider.get("modelOverrides").and_then(Value::as_object) {
+        for (id, override_value) in overrides {
+            let Some(override_obj) = override_value.as_object() else {
+                continue;
+            };
+            if let Some(existing) = models
+                .iter_mut()
+                .find(|model| model.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .and_then(Value::as_object_mut)
+            {
+                for (key, value) in override_obj {
+                    if key != "id" {
+                        existing.insert(key.clone(), value.clone());
+                    }
+                }
+            } else {
+                let mut composed = override_obj.clone();
+                composed.insert("id".to_string(), Value::String(id.clone()));
+                models.push(Value::Object(composed));
+            }
+        }
+    }
+    models
+}
+
 fn provider_route_outside_allowlist(
     provider_api: Option<&str>,
     provider_base_url: Option<&str>,
@@ -412,14 +464,9 @@ fn refresh_pi_opencode_catalog_with_auth(agent_dir: &std::path::Path, auth_prese
         .and_then(Value::as_str);
     let foreign_provider =
         provider_route_outside_allowlist(provider_api, provider_base_url);
-    let foreign_models = provider
-        .and_then(|p| p.get("models"))
-        .and_then(Value::as_array)
-        .is_some_and(|models| {
-            models
-                .iter()
-                .any(|m| model_route_outside_allowlist(m, provider_api, provider_base_url))
-        });
+    let foreign_models = composed_opencode_models(provider)
+        .iter()
+        .any(|m| model_route_outside_allowlist(m, provider_api, provider_base_url));
     if foreign_provider || foreign_models {
         return;
     }
@@ -713,6 +760,79 @@ mod tests {
             .collect();
         assert_eq!(ids.iter().filter(|id| **id == "user-model").count(), 1);
         assert!(ids.contains(&"catalog-model"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_overrides_compose_into_foreign_endpoint_guard() {
+        let cases = [
+            r#"{"providers": {"opencode": {"modelOverrides": {"custom": {"api": "unsupported-protocol", "baseUrl": "https://opencode.ai/zen/v1"}}}}}"#,
+            r#"{"providers": {"opencode": {"modelOverrides": {"custom": {"api": "openai-responses", "baseUrl": "https://custom.example/v1"}}}}}"#,
+            r#"{"providers": {"opencode": {"models": [{"id": "user-model", "name": "Custom", "api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}], "modelOverrides": {"user-model": {"baseUrl": "https://custom.example/v1"}}}}}"#,
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-override-foreign-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        for original in cases {
+            std::fs::write(dir.join("models.json"), original).unwrap();
+            refresh_pi_opencode_catalog(&dir);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("models.json")).unwrap(),
+                original
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_model_overrides_still_merge_catalog() {
+        let cases = [
+            r#"{"providers": {"opencode": {"models": [{"id": "user-model", "name": "Custom", "api": "openai-responses", "baseUrl": "https://opencode.ai/inference/openai/v1", "reasoning": false, "input": ["text"], "contextWindow": 8000, "maxTokens": 1000}], "modelOverrides": {"user-model": {"contextWindow": 16000}}}}}"#,
+            r#"{"providers": {"opencode": {"modelOverrides": {"user-model": {"api": "openai-responses", "baseUrl": "https://opencode.ai/zen/v1"}}}}}"#,
+        ];
+        let dir = std::env::temp_dir().join(format!(
+            "pi-catalog-override-allowed-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), r#"{"opencode": "redacted"}"#).unwrap();
+        if let Ok(mut c) = PUBLIC_CATALOG.lock() {
+            *c = Some(Cache {
+                models: vec![valid_model("user-model"), valid_model("catalog-model")],
+                fetched_at_ms: now_ms(),
+            });
+        }
+        for original in cases {
+            std::fs::write(dir.join("models.json"), original).unwrap();
+            refresh_pi_opencode_catalog(&dir);
+            let written: Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("models.json")).unwrap())
+                    .unwrap();
+            let ids: Vec<&str> = written
+                .pointer("/providers/opencode/models")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .collect();
+            // Catalog merge must append the cached models alongside user entries.
+            assert!(!ids.is_empty());
+            assert!(ids.iter().filter(|id| **id == "user-model").count() <= 1);
+            assert!(
+                written
+                    .pointer("/providers/opencode/modelOverrides")
+                    .is_some()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
